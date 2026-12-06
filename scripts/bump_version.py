@@ -326,6 +326,11 @@ def main() -> None:
         action="store_true",
         help="Preview every change without writing any files or running git commands.",
     )
+    parser.add_argument(
+        "--no-git",
+        action="store_true",
+        help="Write updated version files without checking worktree cleanliness, committing, or tagging.",
+    )
     args = parser.parse_args()
 
     old = args.old_version or _detect_current_version()
@@ -336,7 +341,7 @@ def main() -> None:
         sys.exit(0)
 
     _validate_versions(old, new)
-    if not args.dry_run:
+    if not args.dry_run and not args.no_git:
         _require_clean_worktree(new)
     _require_bump_targets(old)
 
@@ -348,6 +353,9 @@ def main() -> None:
         return
 
     print(f"\nDone. All files updated from {old} to {new}.")
+    if args.no_git:
+        print("Skipped git commit and tag (--no-git).")
+        return
     _git_commit_and_tag(new)
     print("\nVerify the committed release locally before pushing it manually:")
     print("  conda run -n synaptipy python scripts/verify_ci.py")

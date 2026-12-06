@@ -1084,10 +1084,12 @@ def _cell_level_r(cmp_df: pd.DataFrame, x_col: str, y_col: str) -> float:
 
 def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx: list) -> str:
     metrics = [
+        ("AP peak voltage (mV)", "syn_peak_mV", "efel_peak_mV", "ipfx_peak_mV", "mV"),
         ("AP threshold (mV)", "syn_thr_mV", "efel_thr_mV", "ipfx_thr_mV", "mV"),
         ("AP amplitude (mV)", "syn_amp_mV", "efel_amp_mV", "ipfx_amp_mV", "mV"),
         ("AP half-width (ms)", "syn_hw_ms", "efel_hw_ms", "ipfx_hw_ms", "ms"),
         ("Max dV/dt (V/s)", "syn_maxdvdt", "efel_maxdvdt", "ipfx_maxdvdt", "V/s"),
+        ("Min dV/dt (V/s)", "syn_mindvdt", "efel_mindvdt", "ipfx_mindvdt", "V/s"),
         ("AP Delay (Time to first spike) (ms)", "syn_ap_delay", "efel_ap_delay", "ipfx_ap_delay", "ms"),
         (
             "Upstroke/Downstroke Ratio",
@@ -1397,6 +1399,10 @@ def main(argv=None):
         plot_cell_summaries(downloaded_cells)
 
     write_run_provenance(manifest, args, downloaded_cells)
+
+    tables_snapshot_path = REPO_ROOT / "paper" / "new_tables.md"
+    tables_snapshot_path.write_text(t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n", encoding="utf-8")
+    log.info("Wrote synchronized tables + Statistical Table snapshot to %s", tables_snapshot_path)
 
     if args.no_paper_update:
         log.info("Skipping paper.md table-block update (--no-paper-update).")

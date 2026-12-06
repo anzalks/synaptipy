@@ -253,16 +253,27 @@ class PreferencesDialog(QtWidgets.QDialog):
         gpu_group = QtWidgets.QGroupBox("Rendering")
         gpu_layout = QtWidgets.QVBoxLayout(gpu_group)
 
+        import sys as _sys
+
+        macos_note = (
+            " On macOS, Apple has deprecated system OpenGL drivers; keeping Software Rendering "
+            "(unchecked) is strongly recommended to avoid frame-rate stalls."
+            if _sys.platform == "darwin"
+            else ""
+        )
         gpu_desc = QtWidgets.QLabel(
-            "SynaptiPy supports experimental hardware acceleration via OpenGL. If you experience application "
-            "crashes, graphical glitches, or are running on Linux/headless environments, disable this."
+            "Synaptipy supports experimental hardware acceleration via OpenGL. If you experience application "
+            "crashes, graphical glitches, or are running on Linux/headless environments, disable this." + macos_note
         )
         gpu_desc.setWordWrap(True)
         style_as_subdued(gpu_desc)
         gpu_layout.addWidget(gpu_desc)
 
         self.enable_opengl_checkbox = QtWidgets.QCheckBox("Enable Hardware Acceleration (OpenGL) - Experimental")
-        self.enable_opengl_checkbox.setToolTip("Requires application restart to take effect.")
+        self.enable_opengl_checkbox.setToolTip(
+            "Requires application restart to take effect."
+            + (" Software rendering (QPainter) is recommended on macOS." if _sys.platform == "darwin" else "")
+        )
         gpu_layout.addWidget(self.enable_opengl_checkbox)
 
         layout.addWidget(gpu_group)

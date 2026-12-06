@@ -70,6 +70,11 @@ def main():
     )
     parser.add_argument("--skip-raw-plots", action="store_true", help="Pass --skip-plots to generate_paper_tables.py.")
     parser.add_argument(
+        "--no-paper-update",
+        action="store_true",
+        help="Pass --no-paper-update to generate_paper_tables.py so paper/paper.md is not modified.",
+    )
+    parser.add_argument(
         "--manifest",
         type=Path,
         default=None,
@@ -106,6 +111,8 @@ def main():
             table_args.append("--force")
         if args.skip_raw_plots:
             table_args.append("--skip-plots")
+        if args.no_paper_update:
+            table_args.append("--no-paper-update")
         analysis_scripts.append((scripts_dir / "generate_paper_tables.py", table_args))
 
         print("\n" + "#" * 60)

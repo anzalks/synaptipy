@@ -32,21 +32,30 @@ class PreprocessingWidget(QtWidgets.QWidget):
         main_layout = QtWidgets.QVBoxLayout(self)
         main_layout.setContentsMargins(0, 0, 0, 0)
 
-        # Group Box
         self.group_box = QtWidgets.QGroupBox("Preprocessing")
         group_layout = QtWidgets.QVBoxLayout(self.group_box)
         group_layout.setSpacing(10)
 
-        # --- Baseline Group ---
+        group_layout.addWidget(self._build_baseline_group())
+        group_layout.addWidget(self._build_filter_group())
+        main_layout.addWidget(self.group_box)
+
+    @staticmethod
+    def _set_input_tooltip(page: QtWidgets.QWidget, key: str, tooltip: str) -> None:
+        inputs = getattr(page, "inputs", {})
+        field = inputs.get(key)
+        if field is not None:
+            field.setToolTip(tooltip)
+
+    def _build_baseline_group(self) -> QtWidgets.QGroupBox:
+        """Construct the Baseline Correction sub-group."""
         baseline_group = QtWidgets.QGroupBox("Baseline Correction")
         baseline_layout = QtWidgets.QVBoxLayout(baseline_group)
         baseline_layout.setContentsMargins(5, 5, 5, 5)
 
-        # Method Selection
         bl_type_layout = QtWidgets.QHBoxLayout()
         bl_type_layout.addWidget(QtWidgets.QLabel("Method:"))
         self.baseline_type_combo = QtWidgets.QComboBox()
-        # "Time Window" removed from method list — it is now a separate parameter field.
         self.baseline_type_combo.addItems(["None", "Mode", "Mean", "Median", "Linear Detrend"])
         self.baseline_type_combo.setToolTip(
             "Baseline correction method:\n"
@@ -60,7 +69,6 @@ class PreprocessingWidget(QtWidgets.QWidget):
         bl_type_layout.addWidget(self.baseline_type_combo, 1)
         baseline_layout.addLayout(bl_type_layout)
 
-        # Time Window - always-visible separate parameter row
         tw_layout = QtWidgets.QHBoxLayout()
         tw_layout.addWidget(QtWidgets.QLabel("Time Window:"))
         self.bl_tw_start = QtWidgets.QLineEdit("0.0")
@@ -78,31 +86,20 @@ class PreprocessingWidget(QtWidgets.QWidget):
         tw_layout.addStretch()
         baseline_layout.addLayout(tw_layout)
 
-        # Baseline Param Stack (method-specific extras, e.g. decimals for Mode)
         self.bl_param_stack = QtWidgets.QStackedWidget()
+        self.bl_param_stack.addWidget(QtWidgets.QWidget())  # Page 0: None
 
-        # Page 0: None (empty)
-        self.bl_param_stack.addWidget(QtWidgets.QWidget())
-
-        # Page 1: Mode — Decimals
         self.page_bl_mode = self._create_param_page([("Decimals:", "1", "decimals")])
         if "decimals" in self.page_bl_mode.inputs:
             self.page_bl_mode.inputs["decimals"].setValidator(QtGui.QIntValidator())
             self.page_bl_mode.inputs["decimals"].setToolTip("Rounding precision for mode histogram (integer).")
-        self.bl_param_stack.addWidget(self.page_bl_mode)
+        self.bl_param_stack.addWidget(self.page_bl_mode)  # Page 1: Mode
 
-        # Page 2: Mean (no extras)
-        self.bl_param_stack.addWidget(QtWidgets.QWidget())
-
-        # Page 3: Median (no extras)
-        self.bl_param_stack.addWidget(QtWidgets.QWidget())
-
-        # Page 4: Linear Detrend (no extras)
-        self.bl_param_stack.addWidget(QtWidgets.QWidget())
-
+        self.bl_param_stack.addWidget(QtWidgets.QWidget())  # Page 2: Mean
+        self.bl_param_stack.addWidget(QtWidgets.QWidget())  # Page 3: Median
+        self.bl_param_stack.addWidget(QtWidgets.QWidget())  # Page 4: Linear Detrend
         baseline_layout.addWidget(self.bl_param_stack)
 
-        # Apply Baseline Button — always enabled so "None" can be used to revert
         self.apply_baseline_btn = QtWidgets.QPushButton("Apply Baseline")
         style_button(self.apply_baseline_btn, style="secondary")
         self.apply_baseline_btn.setToolTip(
@@ -112,74 +109,80 @@ class PreprocessingWidget(QtWidgets.QWidget):
         self.apply_baseline_btn.clicked.connect(self._on_baseline_apply_clicked)
         self.apply_baseline_btn.setEnabled(True)
         baseline_layout.addWidget(self.apply_baseline_btn)
+        return baseline_group
 
-        # Add baseline group first
-        group_layout.addWidget(baseline_group)
-
-        # --- Filter Controls ---
+    def _build_filter_group(self) -> QtWidgets.QWidget:
+        """Construct the digital Filter Controls sub-group."""
         filter_group = QtWidgets.QWidget()
         filter_layout = QtWidgets.QVBoxLayout(filter_group)
         filter_layout.setContentsMargins(0, 0, 0, 0)
 
-        # Filter Type Selection
         type_layout = QtWidgets.QHBoxLayout()
         type_layout.addWidget(QtWidgets.QLabel("Filter:"))
         self.filter_type_combo = QtWidgets.QComboBox()
-        self.filter_type_combo.addItems(["None", "Lowpass", "Highpass", "Bandpass", "Notch"])
+        self.filter_type_combo.addItems(["None", "Lowpass", "Highpass", "Bandpass", "Notch", "Harmonic Comb"])
         self.filter_type_combo.setToolTip(
             "Signal filter type:\n"
-            "  Lowpass  - remove frequencies above the cutoff (smooth slow signals)\n"
-            "  Highpass - remove frequencies below the cutoff (remove DC drift)\n"
-            "  Bandpass - keep frequencies between low and high cutoffs\n"
-            "  Notch    - remove a narrow frequency band (e.g. 50/60 Hz mains noise)"
+            "  Lowpass       - remove frequencies above the cutoff (smooth slow signals)\n"
+            "  Highpass      - remove frequencies below the cutoff (remove DC drift)\n"
+            "  Bandpass      - keep frequencies between low and high cutoffs\n"
+            "  Notch         - remove a narrow frequency band (e.g. 50/60 Hz mains noise)\n"
+            "  Harmonic Comb - remove fundamental frequency and all harmonics up to Nyquist"
         )
         self.filter_type_combo.currentIndexChanged.connect(self._on_filter_type_changed)
         type_layout.addWidget(self.filter_type_combo, 1)
         filter_layout.addLayout(type_layout)
 
-        # Stacked Widget for specific parameters
         self.param_stack = QtWidgets.QStackedWidget()
+        self.param_stack.addWidget(QtWidgets.QWidget())  # Page 0: None
 
-        # Page 0: None (Empty)
-        self.param_stack.addWidget(QtWidgets.QWidget())
-
-        # Page 1: Lowpass (Cutoff, Order)
-        self.page_lowpass = self._create_param_page([("Cutoff (Hz):", "1000", "cutoff"), ("Order:", "5", "order")])
-        if hasattr(self.page_lowpass, "inputs"):
-            c = self.page_lowpass.inputs.get("cutoff")
-            if c:
-                c.setToolTip("Lowpass cutoff frequency in Hz. Signals above this are attenuated.")
-            o = self.page_lowpass.inputs.get("order")
-            if o:
-                o.setToolTip("Filter order (1-10). Higher order = steeper roll-off but more ringing.")
+        self.page_lowpass = self._create_param_page(
+            [("Cutoff (Hz):", "1000", "cutoff"), ("Order:", "5", "order")],
+            include_topology=True,
+        )
+        self._set_input_tooltip(
+            self.page_lowpass, "cutoff", "Lowpass -3 dB cutoff frequency in Hz. Signals above this are attenuated."
+        )
+        self._set_input_tooltip(
+            self.page_lowpass, "order", "IIR filter order (1-10) for Butterworth/Bessel. Not used for Gaussian."
+        )
         self.param_stack.addWidget(self.page_lowpass)
 
-        # Page 2: Highpass (Cutoff, Order)
-        self.page_highpass = self._create_param_page([("Cutoff (Hz):", "1", "cutoff"), ("Order:", "5", "order")])
-        if hasattr(self.page_highpass, "inputs"):
-            c = self.page_highpass.inputs.get("cutoff")
-            if c:
-                c.setToolTip("Highpass cutoff frequency in Hz. Signals below this are attenuated.")
-            o = self.page_highpass.inputs.get("order")
-            if o:
-                o.setToolTip("Filter order (1-10). Higher order = steeper roll-off.")
+        self.page_highpass = self._create_param_page(
+            [("Cutoff (Hz):", "1", "cutoff"), ("Order:", "5", "order")],
+            include_topology=True,
+        )
+        self._set_input_tooltip(
+            self.page_highpass, "cutoff", "Highpass -3 dB cutoff frequency in Hz. Signals below this are attenuated."
+        )
+        self._set_input_tooltip(
+            self.page_highpass, "order", "IIR filter order (1-10) for Butterworth/Bessel. Not used for Gaussian."
+        )
         self.param_stack.addWidget(self.page_highpass)
 
-        # Page 3: Bandpass
         self.page_bandpass = self._create_param_page(
-            [("Low Cut (Hz):", "1", "low_cut"), ("High Cut (Hz):", "300", "high_cut"), ("Order:", "5", "order")]
+            [("Low Cut (Hz):", "1", "low_cut"), ("High Cut (Hz):", "300", "high_cut"), ("Order:", "5", "order")],
+            include_topology=True,
         )
         self.param_stack.addWidget(self.page_bandpass)
 
-        # Page 4: Notch
         self.page_notch = self._create_param_page([("Freq (Hz):", "50", "freq"), ("Q-Factor:", "30", "q_factor")])
         self.param_stack.addWidget(self.page_notch)
 
+        self.page_comb = self._create_param_page([("Fund. (Hz):", "50", "freq"), ("Q-Factor:", "30", "q_factor")])
+        self._set_input_tooltip(
+            self.page_comb,
+            "freq",
+            "Fundamental mains frequency in Hz (e.g. 50 or 60 Hz); strips all harmonics < Nyquist.",
+        )
+        self._set_input_tooltip(
+            self.page_comb, "q_factor", "Notch quality factor Q (higher = narrower harmonic notches)."
+        )
+        self.param_stack.addWidget(self.page_comb)
+
         filter_layout.addWidget(self.param_stack)
 
-        # Apply/Reset Buttons
         btns_layout = QtWidgets.QHBoxLayout()
-
         self.apply_filter_btn = QtWidgets.QPushButton("Apply Filter")
         style_button(self.apply_filter_btn, style="secondary")
         self.apply_filter_btn.setToolTip(
@@ -196,35 +199,70 @@ class PreprocessingWidget(QtWidgets.QWidget):
         btns_layout.addWidget(self.reset_btn)
 
         filter_layout.addLayout(btns_layout)
+        return filter_group
 
-        group_layout.addWidget(filter_group)
+    _FILTER_METHOD_MAP = {
+        0: "none",
+        1: "lowpass",
+        2: "highpass",
+        3: "bandpass",
+        4: "notch",
+        5: "comb",
+    }
 
-        # ADDED BACK: Add group box to main layout
-        main_layout.addWidget(self.group_box)
-
-    def _create_param_page(self, inputs: list) -> QtWidgets.QWidget:
+    def _create_param_page(self, inputs: list, include_topology: bool = False) -> QtWidgets.QWidget:
         """
         Helper to create a parameter page.
         inputs: list of tuples (label_text, default_value, internal_name)
+        include_topology: when True, adds a Topology selector (Butterworth / Bessel / Gaussian).
         """
         widget = QtWidgets.QWidget()
-        layout = QtWidgets.QHBoxLayout(widget)
-        layout.setContentsMargins(0, 0, 0, 0)
+        outer = QtWidgets.QVBoxLayout(widget)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(4)
+
+        row_layout = QtWidgets.QHBoxLayout()
+        row_layout.setContentsMargins(0, 0, 0, 0)
 
         widget.inputs = {}  # Store references to input fields
+        widget.topology_combo = None
 
         for label_text, default_val, name in inputs:
-            layout.addWidget(QtWidgets.QLabel(label_text))
+            row_layout.addWidget(QtWidgets.QLabel(label_text))
 
             line_edit = QtWidgets.QLineEdit(default_val)
             # Add validator for numbers
             line_edit.setValidator(QtGui.QDoubleValidator())
             line_edit.setMaximumWidth(84)
 
-            layout.addWidget(line_edit)
+            row_layout.addWidget(line_edit)
             widget.inputs[name] = line_edit
 
-        layout.addStretch()
+        row_layout.addStretch()
+        outer.addLayout(row_layout)
+
+        if include_topology:
+            topo_layout = QtWidgets.QHBoxLayout()
+            topo_layout.setContentsMargins(0, 0, 0, 0)
+            topo_layout.addWidget(QtWidgets.QLabel("Topology:"))
+            topo_combo = QtWidgets.QComboBox()
+            topo_combo.addItems(["Butterworth", "Bessel", "Gaussian"])
+            topo_combo.setToolTip(
+                "Filter transfer-function topology:\n"
+                "  Butterworth - maximally flat passband (general-purpose)\n"
+                "  Bessel      - linear phase / zero overshoot (-3 dB normalized; Colquhoun & Sigworth, 1995)\n"
+                "  Gaussian    - zero ringing step response (-3 dB cutoff)"
+            )
+            order_edit = widget.inputs.get("order")
+            if order_edit is not None:
+                topo_combo.currentTextChanged.connect(
+                    lambda txt, oe=order_edit: oe.setEnabled(txt.strip().lower() != "gaussian")
+                )
+            topo_layout.addWidget(topo_combo, 1)
+            topo_layout.addStretch()
+            outer.addLayout(topo_layout)
+            widget.topology_combo = topo_combo
+
         return widget
 
     def _on_filter_type_changed(self, index):
@@ -233,11 +271,12 @@ class PreprocessingWidget(QtWidgets.QWidget):
         self.apply_filter_btn.setEnabled(index != 0)
 
     def _on_apply_filter_clicked(self):
-        filter_type = self.filter_type_combo.currentText().lower()
-        if filter_type == "none":
+        idx = self.filter_type_combo.currentIndex()
+        filter_method = self._FILTER_METHOD_MAP.get(idx, self.filter_type_combo.currentText().lower())
+        if filter_method == "none":
             return
 
-        settings = {"type": "filter", "method": filter_type}
+        settings = {"type": "filter", "method": filter_method}
 
         # Get current page widget
         current_page = self.param_stack.currentWidget()
@@ -245,6 +284,8 @@ class PreprocessingWidget(QtWidgets.QWidget):
             for name, line_edit in current_page.inputs.items():
                 try:
                     val = float(line_edit.text())
+                    if name == "order":
+                        val = int(round(val))
                     settings[name] = val
                 except ValueError:
                     log.warning(f"Invalid input for {name}: {line_edit.text()}")
@@ -254,6 +295,10 @@ class PreprocessingWidget(QtWidgets.QWidget):
                         self, "Invalid Input", f"'{line_edit.text()}' is not a valid number for {name}."
                     )
                     return
+
+        topo_combo = getattr(current_page, "topology_combo", None)
+        if topo_combo is not None:
+            settings["filter_type"] = topo_combo.currentText().strip().lower()
 
         log.debug(f"Filter requested: {settings}")
         self.preprocessing_requested.emit(settings)
@@ -270,6 +315,10 @@ class PreprocessingWidget(QtWidgets.QWidget):
         """
         self.baseline_type_combo.setCurrentIndex(0)  # "None"
         self.filter_type_combo.setCurrentIndex(0)  # "None"
+        for page in (self.page_lowpass, self.page_highpass, self.page_bandpass):
+            topo = getattr(page, "topology_combo", None)
+            if topo is not None:
+                topo.setCurrentIndex(0)  # "Butterworth"
 
     def _on_baseline_type_changed(self, index):
         self.bl_param_stack.setCurrentIndex(index)

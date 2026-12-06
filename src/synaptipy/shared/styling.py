@@ -5,7 +5,7 @@ Optimized Synaptipy UI Styling Module
 This module provides streamlined styling with minimal startup overhead.
 It preserves system theming without complex detection during startup.
 
-This file is part of Synaptipy, licensed under the GNU Affero General Public License v3.0.
+This file is part of Synaptipy, licensed under the GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later).
 See the LICENSE file in the root of the repository for full license details.
 """
 

@@ -177,10 +177,16 @@ class SignalProcessingPipeline:
                             raise ValueError("notch filter requires 'freq' and 'q_factor'")
                         result = signal_processor.notch_filter(result, float(freq), float(q_factor), fs)
                     elif method == "comb":
-                        freq, q_factor = step.get("freq"), step.get("q_factor", 30.0)
+                        freq, q_factor = step.get("freq", step.get("fundamental_hz")), step.get(
+                            "q_factor", step.get("Q", 30.0)
+                        )
                         if freq is None:
                             raise ValueError("comb filter requires 'freq'")
-                        result = signal_processor.comb_filter(result, float(freq), float(q_factor), fs)
+                        max_harmonics = step.get("max_harmonics")
+                        max_h = int(max_harmonics) if max_harmonics is not None and int(max_harmonics) > 0 else None
+                        result = signal_processor.multi_harmonic_notch(
+                            result, float(freq), fs, max_harmonics=max_h, Q=float(q_factor)
+                        )
 
                 elif op_type == "artifact":
                     if time_vector is not None:

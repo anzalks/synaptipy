@@ -307,8 +307,8 @@ def bandpass_filter(
     filter_type: str = "butterworth",
 ) -> np.ndarray:
     """
-    Apply a zero-phase bandpass filter (Butterworth or Bessel) to the data.
-    Uses Second Order Sections (SOS) for numerical stability.
+    Apply a zero-phase bandpass filter (Butterworth, Bessel, or Gaussian) to the data.
+    Uses Second Order Sections (SOS) for IIR numerical stability.
     """
     signal, _, has_scipy = _get_scipy()
     if not has_scipy:
@@ -339,6 +339,9 @@ def bandpass_filter(
         return data
 
     try:
+        if str(filter_type or "").strip().lower() == "gaussian":
+            hp_stage = highpass_filter(data, cutoff=lowcut, fs=fs, order=order, filter_type="gaussian")
+            return lowpass_filter(hp_stage, cutoff=highcut, fs=fs, order=order, filter_type="gaussian")
         sos = _design_iir_sos(signal, order, [low, high], "band", filter_type)
         return _sosfiltfilt_safe(sos, data)
     except Exception as e:

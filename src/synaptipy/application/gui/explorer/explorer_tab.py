@@ -1239,11 +1239,12 @@ class ExplorerTab(QtWidgets.QWidget):
 
             # Function to apply common item settings
             def _apply_item_opts(item, is_ds):
+                eff_ds = int(ds_factor) if is_ds else 1
                 if hasattr(item, "setDownsampling"):
-                    item.setDownsampling(ds=ds_factor if is_ds else 1, auto=bool(is_ds), method=ds_method)
+                    item.setDownsampling(ds=eff_ds, auto=False, method=ds_method)
                 if hasattr(item, "opts"):
-                    item.opts["autoDownsample"] = bool(is_ds)
-                    item.opts["downsample"] = ds_factor if is_ds else 1
+                    item.opts["autoDownsample"] = False
+                    item.opts["downsample"] = eff_ds
                     item.opts["downsampleMethod"] = ds_method
                 if hasattr(item, "setClipToView"):
                     item.setClipToView(True)
@@ -1267,22 +1268,31 @@ class ExplorerTab(QtWidgets.QWidget):
 
                 def _emit_line(t, data, pen, name=None, z_value=None):
                     nonlocal item_index
+                    target_z = z_value if z_value is not None else 0
+                    style_sig = (pen, name, target_z, bool(ds_enabled), int(ds_factor) if ds_enabled else 1)
                     if item_index < len(existing_items):
                         line = existing_items[item_index]
+                        prev_sig = getattr(line, "_synaptipy_style_sig", None)
+                        if prev_sig != style_sig:
+                            line.setPen(pen)
+                            if hasattr(line, "opts"):
+                                line.opts["name"] = name
+                            line.setZValue(target_z)
+                            _apply_item_opts(line, ds_enabled)
+                            line._synaptipy_style_sig = style_sig
                         line.setData(x=t, y=data)
-                        line.setPen(pen)
-                        if hasattr(line, "opts"):
-                            line.opts["name"] = name
-                        line.show()
+                        if not line.isVisible():
+                            line.show()
                     else:
                         if name is not None:
                             line = plot_item.plot(t, data, pen=pen, name=name)
                         else:
                             line = plot_item.plot(t, data, pen=pen)
+                        line.setZValue(target_z)
+                        _apply_item_opts(line, ds_enabled)
+                        line._synaptipy_style_sig = style_sig
                         existing_items.append(line)
-                    line.setZValue(z_value if z_value is not None else 0)
                     line._synaptipy_raw_xy = (t, data)
-                    _apply_item_opts(line, ds_enabled)
                     item_index += 1
 
                 if self.current_plot_mode == self.PlotMode.CYCLE_SINGLE:
@@ -2042,6 +2052,16 @@ class ExplorerTab(QtWidgets.QWidget):
             )
             self._file_nav_timer.start()  # restart coalesces rapid clicks
 
+    @staticmethod
+    def _view_ranges_match(vb, xrange_tuple: tuple, yrange_tuple: tuple) -> bool:
+        cur_x, cur_y = vb.viewRange()
+        return (
+            abs(cur_x[0] - xrange_tuple[0]) <= 1e-9
+            and abs(cur_x[1] - xrange_tuple[1]) <= 1e-9
+            and abs(cur_y[0] - yrange_tuple[0]) <= 1e-9
+            and abs(cur_y[1] - yrange_tuple[1]) <= 1e-9
+        )
+
     def _explorer_set_xy_ranges_with_y_autoscale(
         self,
         plot: pg.PlotItem,
@@ -2051,6 +2071,10 @@ class ExplorerTab(QtWidgets.QWidget):
     ) -> None:
         """Apply explicit X/Y ranges, keeping manual Y if locked or letting Y track visible X."""
         vb = plot.getViewBox()
+        if vb and preserve_manual_y and self._view_ranges_match(vb, xrange_tuple, yrange_tuple):
+            vb._synaptipy_manual_y = True
+            vb.enableAutoRange(x=False, y=False)
+            return
         if vb:
             vb.enableAutoRange(x=False, y=False)
         plot.setXRange(xrange_tuple[0], xrange_tuple[1], padding=0)

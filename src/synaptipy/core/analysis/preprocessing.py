@@ -34,7 +34,22 @@ def _subtract_region_stat(
     return data - float(np.median(data[mask]))
 
 
-@AnalysisRegistry.register_processor("baseline_subtraction", label="Baseline Subtraction")
+@AnalysisRegistry.register_processor(
+    "baseline_subtraction",
+    label="Baseline Subtraction",
+    ui_params=[
+        {
+            "name": "method",
+            "label": "Method:",
+            "type": "choice",
+            "options": ["mean", "median", "mode", "linear", "region", "constant"],
+            "default": "mean",
+        },
+        {"name": "start_t", "label": "Start Time (s):", "type": "float", "default": 0.0, "min": 0.0, "max": 1e6},
+        {"name": "end_t", "label": "End Time (s):", "type": "float", "default": 0.05, "min": 0.0, "max": 1e6},
+        {"name": "decimals", "label": "Mode Decimals:", "type": "int", "default": 1, "min": 0, "max": 8},
+    ],
+)
 def run_baseline_subtraction_processor(
     data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any
 ) -> np.ndarray:
@@ -69,7 +84,24 @@ def run_baseline_subtraction_processor(
     return signal_processor.subtract_baseline_mean(data)
 
 
-@AnalysisRegistry.register_processor("lowpass_filter", label="Lowpass Filter")
+_TOPOLOGY_PARAM = {
+    "name": "filter_type",
+    "label": "Topology:",
+    "type": "choice",
+    "options": ["butterworth", "bessel", "gaussian"],
+    "default": "butterworth",
+}
+
+
+@AnalysisRegistry.register_processor(
+    "lowpass_filter",
+    label="Lowpass Filter",
+    ui_params=[
+        {"name": "cutoff", "label": "Cutoff (Hz):", "type": "float", "default": 1000.0, "min": 0.01, "max": 1e6},
+        {"name": "order", "label": "Order:", "type": "int", "default": 5, "min": 1, "max": 10},
+        _TOPOLOGY_PARAM,
+    ],
+)
 def run_lowpass_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any) -> np.ndarray:
     """Apply zero-phase lowpass filter."""
     cutoff = float(kwargs.get("cutoff", kwargs.get("cutoff_hz", 1000.0)))
@@ -78,7 +110,15 @@ def run_lowpass_processor(data: np.ndarray, time: np.ndarray, sampling_rate: flo
     return signal_processor.lowpass_filter(data, cutoff=cutoff, fs=sampling_rate, order=order, filter_type=ftype)
 
 
-@AnalysisRegistry.register_processor("highpass_filter", label="Highpass Filter")
+@AnalysisRegistry.register_processor(
+    "highpass_filter",
+    label="Highpass Filter",
+    ui_params=[
+        {"name": "cutoff", "label": "Cutoff (Hz):", "type": "float", "default": 1.0, "min": 0.001, "max": 1e6},
+        {"name": "order", "label": "Order:", "type": "int", "default": 5, "min": 1, "max": 10},
+        _TOPOLOGY_PARAM,
+    ],
+)
 def run_highpass_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any) -> np.ndarray:
     """Apply zero-phase highpass filter."""
     cutoff = float(kwargs.get("cutoff", kwargs.get("cutoff_hz", 1.0)))
@@ -87,7 +127,16 @@ def run_highpass_processor(data: np.ndarray, time: np.ndarray, sampling_rate: fl
     return signal_processor.highpass_filter(data, cutoff=cutoff, fs=sampling_rate, order=order, filter_type=ftype)
 
 
-@AnalysisRegistry.register_processor("bandpass_filter", label="Bandpass Filter")
+@AnalysisRegistry.register_processor(
+    "bandpass_filter",
+    label="Bandpass Filter",
+    ui_params=[
+        {"name": "low_cut", "label": "Low Cut (Hz):", "type": "float", "default": 1.0, "min": 0.001, "max": 1e6},
+        {"name": "high_cut", "label": "High Cut (Hz):", "type": "float", "default": 1000.0, "min": 0.01, "max": 1e6},
+        {"name": "order", "label": "Order:", "type": "int", "default": 5, "min": 1, "max": 10},
+        _TOPOLOGY_PARAM,
+    ],
+)
 def run_bandpass_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any) -> np.ndarray:
     """Apply zero-phase bandpass filter."""
     lowcut = float(kwargs.get("lowcut", kwargs.get("low_cut", kwargs.get("low_freq", 1.0))))
@@ -99,7 +148,14 @@ def run_bandpass_processor(data: np.ndarray, time: np.ndarray, sampling_rate: fl
     )
 
 
-@AnalysisRegistry.register_processor("notch_filter", label="Notch Filter")
+@AnalysisRegistry.register_processor(
+    "notch_filter",
+    label="Notch Filter",
+    ui_params=[
+        {"name": "freq", "label": "Frequency (Hz):", "type": "float", "default": 50.0, "min": 1.0, "max": 1e5},
+        {"name": "q_factor", "label": "Q-Factor:", "type": "float", "default": 30.0, "min": 0.1, "max": 500.0},
+    ],
+)
 def run_notch_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any) -> np.ndarray:
     """Apply single-frequency line-noise notch filter."""
     freq = float(kwargs.get("freq", kwargs.get("frequency_hz", 50.0)))
@@ -107,19 +163,38 @@ def run_notch_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float
     return signal_processor.notch_filter(data, freq=freq, Q=q_factor, fs=sampling_rate)
 
 
-@AnalysisRegistry.register_processor("comb_filter", label="Harmonic Comb Filter")
+@AnalysisRegistry.register_processor(
+    "comb_filter",
+    label="Harmonic Comb Filter",
+    ui_params=[
+        {"name": "freq", "label": "Fundamental (Hz):", "type": "float", "default": 50.0, "min": 1.0, "max": 1e5},
+        {"name": "q_factor", "label": "Q-Factor:", "type": "float", "default": 30.0, "min": 0.1, "max": 500.0},
+    ],
+)
 def run_comb_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any) -> np.ndarray:
     """Apply multi-harmonic line-noise notch comb filter."""
     freq = float(kwargs.get("freq", kwargs.get("fundamental_hz", 50.0)))
     q_factor = float(kwargs.get("Q", kwargs.get("q_factor", 30.0)))
     max_harmonics = kwargs.get("max_harmonics")
-    max_h = int(max_harmonics) if max_harmonics is not None else None
+    max_h = int(max_harmonics) if max_harmonics is not None and int(max_harmonics) > 0 else None
     return signal_processor.multi_harmonic_notch(
         data, fundamental_hz=freq, fs=sampling_rate, max_harmonics=max_h, Q=q_factor
     )
 
 
-@AnalysisRegistry.register_processor("detrend_filter", label="Linear Detrend")
+@AnalysisRegistry.register_processor(
+    "detrend_filter",
+    label="Linear Detrend",
+    ui_params=[
+        {
+            "name": "method",
+            "label": "Method:",
+            "type": "choice",
+            "options": ["linear", "constant"],
+            "default": "linear",
+        }
+    ],
+)
 def run_detrend_processor(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any) -> np.ndarray:
     """Remove linear or constant drift from trace."""
     method = str(kwargs.get("method", "linear")).strip().lower()

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Exposed `Butterworth`, `Bessel` (`-3 dB` magnitude-normalized), and `Gaussian` filter topologies on Lowpass, Highpass, and Bandpass controls and added `Harmonic Comb` (`comb_filter`) to `PreprocessingWidget` for full GUI-to-batch preprocessing parity, plus `ui_params` schemas on all registered preprocessors in `synaptipy.core.analysis.preprocessing`.
+- Added `max_workers="auto"` workload-aware sequential fallback and file-count worker capping in `BatchAnalysisEngine._effective_worker_count`, macOS OpenGL deprecation guidance in `PreferencesDialog`, and `scripts/build_blind_extended_data.py` for generating anonymized double-blind review archives (`Extended Data 1`).
+
+### Fixed
+
+- Implemented true zero-phase cascaded Gaussian bandpass filtering in `signal_processor.bandpass_filter(..., filter_type="gaussian")` and unified `SignalProcessingPipeline` comb filtering with `multi_harmonic_notch`.
+- Eliminated redundant per-curve `PlotDataItem` style invalidations, enforced explicit `ds_factor` peak-preserving downsampling (`auto=False`), and skipped redundant manual `ViewBox` range emissions during steady-state multi-trial redraws in `ExplorerTab`, aligned `environment.yml` and SPDX `AGPL-3.0-or-later` headers, and updated programmatic paper figure/benchmark pipelines (`figure_01_panel_a.py`, `figure_01.py`, `figure_02.py`, `figure_03.py`, and `benchmark_rendering_e2e.py`).
+
 ## [0.1.9] - 2026-11-25
 
 

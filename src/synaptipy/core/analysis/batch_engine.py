@@ -209,10 +209,15 @@ class BatchAnalysisEngine:
     # particular file format or compression ratio.
     _RAM_ESTIMATE_MULTIPLIER = 4
 
+    # Minimum file-set byte footprint (2 MB) below which 'auto' worker selection
+    # prefers single-process execution to avoid spawn/import overhead dominating
+    # lightweight batches on macOS/Windows.
+    _AUTO_PARALLEL_MIN_BYTES = 2 * 1024 * 1024
+
     def __init__(
         self,
         neo_adapter: Optional[NeoAdapter] = None,
-        max_workers: int = 1,
+        max_workers: Union[int, str] = 1,
         max_ram_allocation_gb: Optional[float] = None,
     ):
         """
@@ -223,15 +228,21 @@ class BatchAnalysisEngine:
             max_workers: Number of parallel worker processes for :meth:`run_batch`.
                          1 (default) means fully sequential execution.
                          Values > 1 enable :class:`~concurrent.futures.ProcessPoolExecutor`
-                         parallelism.  Pass ``-1`` to use all available CPU cores.
+                         parallelism.  Pass ``-1`` to use all available CPU cores, or
+                         ``"auto"`` to automatically choose between sequential execution
+                         (for small/lightweight file sets) and multi-core execution.
             max_ram_allocation_gb: Optional total memory budget used to cap
                 concurrent file workers conservatively.
         """
         self.neo_adapter = neo_adapter if neo_adapter else NeoAdapter()
         self._cancelled = False
+        self._auto_workers = False
         cpu_count = multiprocessing.cpu_count()
-        if max_workers < 0:
-            self.max_workers: int = cpu_count
+        if isinstance(max_workers, str) and max_workers.strip().lower() == "auto":
+            self._auto_workers = True
+            self.max_workers: int = max(1, min(cpu_count, 6))
+        elif int(max_workers) < 0:
+            self.max_workers = cpu_count
         else:
             self.max_workers = max(1, int(max_workers))
         self.max_ram_allocation_gb = (
@@ -265,9 +276,11 @@ class BatchAnalysisEngine:
             log.info("BatchAnalysisEngine: RAM budget updated to %.2f GB.", self.max_ram_allocation_gb)
 
     def _effective_worker_count(self, files: List[Union[Path, "Recording"]]) -> int:
-        """Return a worker count that respects the configured RAM budget."""
-        if self.max_ram_allocation_gb is None or self.max_workers <= 1:
-            return self.max_workers
+        """Return a worker count that respects file count, workload size, and RAM budget."""
+        if not files or len(files) <= 1 or self.max_workers <= 1:
+            return 1
+
+        effective = min(self.max_workers, len(files))
 
         sizes = []
         for item in files:
@@ -279,21 +292,31 @@ class BatchAnalysisEngine:
                 # Unknown size is handled by the configured CPU limit rather
                 # than preventing a valid batch from running.
                 continue
-        if not sizes:
-            return self.max_workers
+
+        if self._auto_workers and sizes:
+            if sum(sizes) < self._AUTO_PARALLEL_MIN_BYTES and len(files) <= 4:
+                log.debug(
+                    "BatchAnalysisEngine: auto_workers selected sequential fast-path (%d files, %d bytes).",
+                    len(files),
+                    sum(sizes),
+                )
+                return 1
+
+        if self.max_ram_allocation_gb is None or not sizes:
+            return effective
 
         estimated_per_worker = max(sizes) * self._RAM_ESTIMATE_MULTIPLIER
         budget_bytes = int(self.max_ram_allocation_gb * 1024**3)
         budget_workers = max(1, budget_bytes // max(1, estimated_per_worker))
-        effective = min(self.max_workers, budget_workers)
-        if effective < self.max_workers:
+        ram_capped = min(effective, budget_workers)
+        if ram_capped < effective:
             log.warning(
                 "BatchAnalysisEngine: reducing parallelism from %d to %d to respect the %.2f GB RAM budget.",
-                self.max_workers,
                 effective,
+                ram_capped,
                 self.max_ram_allocation_gb,
             )
-        return effective
+        return ram_capped
 
     @staticmethod
     def list_available_analyses() -> List[str]:

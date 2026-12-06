@@ -60,13 +60,44 @@ _ABF_0021 = _get_abf_path()
 # ---------------------------------------------------------------------------
 # Raw rendering: synthetic trials so N=50 is fine (wraps via i % 20)
 _N_REND_LEVELS = [10, 20, 30, 40, 50]
-_N_REND_WARMUP = 100
-_N_REND_CYCLES = 1000  # discard first _N_REND_WARMUP
+_N_REND_WARMUP = 25
+_N_REND_CYCLES = 100  # synchronous viewport repaint cycles after warmup
 
 # E2E: file has 20 real trials; trials are replicated when N > n_all
 _N_E2E_LEVELS = [10, 20, 30, 40, 50]
-_N_E2E_WARMUP = 50
-_N_E2E_CYCLES = 500
+_N_E2E_WARMUP = 20
+_N_E2E_CYCLES = 100
+
+
+def _disable_macos_app_nap():
+    """Disable macOS per-process App Nap & timer coalescing during GUI latency benchmarks."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+
+        objc = ctypes.cdll.LoadLibrary(ctypes.util.find_library("objc"))
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.restype = ctypes.c_void_p
+        objc.objc_msgSend.restype = ctypes.c_void_p
+
+        cls = objc.objc_getClass(b"NSProcessInfo")
+        sel_pi = objc.sel_registerName(b"processInfo")
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        pi = objc.objc_msgSend(cls, sel_pi)
+
+        nsstr = objc.objc_getClass(b"NSString")
+        sel_utf8 = objc.sel_registerName(b"stringWithUTF8String:")
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+        reason = objc.objc_msgSend(nsstr, sel_utf8, b"SynaptiPy latency benchmark")
+
+        sel_begin = objc.sel_registerName(b"beginActivityWithOptions:reason:")
+        objc.objc_msgSend.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_void_p]
+        # NSActivityUserInitiated (0x00FFFFFF) | NSActivityLatencyCritical (0xFF00000000)
+        return objc.objc_msgSend(pi, sel_begin, 0xFF00FFFFFF, reason)
+    except Exception:
+        return None
 
 
 # ===========================================================================
@@ -74,8 +105,18 @@ _N_E2E_CYCLES = 500
 # ===========================================================================
 
 
+def _make_sync_painter(graphics_view):
+    """Return a WindowServer-independent synchronous frame renderer for QGraphicsView (SW or OpenGL)."""
+
+    def _paint():
+        graphics_view.grab()
+
+    return _paint
+
+
 def _child_raw_rendering(mode: str) -> None:
     """Run the raw pyqtgraph rendering benchmark in-process. Print JSON."""
+    _nap_token = _disable_macos_app_nap()  # noqa: F841
     use_opengl = mode.startswith("opengl")
     force_opaque = "opaque" in mode
 
@@ -94,7 +135,14 @@ def _child_raw_rendering(mode: str) -> None:
 
     set_force_opaque_trials(force_opaque)
 
+    from PySide6.QtGui import QSurfaceFormat
     from PySide6.QtWidgets import QApplication, QGridLayout, QWidget
+
+    # Disable VSync blocking (swapInterval=0) so measurements capture actual CPU/GPU draw latency
+    # rather than 60 Hz display-link quantization or 1 Hz macOS off-Space occlusion stalls.
+    fmt = QSurfaceFormat.defaultFormat()
+    fmt.setSwapInterval(0)
+    QSurfaceFormat.setDefaultFormat(fmt)
 
     app = QApplication.instance() or QApplication(sys.argv)
 
@@ -105,60 +153,74 @@ def _child_raw_rendering(mode: str) -> None:
     adapter = NeoAdapter()
     rec = adapter.read_recording(str(_ABF_0021))
     src_channel = list(rec.channels.values())[0]
-    all_trials = [np.asarray(t, dtype=np.float32) for t in src_channel.data_trials]
+    t_vec = np.asarray(src_channel.get_relative_time_vector(0), dtype=np.float64)
+    all_trials = [np.asarray(t, dtype=np.float64) for t in src_channel.data_trials]
 
     # Pool of distinct array copies prevents VBO-skip optimisation on GL path
     _POOL_DEPTH = 4
     trial_pool = [[t.copy() for t in all_trials] for _ in range(_POOL_DEPTH)]
 
     parent_widget = QWidget()
-    parent_widget.resize(800, 600)
+    if sys.platform == "darwin":
+        from PySide6.QtCore import Qt
+
+        parent_widget.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        parent_widget.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        parent_widget.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
+    # Match approximate ExplorerPlotCanvas viewport geometry inside 1280x800 MainWindow
+    parent_widget.resize(780, 580)
     parent_layout = QGridLayout(parent_widget)
+    parent_layout.setContentsMargins(0, 0, 0, 0)
     canvas = ExplorerPlotCanvas()
     parent_layout.addWidget(canvas.widget, 0, 0, 1, 1)
+    canvas.rebuild_plots(rec)
     parent_widget.show()
     app.processEvents()
+    time.sleep(0.15)
+
+    chan_id = src_channel.id
+    plot_item = canvas.channel_plots.get(chan_id)
+    if plot_item is not None:
+        vb = plot_item.getViewBox()
+        if vb is not None:
+            vb.enableAutoRange(x=False, y=False)
+        plot_item.setXRange(float(t_vec[0]), float(t_vec[-1]), padding=0)
+        plot_item.setYRange(-80.0, 50.0, padding=0)
+
+    sync_paint = _make_sync_painter(canvas.widget)
+    for _ in range(25):
+        sync_paint()
+        app.processEvents()
 
     results = {}
+    data_items = []
+    alpha = 255 if force_opaque else 100
 
     for n_trials in _N_REND_LEVELS:
-        subset_channel = Channel(
-            id=src_channel.id,
-            name=src_channel.name,
-            units=src_channel.units,
-            sampling_rate=src_channel.sampling_rate,
-            data_trials=all_trials[: min(n_trials, len(all_trials))],
-        )
-        subset_rec = Recording(source_file=_ABF_0021)
-        subset_rec.channels = {src_channel.id: subset_channel}
-        subset_rec.sampling_rate = rec.sampling_rate
-        subset_rec.duration = rec.duration
-
-        canvas.rebuild_plots(subset_rec)
-        for _ in range(5):
-            app.processEvents()
-
-        chan_id = src_channel.id
-        plot_item = canvas.channel_plots.get(chan_id)
-        data_items = []
-        alpha = 255 if force_opaque else 80
         if plot_item is not None:
+            for old_curve in data_items:
+                plot_item.removeItem(old_curve)
+            data_items = []
             for i in range(n_trials):
-                pen = pg.mkPen((i * 30) % 255, 100, 200, alpha)
-                curve = plot_item.plot(trial_pool[0][i % len(all_trials)], pen=pen)
+                pen = pg.mkPen(55, 126, 184, alpha)
+                curve = plot_item.plot(t_vec, trial_pool[0][i % len(all_trials)], pen=pen)
+                if hasattr(curve, "setClipToView"):
+                    curve.setClipToView(True)
                 data_items.append(curve)
         for _ in range(5):
             app.processEvents()
 
-        print(f"  [{mode}] N={n_trials:>3} — running {_N_REND_CYCLES} cycles ...", flush=True)
+        import gc
+
+        gc.collect()
+        print(f"  [{mode}] N={n_trials:>3} — running {_N_REND_WARMUP + _N_REND_CYCLES} cycles ...", flush=True)
         cycle_times = []
-        for cycle in range(_N_REND_CYCLES):
+        for cycle in range(_N_REND_WARMUP + _N_REND_CYCLES):
             pool = trial_pool[cycle % _POOL_DEPTH]
-            app.processEvents()
             t0 = time.perf_counter()
             for idx, item in enumerate(data_items):
-                item.setData(pool[idx % len(all_trials)])
-            app.processEvents()
+                item.setData(x=t_vec, y=pool[idx % len(all_trials)])
+            sync_paint()
             cycle_times.append(time.perf_counter() - t0)
 
         valid_arr = np.array(cycle_times[_N_REND_WARMUP:]) * 1000.0
@@ -178,7 +240,9 @@ def _child_raw_rendering(mode: str) -> None:
 
 def _child_e2e(mode: str) -> None:
     """Boot the full MainWindow, load ABF, time _update_plot(). Print JSON."""
-    use_opengl = mode == "opengl"
+    _nap_token = _disable_macos_app_nap()  # noqa: F841
+    use_opengl = mode.startswith("opengl")
+    undecimated = mode.endswith("undecimated")
 
     if str(_SRC_DIR) not in sys.path:
         sys.path.insert(0, str(_SRC_DIR))
@@ -192,10 +256,17 @@ def _child_e2e(mode: str) -> None:
     import numpy as np
     import pyqtgraph as pg
 
-    pg.setConfigOption("useOpenGL", use_opengl)
+    # Keep global useOpenGL=False while MainWindow constructs hidden AnalyserTab sub-tabs so Qt6
+    # does not instantiate 5 unshown QOpenGLWidget FBOs inside hidden QTabWidget pages on macOS.
+    pg.setConfigOption("useOpenGL", False)
     pg.setConfigOption("antialias", False)
 
+    from PySide6.QtGui import QSurfaceFormat
     from PySide6.QtWidgets import QApplication, QMessageBox
+
+    fmt = QSurfaceFormat.defaultFormat()
+    fmt.setSwapInterval(0)
+    QSurfaceFormat.setDefaultFormat(fmt)
 
     # Suppress all popups upfront
     QMessageBox.information = lambda *a, **kw: None
@@ -205,9 +276,11 @@ def _child_e2e(mode: str) -> None:
 
     app = QApplication.instance() or QApplication(sys.argv)
 
+    from synaptipy.shared.plot_customization import set_force_opaque_trials
     from synaptipy.shared.theme_manager import ThemeMode, apply_theme
 
     apply_theme(ThemeMode.LIGHT)
+    set_force_opaque_trials(False)
 
     import synaptipy.core.analysis  # noqa: F401 — triggers registry decorators
     from synaptipy.application.plugin_manager import PluginManager
@@ -216,21 +289,40 @@ def _child_e2e(mode: str) -> None:
 
     from synaptipy.application.gui.main_window import MainWindow
 
-    window = MainWindow()
+    MainWindow._offer_session_restore = lambda self: None
+    MainWindow._show_demo_download_banner = lambda self: None
+    MainWindow._check_for_updates_manual = lambda self: None
 
-    # Suppress the "Restore Previous Session?" popup and all startup banners
-    window._offer_session_restore = lambda: None
-    window._show_demo_download_banner = lambda: None
-    window._check_for_updates_manual = lambda: None
+    window = MainWindow()
+    pg.setConfigOption("useOpenGL", use_opengl)
+
+    explorer = window.explorer_tab
+    if use_opengl and hasattr(explorer, "plot_canvas") and hasattr(explorer.plot_canvas, "widget"):
+        try:
+            explorer.plot_canvas.widget.useOpenGL(True)
+        except Exception:
+            pass
 
     window.setWindowTitle(f"SynaptiPy — E2E Rendering Benchmark [{mode.upper()}]")
+    if sys.platform == "darwin":
+        from PySide6.QtCore import Qt
+
+        # Prevent macOS WindowServer from occlusion-throttling QOpenGLWidget to 1 Hz (1000 ms/swap)
+        # when backgrounded, without stealing keyboard focus from the user.
+        window.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        window.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
+        window.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, True)
     window.resize(1280, 800)
     window.show()
+    window.raise_()
 
     for _ in range(5):
         app.processEvents()
+    if hasattr(explorer, "config_panel") and hasattr(explorer.config_panel, "downsample_cb"):
+        explorer.config_panel.downsample_cb.setChecked(not undecimated)
+        if not undecimated and hasattr(explorer.config_panel, "downsample_factor_spin"):
+            explorer.config_panel.downsample_factor_spin.setValue(10)
 
-    explorer = window.explorer_tab
     explorer.load_recording_data(_ABF_0021, [_ABF_0021], 0)
 
     deadline = time.time() + 30.0
@@ -250,10 +342,8 @@ def _child_e2e(mode: str) -> None:
     raw0 = ch0.get_data(0)
     n_samples = len(raw0) if raw0 is not None else 0
 
-    # Replicate trials so N can exceed the file's actual trial count.
-    # This lets the benchmark test render performance for any N in _N_E2E_LEVELS
-    # with consistent data content across all N values.
-    max_n_needed = max(_N_E2E_LEVELS)
+    # Replicate trials with +10 headroom so sliding trial windows shift every cycle even at max N=50.
+    max_n_needed = max(_N_E2E_LEVELS) + 10
     if n_all < max_n_needed:
         for ch in explorer.current_recording.channels.values():
             base = list(ch.data_trials)
@@ -273,18 +363,33 @@ def _child_e2e(mode: str) -> None:
     # OVERLAY_AVG
     explorer.current_plot_mode = explorer.PlotMode.OVERLAY_AVG
 
-    # Extra warmup for OpenGL to amortize GPU driver initialisation cost.
-    if use_opengl:
-        for _ in range(30):
-            explorer._update_plot()
-            app.processEvents()
+    # Lock full-recording X/Y range across all N levels (matching Suite 1) so N=10 (< 20-trial
+    # step protocol) does not oscillate Y-axis ticks between passive (-45 mV) and spiking (+42 mV)
+    # windows while N >= 20 keeps a constant Y range.
+    for plot_item in explorer.plot_canvas.channel_plots.values():
+        if plot_item is not None:
+            vb = plot_item.getViewBox()
+            plot_item.setYRange(-80.0, 50.0, padding=0)
+            if vb is not None:
+                vb._synaptipy_manual_y = True
+                vb.enableAutoRange(x=False, y=False)
+
+    sync_paint = _make_sync_painter(explorer.plot_canvas.widget)
+    time.sleep(0.15)
+    explorer.selected_trial_indices = set(range(_N_E2E_LEVELS[0]))
+    for i in range(25):
+        explorer.selected_trial_indices = set(range(i % 5, (i % 5) + _N_E2E_LEVELS[0]))
+        explorer._update_plot()
+        sync_paint()
 
     for n_req in _N_E2E_LEVELS:
+        import gc
+
+        gc.collect()
         n = n_req  # n_all was expanded above, so n_req is always <= n_all
         explorer.selected_trial_indices = set(range(n))
         explorer._update_plot()
-        for _ in range(3):
-            app.processEvents()
+        sync_paint()
 
         n_offsets = max(1, n_all - n + 1)
         times_ms = []
@@ -293,7 +398,7 @@ def _child_e2e(mode: str) -> None:
             explorer.selected_trial_indices = set(range(start, start + n))
             t0 = time.perf_counter()
             explorer._update_plot()
-            app.processEvents()
+            sync_paint()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if cycle >= _N_E2E_WARMUP:
                 times_ms.append(elapsed_ms)
@@ -327,7 +432,7 @@ def _child_e2e(mode: str) -> None:
         explorer.current_trial_index = (explorer.current_trial_index + 1) % n_all
         t0 = time.perf_counter()
         explorer._update_plot()
-        app.processEvents()
+        sync_paint()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         if cycle >= _N_E2E_WARMUP:
             times_ms.append(elapsed_ms)
@@ -409,33 +514,45 @@ def _save_rendering_csv(results_dict: dict, output_path: Path) -> None:
     print(f"Saved: {output_path}")
 
 
-def _save_e2e_csv(sw: dict, gl: dict, output_path: Path) -> None:
+def _save_e2e_csv(
+    sw: dict,
+    gl: dict,
+    output_path: Path,
+    sw_undec: dict = None,
+    gl_undec: dict = None,
+) -> None:
     fieldnames = ["renderer", "benchmark_mode", "n_trials", "total_samples", "mean_ms", "sem_ms"]
     rows = []
-    for label, data in [("software", sw), ("opengl", gl)]:
+    for label, bmode, data in [
+        ("software", "overlay_avg", sw),
+        ("software", "overlay_avg_undecimated", sw_undec or {}),
+        ("opengl", "overlay_avg", gl),
+        ("opengl", "overlay_avg_undecimated", gl_undec or {}),
+    ]:
         for entry in data.get("overlay", []):
             rows.append(
                 {
                     "renderer": label,
-                    "benchmark_mode": "overlay_avg",
+                    "benchmark_mode": bmode,
                     "n_trials": entry["n_trials"],
                     "total_samples": entry["total_samples"],
                     "mean_ms": entry["mean_ms"],
                     "sem_ms": entry["sem_ms"],
                 }
             )
-        cs = data.get("cycle_single")
-        if cs:
-            rows.append(
-                {
-                    "renderer": label,
-                    "benchmark_mode": "cycle_single",
-                    "n_trials": cs["n_trials"],
-                    "total_samples": cs["total_samples"],
-                    "mean_ms": cs["mean_ms"],
-                    "sem_ms": cs["sem_ms"],
-                }
-            )
+        if bmode == "overlay_avg":
+            cs = data.get("cycle_single")
+            if cs:
+                rows.append(
+                    {
+                        "renderer": label,
+                        "benchmark_mode": "cycle_single",
+                        "n_trials": cs["n_trials"],
+                        "total_samples": cs["total_samples"],
+                        "mean_ms": cs["mean_ms"],
+                        "sem_ms": cs["sem_ms"],
+                    }
+                )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with open(output_path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.DictWriter(fh, fieldnames=fieldnames)
@@ -449,61 +566,121 @@ def _save_e2e_csv(sw: dict, gl: dict, output_path: Path) -> None:
 # ===========================================================================
 
 
-def run(output_dir: Path) -> bool:
+def _load_existing_e2e_csv(csv_path: Path) -> dict:
+    """Load existing e2e CSV into mode dicts so partial refreshes preserve untouched modes."""
+    loaded = {
+        "software": {"overlay": [], "cycle_single": None},
+        "software_undecimated": {"overlay": [], "cycle_single": None},
+        "opengl": {"overlay": [], "cycle_single": None},
+        "opengl_undecimated": {"overlay": [], "cycle_single": None},
+    }
+    if not csv_path.exists():
+        return loaded
+    with open(csv_path, "r", encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            rend = row["renderer"]
+            bmode = row["benchmark_mode"]
+            entry = {
+                "n_trials": int(row["n_trials"]),
+                "total_samples": int(row["total_samples"]),
+                "mean_ms": float(row["mean_ms"]),
+                "sem_ms": float(row["sem_ms"]),
+            }
+            if bmode == "cycle_single" and rend in loaded:
+                loaded[rend]["cycle_single"] = entry
+            elif bmode == "overlay_avg" and rend in loaded:
+                loaded[rend]["overlay"].append(entry)
+            elif bmode == "overlay_avg_undecimated" and f"{rend}_undecimated" in loaded:
+                loaded[f"{rend}_undecimated"]["overlay"].append(entry)
+    return loaded
+
+
+def run(output_dir: Path, e2e_only: bool = False, suite1_only: bool = False, only_e2e_modes: list = None) -> bool:
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    # -----------------------------------------------------------------------
-    # Suite 1: Raw rendering (4 modes, serially)
-    # -----------------------------------------------------------------------
-    print("\n" + "=" * 60)
-    print("SUITE 1: Raw pyqtgraph rendering benchmark")
-    print(f"  N levels : {_N_REND_LEVELS}")
-    print(f"  Modes    : software_transparent, software_opaque, opengl_transparent, opengl_opaque")
-    print("=" * 60)
+    if not e2e_only:
+        # -----------------------------------------------------------------------
+        # Suite 1: Raw rendering (4 modes, serially)
+        # -----------------------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("SUITE 1: Raw pyqtgraph rendering benchmark")
+        print(f"  N levels : {_N_REND_LEVELS}")
+        print("  Modes    : software_transparent, software_opaque, opengl_transparent, opengl_opaque")
+        print("=" * 60)
 
-    rend_modes = ["software_transparent", "software_opaque", "opengl_transparent", "opengl_opaque"]
-    rend_results = {}
-    for m in rend_modes:
-        rend_results[m] = _spawn_child("rendering", m)
+        rend_modes = ["software_transparent", "software_opaque", "opengl_transparent", "opengl_opaque"]
+        rend_results = {}
+        for m in rend_modes:
+            rend_results[m] = _spawn_child("rendering", m)
 
-    _save_rendering_csv(rend_results, output_dir / f"rendering_results_{_OS_TAG}.csv")
+        _save_rendering_csv(rend_results, output_dir / f"rendering_results_{_OS_TAG}.csv")
 
-    print("\nRendering Summary (mean ms per update cycle):")
-    print(f"  {'N':>5}  {'SW_Trans':>10}  {'SW_Opaque':>10}  {'GL_Trans':>10}  {'GL_Opaque':>10}")
-    for n in _N_REND_LEVELS:
-        key = str(n)
-        st = rend_results["software_transparent"].get(key, {}).get("mean_ms", float("nan"))
-        so = rend_results["software_opaque"].get(key, {}).get("mean_ms", float("nan"))
-        gt = rend_results["opengl_transparent"].get(key, {}).get("mean_ms", float("nan"))
-        go = rend_results["opengl_opaque"].get(key, {}).get("mean_ms", float("nan"))
-        print(f"  {n:>5}  {st:>10.2f}  {so:>10.2f}  {gt:>10.2f}  {go:>10.2f}")
+        print("\nRendering Summary (mean ms per update cycle):")
+        print(f"  {'N':>5}  {'SW_Trans':>10}  {'SW_Opaque':>10}  {'GL_Trans':>10}  {'GL_Opaque':>10}")
+        for n in _N_REND_LEVELS:
+            key = str(n)
+            st = rend_results["software_transparent"].get(key, {}).get("mean_ms", float("nan"))
+            so = rend_results["software_opaque"].get(key, {}).get("mean_ms", float("nan"))
+            gt = rend_results["opengl_transparent"].get(key, {}).get("mean_ms", float("nan"))
+            go = rend_results["opengl_opaque"].get(key, {}).get("mean_ms", float("nan"))
+            print(f"  {n:>5}  {st:>10.2f}  {so:>10.2f}  {gt:>10.2f}  {go:>10.2f}")
 
-    # -----------------------------------------------------------------------
-    # Suite 2: End-to-end full application (2 modes, serially)
-    # -----------------------------------------------------------------------
-    print("\n" + "=" * 60)
-    print("SUITE 2: End-to-end full application benchmark")
-    print(f"  N levels : {_N_E2E_LEVELS} (capped to actual trial count in file)")
-    print(f"  Modes    : software, opengl")
-    print("=" * 60)
+    if not suite1_only:
+        # -----------------------------------------------------------------------
+        # Suite 2: End-to-end full application (decimated + undecimated, serially)
+        # -----------------------------------------------------------------------
+        print("\n" + "=" * 60)
+        print("SUITE 2: End-to-end full application benchmark")
+        print(f"  N levels : {_N_E2E_LEVELS}")
+        print("  Modes    : software, software_undecimated, opengl, opengl_undecimated")
+        print("=" * 60)
 
-    sw = _spawn_child("e2e", "software")
-    gl = _spawn_child("e2e", "opengl")
+        e2e_csv_path = output_dir / f"e2e_rendering_results_{_OS_TAG}.csv"
+        existing = _load_existing_e2e_csv(e2e_csv_path) if only_e2e_modes else {}
+        target_modes = (
+            set(only_e2e_modes)
+            if only_e2e_modes
+            else {
+                "software",
+                "software_undecimated",
+                "opengl",
+                "opengl_undecimated",
+            }
+        )
 
-    _save_e2e_csv(sw, gl, output_dir / f"e2e_rendering_results_{_OS_TAG}.csv")
+        sw = _spawn_child("e2e", "software") if "software" in target_modes else existing.get("software", {})
+        sw_undec = (
+            _spawn_child("e2e", "software_undecimated")
+            if "software_undecimated" in target_modes
+            else existing.get("software_undecimated", {})
+        )
+        gl = _spawn_child("e2e", "opengl") if "opengl" in target_modes else existing.get("opengl", {})
+        gl_undec = (
+            _spawn_child("e2e", "opengl_undecimated")
+            if "opengl_undecimated" in target_modes
+            else existing.get("opengl_undecimated", {})
+        )
 
-    print("\nE2E Summary:")
-    print(f"  {'Mode':<20} {'N':>4}  {'Software':>12}  {'OpenGL':>12}  {'SW/GL':>8}")
-    for sw_e, gl_e in zip(sw.get("overlay", []), gl.get("overlay", [])):
-        n = sw_e["n_trials"]
-        s, g = sw_e["mean_ms"], gl_e["mean_ms"]
-        ratio = s / g if g else float("nan")
-        print(f"  {'OVERLAY_AVG':<20} {n:>4}  {s:>10.2f}ms  {g:>10.2f}ms  {ratio:>7.2f}x")
-    sw_cs, gl_cs = sw.get("cycle_single"), gl.get("cycle_single")
-    if sw_cs and gl_cs:
-        s, g = sw_cs["mean_ms"], gl_cs["mean_ms"]
-        ratio = s / g if g else float("nan")
-        print(f"  {'CYCLE_SINGLE':<20} {'1':>4}  {s:>10.2f}ms  {g:>10.2f}ms  {ratio:>7.2f}x")
+        _save_e2e_csv(
+            sw,
+            gl,
+            e2e_csv_path,
+            sw_undec=sw_undec,
+            gl_undec=gl_undec,
+        )
+
+        print("\nE2E Summary:")
+        print(f"  {'Mode':<20} {'N':>4}  {'Software':>12}  {'OpenGL':>12}  {'SW/GL':>8}")
+        for sw_e, gl_e in zip(sw.get("overlay", []), gl.get("overlay", [])):
+            n = sw_e["n_trials"]
+            s, g = sw_e["mean_ms"], gl_e["mean_ms"]
+            ratio = s / g if g else float("nan")
+            print(f"  {'OVERLAY_AVG':<20} {n:>4}  {s:>10.2f}ms  {g:>10.2f}ms  {ratio:>7.2f}x")
+        sw_cs, gl_cs = sw.get("cycle_single"), gl.get("cycle_single")
+        if sw_cs and gl_cs:
+            s, g = sw_cs["mean_ms"], gl_cs["mean_ms"]
+            ratio = s / g if g else float("nan")
+            print(f"  {'CYCLE_SINGLE':<20} {'1':>4}  {s:>10.2f}ms  {g:>10.2f}ms  {ratio:>7.2f}x")
 
     # -----------------------------------------------------------------------
     # Regenerate Figure 3
@@ -536,6 +713,22 @@ def main() -> int:
         metavar="PATH",
         help="Destination directory for CSV outputs.",
     )
+    parser.add_argument(
+        "--e2e-only",
+        action="store_true",
+        help="Run only Suite 2 (end-to-end GUI rendering) and keep existing Suite 1 CSV.",
+    )
+    parser.add_argument(
+        "--suite1-only",
+        action="store_true",
+        help="Run only Suite 1 (raw PyQtGraph rendering) and keep existing Suite 2 CSV.",
+    )
+    parser.add_argument(
+        "--only-e2e-modes",
+        nargs="+",
+        choices=["software", "software_undecimated", "opengl", "opengl_undecimated"],
+        help="Optionally refresh specific Suite 2 modes while preserving existing rows for others.",
+    )
     # Internal flags used by subprocess invocations
     parser.add_argument("--_suite", choices=["rendering", "e2e"], help=argparse.SUPPRESS)
     parser.add_argument(
@@ -546,7 +739,9 @@ def main() -> int:
             "opengl_transparent",
             "opengl_opaque",
             "software",
+            "software_undecimated",
             "opengl",
+            "opengl_undecimated",
         ],
         help=argparse.SUPPRESS,
     )
@@ -559,7 +754,36 @@ def main() -> int:
             _child_e2e(args._mode)
         return 0
 
-    return 0 if run(args.output_dir) else 1
+    lock_fh = None
+    if sys.platform != "win32":
+        import fcntl
+        import tempfile
+
+        lock_path = Path(tempfile.gettempdir()) / "synaptipy_rendering_benchmark.lock"
+        lock_fh = open(lock_path, "w", encoding="utf-8")
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_fh.write(f"{os.getpid()}\n")
+            lock_fh.flush()
+        except BlockingIOError:
+            print(f"ERROR: Another rendering benchmark is already running ({lock_path}). Aborting.", file=sys.stderr)
+            lock_fh.close()
+            return 1
+
+    try:
+        return (
+            0
+            if run(
+                args.output_dir,
+                e2e_only=args.e2e_only,
+                suite1_only=args.suite1_only,
+                only_e2e_modes=args.only_e2e_modes,
+            )
+            else 1
+        )
+    finally:
+        if lock_fh is not None:
+            lock_fh.close()
 
 
 if __name__ == "__main__":
