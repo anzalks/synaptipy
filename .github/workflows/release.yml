@@ -48,7 +48,7 @@ jobs:
             // dispatched by auto-tag, test.yml is already completed so this
             // finishes on iteration 0 in ~2 seconds. If no test.yml run exists
             // for this SHA after 2 checks (manual tag on unpushed branch), fall
-            // back to running the full 3x3 test matrix inside release.yml.
+            // back to running the cross-OS Python 3.13 test matrix inside release.yml.
             for (let i = 0; i < 160; i++) {
               const runs = await github.rest.actions.listWorkflowRuns({
                 owner,
@@ -81,7 +81,7 @@ jobs:
               }
               if (!latest) {
                 if (i >= 1) {
-                  core.info(`No test.yml run found for ${context.sha}; enabling fallback 3x3 test matrix.`);
+                  core.info(`No test.yml run found for ${context.sha}; enabling fallback Python 3.13 test matrix.`);
                   core.setOutput('run_fallback_tests', 'true');
                   return;
                 }
@@ -108,7 +108,7 @@ jobs:
 
             core.setFailed(`Timed out waiting for test.yml run on ${context.sha}.`);
 
-  # ── 1b. Fallback 3x3 test suite (only if test.yml did not run on this SHA) ──
+  # -- 1b. Fallback cross-OS Python 3.13 test suite (only if test.yml did not run on this SHA) --
   test:
     name: Test (${{ matrix.os }} / py${{ matrix.python-version }})
     needs: verify-ci
@@ -124,7 +124,7 @@ jobs:
       fail-fast: true
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.13"]
 
     steps:
       - uses: actions/checkout@v5
@@ -183,7 +183,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -227,7 +227,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -316,7 +316,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Install from TestPyPI and verify import
         run: |

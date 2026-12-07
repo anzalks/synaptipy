@@ -137,7 +137,7 @@ All analysis features must be split into two distinct parts:
     1. `pyproject.toml` (authoritative source -- edit this first)
     2. Regenerate `requirements.txt` via `pip-compile pyproject.toml -o requirements.txt` (never edit manually)
     3. `environment.yml` (system setup only -- update Python version or conda channels here)
-* **Mismatch Prevention**: Ensure Python floor versions match exactly (e.g., `>=3.10`). Do not leave old classifiers (e.g., Python 3.9) in `pyproject.toml` if the floor is 3.10.
+* **Mismatch Prevention**: Ensure Python floor versions match exactly (e.g., `>=3.13,<3.14`). Do not leave old classifiers (e.g., Python 3.10, 3.11, or 3.12) in `pyproject.toml` when standardized on Python 3.13.
 
 **7. Headless Execution Mandate (CI/CD Crash Prevention)**
 * **Hard Requirement**: Any automated script that instantiates Qt widgets -- including unit tests, benchmarking scripts, and screenshot generators such as `capture_screenshots.py` -- MUST enforce headless mode before any Qt object is created:
@@ -180,7 +180,7 @@ All analysis features must be split into two distinct parts:
 *   **CRITICAL**: Every technical statement in documentation MUST be verified against the actual source code before being written. Never document from memory, assumption, or from other documentation files.
 *   **CLI entry points**: ALWAYS read `pyproject.toml` `[project.scripts]` to confirm the exact command name(s) before documenting CLI usage. The command is `synaptipy` (NOT `synaptipy-gui`).
 *   **CLI flags**: ALWAYS read `src/synaptipy/__main__.py` to confirm argument names before documenting them.
-*   **Python version floor**: ALWAYS check `pyproject.toml` `requires-python` field. Current floor is `>=3.10`.
+*   **Python version floor**: ALWAYS check `pyproject.toml` `requires-python` field. Current requirement is `>=3.13,<3.14`.
 *   **Import paths**: ALWAYS verify module paths by reading the actual `src/` tree. Do not invent paths. Analysis functions live in `src/synaptipy/core/analysis/`, not in a top-level `analysis/` module.
 *   **Function signatures**: ALWAYS read the function definition before documenting its arguments. Do not add parameters that do not exist in the actual code.
 *   **Default paths**: ALWAYS read the relevant config/shared module to verify default directory paths (e.g., log directory is `~/.synaptipy/logs/` — confirmed from `src/synaptipy/shared/logging_config.py`).

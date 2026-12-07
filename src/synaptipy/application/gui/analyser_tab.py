@@ -822,6 +822,7 @@ class AnalyserTab(QtWidgets.QWidget):
                     self._batch_dialog.activateWindow()
                     return
                 self._batch_dialog.close()
+                self._batch_dialog.deleteLater()
             except RuntimeError:
                 pass
             self._batch_dialog = None
@@ -831,10 +832,12 @@ class AnalyserTab(QtWidgets.QWidget):
         )
         dialog.setWindowModality(QtCore.Qt.WindowModality.NonModal)
         dialog.setModal(False)
-        dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        # Keep WA_DeleteOnClose disabled (matching export_manager and log_streamer):
+        # dropping the last Python wrapper reference inside a QObject.destroyed slot
+        # triggers Shiboken tp_dealloc re-entrantly during ~QObject() on PySide6 6.11+.
+        dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose, False)
         dialog.load_file_request.connect(self._handle_batch_load_request)
         self._batch_dialog = dialog
-        dialog.destroyed.connect(lambda *_: setattr(self, "_batch_dialog", None))
         dialog.show()
         dialog.raise_()
         dialog.activateWindow()
@@ -1247,6 +1250,7 @@ class AnalyserTab(QtWidgets.QWidget):
         if self._batch_dialog is not None:
             try:
                 self._batch_dialog.close()
+                self._batch_dialog.deleteLater()
             except Exception:
                 pass
             self._batch_dialog = None

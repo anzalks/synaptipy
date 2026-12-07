@@ -152,9 +152,9 @@ describes reader discovery, not equal validation status for every format.
 
 | Dependency | Pin | Reason |
 |-----------|-----|--------|
-| NumPy >= 2.0.0 | Uses new copy semantics; array API changes in 2.0 |
-| SciPy >= 1.14.0 | `sosfiltfilt` stability improvements |
-| PySide6 == 6.7.3 | Known crashes in 6.8.0 (QTBUG-130070) and 6.10.x signal-connection changes |
+| NumPy >= 2.1.0 | Python 3.13 native wheel baseline and 2.x copy semantics |
+| SciPy >= 1.14.1 | Python 3.13 native wheel baseline and `sosfiltfilt` stability |
+| PySide6 == 6.11.3 | Python 3.13 wheels across all OSes with QTBUG-130070, PYSIDE-3115, and PYSIDE-3469 fixes |
 | Neo >= 0.14.0 | ABF2 reader fixes for multi-protocol files |
 | PyNWB >= 3.1.0 | IcephysFile schema corrections |
 | h5py >= 3.14.0 | Thread-safety improvements for concurrent reads |

@@ -15,9 +15,9 @@ Setup (3 steps):
     1. Clone miniML once (outside the Synaptipy directory):
            git clone https://github.com/delvendahl/miniML.git ~/PycharmProjects/miniML
 
-    2. Install miniML Python dependencies into your Synaptipy environment:
+    2. Install miniML Python dependencies into your Synaptipy Python 3.13 environment:
            conda activate synaptipy
-           pip install "tensorflow>=2.17" tf_keras h5py scikit-learn ruptures==1.1.10
+           pip install "tensorflow>=2.20" tf-keras h5py scikit-learn ruptures==1.1.10
 
     3. In the Analyser "miniML Events" tab:
        - Paste the full path to the miniML core/ directory into "miniML core/ Path"
@@ -143,6 +143,14 @@ def _evict_stale_miniml_modules(previous_dir: str) -> None:
             sys.modules.pop(mod_name, None)
 
 
+def _ensure_numpy_miniml_compat() -> None:
+    """Restore removed NumPy 2.4+ aliases required by upstream miniML modules."""
+    if not hasattr(np, "trapz") and hasattr(np, "trapezoid"):
+        setattr(np, "trapz", np.trapezoid)
+    if not hasattr(np, "in1d") and hasattr(np, "isin"):
+        setattr(np, "in1d", np.isin)
+
+
 def _import_miniml(miniml_core_path: str):
     """Lazily import miniML classes after adding core/ to sys.path.
 
@@ -168,6 +176,7 @@ def _import_miniml(miniml_core_path: str):
     # Keras 2 require the tf_keras compatibility layer. Setting this env var
     # before TF imports redirects tf.keras -> tf_keras (Keras 2 API).
     os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+    _ensure_numpy_miniml_compat()
     if core_path in sys.path:
         sys.path.remove(core_path)
     sys.path.insert(0, core_path)

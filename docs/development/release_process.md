@@ -7,7 +7,7 @@ or triggers a remote workflow on its own.
 ## Before the version bump
 
 Use the existing `synaptipy` conda environment. Do not change the project's
-`PySide6==6.7.3` pin while preparing a release.
+`PySide6==6.11.3` pin while preparing a release.
 
 Start from the branch you intend to release (`main`) and verify there are no
 uncommitted changes:
@@ -71,7 +71,7 @@ git push origin main && git push origin v0.1.9
 Pushing `main` and `vX.Y.Z` together coordinates all three GitHub Actions
 workflows cleanly:
 
-1. `test.yml` runs the 3x3 OS/Python matrix, dependency bounds, Bandit SAST,
+1. `test.yml` runs the cross-OS Python 3.13 matrix, dependency bounds, Bandit SAST,
    High-DPI checks, notebooks, and wheel installation on `main`. Its `auto-tag`
    job detects that `vX.Y.Z` already exists on `origin` and skips re-tagging.
    (If you push `main` *without* pushing `vX.Y.Z`, `auto-tag` creates an
@@ -81,7 +81,7 @@ workflows cleanly:
    (`Synaptipy-<ver>-x86_64.AppImage`, `Synaptipy_Setup_<ver>.exe`,
    `Synaptipy_<ver>_macOS_arm64.dmg`, and `Synaptipy_<ver>_macOS_x86_64.dmg`).
 3. `release.yml` verifies that `test.yml` succeeded on the tagged commit SHA
-   (running its own fallback 3x3 test matrix only when no `test.yml` run exists
+   (running its own fallback cross-OS Python 3.13 test matrix only when no `test.yml` run exists
    for that commit), runs strict Sphinx docs + `linkcheck`, builds the wheel
    and sdist (including offline Help artefacts), publishes to TestPyPI and
    verifies clean installation before publishing to PyPI via OIDC Trusted

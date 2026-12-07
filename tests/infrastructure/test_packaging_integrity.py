@@ -258,6 +258,20 @@ class TestPackagingConfigurations:
         # Auto-tag creates annotated tags matching scripts/bump_version.py
         assert 'git tag -a "${TAG}"' in test_yml
 
+        # Python 3.13-only standardization across pyproject, environment, and CI
+        pyproject = _read("pyproject.toml")
+        env_yml = _read("environment.yml")
+        dockerfile = _read("Dockerfile")
+        rtd_yml = _read(".readthedocs.yaml")
+        assert 'requires-python = ">=3.13,<3.14"' in pyproject
+        assert '"PySide6==6.11.3"' in pyproject
+        assert "python=3.13" in env_yml
+        assert "FROM python:3.13-slim" in dockerfile
+        assert 'python: "3.13"' in rtd_yml
+        assert 'python-version: ["3.13"]' in test_yml
+        assert 'python-version: ["3.13"]' in release_yml
+        assert 'python-version: "3.13"' in installer_yml
+
         # CI speedups preserve standard pip wheel/TestPyPI smoke tests and safety gates
         assert "astral-sh/setup-uv@v7" in test_yml
         assert "astral-sh/setup-uv@v7" in installer_yml

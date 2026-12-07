@@ -35,17 +35,17 @@ conda run -n synaptipy flake8 src/ tests/
 conda run -n synaptipy python scripts/verify_ci.py
 ```
 
-- **black** - line-length 120, target Python 3.10
+- **black** - line-length 120, target Python 3.13
 - **isort** - profile `black`, line-length 120
 - **flake8** - max-line-length 120, max-complexity 10
-- **pytest** - CI runs on Ubuntu, Windows, and macOS across Python 3.10, 3.11, and 3.12
+- **pytest** - CI runs on Ubuntu, Windows, and macOS on Python 3.13
 
 ## Key Design Rules
 
 1. **Registry import rule** - Always `import synaptipy.core.analysis` (the
    full package), never only `from synaptipy.core.analysis.registry import
    AnalysisRegistry`. Importing the package triggers all sub-module decorators.
-2. **PySide6 == 6.7.3** - Do not widen or loosen this pin.
+2. **PySide6 == 6.11.3** - Do not widen or loosen this pin without running the full cross-OS headless GUI suite.
 3. **Headless Qt mode** - Automated scripts and tests set `QT_QPA_PLATFORM=offscreen`
    before creating Qt objects, with `gc.disable()` managed in `tests/conftest.py`.
 4. **Plot factory and teardown order** - Instantiate plots exclusively through

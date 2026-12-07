@@ -39,6 +39,7 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         # State storage
         self.plot_items: Dict[str, pg.PlotItem] = {}
         self._main_plot_id: Optional[str] = None
+        self._plot_row_layout = None
 
     @property
     def main_plot(self) -> Optional[pg.PlotItem]:
@@ -365,50 +366,98 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         else:
             self._remove_posted_events()
 
+    def _detach_and_replace_in_layout(self, old_widget, new_widget) -> bool:
+        """Swap *old_widget* for *new_widget* inside its owning Qt layout if present."""
+        from PySide6 import QtWidgets  # noqa: PLC0415
+
+        if self._plot_row_layout is not None:
+            idx = self._plot_row_layout.indexOf(old_widget)
+            if idx >= 0:
+                self._plot_row_layout.removeWidget(old_widget)
+                self._plot_row_layout.insertWidget(idx, new_widget, stretch=1)
+                return True
+
+        parent = old_widget.parentWidget()
+        parent_layout = parent.layout() if parent is not None else None
+        if isinstance(parent_layout, QtWidgets.QGridLayout):
+            idx = parent_layout.indexOf(old_widget)
+            if idx >= 0:
+                row, col, rspan, cspan = parent_layout.getItemPosition(idx)
+                parent_layout.removeWidget(old_widget)
+                parent_layout.addWidget(new_widget, row, col, rspan, cspan)
+                return True
+        elif isinstance(parent_layout, QtWidgets.QBoxLayout):
+            idx = parent_layout.indexOf(old_widget)
+            if idx >= 0:
+                parent_layout.removeWidget(old_widget)
+                parent_layout.insertWidget(idx, new_widget)
+                return True
+        return False
+
+    def _replace_graphics_widget(self) -> None:
+        """Replace ``self.widget`` with a fresh ``GraphicsLayoutWidget`` instance.
+
+        Reusing a cleared ``GraphicsLayoutWidget`` on PySide6 >= 6.10 allows
+        deferred ViewBox callbacks to re-fire inside ``PlotItem.__init__`` and
+        dereference freed C++ ViewBox pointers. Swapping in a fresh widget via
+        ``deleteLater()`` guarantees a clean QGraphicsScene on every rebuild.
+        """
+        old_widget = self.widget
+        if old_widget is None:
+            return
+        try:
+            parent = old_widget.parentWidget()
+            top_win = old_widget.window()
+        except RuntimeError:
+            # C++ wrapper already destroyed during parent window teardown.
+            self.widget = None
+            return
+
+        if getattr(top_win, "_is_closing", False):
+            return
+
+        new_widget = SynaptipyPlotFactory.create_graphics_layout(parent=parent)
+        new_widget.setBackground("white")
+        try:
+            self._detach_and_replace_in_layout(old_widget, new_widget)
+            old_widget.hide()
+            old_widget.setParent(None)
+            old_widget.deleteLater()
+        except RuntimeError:
+            pass
+        self.widget = new_widget
+
     def clear_plots(self):
-        """Remove all plots from the layout."""
+        """Remove all plots and swap in a pristine GraphicsLayoutWidget."""
+        has_ci_items = False
+        try:
+            has_ci_items = bool(getattr(getattr(self.widget, "ci", None), "items", None))
+        except RuntimeError:
+            self.plot_items.clear()
+            self._main_plot_id = None
+            return
+
+        if not self.plot_items and not has_ci_items:
+            return
+
         # Step 1: Break axis links between plots.
-        # Prevents sigXRangeChanged/sigResized cascade through partially-
-        # destroyed C++ ViewBox objects during widget.clear() on macOS.
         self._unlink_all_plots()
-        # Step 2: Disconnect ctrl widget signals and call PlotItem.close().
-        # Breaks the C++ signal-table → Python bound-method → PlotItem
-        # reference cycles so Python refcounting can collect freed objects
-        # without needing gc.collect() (which is unsafe on macOS PySide6 >= 6.7).
-        # Must be called BEFORE widget.clear() because PlotItem.close()
-        # internally calls scene().removeItem(self.vb).
+        # Step 2: Disconnect ctrl/ViewBox signals and call PlotItem.close() while scene is live.
         self._close_all_plots()
-        # Step 3: Discard stale deferred events before teardown (Win/Linux).
-        self._cancel_pending_qt_events()
-        # Step 3.5: Reset layout stretch factors before teardown (Windows only).
-        # QGraphicsGridLayout retains per-row/column stretch factors even after
-        # clear().  When the next rebuild has fewer channels than the previous
-        # one, stale "ghost" rows keep equal stretch weights and the layout
-        # divides space among N_old rows while only N_new have content, making
-        # plots appear shrunk in the top rows on Windows.  Explicitly resetting
-        # all stretch factors to 0 before widget.clear() eliminates this.
-        # macOS and Linux compositors recalculate geometry implicitly so the
-        # reset is restricted to Windows to avoid disturbing their behaviour.
-        if sys.platform == "win32":
+        # Step 3: Drain pending events while C++ objects remain valid.
+        if sys.platform == "darwin":
             try:
-                _layout = self.widget.ci.layout
-                for _i in range(_layout.rowCount()):
-                    _layout.setRowStretchFactor(_i, 0)
-                for _j in range(_layout.columnCount()):
-                    _layout.setColumnStretchFactor(_j, 0)
+                QtCore.QCoreApplication.processEvents()
             except Exception:
                 pass
-        # Step 4: Destroy C++ layout children FIRST via Qt's scene graph.
-        # Python wrappers in self.plot_items remain valid throughout so
-        # PySide6 can cleanly resolve any C++ → Python back-references.
-        # Calling plot_items.clear() BEFORE widget.clear() drops Python refs
-        # while C++ objects are still live -- on macOS PySide6 ≥ 6.7 this
-        # causes a segfault when the destructor tries to reach the Python side.
-        self.widget.clear()
-        # Step 5: Drop Python references after C++ teardown is complete.
+        else:
+            self._cancel_pending_qt_events()
+        # Step 4: Drop Python references to closed PlotItems.
         self.plot_items.clear()
         self._main_plot_id = None
-        # Step 6: Discard any events posted BY widget.clear() (Win/Linux).
+        # Step 5: Swap in a fresh GraphicsLayoutWidget and schedule old_widget for deleteLater().
+        self._replace_graphics_widget()
+        # Step 6: Flush any residual posted events.
         self._flush_qt_registry()
 
     def clear_items(self, plot_id: str):
@@ -488,6 +537,7 @@ class SynaptipyPlotCanvas(QtCore.QObject):
 
         # Row with canvas + Y scrollbar
         plot_row = QtWidgets.QHBoxLayout()
+        self._plot_row_layout = plot_row
         plot_row.addWidget(self.widget, stretch=1)
         plot_row.addWidget(self._y_scrollbar)
         layout.addLayout(plot_row, stretch=1)

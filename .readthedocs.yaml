@@ -5,12 +5,12 @@
 version: 2
 
 build:
-  os: ubuntu-22.04
+  os: ubuntu-24.04
   tools:
-    # Use Python 3.11 with pip — no conda needed.
+    # Use Python 3.13 with pip - no conda needed.
     # docs/conf.py mocks all heavy imports (PySide6, pyqtgraph, neo, etc.)
     # so the docs build never needs the full runtime environment.
-    python: "3.11"
+    python: "3.13"
 
 sphinx:
   configuration: docs/conf.py

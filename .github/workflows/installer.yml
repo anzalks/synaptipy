@@ -61,7 +61,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -310,7 +310,7 @@ jobs:
 
           # 2c. Bundle XCB/XKB cursor & utility libs as a low-priority fallback so
           #     fresh Ubuntu 22.04/24.04, Debian, and Mint desktops without
-          #     libxcb-cursor0 launch Qt 6.7 xcb out-of-the-box.
+          #     libxcb-cursor0 launch Qt 6.11 xcb out-of-the-box.
           for xcb_glob in \
             "libxcb-cursor.so.0*" \
             "libxcb-icccm.so.4*" \

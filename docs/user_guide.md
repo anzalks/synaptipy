@@ -61,7 +61,7 @@ This document describes installation, configuration, and operation of Synaptipy 
 - GPU: Optional - Experimental opt-in OpenGL hardware acceleration is available in **Edit > Preferences** under the **Performance** tab (`Enable Hardware Acceleration (OpenGL) - Experimental`, disabled by default; requires application restart); a discrete GPU improves rendering throughput on high-density traces
 
 **Software Requirements:**
-- Python 3.10-3.12 (3.11 recommended)
+- Python 3.13 (`>=3.13,<3.14`)
 - Anaconda or Miniconda (recommended) or pip
 
 ### Dependencies
@@ -75,13 +75,13 @@ Dependencies are automatically installed during package installation:
 
 ### Standard Installation
 
-**WARNING: PySide6 must remain pinned to version 6.7.3 due to QTBUG-130070.**
+**Note: PySide6 is pinned to version 6.11.3 across all platforms for cross-platform Qt6 and Python 3.13 stability.**
 
 Synaptipy is available both as a standalone application and as a Python package.
 
 #### Default Install (PyPI)
 
-The recommended approach for most users is to install Synaptipy directly via pip into a standard Python environment (Python 3.10-3.12).
+The recommended approach for most users is to install Synaptipy directly via pip into a standard Python 3.13 environment.
 
 ```bash
 pip install synaptipy
@@ -1038,7 +1038,7 @@ For the full license text, see the `LICENSE` file in the root of the Synaptipy r
    - Some formats require additional libraries not included by default
 
 2. **GUI Display Issues**:
-   - Ensure PySide6 is properly installed (`PySide6==6.7.3`)
+   - Ensure PySide6 is properly installed (`PySide6==6.11.3`)
    - Update your graphics drivers or keep OpenGL disabled in **Edit > Preferences > Performance**
    - If running remotely, ensure X forwarding is enabled
 

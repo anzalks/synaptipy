@@ -227,7 +227,7 @@ if _IS_DARWIN:
             "CFBundleVersion": _APP_VERSION,
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "logo.icns",
-            "LSMinimumSystemVersion": "11.0",
+            "LSMinimumSystemVersion": "13.0",
             "CFBundleDocumentTypes": [
                 {
                     "CFBundleTypeName": "Electrophysiology Recording",

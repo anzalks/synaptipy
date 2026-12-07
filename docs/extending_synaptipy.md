@@ -1415,7 +1415,7 @@ to `pyproject.toml`, `requirements.txt`, or `environment.yml`.
 2. **Install compatible ML dependencies in your `synaptipy` environment:**
    ```bash
    conda activate synaptipy
-   pip install "tensorflow>=2.17" tf_keras h5py scikit-learn ruptures==1.1.10
+   pip install "tensorflow>=2.20" tf-keras h5py scikit-learn ruptures==1.1.10
    ```
    > **Warning:** Do **not** run `pip install -r ~/miniML/requirements.txt`.
    > Upstream miniML pins `numpy==1.23.5` and `pandas==1.5.3`, which conflict

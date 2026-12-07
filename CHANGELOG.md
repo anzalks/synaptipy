@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Standardized runtime, packaging, container, Read the Docs, and GitHub Actions CI/installer/release workflows exclusively on Python 3.13 (`requires-python = ">=3.13,<3.14"`), updated `PySide6` to `6.11.3`, `pyqtgraph` to `>=0.14.0`, `numpy` to `>=2.1.0`, `scipy` to `>=1.14.1`, `matplotlib` to `>=3.10.0`, `pyinstaller` to `>=6.16.0`, and macOS `LSMinimumSystemVersion` to `13.0`, refactored `SynaptipyPlotCanvas.clear_plots()` to swap in a fresh `GraphicsLayoutWidget` per reset cycle, eliminated re-entrant `QObject` teardown races in `AnalyserTab._on_batch_analysis_clicked()` and `MainWindow._offer_session_restore()`, patched `PlotExporter` for Qt 6.11 `QSvgGenerator` `Z` closepath SVG tokens, and added NumPy 2.4+ (`np.trapz`/`np.in1d`) and `tensorflow>=2.20` compatibility to `examples/plugins/miniml_integration.py`.
+
 ### Added
 
 - Exposed `Butterworth`, `Bessel` (`-3 dB` magnitude-normalized), and `Gaussian` filter topologies on Lowpass, Highpass, and Bandpass controls and added `Harmonic Comb` (`comb_filter`) to `PreprocessingWidget` for full GUI-to-batch preprocessing parity, plus `ui_params` schemas on all registered preprocessors in `synaptipy.core.analysis.preprocessing`.

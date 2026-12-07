@@ -11,7 +11,7 @@ authors = [
 ]
 readme = "README.md"
 license = {text = "AGPL-3.0-or-later"}
-requires-python = ">=3.10,<3.13"
+requires-python = ">=3.13,<3.14"
 keywords = [
     "electrophysiology", "patch-clamp", "neuroscience", "visualization",
     "ephys", "neo", "nwb", "signal-processing", "batch-processing",
@@ -22,25 +22,22 @@ classifiers = [
     "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
-    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Visualization",
 ]
 dependencies = [
-    "numpy>=2.0.0,<3.0.0",
-    "scipy>=1.14.0,<2.0.0",
+    "numpy>=2.1.0,<3.0.0",
+    "scipy>=1.14.1,<2.0.0",
     "pandas>=2.3.0",
-    "matplotlib>=3.8.0,<4.0.0",
-    "pyqtgraph>=0.13.3,<1.0.0",
-    # PySide6: pinned to exactly 6.7.3 on ALL platforms.
-    # - Windows: avoids QTBUG-130070 crash in 6.8.0.
-    # - macOS/Linux: PySide6 >=6.10 changed signal-connection machinery so
-    #   that deferred ViewBox callbacks re-queue during connect() inside
-    #   PlotItem.__init__, crashing when the canvas reuses the same
-    #   GraphicsLayoutWidget (SIGSEGV). Pin stays until pyqtgraph fixes this.
-    "PySide6==6.7.3",
+    "matplotlib>=3.10.0,<4.0.0",
+    "pyqtgraph>=0.14.0,<1.0.0",
+    # PySide6: pinned to 6.11.3 on ALL platforms for Python 3.13 support.
+    # - Includes fixes for QTBUG-130070 (6.8.0), PYSIDE-3115 (6.9.1), and
+    #   PYSIDE-3469 (6.11.0-6.11.2 stale QLayoutItem pointers).
+    # - Paired with fresh GraphicsLayoutWidget swaps in SynaptipyPlotCanvas.
+    "PySide6==6.11.3",
     "neo>=0.14.0,<1.0.0",
     "pynwb>=3.1.0",
     "h5py>=3.14.0",
@@ -84,7 +81,7 @@ dev = [
     "flake8",
     "black~=26.1",
     "isort~=8.0",
-    "pyinstaller>=6.5.0",
+    "pyinstaller>=6.16.0",
     "pillow>=10.2.0",
     "icnsutil>=1.1.0",
 ]
@@ -157,7 +154,7 @@ markers = [
 
 [tool.black]
 line-length = 120
-target-version = ["py310"]
+target-version = ["py313"]
 extend-exclude = "graphify-out"
 
 [tool.isort]

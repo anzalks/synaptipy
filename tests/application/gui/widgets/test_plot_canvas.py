@@ -60,6 +60,7 @@ def test_get_plot(plot_canvas):
 
 
 def test_clear_plots(plot_canvas):
+    old_widget = plot_canvas.widget
     plot_canvas.add_plot("p1")
     plot_canvas.add_plot("p2")
     assert len(plot_canvas.plot_items) == 2
@@ -67,6 +68,8 @@ def test_clear_plots(plot_canvas):
     plot_canvas.clear_plots()
     assert len(plot_canvas.plot_items) == 0
     assert plot_canvas.main_plot is None
+    assert plot_canvas.widget is not None
+    assert plot_canvas.widget is not old_widget
 
 
 def test_signals(plot_canvas, qtbot):

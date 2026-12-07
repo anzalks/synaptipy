@@ -136,17 +136,14 @@ def main_window_e2e(qtbot):
         from synaptipy.application.gui.main_window import MainWindow
 
         window = MainWindow()
-        qtbot.addWidget(window)
+        qtbot.addWidget(window, before_close_func=_clear_all_canvases)
         qtbot.wait(100)
         yield window
 
-    # Cleanup: stop worker thread, then clear ALL canvases before close.
-    # See _clear_all_canvases() docstring for the rationale.
+    # Cleanup: stop worker thread if still active after pytest-qt close hook.
     if hasattr(window, "data_loader_thread") and window.data_loader_thread:
         window.data_loader_thread.quit()
         window.data_loader_thread.wait(2000)
-
-    _clear_all_canvases(window)
 
     window.close()
     window.deleteLater()

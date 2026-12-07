@@ -404,6 +404,16 @@ class TestMiniMLPluginUX:
         assert res["_event_times"] == pytest.approx([115 / fs, 520 / fs])
         assert res["_event_peaks"] == pytest.approx([-64.35, -64.55])
 
+    def test_numpy_24_legacy_aliases_shimmed_for_miniml(self, miniml_module, monkeypatch):
+        """_ensure_numpy_miniml_compat restores np.trapz and np.in1d when absent on NumPy 2.4+."""
+        monkeypatch.delattr(np, "trapz", raising=False)
+        monkeypatch.delattr(np, "in1d", raising=False)
+
+        miniml_module._ensure_numpy_miniml_compat()
+
+        assert getattr(np, "trapz", None) is np.trapezoid
+        assert getattr(np, "in1d", None) is np.isin
+
 
 # ---------------------------------------------------------------------------
 # Fixtures: synaptic_charge

@@ -182,8 +182,8 @@ def pytest_sessionfinish(session, exitstatus):
         _hard_exit_offscreen(final_status)
 
 
-# Remove .verify_venv from sys.path to prevent its Python 3.13 scipy
-# from shadowing the conda environment's scipy (Python 3.11)
+# Remove .verify_venv from sys.path to prevent any stale scratch virtualenv
+# scipy build from shadowing the active Python 3.13 environment's scipy
 _project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _verify_venv = os.path.join(_project_root, ".verify_venv")
 sys.path[:] = [p for p in sys.path if not p.startswith(_verify_venv)]
@@ -238,13 +238,24 @@ def reset_session_manager(request):
         return
 
     try:
+        import synaptipy.application.session_manager as sm_mod
         from synaptipy.application.session_manager import SessionManager
 
+        orig_dir, orig_file = sm_mod._SESSION_DIR, sm_mod._SESSION_FILE
+        if _TEST_SETTINGS_DIR:
+            test_sess_dir = Path(_TEST_SETTINGS_DIR)
+            test_sess_file = test_sess_dir / "session.json"
+            test_sess_file.unlink(missing_ok=True)
+            sm_mod._SESSION_DIR = test_sess_dir
+            sm_mod._SESSION_FILE = test_sess_file
         if hasattr(SessionManager, "_instance"):
             SessionManager._instance = None
         yield
         if hasattr(SessionManager, "_instance"):
             SessionManager._instance = None
+        if _TEST_SETTINGS_DIR:
+            (Path(_TEST_SETTINGS_DIR) / "session.json").unlink(missing_ok=True)
+        sm_mod._SESSION_DIR, sm_mod._SESSION_FILE = orig_dir, orig_file
     except ImportError:
         yield
 

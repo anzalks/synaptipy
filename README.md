@@ -7,7 +7,7 @@
 [![PyPI Downloads](https://img.shields.io/pepy/dt/synaptipy?label=pypi%20downloads&color=blue)](https://pepy.tech/projects/synaptipy)
 [![App Downloads](https://img.shields.io/github/downloads/anzalks/synaptipy/total?label=app%20downloads&color=orange)](https://github.com/anzalks/synaptipy/releases)
 [![Release](https://flat.badgen.net/github/tag/anzalks/synaptipy?color=orange&label=release)](https://github.com/anzalks/synaptipy/releases)
-[![Python](https://img.shields.io/badge/python-3.10--3.12-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.13-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/anzalks/synaptipy/blob/main/LICENSE)
 [![Documentation Status](https://app.readthedocs.org/projects/synaptipy/badge/?version=latest)](https://synaptipy.readthedocs.io/en/latest/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](https://github.com/anzalks/synaptipy)
@@ -23,11 +23,11 @@ Full documentation: [synaptipy.readthedocs.io](https://synaptipy.readthedocs.io/
 
 ## Installation
 
-**WARNING: PySide6 must remain pinned to version 6.7.3 due to QTBUG-130070.**
+**Note: PySide6 is pinned to version 6.11.3 across all platforms for cross-platform Qt6 and Python 3.13 stability.**
 
 ### Default Install (PyPI)
 
-The recommended approach for most users is to install Synaptipy directly via pip into a standard Python environment (Python 3.10-3.12).
+The recommended approach for most users is to install Synaptipy directly via pip into a standard Python 3.13 environment.
 
 ```bash
 pip install synaptipy
@@ -238,14 +238,14 @@ Synaptipy follows a separation-of-concerns design with three layers:
 
 | Component | Technology | Version |
 |---|---|---|
-| Language | Python | 3.10 - 3.12 (3.11 recommended) |
-| GUI Framework | PySide6 | 6.7.3 (pinned) |
-| Plotting Engine | PyQtGraph | 0.13.3+ |
+| Language | Python | 3.13 (`>=3.13,<3.14`) |
+| GUI Framework | PySide6 | 6.11.3 (pinned) |
+| Plotting Engine | PyQtGraph | 0.14.0+ |
 | Electrophysiology I/O | Neo | 0.14.0+ |
 | NWB Export | PyNWB | 3.1.0+ |
-| Numerical Computation | SciPy / NumPy | 1.14.0+ / 2.0.0+ |
+| Numerical Computation | SciPy / NumPy | 1.14.1+ / 2.1.0+ |
 
-PySide6 is pinned to 6.7.3 on all platforms. PySide6 6.8.0 contains a known crash on Windows (QTBUG-130070) and 6.10.x introduced internal signal-connection changes that produce segmentation faults in the pyqtgraph rendering path under the offscreen platform plugin. The pin will be reviewed when an upstream fix is available.
+PySide6 is pinned to 6.11.3 on all platforms for Python 3.13 compatibility, incorporating upstream fixes for QTBUG-130070, PYSIDE-3115, and PYSIDE-3469 alongside fresh `GraphicsLayoutWidget` replacement in `SynaptipyPlotCanvas`.
 
 ---
 

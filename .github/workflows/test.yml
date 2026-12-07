@@ -23,10 +23,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.13
         uses: actions/setup-python@v6
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
+        python-version: ["3.13"]
 
     steps:
     - uses: actions/checkout@v5
@@ -96,15 +96,15 @@ jobs:
           pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist nbval matplotlib
         uv pip install --system --python "$PY_EXE" -e .
 
-    - name: Run tests with coverage (canonical Linux 3.11 gate)
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+    - name: Run tests with coverage (canonical Linux 3.13 gate)
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
       env:
         QT_QPA_PLATFORM: offscreen
       run: |
         xvfb-run python -m pytest -p faulthandler --cov=src/synaptipy --cov-report=term-missing --cov-report=xml --cov-fail-under=90
 
     - name: Run tests (parallel core + offscreen GUI/integration)
-      if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.11'
+      if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
       run: |
         python -m pytest -n auto --no-cov -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
         NON_CORE_TARGETS="tests/application tests/gui tests/infrastructure tests/shared tests/tooling tests/core/test_error_handler.py"
@@ -115,7 +115,7 @@ jobs:
         fi
 
     - name: Coverage Comment
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
       # This action only supports push/pull_request/workflow_run events.
       # workflow_dispatch runs (e.g. manual dry-runs) cause it to exit with an
       # error; continue-on-error prevents that from failing the entire job.
@@ -125,7 +125,7 @@ jobs:
         GITHUB_TOKEN: ${{ github.token }}
 
     - name: Upload coverage to Codecov
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.11'
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
       uses: codecov/codecov-action@v7
       with:
         token: ${{ secrets.CODECOV_TOKEN }}
@@ -150,7 +150,7 @@ jobs:
     - uses: actions/checkout@v5
     - uses: actions/setup-python@v6
       with:
-        python-version: "3.11"
+        python-version: "3.13"
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
       with:
@@ -191,7 +191,7 @@ jobs:
     - uses: actions/checkout@v5
     - uses: actions/setup-python@v6
       with:
-        python-version: "3.11"
+        python-version: "3.13"
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
       with:
@@ -227,7 +227,7 @@ jobs:
     - uses: actions/checkout@v5
     - uses: actions/setup-python@v6
       with:
-        python-version: "3.11"
+        python-version: "3.13"
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
       with:
@@ -252,7 +252,7 @@ jobs:
   # are not available on the project's stated minimum version.
   # ---------------------------------------------------------------------------
   minimum-viable:
-    name: Minimum-viable (Python 3.10, lower-bound deps)
+    name: Minimum-viable (Python 3.13, lower-bound deps)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -261,10 +261,10 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
-    - name: Set up Python 3.10
+    - name: Set up Python 3.13
       uses: actions/setup-python@v6
       with:
-        python-version: "3.10"
+        python-version: "3.13"
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
@@ -287,11 +287,12 @@ jobs:
       run: |
         PY_EXE="$(python -c 'import sys; print(sys.executable)')"
         uv pip install --system --python "$PY_EXE" \
-          "numpy==2.0.0" \
-          "scipy==1.14.0" \
+          "numpy==2.1.0" \
+          "scipy==1.14.1" \
+          "matplotlib==3.10.0" \
           "neo==0.14.0" \
-          "pyqtgraph==0.13.3" \
-          "pyside6==6.7.3" \
+          "pyqtgraph==0.14.0" \
+          "pyside6==6.11.3" \
           "pandas==2.3.0" \
           flake8 pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist
         uv pip install --system --python "$PY_EXE" -e .
@@ -324,10 +325,10 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
-    - name: Set up Python 3.11
+    - name: Set up Python 3.13
       uses: actions/setup-python@v6
       with:
-        python-version: "3.11"
+        python-version: "3.13"
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
@@ -353,7 +354,7 @@ jobs:
   # This is a required release gate alongside the minimum-bound dependency job.
   # ---------------------------------------------------------------------------
   latest-dependencies:
-    name: Latest dependencies (Python 3.12)
+    name: Latest dependencies (Python 3.13)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -362,10 +363,10 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
-    - name: Set up Python 3.12
+    - name: Set up Python 3.13
       uses: actions/setup-python@v6
       with:
-        python-version: "3.12"
+        python-version: "3.13"
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
@@ -385,7 +386,7 @@ jobs:
     - name: Install and upgrade all scientific dependencies
       # Start from requirements.txt then force-upgrade the scientific stack
       # to whatever resolves as latest. pyside6 is intentionally excluded
-      # from the upgrade because the 6.7.3 pin is required for stability.
+      # from the upgrade because the 6.11.3 pin is required for stability.
       run: |
         PY_EXE="$(python -c 'import sys; print(sys.executable)')"
         uv pip install --system --python "$PY_EXE" -r requirements.txt

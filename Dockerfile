@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.13-slim
 
 LABEL maintainer="Anzal K Shahul <anzal.ks@gmail.com>"
 LABEL description="Synaptipy: Reproducible electrophysiology analysis environment"

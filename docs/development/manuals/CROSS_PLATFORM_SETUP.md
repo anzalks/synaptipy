@@ -1,6 +1,6 @@
 # Cross-Platform Installation and Development Setup
 
-Synaptipy supports Windows, macOS, and Linux with Python 3.10-3.12. The
+Synaptipy supports Windows, macOS, and Linux with Python 3.13. The
 published package is the normal installation path; Conda is recommended for
 development and for the repository's reproducible validation environment.
 
@@ -13,7 +13,7 @@ synaptipy
 ```
 
 This installs the application and its required runtime dependencies, including
-the project-pinned `PySide6==6.7.3`. Do not substitute a newer PySide6 release:
+the project-pinned `PySide6==6.11.3`. Do not substitute an untested PySide6 release:
 the pin protects against known Qt/PyQtGraph crashes and is part of the tested
 application configuration.
 
@@ -66,7 +66,7 @@ conda run -n synaptipy python scripts/verify_ci.py
 ```
 
 The GitHub Actions matrix is the authority for platform compatibility. It
-tests Ubuntu, Windows, and macOS on Python 3.10, 3.11, and 3.12, while the
+tests Ubuntu, Windows, and macOS on Python 3.13, while the
 release workflow also validates the package built for publication.
 
 ## Common issues

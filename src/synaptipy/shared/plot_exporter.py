@@ -8,17 +8,84 @@ Matplotlib (for vector quality) or PyQtGraph (for raster WYSIWYG).
 
 import json
 import logging
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Set, Tuple
 
 import pyqtgraph as pg
 import pyqtgraph.exporters
+import pyqtgraph.exporters.SVGExporter  # noqa: F401 - ensure submodule is loaded for Qt 6.11 patch
 
 from synaptipy.core.data_model import Recording
 from synaptipy.shared.plot_customization import get_average_pen, get_force_opaque_trials, get_single_trial_pen
 
 log = logging.getLogger(__name__)
+
+
+def _strip_svg_closepath_tokens(node: Any) -> List[Tuple[Any, Set[int]]]:
+    """Strip standalone ``Z``/``z`` tokens from ``<path d="...">`` before pyqtgraph coordinate scaling.
+
+    Qt 6.11 ``QSvgGenerator`` appends ``Z`` closepath commands to closed rectangle
+    and polygon paths (e.g. ``M0,0 L600,0 L600,400 L0,400 Z``), whereas
+    ``pyqtgraph.exporters.SVGExporter.correctCoordinates`` assumes every
+    space-delimited token in ``d`` contains an ``x,y`` pair.
+    """
+    recorded: List[Tuple[Any, Set[int]]] = []
+    if not hasattr(node, "getElementsByTagName"):
+        return recorded
+    for path_el in node.getElementsByTagName("path"):
+        raw_d = path_el.getAttribute("d").strip()
+        if not raw_d:
+            continue
+        coord_tokens: List[str] = []
+        close_after: Set[int] = set()
+        for tok in raw_d.split():
+            if tok in ("Z", "z"):
+                if coord_tokens:
+                    close_after.add(len(coord_tokens) - 1)
+            elif "," in tok:
+                coord_tokens.append(tok)
+        if close_after or len(coord_tokens) != len(raw_d.split(" ")):
+            path_el.setAttribute("d", " ".join(coord_tokens))
+            recorded.append((path_el, close_after))
+    return recorded
+
+
+def _restore_svg_closepath_tokens(recorded: List[Tuple[Any, Set[int]]]) -> None:
+    """Re-insert ``Z`` closepath commands at their original subpath boundaries."""
+    for path_el, close_after in recorded:
+        if not close_after:
+            continue
+        transformed = path_el.getAttribute("d").strip().split()
+        rebuilt: List[str] = []
+        for idx, tok in enumerate(transformed):
+            rebuilt.append(tok)
+            if idx in close_after:
+                rebuilt.append("Z")
+        path_el.setAttribute("d", " ".join(rebuilt))
+
+
+def _install_qt611_svg_exporter_patch() -> None:
+    """Wrap ``pyqtgraph.exporters.SVGExporter.correctCoordinates`` for Qt 6.11 ``Z`` tokens."""
+    svg_mod = sys.modules.get("pyqtgraph.exporters.SVGExporter")
+    if svg_mod is None or getattr(svg_mod, "_synaptipy_qt611_patched", False):
+        return
+    orig_correct = getattr(svg_mod, "correctCoordinates", None)
+    if not callable(orig_correct):
+        return
+
+    def _patched_correct_coordinates(node: Any, defs: Any, item: Any, options: Any) -> Any:
+        recorded = _strip_svg_closepath_tokens(node)
+        result = orig_correct(node, defs, item, options)
+        _restore_svg_closepath_tokens(recorded)
+        return result
+
+    svg_mod.correctCoordinates = _patched_correct_coordinates
+    svg_mod._synaptipy_qt611_patched = True
+
+
+_install_qt611_svg_exporter_patch()
 
 # ---------------------------------------------------------------------------
 # Hybrid-rendering DPI for PDF/SVG exports.

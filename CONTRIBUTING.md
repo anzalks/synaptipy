@@ -12,7 +12,7 @@ All participants are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md
 
 ### Prerequisites
 
-- Python 3.10, 3.11, or 3.12 (`PySide6==6.7.3` is pinned across all platforms)
+- Python 3.13 (`PySide6==6.11.3` is pinned across all platforms)
 - [Anaconda](https://www.anaconda.com/download) or
   [Miniconda](https://docs.conda.io/en/latest/miniconda.html)
 

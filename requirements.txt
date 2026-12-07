@@ -1,28 +1,25 @@
-# requirements.txt — INSTALL RECIPE (range-pinned, cross-platform)
+# requirements.txt - INSTALL RECIPE (range-pinned, cross-platform)
 # -----------------------------------------------------------------
 # Version ranges here are tested. Do not change constraints without
-# re-running the CI matrix (ubuntu/windows/macos × py3.10/3.11/3.12).
-# For paper reproducibility, see paper/frozen_environment_macos_arm64.txt
+# re-running the CI matrix (ubuntu/windows/macos x py3.13).
+# For paper reproducibility, see paper/envs/frozen_environment_macos_arm64.txt
 #
 # Test dependencies are in pyproject.toml under [project.optional-dependencies] dev
 # Install via: pip install -e ".[dev]"
 
 # Core scientific stack
-numpy>=2.0.0,<3.0.0
-scipy>=1.14.0,<2.0.0
+numpy>=2.1.0,<3.0.0
+scipy>=1.14.1,<2.0.0
 pandas>=2.3.0
-matplotlib>=3.8.0,<4.0.0
+matplotlib>=3.10.0,<4.0.0
 
 # GUI
-pyqtgraph>=0.13.3,<1.0.0
-# PySide6: pinned to exactly 6.7.3 on ALL platforms.
-# - Windows: avoids QTBUG-130070 crash in 6.8.0.
-# - macOS/Linux: PySide6 >=6.10 changed signal-connection machinery so that
-#   deferred ViewBox geometry callbacks re-queue themselves during connect()
-#   inside PlotItem.__init__, dereferencing freed C++ ViewBox pointers when
-#   the canvas is rebuilt in the same GraphicsLayoutWidget (SIGSEGV).
-#   Pin must stay until pyqtgraph ships a compatible fix.
-PySide6==6.7.3
+pyqtgraph>=0.14.0,<1.0.0
+# PySide6: pinned to 6.11.3 on ALL platforms for Python 3.13 support.
+# - Includes fixes for QTBUG-130070 (6.8.0), PYSIDE-3115 (6.9.1), and
+#   PYSIDE-3469 (6.11.0-6.11.2 stale QLayoutItem pointers).
+# - Paired with fresh GraphicsLayoutWidget swaps in SynaptipyPlotCanvas.
+PySide6==6.11.3
 
 # Data format support
 neo>=0.14.0,<1.0.0

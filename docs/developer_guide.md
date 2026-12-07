@@ -20,7 +20,7 @@ This guide is intended for developers who want to understand, modify, or contrib
 
 ### Prerequisites
 
-- Python 3.10-3.12 (`requires-python = ">=3.10,<3.13"`)
+- Python 3.13 (`requires-python = ">=3.13,<3.14"`)
 - Git
 - pip or conda package manager
 
@@ -360,13 +360,13 @@ conda run -n synaptipy python scripts/run_tests.py --coverage
 
 ### CI Test Matrix
 
-CI runs on all three major operating systems across Python 3.10, 3.11, and 3.12:
+CI runs on all three major operating systems on Python 3.13:
 
-| Platform | Python Versions |
+| Platform | Python Version |
 |---|---|
-| Ubuntu (latest) | 3.10, 3.11, 3.12 |
-| Windows (latest) | 3.10, 3.11, 3.12 |
-| macOS (latest) | 3.10, 3.11, 3.12 |
+| Ubuntu (latest) | 3.13 |
+| Windows (latest) | 3.13 |
+| macOS (latest) | 3.13 |
 
 CI enforces `black --check`, `isort --check`, `flake8`, and the zero-emoji
 policy. Pull requests that fail any check are rejected.
@@ -396,11 +396,11 @@ a 180-second timeout.
 
 Additional release-safety jobs run automatically in CI:
 
-- **`minimum-viable`**: Python 3.10 with lower-bound dependency versions
-  (`numpy==2.0.0`, `scipy==1.14.0`, `neo==0.14.0`, `pyqtgraph==0.13.3`,
-  `PySide6==6.7.3`).
-- **`latest-dependencies`**: Python 3.12 with all upgradable dependencies at
-  their latest compatible releases (`PySide6` remains pinned to `6.7.3`).
+- **`minimum-viable`**: Python 3.13 with lower-bound dependency versions
+  (`numpy==2.1.0`, `scipy==1.14.1`, `matplotlib==3.10.0`, `neo==0.14.0`,
+  `pyqtgraph==0.14.0`, `PySide6==6.11.3`).
+- **`latest-dependencies`**: Python 3.13 with all upgradable dependencies at
+  their latest compatible releases (`PySide6` remains pinned to `6.11.3`).
 - **`hidpi`** and **`notebooks`**: High-DPI Qt/pyqtgraph verification and
   executable tutorial notebook checks.
 - **`wheel-install`**: Builds the wheel and verifies installation in a clean
@@ -450,7 +450,7 @@ Do not loosen golden master tolerances without documented numerical justificatio
 
 ## CI Behaviour and Platform-Specific Test Rules
 
-The test suite runs `PySide6` (`==6.7.3`) and `pyqtgraph` widgets under
+The test suite runs `PySide6` (`==6.11.3`) and `pyqtgraph` (`>=0.14.0`) widgets under
 `QT_QPA_PLATFORM=offscreen`. Several platform-specific crash patterns have been
 eliminated; the safeguards below must not be removed.
 
@@ -563,15 +563,16 @@ when `QT_QPA_PLATFORM=offscreen`. This skips `ViewBoxMenu.__init__` and avoids
 `SynaptipyPlotCanvas.clear_plots()` executes six steps in strict order:
 
 1. `_unlink_all_plots()` - break `setXLink` / `setYLink` connections before teardown.
-2. `_close_all_plots()` - disconnect control signals and call `PlotItem.close()` while the scene is valid.
-3. `_cancel_pending_qt_events()` - discard stale posted events (Windows/Linux only).
-4. `widget.clear()` - destroy C++ layout children via Qt's scene graph.
-5. `plot_items.clear()` - drop Python references *after* C++ teardown completes.
-6. `_flush_qt_registry()` - clear residual registry references posted by `widget.clear()`.
+2. `_close_all_plots()` - disconnect control/ViewBox signals and call `PlotItem.close()` while the scene is valid.
+3. Drain pending events (`processEvents()` on macOS and via `_cancel_pending_qt_events()` on Windows/Linux) while C++ objects remain alive.
+4. `plot_items.clear()` - drop Python references to closed `PlotItem` instances.
+5. `_replace_graphics_widget()` - swap `self.widget` for a fresh `GraphicsLayoutWidget` and retire the old widget via `deleteLater()`.
+6. `_flush_qt_registry()` - flush any residual posted events.
 
-Dropping Python references (step 5) before `widget.clear()` (step 4) causes
-`PySide6` >= 6.7 to segfault on macOS when C++ destructors reach back into
-collected Python wrappers.
+Replacing `self.widget` per rebuild cycle avoids reusing a cleared
+`GraphicsLayoutWidget` under `PySide6` >= 6.10, where deferred `ViewBox`
+callbacks would otherwise re-fire inside `PlotItem.__init__` against freed C++
+pointers.
 
 ### `NeoAdapter` ABF rescue path
 

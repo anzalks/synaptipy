@@ -60,6 +60,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         log.debug("Initializing MainWindow...")
+        self._is_closing = False
         self.session_manager = SessionManager()
         self.setWindowTitle("Synaptipy - Electrophysiology Visualizer")
 
@@ -148,7 +149,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- Setup Core UI Components ---
         self._setup_menu_and_status_bar()
         self._setup_tabs()
-        self.session_manager.current_recording_changed.connect(lambda _rec: self._update_menu_state())
+        self.session_manager.current_recording_changed.connect(self._on_current_recording_changed)
 
         # --- Restore Window State ---
         self._restore_window_state()  # Call after UI is created
@@ -165,9 +166,18 @@ class MainWindow(QtWidgets.QMainWindow):
             log.debug(f"Could not emit initialized signal: {e}")
 
         # After all tabs are ready, offer to restore the previous session.
-        # Use a single-shot timer so the window is fully painted before the
-        # dialog appears.
-        QtCore.QTimer.singleShot(200, self._offer_session_restore)
+        # Use a child single-shot QTimer so closeEvent() can cancel it cleanly
+        # before C++ teardown if the window closes within 200 ms.
+        self._session_restore_timer = QtCore.QTimer(self)
+        self._session_restore_timer.setSingleShot(True)
+        self._session_restore_timer.timeout.connect(self._offer_session_restore)
+        self._session_restore_timer.start(200)
+
+    @QtCore.Slot(object)
+    def _on_current_recording_changed(self, _rec: Any) -> None:
+        """Refresh menu enabled states when the active recording changes."""
+        if not getattr(self, "_is_closing", False):
+            self._update_menu_state()
 
         # Setup auto-save timer (MEDIUM-12)
         self._setup_autosave_timer()
@@ -1287,6 +1297,17 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtGui.QCloseEvent):  # noqa: C901
         """Handles the main window close event, saving state."""
         log.debug("Close event received. Cleaning up and saving state...")
+        self._is_closing = True
+        if hasattr(self, "_session_restore_timer") and self._session_restore_timer is not None:
+            self._session_restore_timer.stop()
+        try:
+            import warnings
+
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                self.session_manager.current_recording_changed.disconnect(self._on_current_recording_changed)
+        except (TypeError, RuntimeError):
+            pass
 
         # --- Cleanup Background Data Loader ---
         if hasattr(self, "data_loader_thread") and self.data_loader_thread:
@@ -1377,6 +1398,8 @@ class MainWindow(QtWidgets.QMainWindow):
         initialized so the window is visible before the dialog appears.
         Does nothing if no valid session file is found.
         """
+        if getattr(self, "_is_closing", False):
+            return
         try:
             session = self.session_manager.load_session()
         except Exception as exc:

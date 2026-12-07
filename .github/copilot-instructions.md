@@ -1,10 +1,10 @@
-# Synaptipy — GitHub Copilot Instructions
+# Synaptipy - GitHub Copilot Instructions
 
 ## Language and framework
-- Python 3.10–3.12, PySide6 (Qt6), pyqtgraph, NumPy, SciPy
-- Tests use pytest + pytest-qt; CI runs on ubuntu/windows/macos × Python 3.10/3.11/3.12
+- Python 3.13 (`>=3.13,<3.14`), PySide6 (Qt6), pyqtgraph, NumPy, SciPy
+- Tests use pytest + pytest-qt; CI runs on ubuntu/windows/macos x Python 3.13
 - Linting: `flake8 src/ tests/` with `.flake8` config (max-line-length=120, max-complexity=10)
-- Formatting: `black` (line-length=120, target-version=py310) and `isort` (profile=black)
+- Formatting: `black` (line-length=120, target-version=py313) and `isort` (profile=black)
 - CI enforces `black --check`, `isort --check`, and `flake8` — PRs that fail any of these are rejected
 
 ## Code style
@@ -52,19 +52,18 @@ visible on disk (`capacitance.py`, `optogenetics.py`, `train_dynamics.py`) throw
 
 ## CI / test rules — DO NOT VIOLATE
 
-### PySide6 version constraint — DO NOT WIDEN
+### PySide6 version constraint - DO NOT WIDEN
 `requirements.txt`, `pyproject.toml`, and `environment.yml` all pin
-`pyside6==6.7.3` (exact).  **Do not remove or loosen this pin.**
+`pyside6==6.11.3` (exact).  **Do not remove or loosen this pin without running the full cross-OS headless GUI suite.**
 
-PySide6 6.10.x changed the internal signal-connection machinery so that
-deferred ViewBox geometry callbacks re-queue themselves *during* `connect()`
-calls inside `PlotItem.__init__`.  Because the canvas reuses a single
-`GraphicsLayoutWidget` across many test invocations, stale post-`widget.clear()`
-events that are still in the queue when the next `addPlot()` runs dereference
-already-freed C++ pointers → access violation (Windows) / segfault (macOS).
-This was diagnosed across CI runs 22418950288 – 22420935486 on all platforms.
-The constraint must stay until pyqtgraph ships a fix or we switch to creating
-a fresh `GraphicsLayoutWidget` per rebuild cycle.
+`PySide6==6.11.3` provides Python 3.13 wheels across Windows, macOS (`arm64` and
+`x86_64`), and Linux while incorporating upstream fixes for `QTBUG-130070`
+(6.8.0), `PYSIDE-3115` (6.9.1), and `PYSIDE-3469` (6.11.0-6.11.2 stale
+`QLayoutItem` pointers).  Because PySide6 >= 6.10 re-queues deferred ViewBox
+callbacks during `connect()` inside `PlotItem.__init__` when a cleared
+`GraphicsLayoutWidget` is reused, both `SynaptipyPlotCanvas.clear_plots()` and
+`ExplorerPlotCanvas.rebuild_plots()` instantiate a fresh `GraphicsLayoutWidget`
+per rebuild cycle via `deleteLater()`.
 
 ### Local macOS exit codes are misleading
 `pytest_sessionfinish` calls `os._exit()` (macOS/Linux) or
@@ -147,16 +146,12 @@ crashing on Windows/macOS without a real display.
 
 ### Plot teardown order in clear_plots()
 The mandatory sequence is:
-1. `_unlink_all_plots()` — break axis links before teardown
-2. `_close_all_plots()` — disconnect ctrl signals and call `PlotItem.close()` while scene is valid
-3. `_cancel_pending_qt_events()` — **execute** (not discard) stale events on Win/Linux while
-   all C++ objects are alive; macOS skipped (unlink+close prevent queuing)
-4. `widget.clear()` — destroy C++ children
-5. `plot_items.clear()` — drop Python refs *after* C++ teardown
-6. `_flush_qt_registry()` — drain events posted *by* `widget.clear()`:
-   - macOS: `processEvents()` (signals already disconnected by step 2, so no freed-object
-     callbacks can fire; executing ensures AllViews/geometry caches stay consistent)
-   - Win/Linux: `removePostedEvents()` (post-clear events already executed in step 3)
+1. `_unlink_all_plots()` - break axis links before teardown
+2. `_close_all_plots()` - disconnect ctrl/ViewBox signals and call `PlotItem.close()` while scene is valid
+3. Drain pending events while C++ objects remain alive (`processEvents()` on macOS and via `_cancel_pending_qt_events()` on Win/Linux)
+4. `plot_items.clear()` - drop Python refs to closed `PlotItem` instances
+5. `_replace_graphics_widget()` - swap `self.widget` for a fresh `GraphicsLayoutWidget` and retire the old widget via `deleteLater()`
+6. `_flush_qt_registry()` - flush any residual posted events
 
 ## Explorer tab — GraphicsLayoutWidget rebuild rules
 
