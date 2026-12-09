@@ -471,8 +471,8 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         ol = QtWidgets.QHBoxLayout(opacity_group)
         self.trace_overlay_opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.trace_overlay_opacity_slider.setRange(0, 100)
-        self.trace_overlay_opacity_slider.setValue(60)
-        self.trace_overlay_opacity_label = QtWidgets.QLabel("60%")
+        self.trace_overlay_opacity_slider.setValue(85)
+        self.trace_overlay_opacity_label = QtWidgets.QLabel("85%")
         self.trace_overlay_opacity_slider.valueChanged.connect(
             lambda v: self.trace_overlay_opacity_label.setText(f"{v}%")
         )
@@ -536,6 +536,7 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         # Include both named colors and the original matplotlib blue
         colors = [
             ("Matplotlib Blue", "#377eb8"),  # Original matplotlib blue
+            ("Matplotlib Orange", "#ff7f0e"),  # Standard matplotlib tab:orange
             ("Black", "black"),
             ("White", "white"),
             ("Red (High Contrast)", "#e41a1c"),
@@ -612,7 +613,7 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
 
             # AUC fill preferences
             auc = self.current_preferences.get("auc_fill", {})
-            self._set_combo_value(self.auc_color_combo, auc.get("color", "#ff7700"))
+            self._set_combo_value(self.auc_color_combo, auc.get("color", "#ff7f0e"))
             self._set_combo_value(self.auc_opacity_combo, auc.get("opacity", 40))
 
             # H/V lines preferences
@@ -624,9 +625,9 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
 
             # Trace overlay preferences
             tov = self.current_preferences.get("trace_overlay", {})
-            self._set_combo_value(self.trace_overlay_color_combo, tov.get("color", "#00cfff"))
+            self._set_combo_value(self.trace_overlay_color_combo, tov.get("color", "#ff7f0e"))
             self._set_combo_value(self.trace_overlay_width_combo, tov.get("width", 3))
-            self.trace_overlay_opacity_slider.setValue(int(tov.get("opacity", 60)))
+            self.trace_overlay_opacity_slider.setValue(int(tov.get("opacity", 85)))
 
             # Event fit overlay preferences
             efo = self.current_preferences.get("event_fit_overlay", {})

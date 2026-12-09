@@ -434,10 +434,29 @@ class BatchAnalysisEngine:
     # curves, 10 kHz voltage traces) must NOT appear here to avoid memory spikes.
     _EVENT_ARRAY_KEYS: frozenset = frozenset(
         {
+            "peak_times",
             "event_times",
+            "event_peaks",
+            "event_baselines",
             "event_amplitudes",
+            "event_local_amplitudes",
+            "event_onset_times_s",
+            "event_end_times_s",
+            "event_stim_onsets_s",
+            "event_stim_to_peak_ms",
+            "event_onset_to_peak_ms",
+            "event_rise_times_ms",
+            "event_tau_rise_ms",
+            "event_decay_times_ms",
+            "event_tau_decay_ms",
+            "event_tau_fast_ms",
+            "event_tau_slow_ms",
+            "event_fwhm_ms",
+            "event_aucs",
+            "event_charges",
             "event_iei",
             "spike_times",
+            "spike_voltages",
             "spike_amplitudes",
             "spike_counts",
             "frequencies",
@@ -447,7 +466,6 @@ class BatchAnalysisEngine:
             "isi_array",
             "event_rise_times",
             "event_decay_times",
-            "event_charges",
         }
     )
 

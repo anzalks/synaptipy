@@ -383,6 +383,55 @@ def _tidy_row_to_long(
     return _build_tidy_row(flat, file_val, group_val, sweep_val, channel_val, analysis_val, units_chan)
 
 
+_OPTIONAL_EVENT_CSV_COLUMNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Peak_Value", ("event_peaks", "spike_voltages")),
+    ("Local_Baseline", ("event_baselines",)),
+    ("Onset_Time_s", ("event_onset_times_s",)),
+    ("End_Time_s", ("event_end_times_s",)),
+    ("Stim_Onset_s", ("event_stim_onsets_s",)),
+    ("Stim_To_Peak_ms", ("event_stim_to_peak_ms",)),
+    ("Onset_To_Peak_ms", ("event_onset_to_peak_ms",)),
+    ("Rise_Time_10_90_ms", ("event_rise_times_ms", "event_rise_times")),
+    ("Tau_Rise_ms", ("event_tau_rise_ms",)),
+    ("Decay_Time_90_10_ms", ("event_decay_times_ms", "event_decay_times")),
+    ("Tau_Decay_ms", ("event_tau_decay_ms",)),
+    ("Tau_Fast_ms", ("event_tau_fast_ms",)),
+    ("Tau_Slow_ms", ("event_tau_slow_ms",)),
+    ("FWHM_ms", ("event_fwhm_ms",)),
+    ("AUC", ("event_aucs",)),
+    ("Charge", ("event_charges",)),
+)
+
+
+def _extract_event_array_source(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Gather discrete 1-D event arrays from ``_raw_arrays``, nested ``metrics``, or top-level *row*."""
+    src: Dict[str, Any] = {}
+    if isinstance(row.get("_raw_arrays"), dict):
+        src.update(row["_raw_arrays"])
+    metrics = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+    for container in (metrics, row):
+        for k, v in container.items():
+            if k in src or str(k).startswith("_") or not isinstance(v, (list, tuple, np.ndarray)):
+                continue
+            src[k] = v
+    return src
+
+
+def _coerce_1d_float_array(val: Any) -> Optional[np.ndarray]:
+    """Convert *val* to a 1-D float ndarray, or None when empty/non-numeric."""
+    if val is None or isinstance(val, (str, bytes, dict)):
+        return None
+    if not isinstance(val, (list, tuple, np.ndarray)):
+        return None
+    try:
+        arr = np.asarray(val, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if arr.ndim != 1 or arr.size == 0:
+        return None
+    return arr
+
+
 class CSVExporter:
     """
     Handles export of data to CSV files.
@@ -471,6 +520,8 @@ class CSVExporter:
 
             # Pre-flatten consolidated-module schema: {"module_used": ..., "metrics": {...}}
             # so that metric keys appear as top-level columns rather than a single "metrics" column.
+            raw_input_results = list(results)
+
             def _pre_flatten(r: dict) -> dict:
                 out = dict(r)
                 out.pop("plot_payload", None)
@@ -614,12 +665,13 @@ class CSVExporter:
 
             log.info(f"Successfully exported {len(results)} analysis results to {output_path}")
 
-            # --- Write provenance JSON ---
+            # --- Write provenance JSON & optional per-event companion CSV ---
             self._write_provenance(
                 csv_path=output_path,
                 results=results,
                 analysis_config=analysis_config,
             )
+            self.export_events(raw_input_results, output_path)
 
             return True
 
@@ -765,49 +817,57 @@ class CSVExporter:
             log.error("export_tidy failed: %s", exc, exc_info=True)
             return False
 
-    def export_events(
+    def export_events(  # noqa: C901
         self,
         results: List[Dict[str, Any]],
         output_path: Path,
     ) -> bool:
-        """Write a relational long-format events CSV from ``_raw_arrays``.
+        """Write a relational long-format per-event CSV from ``_raw_arrays`` or event list columns.
 
-        The wide-format summary CSV cannot represent discrete event arrays
-        (spike times, PSP amplitudes, …) on a per-event basis.  When a result
-        row contains ``result["_raw_arrays"]["_event_times"]`` *and*
-        ``result["_raw_arrays"]["_event_amplitudes"]``, this method generates a
-        second file ``<stem>_events.csv`` with one row per event:
-
-        ``File, Channel, Trial, Event_Index, Time_s, Amplitude``
-
-        The file name is derived from *output_path* by inserting ``_events``
-        before the ``.csv`` suffix.
-
-        Parameters
-        ----------
-        results : list of dict
-            Result rows as returned by ``BatchAnalysisEngine.run_batch``.
-        output_path : Path
-            The *summary* CSV path; the events file is placed next to it.
-
-        Returns
-        -------
-        bool
-            ``True`` if at least one event row was written, ``False`` otherwise.
+        Generates ``<stem>_events.csv`` with one row per detected synaptic event,
+        evoked pulse, or action potential, including ``Time_s``, ``Amplitude``, and
+        all available kinetic/AUC columns (``Peak_Value``, ``Local_Baseline``,
+        ``Stim_To_Peak_ms``, ``Onset_To_Peak_ms``, ``Rise_Time_10_90_ms``,
+        ``Tau_Rise_ms``, ``Decay_Time_90_10_ms``, ``Tau_Decay_ms``, ``FWHM_ms``,
+        ``AUC``, ``Charge``).
         """
         import csv as _csv
 
         events_path = output_path.with_name(output_path.stem + "_events.csv")
-        fieldnames = ["File", "Channel", "Trial", "Event_Index", "Time_s", "Amplitude"]
+        base_fields = ["File", "Channel", "Trial", "Event_Index", "Time_s", "Amplitude"]
+        active_optional: List[str] = []
 
         event_rows: List[Dict[str, Any]] = []
         for row in results:
-            raw = row.get("_raw_arrays")
-            if not isinstance(raw, dict):
+            if not isinstance(row, dict):
+                continue
+            src = _extract_event_array_source(row)
+            if not src:
                 continue
 
-            times_arr = raw.get("event_times")
-            amps_arr = raw.get("event_amplitudes")
+            auc_ref = _coerce_1d_float_array(src.get("event_aucs"))
+            t_cands = ("peak_times", "event_times", "spike_times")
+            times_arr = None
+            if auc_ref is not None:
+                for tk in t_cands:
+                    cand = _coerce_1d_float_array(src.get(tk))
+                    if cand is not None and len(cand) == len(auc_ref):
+                        times_arr = cand
+                        break
+            if times_arr is None:
+                for tk in ("event_times", "peak_times", "spike_times"):
+                    cand = _coerce_1d_float_array(src.get(tk))
+                    if cand is not None:
+                        times_arr = cand
+                        break
+
+            amps_arr = None
+            for ak in ("event_local_amplitudes", "event_amplitudes", "spike_amplitudes"):
+                cand = _coerce_1d_float_array(src.get(ak))
+                if cand is not None and (times_arr is None or len(cand) == len(times_arr) or ak == "event_amplitudes"):
+                    amps_arr = cand
+                    break
+
             if times_arr is None and amps_arr is None:
                 continue
 
@@ -815,32 +875,45 @@ class CSVExporter:
             chan_val = row.get("channel_name") or row.get("channel") or row.get("channel_id") or ""
             trial_val = row.get("trial_index", row.get("trial_index_used", ""))
 
-            times_arr = np.asarray(times_arr) if times_arr is not None else np.array([])
-            amps_arr = np.asarray(amps_arr) if amps_arr is not None else np.full(len(times_arr), np.nan)
+            t_vec = times_arr if times_arr is not None else np.array([], dtype=float)
+            a_vec = amps_arr if amps_arr is not None else np.full(len(t_vec), np.nan)
+            n_events = max(len(t_vec), len(a_vec))
 
-            n_events = max(len(times_arr), len(amps_arr))
+            opt_arrays: Dict[str, np.ndarray] = {}
+            for col_name, cand_keys in _OPTIONAL_EVENT_CSV_COLUMNS:
+                for ck in cand_keys:
+                    cand = _coerce_1d_float_array(src.get(ck))
+                    if cand is not None and len(cand) == n_events and np.any(np.isfinite(cand)):
+                        opt_arrays[col_name] = cand
+                        if col_name not in active_optional:
+                            active_optional.append(col_name)
+                        break
+
             for evt_idx in range(n_events):
-                t_val = float(times_arr[evt_idx]) if evt_idx < len(times_arr) else float("nan")
-                a_val = float(amps_arr[evt_idx]) if evt_idx < len(amps_arr) else float("nan")
-                event_rows.append(
-                    {
-                        "File": file_val,
-                        "Channel": chan_val,
-                        "Trial": trial_val,
-                        "Event_Index": evt_idx,
-                        "Time_s": t_val,
-                        "Amplitude": a_val,
-                    }
-                )
+                t_val = float(t_vec[evt_idx]) if evt_idx < len(t_vec) else float("nan")
+                a_val = float(a_vec[evt_idx]) if evt_idx < len(a_vec) else float("nan")
+                evt_dict: Dict[str, Any] = {
+                    "File": file_val,
+                    "Channel": chan_val,
+                    "Trial": trial_val,
+                    "Event_Index": evt_idx,
+                    "Time_s": t_val,
+                    "Amplitude": a_val,
+                }
+                for col_name, col_arr in opt_arrays.items():
+                    evt_dict[col_name] = float(col_arr[evt_idx])
+                event_rows.append(evt_dict)
 
         if not event_rows:
             log.info("export_events: no event arrays found in results; events file not written.")
             return False
 
+        ordered_opt = [c for c, _ in _OPTIONAL_EVENT_CSV_COLUMNS if c in active_optional]
+        fieldnames = base_fields + ordered_opt
         try:
             events_path.parent.mkdir(parents=True, exist_ok=True)
             with open(events_path, "w", newline="", encoding="utf-8") as fh:
-                writer = _csv.DictWriter(fh, fieldnames=fieldnames)
+                writer = _csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
                 writer.writeheader()
                 writer.writerows(event_rows)
             log.info("export_events: wrote %d event rows to %s", len(event_rows), events_path)

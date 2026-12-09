@@ -790,8 +790,18 @@ class NWBExporter:
                         raw = row.get("_raw_arrays") if isinstance(row, dict) else None
                         if not isinstance(raw, dict):
                             continue
-                        event_times = raw.get("event_times")
-                        event_amplitudes = raw.get("event_amplitudes")
+                        event_times = (
+                            raw.get("peak_times")
+                            if "event_aucs" in raw and "peak_times" in raw
+                            else raw.get("event_times")
+                        )
+                        if event_times is None:
+                            event_times = raw.get("spike_times")
+                        event_amplitudes = raw.get("event_local_amplitudes")
+                        if event_amplitudes is None:
+                            event_amplitudes = raw.get("event_amplitudes")
+                        if event_amplitudes is None:
+                            event_amplitudes = raw.get("spike_amplitudes")
                         if event_times is None:
                             continue
                         # Derive a unique table name from channel/analysis metadata
@@ -805,19 +815,43 @@ class NWBExporter:
                         tbl_name = f"{base_name}_{suffix}" if suffix else base_name
 
                         times_arr = np.asarray(event_times, dtype=np.float64)
+                        n_ev_rows = len(times_arr)
                         dt = DynamicTable(
                             name=tbl_name,
                             description=(f"Discrete events for channel={chan_label}, " f"analysis={analysis_label}."),
                         )
-                        dt.add_column(name="time_s", description="Event time in seconds relative to sweep onset.")
-                        if event_amplitudes is not None:
-                            amps_arr = np.asarray(event_amplitudes, dtype=np.float64)
-                            dt.add_column(name="amplitude", description="Event amplitude in channel units.")
-                            for t_val, a_val in zip(times_arr, amps_arr):
-                                dt.add_row(time_s=float(t_val), amplitude=float(a_val))
-                        else:
-                            for t_val in times_arr:
-                                dt.add_row(time_s=float(t_val))
+                        dt.add_column(name="time_s", description="Event peak time in seconds relative to sweep onset.")
+                        extra_nwb_specs = (
+                            ("amplitude", event_amplitudes, "Baseline-subtracted event amplitude in channel units."),
+                            ("peak_value", raw.get("event_peaks"), "Raw signal value at event peak."),
+                            (
+                                "local_baseline",
+                                raw.get("event_baselines"),
+                                "Local pre-event baseline in channel units.",
+                            ),
+                            ("stim_to_peak_ms", raw.get("event_stim_to_peak_ms"), "Stimulus-to-peak latency (ms)."),
+                            ("onset_to_peak_ms", raw.get("event_onset_to_peak_ms"), "Event onset-to-peak time (ms)."),
+                            ("rise_time_10_90_ms", raw.get("event_rise_times_ms"), "10-90% rise time (ms)."),
+                            ("tau_rise_ms", raw.get("event_tau_rise_ms"), "Exponential rise time constant (ms)."),
+                            ("decay_time_90_10_ms", raw.get("event_decay_times_ms"), "90-10% decay time (ms)."),
+                            ("tau_decay_ms", raw.get("event_tau_decay_ms"), "Exponential decay time constant (ms)."),
+                            ("fwhm_ms", raw.get("event_fwhm_ms"), "Full-width at half-maximum (ms)."),
+                            ("auc", raw.get("event_aucs"), "Event area under the curve (<unit>*ms)."),
+                            ("charge", raw.get("event_charges"), "Signed event integral (<unit>*s)."),
+                        )
+                        valid_extra_cols: List[Tuple[str, np.ndarray]] = []
+                        for col_n, raw_col, col_desc in extra_nwb_specs:
+                            if raw_col is None:
+                                continue
+                            c_arr = np.asarray(raw_col, dtype=np.float64)
+                            if c_arr.ndim == 1 and len(c_arr) == n_ev_rows:
+                                dt.add_column(name=col_n, description=col_desc)
+                                valid_extra_cols.append((col_n, c_arr))
+                        for r_idx in range(n_ev_rows):
+                            row_kw = {"time_s": float(times_arr[r_idx])}
+                            for col_n, c_arr in valid_extra_cols:
+                                row_kw[col_n] = float(c_arr[r_idx])
+                            dt.add_row(**row_kw)
                         pm.add(dt)
                         log.debug("NWB ProcessingModule: added table '%s' (%d rows)", tbl_name, len(times_arr))
 

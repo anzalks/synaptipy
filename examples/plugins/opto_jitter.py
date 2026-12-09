@@ -29,6 +29,7 @@ import numpy as np
 
 from synaptipy.core.analysis.evoked_responses import extract_ttl_epochs
 from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.analysis.synaptic_events import characterize_detected_events
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +84,7 @@ def _peak_deflection_offset(
 
     centered = window - base_mean
     local_idx = int(np.argmax(np.abs(centered)))
-    prominence = float( abs(centered[local_idx]) )
+    prominence = float(abs(centered[local_idx]))
     if not np.isfinite(prominence) or prominence < noise_floor:
         return float("nan")
     return float(local_idx)
@@ -154,9 +155,7 @@ def _scan_mode_latencies(
                 continue
 
             if mode == "Peak Deflection":
-                offset = _peak_deflection_offset(
-                    data[sweep_idx], int(ttl_onset_idx), win_start, win_end, sampling_rate
-                )
+                offset = _peak_deflection_offset(data[sweep_idx], int(ttl_onset_idx), win_start, win_end, sampling_rate)
             else:
                 offset = _first_spike_crossing_offset(data[sweep_idx], win_start, win_end, spike_threshold)
 
@@ -178,13 +177,16 @@ def _build_main_plot_overlays(
     spike_threshold: float,
     sampling_rate: float,
     mode_used: str,
-) -> Dict[str, List[float]]:
-    """Compute main-plot trigger lines, cyan window overlays, and response markers on the mean trace."""
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Compute main-plot trigger lines, Matplotlib Orange window/AUC overlays, and evoked response kinetics."""
     t_end = float(t_vec[-1]) if t_vec.size > 0 else 0.0
     win_starts: List[float] = []
     win_ends: List[float] = []
     det_times: List[float] = []
     det_amps: List[float] = []
+    peak_indices: List[int] = []
+    base_vals: List[float] = []
+    matched_onsets: List[float] = []
 
     for i, onset_s in enumerate(canonical_onsets):
         next_s = canonical_onsets[i + 1] if i + 1 < len(canonical_onsets) else t_end
@@ -202,24 +204,52 @@ def _build_main_plot_overlays(
         if seg.size == 0:
             continue
 
+        b0 = max(0, i_on - max(5, int(round(0.010 * sampling_rate))))
+        base_val = float(np.mean(mean_trace[b0 : max(b0 + 1, i_on)]))
+        pk_idx = i0 + int(np.argmax(np.abs(seg - base_val)))
+
         if mode_used == "Threshold Crossing":
             off = _first_spike_crossing_offset(mean_trace, i0, i1, spike_threshold)
-            pick_idx = min(len(mean_trace) - 1, i0 + int(round(off))) if np.isfinite(off) else i0 + int(np.argmax(seg))
+            pick_idx = min(len(mean_trace) - 1, i0 + int(round(off))) if np.isfinite(off) else pk_idx
+            pk_idx = i0 + int(np.argmax(seg))
         else:
-            b0 = max(0, i_on - max(5, int(round(0.010 * sampling_rate))))
-            base_val = float(np.mean(mean_trace[b0 : max(b0 + 1, i_on)]))
-            pick_idx = i0 + int(np.argmax(np.abs(seg - base_val)))
+            pick_idx = pk_idx
 
         det_times.append(float(t_vec[pick_idx]))
         det_amps.append(float(mean_trace[pick_idx]))
+        peak_indices.append(int(pk_idx))
+        base_vals.append(base_val)
+        matched_onsets.append(float(onset_s))
 
-    return {
+    net_deflection = (
+        float(np.mean([mean_trace[p] - b for p, b in zip(peak_indices, base_vals)])) if peak_indices else 1.0
+    )
+    pol = "negative" if net_deflection < 0.0 else "positive"
+    char = characterize_detected_events(
+        data=mean_trace,
+        time=t_vec,
+        sampling_rate=sampling_rate,
+        peak_indices=np.asarray(peak_indices, dtype=int),
+        polarity=pol,
+        local_baselines=np.asarray(base_vals, dtype=float),
+        stim_onsets_s=np.asarray(matched_onsets, dtype=float),
+        paired_stim=True,
+        max_decay_ms=max(50.0, search_end * 1000.0),
+    )
+
+    overlays: Dict[str, Any] = {
         "_stim_onsets": canonical_onsets,
         "_window_starts_s": win_starts,
         "_window_ends_s": win_ends,
         "_detected_times": det_times,
         "_detected_amps": det_amps,
+        "_event_int_x": char["overlays"]["_event_int_x"],
+        "_event_int_y": char["overlays"]["_event_int_y"],
+        "_event_int_base": char["overlays"]["_event_int_base"],
+        "_event_fit_times": char["overlays"]["_event_fit_times"],
+        "_event_fit_values": char["overlays"]["_event_fit_values"],
     }
+    return overlays, char
 
 
 def _coerce_sweep_matrix(raw: Any, label: str) -> tuple:
@@ -343,7 +373,7 @@ def calculate_opto_jitter(  # noqa: C901
             mode_used = "Peak Deflection"
 
     denom_events = n_stim_events if n_stim_events > 0 else n_sweeps
-    overlays = _build_main_plot_overlays(
+    overlays, ev_char = _build_main_plot_overlays(
         np.mean(data, axis=0),
         t_vec,
         canonical_onsets,
@@ -365,9 +395,7 @@ def calculate_opto_jitter(  # noqa: C901
             "metrics": {
                 "Success Count": n_detected,
                 "Failure Count": n_failures,
-                "Response Probability (%)": (
-                    round(n_detected / denom_events * 100.0, 2) if n_stim_events > 0 else 0.0
-                ),
+                "Response Probability (%)": (round(n_detected / denom_events * 100.0, 2) if n_stim_events > 0 else 0.0),
             },
             **overlays,
         }
@@ -378,16 +406,37 @@ def calculate_opto_jitter(  # noqa: C901
     n_failures = max(0, denom_events - len(latencies_ms))
     resp_prob_pct = round(len(latencies_ms) / max(denom_events, 1) * 100.0, 2)
 
+    cs = ev_char["summary"]
     return {
         "module_used": "opto_jitter",
         "metrics": {
             "Jitter_ms": round(jitter_val, 4),
             "Mean_Latency_ms": round(mean_latency, 4),
+            "Mean_Stim_To_Peak_ms": (
+                round(float(cs["mean_stim_to_peak_ms"]), 4)
+                if np.isfinite(cs.get("mean_stim_to_peak_ms", np.nan))
+                else None
+            ),
+            "Mean_Rise_Time_ms": (
+                round(float(cs["mean_rise_time_ms"]), 4) if np.isfinite(cs["mean_rise_time_ms"]) else None
+            ),
+            "Mean_Tau_Rise_ms": (
+                round(float(cs["mean_tau_rise_ms"]), 4) if np.isfinite(cs["mean_tau_rise_ms"]) else None
+            ),
+            "Mean_Decay_Time_ms": (
+                round(float(cs["mean_decay_time_ms"]), 4) if np.isfinite(cs["mean_decay_time_ms"]) else None
+            ),
+            "Mean_Tau_Decay_ms": (
+                round(float(cs["mean_tau_decay_ms"]), 4) if np.isfinite(cs["mean_tau_decay_ms"]) else None
+            ),
+            "Mean_FWHM_ms": round(float(cs["mean_fwhm_ms"]), 4) if np.isfinite(cs["mean_fwhm_ms"]) else None,
+            "Mean_AUC": round(float(cs["mean_auc"]), 4) if np.isfinite(cs["mean_auc"]) else None,
             "N_Sweeps_Detected": len(latencies_ms),
             "Success Count": len(latencies_ms),
             "Failure Count": n_failures,
             "Response Probability (%)": resp_prob_pct,
             "Detection_Mode_Used": mode_used,
+            **ev_char["arrays"],
         },
         "_sweep_numbers": np.array(sweep_numbers, dtype=float),
         "_latencies": lat_arr,
@@ -482,7 +531,9 @@ def calculate_opto_jitter(  # noqa: C901
     ],
     plots=[
         {"type": "vlines", "data": "_stim_onsets"},
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
         {"type": "trace_overlay", "start_time": "_window_starts_s", "end_time": "_window_ends_s"},
+        {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
         {"type": "markers", "x": "_detected_times", "y": "_detected_amps", "color": "#d62728", "symbol": "d"},
         {
             "type": "popup_xy",

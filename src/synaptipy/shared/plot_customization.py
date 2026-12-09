@@ -176,7 +176,7 @@ class PlotCustomizationManager:
                 "line_style": "dash",  # 'solid', 'dash', 'dot', 'dashdot'
             },
             "auc_fill": {
-                "color": "#ff7700",  # Orange
+                "color": "#ff7f0e",  # Matplotlib orange
                 "opacity": 40,  # Semi-transparent area fill
             },
             "hv_lines": {
@@ -187,9 +187,9 @@ class PlotCustomizationManager:
             },
             # --- Visual validation overlays (Phase 10) ---
             "trace_overlay": {
-                "color": "#00cfff",  # Cyan - highlights analyzed regions on the raw trace
+                "color": "#ff7f0e",  # Matplotlib orange - highlights analyzed regions on the raw trace
                 "width": 3,
-                "opacity": 60,  # Semi-transparent so underlying trace is still visible
+                "opacity": 85,  # Crisp matplotlib orange highlight over the raw trace
             },
             "event_fit_overlay": {
                 "color": "#ff9900",  # Amber - fitted curves hugging detected events
@@ -228,6 +228,14 @@ class PlotCustomizationManager:
                     elif plot_type == "single_trial" and property_name == "width" and value == 3:
                         log.debug("Detected old width 3 preference - will reset to defaults")
                         needs_reset = True
+                    elif (
+                        plot_type == "trace_overlay"
+                        and property_name == "color"
+                        and str(value).strip().lower() == "#00cfff"
+                    ):
+                        log.debug("Migrating legacy cyan trace_overlay preference (#00cfff) to Matplotlib orange")
+                        value = "#ff7f0e"
+                        self._settings.setValue(key, value)
 
                     self.defaults[plot_type][property_name] = value
                     log.debug(f"Loaded preference: {plot_type}/{property_name} = {value}")
@@ -732,9 +740,9 @@ class PlotCustomizationManager:
     def get_auc_brush(self) -> "pg.mkBrush":
         """Return brush for AUC / synaptic-charge area fills (FillBetweenItem)."""
         prefs = self.defaults.get("auc_fill", {})
-        color_str = prefs.get("color", "#ff7700")
+        color_str = prefs.get("color", "#ff7f0e")
         opacity = self._safe_opacity(prefs.get("opacity", 40))
-        fill_color = self._make_qcolor(color_str, opacity, fallback="#ff7700")
+        fill_color = self._make_qcolor(color_str, opacity, fallback="#ff7f0e")
         return pg.mkBrush(color=fill_color)
 
     def get_hv_line_pen(self) -> "pg.mkPen":
@@ -848,7 +856,7 @@ def get_trace_overlay_pen():
     prefs = mgr.defaults.get("trace_overlay", {})
     import pyqtgraph as pg
 
-    color = mgr._make_qcolor(prefs.get("color", "#00cfff"), prefs.get("opacity", 60), fallback="#00cfff")
+    color = mgr._make_qcolor(prefs.get("color", "#ff7f0e"), prefs.get("opacity", 85), fallback="#ff7f0e")
     return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 3), default=3.0))
 
 

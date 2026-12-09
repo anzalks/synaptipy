@@ -557,6 +557,15 @@ class ExporterTab(QtWidgets.QWidget):
             output_dir = Path(tempfile.mkdtemp())
             zip_path = out_p.with_suffix(".zip") if out_p.suffix.lower() == ".csv" else out_p
 
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        csv_exporter = CSVExporter()
+        raw_by_type: dict = {}
+        for r_item in processed_results:
+            if isinstance(r_item, dict):
+                a_key = r_item.get("analysis_type", "Results") if "analysis_type" in df.columns else "Results"
+                raw_by_type.setdefault(a_key, []).append(r_item)
+
         csv_files = []
         for analysis_type, group_df in grouped:
             cleaned_df = group_df.dropna(axis=1, how="all")
@@ -564,6 +573,11 @@ class ExporterTab(QtWidgets.QWidget):
             csv_filepath = output_dir / f"{safe_name}.csv"
             cleaned_df.to_csv(csv_filepath, index=False, na_rep="")
             csv_files.append(csv_filepath)
+            type_rows = raw_by_type.get(analysis_type, [])
+            if type_rows and csv_exporter.export_events(type_rows, csv_filepath):
+                events_csv = csv_filepath.with_name(csv_filepath.stem + "_events.csv")
+                if events_csv.is_file():
+                    csv_files.append(events_csv)
 
         if zip_path is not None:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:

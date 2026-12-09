@@ -358,6 +358,463 @@ def compute_local_pre_event_baseline(
 
 
 # ---------------------------------------------------------------------------
+# Comprehensive Per-Event Waveform Kinetics & Multi-Event Overlay Builder
+# ---------------------------------------------------------------------------
+
+
+def _interp_upward_crossing(t_seg: np.ndarray, y_seg: np.ndarray, level: float) -> float:
+    """Sub-sample timestamp where rising *y_seg* last crosses *level* walking backward from peak."""
+    for j in range(len(y_seg) - 1, 0, -1):
+        y0, y1 = float(y_seg[j - 1]), float(y_seg[j])
+        if y0 <= level <= y1:
+            denom = y1 - y0
+            frac = ((level - y0) / denom) if denom > 1e-12 else 0.0
+            return float(t_seg[j - 1] + np.clip(frac, 0.0, 1.0) * (t_seg[j] - t_seg[j - 1]))
+    return float("nan")
+
+
+def _interp_downward_crossing(t_seg: np.ndarray, y_seg: np.ndarray, level: float) -> float:
+    """Sub-sample timestamp where decaying *y_seg* first crosses *level* walking forward from peak."""
+    for j in range(len(y_seg) - 1):
+        y0, y1 = float(y_seg[j]), float(y_seg[j + 1])
+        if y0 >= level >= y1:
+            denom = y0 - y1
+            frac = ((y0 - level) / denom) if denom > 1e-12 else 0.0
+            return float(t_seg[j] + np.clip(frac, 0.0, 1.0) * (t_seg[j + 1] - t_seg[j]))
+    return float("nan")
+
+
+def _estimate_tau_rise_ms(
+    t_rise: np.ndarray,
+    y_rise: np.ndarray,
+    y_foot: float,
+    span: float,
+    rise_10_90_ms: float,
+    use_curve_fit: bool = True,
+) -> float:
+    """Estimate rising exponential time constant (ms), with exact ln(9) analytical fallback."""
+    ln9 = float(np.log(9.0))
+    fallback = (rise_10_90_ms / ln9) if (np.isfinite(rise_10_90_ms) and rise_10_90_ms > 0.0) else float("nan")
+    if not use_curve_fit or len(t_rise) < 5 or span <= 1e-12:
+        return fallback
+
+    t_ms = (t_rise - t_rise[0]) * 1000.0
+    if t_ms[-1] <= 0.0:
+        return fallback
+
+    def _rise_exp(tm: np.ndarray, amp_r: float, tau_r: float) -> np.ndarray:
+        return y_foot + amp_r * (1.0 - np.exp(-tm / tau_r))
+
+    p0_tau = fallback if (np.isfinite(fallback) and fallback > 0.01) else max(0.05, float(t_ms[-1]) * 0.4)
+    upper_tau = max(50.0, float(t_ms[-1]) * 10.0)
+    try:
+        popt, _ = curve_fit(
+            _rise_exp,
+            t_ms,
+            y_rise,
+            p0=[span, min(p0_tau, upper_tau * 0.5)],
+            bounds=([0.0, 0.005], [span * 5.0, upper_tau]),
+            maxfev=600,
+        )
+        tau_fit = float(popt[1])
+        if np.isfinite(tau_fit) and 0.005 < tau_fit < upper_tau * 0.98:
+            return tau_fit
+    except (RuntimeError, ValueError, TypeError):
+        pass
+    return fallback
+
+
+def _find_event_onset(y: np.ndarray, time: np.ndarray, pk: int, lo_bound: int, amp: float) -> Tuple[int, float]:
+    """Locate event foot sample index and sub-sample onset timestamp walking backward from *pk*."""
+    if pk <= lo_bound:
+        return pk, float(time[pk])
+    min_y = float(amp)
+    min_idx = pk
+    rebound_guard = 0.15 * max(float(amp), 1e-9)
+    for i in range(pk - 1, lo_bound - 1, -1):
+        yi = float(y[i])
+        if yi <= 0.0:
+            y_next = float(y[i + 1])
+            denom = y_next - yi
+            frac = (-yi / denom) if denom > 1e-12 else 0.0
+            t_on = float(time[i] + np.clip(frac, 0.0, 1.0) * (time[i + 1] - time[i]))
+            return i, t_on
+        if yi < min_y:
+            min_y = yi
+            min_idx = i
+        elif (yi - min_y) > rebound_guard:
+            return min_idx, float(time[min_idx])
+    return min_idx, float(time[min_idx])
+
+
+def _find_event_decay_end(y: np.ndarray, pk: int, hi_bound: int, sample_rate: float) -> int:
+    """Locate decay termination index at baseline return or onset of a subsequent summating event."""
+    if hi_bound <= pk:
+        return pk
+    seg = y[pk : hi_bound + 1]
+    returned = np.flatnonzero(seg <= 0.0)
+    ret_off = int(returned[0]) if returned.size > 0 else (len(seg) - 1)
+    if ret_off > 4:
+        dy = np.diff(seg[: ret_off + 1])
+        n_noise = max(2, len(dy) // 4)
+        noise_std = float(np.std(dy[:n_noise]))
+        if noise_std > 0.0:
+            min_pts = max(1, int(0.001 * sample_rate))
+            cands = np.flatnonzero(dy > 3.0 * noise_std)
+            cands = cands[cands >= min_pts]
+            if cands.size > 0:
+                ret_off = min(ret_off, int(cands[0]))
+    return min(hi_bound, pk + max(1, ret_off))
+
+
+def _fast_weighted_decay_tau_ms(t_dec_ms: np.ndarray, y_dec: np.ndarray, amp: float) -> float:
+    """Closed-form y^2-weighted log-linear decay time constant estimate (ms)."""
+    if len(t_dec_ms) < 3 or amp <= 1e-12:
+        return float("nan")
+    mask = y_dec > max(1e-9, 0.08 * amp)
+    if int(np.count_nonzero(mask)) < 3:
+        return float("nan")
+    tm = t_dec_ms[mask]
+    yv = y_dec[mask]
+    w = yv * yv
+    w_sum = float(np.sum(w))
+    if w_sum <= 1e-18:
+        return float("nan")
+    ln_y = np.log(yv)
+    t_bar = float(np.sum(w * tm) / w_sum)
+    y_bar = float(np.sum(w * ln_y) / w_sum)
+    var_t = float(np.sum(w * (tm - t_bar) ** 2))
+    if var_t <= 1e-18:
+        return float("nan")
+    slope = float(np.sum(w * (tm - t_bar) * (ln_y - y_bar)) / var_t)
+    if slope >= -1e-9:
+        return float("nan")
+    tau_est = -1.0 / slope
+    return float(tau_est) if (np.isfinite(tau_est) and 0.01 <= tau_est <= 5000.0) else float("nan")
+
+
+def _resolve_event_stim_onset(
+    k: int,
+    peak_time_s: float,
+    stim_arr: np.ndarray,
+    paired_stim: bool,
+) -> Tuple[float, float]:
+    """Match event *k* to its trigger timestamp and return ``(stim_onset_s, stim_to_peak_ms)``."""
+    nan = float("nan")
+    if stim_arr.size == 0:
+        return nan, nan
+    if paired_stim and k < stim_arr.size:
+        st = float(stim_arr[k])
+    else:
+        preceding = stim_arr[stim_arr <= peak_time_s + 1e-9]
+        st = float(preceding[-1]) if preceding.size > 0 else nan
+    if np.isfinite(st) and peak_time_s >= st - 1e-9:
+        return st, max(0.0, (peak_time_s - st) * 1000.0)
+    return nan, nan
+
+
+def _finite_mean_sd(values: List[float]) -> Tuple[float, float]:
+    """Return ``(mean, sd)`` across finite elements of *values*, or ``(nan, nan)`` when empty."""
+    arr = np.asarray(values, dtype=float)
+    fin = arr[np.isfinite(arr)]
+    if fin.size == 0:
+        return float("nan"), float("nan")
+    return float(np.mean(fin)), float(np.std(fin))
+
+
+def characterize_detected_events(  # noqa: C901
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    peak_indices: np.ndarray,
+    polarity: str = "negative",
+    local_baselines: Optional[np.ndarray] = None,
+    baseline_curves: Optional[List[np.ndarray]] = None,
+    stim_onsets_s: Optional[np.ndarray] = None,
+    paired_stim: bool = False,
+    max_rise_ms: float = 25.0,
+    max_decay_ms: float = 100.0,
+    fit_biexp: bool = True,
+) -> Dict[str, Any]:
+    """Compute complete per-event kinetics, AUCs, and Matplotlib Orange overlay segments.
+
+    Characterises every detected synaptic event, evoked pulse, or waveform peak:
+    peak time, raw peak, local baseline, baseline-subtracted amplitude, onset time,
+    onset-to-peak latency, stimulus-to-peak latency (when ``stim_onsets_s`` is given),
+    10-90% rise time, exponential ``tau_rise_ms``, 90-10% decay time, mono-/bi-exponential
+    ``tau_decay_ms`` (``tau_fast_ms``, ``tau_slow_ms``), FWHM, AUC (``<unit>*ms``),
+    and signed charge integral (``<unit>*s``), plus multi-event ``trace_overlay`` and
+    ``fill_between`` coordinates so every detected event is highlighted on the plot.
+    """
+    nan = float("nan")
+    n_data = len(data) if data is not None else 0
+    idx_arr = np.asarray(peak_indices if peak_indices is not None else [], dtype=int)
+    if n_data >= 2 and len(time) == n_data and idx_arr.size > 0:
+        idx_arr = idx_arr[(idx_arr >= 0) & (idx_arr < n_data)]
+    else:
+        idx_arr = np.array([], dtype=int)
+
+    n_ev = int(idx_arr.size)
+    fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
+    is_neg = str(polarity).strip().lower() == "negative"
+    stim_arr = (
+        np.asarray(stim_onsets_s, dtype=float).ravel() if stim_onsets_s is not None else np.array([], dtype=float)
+    )
+
+    if local_baselines is not None and len(local_baselines) == n_ev:
+        bl_arr = np.asarray(local_baselines, dtype=float)
+    elif n_ev > 0:
+        bl_mean = compute_local_pre_event_baseline(
+            data, idx_arr, fs, pre_event_window_ms=3.0, polarity=polarity, baseline_method="pre_onset_mean"
+        )
+        bl_ext = compute_local_pre_event_baseline(
+            data, idx_arr, fs, pre_event_window_ms=2.0, polarity=polarity, baseline_method="local_extrema"
+        )
+        raw_pks = data[idx_arr]
+        amp_try = (bl_mean - raw_pks) if is_neg else (raw_pks - bl_mean)
+        bl_arr = np.where(amp_try > 0.0, bl_mean, bl_ext)
+    else:
+        bl_arr = np.array([], dtype=float)
+
+    max_rise_n = max(2, int(round((max_rise_ms / 1000.0) * fs)))
+    max_decay_n = max(4, int(round((max_decay_ms / 1000.0) * fs)))
+    use_nonlinear_fits = bool(fit_biexp) and (n_ev <= 150)
+    ln9 = float(np.log(9.0))
+
+    ev_times: List[float] = []
+    ev_peaks: List[float] = []
+    ev_baselines: List[float] = []
+    ev_amps: List[float] = []
+    ev_onsets_s: List[float] = []
+    ev_ends_s: List[float] = []
+    ev_stim_s: List[float] = []
+    ev_stim_to_pk_ms: List[float] = []
+    ev_onset_to_pk_ms: List[float] = []
+    ev_rise_ms: List[float] = []
+    ev_tau_rise_ms: List[float] = []
+    ev_decay_ms: List[float] = []
+    ev_tau_decay_ms: List[float] = []
+    ev_tau_fast_ms: List[float] = []
+    ev_tau_slow_ms: List[float] = []
+    ev_fwhm_ms: List[float] = []
+    ev_aucs_ms: List[float] = []
+    ev_charges_s: List[float] = []
+
+    win_starts_s: List[float] = []
+    win_ends_s: List[float] = []
+    int_x_list: List[List[float]] = []
+    int_y_list: List[List[float]] = []
+    int_base_list: List[List[float]] = []
+    fit_times_list: List[List[float]] = []
+    fit_vals_list: List[List[float]] = []
+
+    for k in range(n_ev):
+        pk = int(idx_arr[k])
+        pk_t = float(time[pk])
+        pk_raw = float(data[pk])
+        bl_val = float(bl_arr[k])
+
+        has_ref_curve = baseline_curves is not None and k < len(baseline_curves) and len(baseline_curves[k]) == n_data
+        ref_curve = np.asarray(baseline_curves[k], dtype=float) if has_ref_curve else None
+        ref_at_pk = float(ref_curve[pk]) if ref_curve is not None else bl_val
+        y_full = (
+            ((ref_curve - data) if is_neg else (data - ref_curve))
+            if ref_curve is not None
+            else ((bl_val - data) if is_neg else (data - bl_val))
+        )
+        amp = float(y_full[pk])
+
+        st_s, st_to_pk = _resolve_event_stim_onset(k, pk_t, stim_arr, paired_stim)
+
+        lo_b = max(0, pk - max_rise_n)
+        if k > 0:
+            lo_b = max(lo_b, int(idx_arr[k - 1]) + 1)
+        if np.isfinite(st_s):
+            lo_b = max(lo_b, int(np.searchsorted(time, st_s, side="left")))
+
+        hi_b = min(n_data - 1, pk + max_decay_n)
+        if k + 1 < n_ev:
+            hi_b = min(hi_b, max(pk + 1, int(idx_arr[k + 1]) - 1))
+        if paired_stim and (k + 1) < stim_arr.size:
+            next_st_idx = int(np.searchsorted(time, float(stim_arr[k + 1]), side="left"))
+            if next_st_idx > pk:
+                hi_b = min(hi_b, next_st_idx)
+
+        on_idx, on_t = _find_event_onset(y_full, time, pk, lo_b, max(amp, 0.0))
+        end_idx = _find_event_decay_end(y_full, pk, hi_b, fs)
+        end_t = float(time[end_idx])
+        on_to_pk_ms = max(0.0, (pk_t - on_t) * 1000.0)
+
+        t_rise = time[on_idx : pk + 1]
+        y_rise = y_full[on_idx : pk + 1]
+        y_foot = max(0.0, float(y_rise[0])) if y_rise.size > 0 else 0.0
+        span = amp - y_foot
+        if y_rise.size >= 2 and span > 1e-12:
+            t_r10 = _interp_upward_crossing(t_rise, y_rise, y_foot + 0.10 * span)
+            t_r50 = _interp_upward_crossing(t_rise, y_rise, y_foot + 0.50 * span)
+            t_r90 = _interp_upward_crossing(t_rise, y_rise, y_foot + 0.90 * span)
+            r_10_90 = max(0.0, (t_r90 - t_r10) * 1000.0) if (np.isfinite(t_r10) and np.isfinite(t_r90)) else nan
+            tau_r = _estimate_tau_rise_ms(t_rise, y_rise, y_foot, span, r_10_90, use_curve_fit=use_nonlinear_fits)
+        else:
+            t_r50, r_10_90, tau_r = nan, nan, nan
+
+        t_dec = time[pk : end_idx + 1]
+        y_dec = y_full[pk : end_idx + 1]
+        t_dec_ms = (t_dec - pk_t) * 1000.0 if t_dec.size > 0 else np.array([], dtype=float)
+        if y_dec.size >= 2 and amp > 1e-12:
+            t_d90 = _interp_downward_crossing(t_dec, y_dec, 0.90 * amp)
+            t_d50 = _interp_downward_crossing(t_dec, y_dec, 0.50 * amp)
+            t_d10 = _interp_downward_crossing(t_dec, y_dec, 0.10 * amp)
+        else:
+            t_d90, t_d50, t_d10 = nan, nan, nan
+
+        tau_mono, tau_fast, tau_slow = nan, nan, nan
+        if use_nonlinear_fits and (end_idx - pk) >= 4 and amp > 1e-12:
+            iso_trace = (bl_val - y_full) if is_neg else (bl_val + y_full)
+            fit_win_ms = max(5.0, (end_t - pk_t) * 1000.0 + 1.0)
+            kin = fit_biexponential_decay(iso_trace, pk, fs, bl_val, polarity=polarity, fit_window_ms=fit_win_ms)
+            if kin["tau_mono_ms"] is not None and np.isfinite(kin["tau_mono_ms"]):
+                tau_mono = float(kin["tau_mono_ms"])
+                if "_fit_rel_time_s" in kin and "_fit_values" in kin:
+                    rel_t = np.asarray(kin["_fit_rel_time_s"], dtype=float)
+                    fit_v = np.asarray(kin["_fit_values"], dtype=float)
+                    if ref_curve is not None:
+                        fit_len = min(len(fit_v), n_data - pk)
+                        fit_v = fit_v[:fit_len] + (ref_curve[pk : pk + fit_len] - bl_val)
+                        rel_t = rel_t[:fit_len]
+                    fit_times_list.append((pk_t + rel_t).tolist())
+                    fit_vals_list.append(fit_v.tolist())
+            if kin["bi_exp_converged"]:
+                tau_fast = float(kin["tau_fast_ms"])
+                tau_slow = float(kin["tau_slow_ms"])
+        if not np.isfinite(tau_mono):
+            tau_mono = _fast_weighted_decay_tau_ms(t_dec_ms, y_dec, amp)
+
+        if np.isfinite(t_d90) and np.isfinite(t_d10) and t_d10 >= t_d90:
+            d_90_10 = float((t_d10 - t_d90) * 1000.0)
+        elif np.isfinite(tau_mono) and tau_mono > 0.0:
+            d_90_10 = float(tau_mono * ln9)
+        else:
+            d_90_10 = nan
+
+        fwhm = (
+            float((t_d50 - t_r50) * 1000.0) if (np.isfinite(t_r50) and np.isfinite(t_d50) and t_d50 >= t_r50) else nan
+        )
+
+        s_i = min(on_idx, end_idx)
+        e_i = max(s_i + 1, min(n_data - 1, end_idx))
+        seg_t = time[s_i : e_i + 1]
+        seg_raw = data[s_i : e_i + 1]
+        seg_ref = ref_curve[s_i : e_i + 1] if ref_curve is not None else np.full(len(seg_t), bl_val, dtype=float)
+        if len(seg_t) >= 2:
+            signed_charge_s = float(np.trapezoid(seg_raw - seg_ref, seg_t))
+            auc_pos_ms = float(np.trapezoid(np.maximum(0.0, y_full[s_i : e_i + 1]), seg_t) * 1000.0)
+            win_starts_s.append(float(seg_t[0]))
+            win_ends_s.append(float(seg_t[-1]))
+            int_x_list.append(seg_t.tolist())
+            int_y_list.append(seg_raw.tolist())
+            int_base_list.append(seg_ref.tolist())
+        else:
+            signed_charge_s, auc_pos_ms = 0.0, 0.0
+
+        ev_times.append(pk_t)
+        ev_peaks.append(pk_raw)
+        ev_baselines.append(ref_at_pk)
+        ev_amps.append(amp)
+        ev_onsets_s.append(on_t)
+        ev_ends_s.append(end_t)
+        ev_stim_s.append(st_s)
+        ev_stim_to_pk_ms.append(st_to_pk)
+        ev_onset_to_pk_ms.append(on_to_pk_ms)
+        ev_rise_ms.append(r_10_90)
+        ev_tau_rise_ms.append(tau_r)
+        ev_decay_ms.append(d_90_10)
+        ev_tau_decay_ms.append(tau_mono)
+        ev_tau_fast_ms.append(tau_fast)
+        ev_tau_slow_ms.append(tau_slow)
+        ev_fwhm_ms.append(fwhm)
+        ev_aucs_ms.append(auc_pos_ms)
+        ev_charges_s.append(signed_charge_s)
+
+    m_rise, sd_rise = _finite_mean_sd(ev_rise_ms)
+    m_trise, sd_trise = _finite_mean_sd(ev_tau_rise_ms)
+    m_dec, sd_dec = _finite_mean_sd(ev_decay_ms)
+    m_tdec, sd_tdec = _finite_mean_sd(ev_tau_decay_ms)
+    m_tfast, _ = _finite_mean_sd(ev_tau_fast_ms)
+    m_tslow, _ = _finite_mean_sd(ev_tau_slow_ms)
+    m_fwhm, _ = _finite_mean_sd(ev_fwhm_ms)
+    m_on2pk, _ = _finite_mean_sd(ev_onset_to_pk_ms)
+    m_st2pk, sd_st2pk = _finite_mean_sd(ev_stim_to_pk_ms)
+    m_auc, sd_auc = _finite_mean_sd(ev_aucs_ms)
+    m_chg, _ = _finite_mean_sd(ev_charges_s)
+    m_loc_amp, _ = _finite_mean_sd(ev_amps)
+    tot_auc = float(np.nansum(ev_aucs_ms)) if ev_aucs_ms else nan
+
+    summary: Dict[str, Any] = {
+        "mean_local_amplitude": m_loc_amp,
+        "mean_onset_to_peak_ms": m_on2pk,
+        "mean_rise_time_ms": m_rise,
+        "rise_time_sd_ms": sd_rise,
+        "mean_tau_rise_ms": m_trise,
+        "tau_rise_sd_ms": sd_trise,
+        "mean_decay_time_ms": m_dec,
+        "decay_time_sd_ms": sd_dec,
+        "mean_tau_decay_ms": m_tdec,
+        "tau_decay_sd_ms": sd_tdec,
+        "tau_mono_ms": m_tdec,
+        "tau_fast_ms": m_tfast,
+        "tau_slow_ms": m_tslow,
+        "mean_fwhm_ms": m_fwhm,
+        "mean_auc": m_auc,
+        "auc_sd": sd_auc,
+        "total_auc": tot_auc,
+        "mean_event_charge": m_chg,
+    }
+    if np.isfinite(m_st2pk):
+        summary["mean_stim_to_peak_ms"] = m_st2pk
+        summary["stim_to_peak_sd_ms"] = sd_st2pk
+
+    arrays_dict: Dict[str, Any] = {
+        "event_times": ev_times,
+        "event_peaks": ev_peaks,
+        "event_baselines": ev_baselines,
+        "event_local_amplitudes": ev_amps,
+        "event_onset_times_s": ev_onsets_s,
+        "event_end_times_s": ev_ends_s,
+        "event_onset_to_peak_ms": ev_onset_to_pk_ms,
+        "event_rise_times_ms": ev_rise_ms,
+        "event_tau_rise_ms": ev_tau_rise_ms,
+        "event_decay_times_ms": ev_decay_ms,
+        "event_tau_decay_ms": ev_tau_decay_ms,
+        "event_fwhm_ms": ev_fwhm_ms,
+        "event_aucs": ev_aucs_ms,
+        "event_charges": ev_charges_s,
+    }
+    if any(np.isfinite(v) for v in ev_tau_fast_ms):
+        arrays_dict["event_tau_fast_ms"] = ev_tau_fast_ms
+        arrays_dict["event_tau_slow_ms"] = ev_tau_slow_ms
+    if any(np.isfinite(v) for v in ev_stim_to_pk_ms):
+        arrays_dict["event_stim_onsets_s"] = ev_stim_s
+        arrays_dict["event_stim_to_peak_ms"] = ev_stim_to_pk_ms
+
+    overlays_dict: Dict[str, Any] = {
+        "_event_times": ev_times,
+        "_event_peaks": ev_peaks,
+        "_local_baselines": ev_baselines,
+        "_local_amplitudes": ev_amps,
+        "_event_charges": ev_charges_s,
+        "_event_window_starts_s": win_starts_s,
+        "_event_window_ends_s": win_ends_s,
+        "_event_int_x": int_x_list if int_x_list else None,
+        "_event_int_y": int_y_list if int_y_list else None,
+        "_event_int_base": int_base_list if int_base_list else None,
+        "_event_fit_times": fit_times_list if fit_times_list else None,
+        "_event_fit_values": fit_vals_list if fit_vals_list else None,
+    }
+    return {"summary": summary, "arrays": arrays_dict, "overlays": overlays_dict}
+
+
+# ---------------------------------------------------------------------------
 # Paired-Pulse Ratio with Residual Decay Subtraction
 # ---------------------------------------------------------------------------
 
@@ -745,6 +1202,8 @@ def detect_events_threshold(  # noqa: C901
     label="Event (Amplitude)",
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
+        {"type": "trace_overlay", "start_time": "_event_window_starts_s", "end_time": "_event_window_ends_s"},
         {"type": "markers", "x": "_event_times", "y": "_event_peaks", "role": "primary", "symbol": "o"},
         {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
         {"type": "threshold_line", "param": "threshold"},
@@ -806,8 +1265,8 @@ def detect_events_threshold(  # noqa: C901
             "name": "compute_kinetics",
             "label": "Compute Kinetics",
             "type": "bool",
-            "default": False,
-            "tooltip": "Fit exponential decays to every detected event and draw decay overlays.",
+            "default": True,
+            "tooltip": "Fit rise/decay kinetics and AUC for every detected event and draw overlays.",
         },
         {
             "name": "reject_artifacts",
@@ -848,7 +1307,7 @@ def run_event_detection_threshold_wrapper(  # noqa: C901
     rolling_baseline_window_ms = kwargs.get("rolling_baseline_window_ms", 100.0)
     use_quiescent_noise_floor = kwargs.get("use_quiescent_noise_floor", True)
     quiescent_window_ms = float(kwargs.get("quiescent_window_ms", 20.0))
-    compute_kinetics = kwargs.get("compute_kinetics", False)
+    compute_kinetics = kwargs.get("compute_kinetics", True)
 
     reject_artifacts = kwargs.get("reject_artifacts", False)
     artifact_mask = None
@@ -873,80 +1332,54 @@ def run_event_detection_threshold_wrapper(  # noqa: C901
         return {"module_used": "synaptic_events", "metrics": {"event_error": result.error_message}}
 
     _idx = np.asarray(result.event_indices if result.event_indices is not None else [], dtype=int)
-
-    # Compute local pre-event baseline for each detected event (handles summating events).
     local_baselines = compute_local_pre_event_baseline(data, _idx, sampling_rate, polarity=direction)
-    if len(_idx) > 0:
-        if direction == "negative":
-            local_amplitudes = local_baselines - data[_idx]
-        else:
-            local_amplitudes = data[_idx] - local_baselines
-    else:
-        local_amplitudes = np.array([], dtype=float)
+    char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=_idx,
+        polarity=direction,
+        local_baselines=local_baselines,
+        stim_onsets_s=kwargs.get("stim_onsets"),
+        fit_biexp=bool(compute_kinetics),
+    )
 
-    # Dynamic AUC: integrate each event charge with a dynamic boundary
-    event_charges = []
-    for k, idx in enumerate(_idx):
-        lb = float(local_baselines[k]) if k < len(local_baselines) else float(np.mean(data))
-        charge = calculate_event_charge_dynamic(data, idx, sampling_rate, lb, polarity=direction)
-        event_charges.append(charge)
+    # Preserve historical dynamic post-peak charge when compute_kinetics=False if needed;
+    # characterize_detected_events already computes full onset-to-return AUC & signed charge.
+    event_charges = [
+        calculate_event_charge_dynamic(data, int(idx), sampling_rate, float(local_baselines[k]), polarity=direction)
+        for k, idx in enumerate(_idx)
+    ]
     mean_charge = float(np.mean(event_charges)) if event_charges else float("nan")
-
-    # Bi-exponential decay kinetics (aggregate over all detected events)
-    tau_fast_list = []
-    tau_slow_list = []
-    tau_mono_list = []
-    event_fit_times: List[List[float]] = []
-    event_fit_values: List[List[float]] = []
-
-    if compute_kinetics:
-        fit_baselines = compute_local_pre_event_baseline(
-            data, _idx, sampling_rate, polarity=direction, baseline_method="pre_onset_mean"
-        )
-        for k, idx in enumerate(_idx):
-            lb = float(fit_baselines[k]) if k < len(fit_baselines) else float(np.median(data))
-            kin = fit_biexponential_decay(data, idx, sampling_rate, lb, polarity=direction)
-            if kin["tau_mono_ms"] is not None:
-                tau_mono_list.append(kin["tau_mono_ms"])
-                if "_fit_rel_time_s" in kin and "_fit_values" in kin and int(idx) < len(time):
-                    event_fit_times.append((float(time[int(idx)]) + kin["_fit_rel_time_s"]).tolist())
-                    event_fit_values.append(np.asarray(kin["_fit_values"], dtype=float).tolist())
-            if kin["bi_exp_converged"]:
-                tau_fast_list.append(kin["tau_fast_ms"])
-                tau_slow_list.append(kin["tau_slow_ms"])
-
-    mean_tau_mono = float(np.mean(tau_mono_list)) if tau_mono_list else float("nan")
-    mean_tau_fast = float(np.mean(tau_fast_list)) if tau_fast_list else float("nan")
-    mean_tau_slow = float(np.mean(tau_slow_list)) if tau_slow_list else float("nan")
 
     baseline_median = float(np.median(data)) if len(data) > 0 else 0.0
     abs_thr = abs(float(threshold))
     plot_thr_level = (baseline_median - abs_thr) if direction == "negative" else (baseline_median + abs_thr)
 
+    metrics_out: Dict[str, Any] = {
+        "event_count": result.event_count,
+        "frequency_hz": result.frequency_hz,
+        "mean_amplitude": result.mean_amplitude,
+        "amplitude_sd": result.amplitude_sd,
+        **char["summary"],
+        "mean_event_charge": mean_charge,
+        **char["arrays"],
+        "event_amplitudes": (
+            result.event_amplitudes.tolist()
+            if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
+            else []
+        ),
+        "event_charges": event_charges,
+        **char["overlays"],
+        "_event_charges": event_charges,
+        "_baseline_median": baseline_median,
+        "_plot_threshold_level": plot_thr_level,
+        "artifact_mask": artifact_mask,
+        "_result_obj": result,
+    }
     return {
         "module_used": "synaptic_events",
-        "metrics": {
-            "event_count": result.event_count,
-            "frequency_hz": result.frequency_hz,
-            "mean_amplitude": result.mean_amplitude,
-            "amplitude_sd": result.amplitude_sd,
-            "mean_local_amplitude": float(np.mean(local_amplitudes)) if local_amplitudes.size > 0 else float("nan"),
-            "mean_event_charge": mean_charge,
-            "tau_mono_ms": mean_tau_mono,
-            "tau_fast_ms": mean_tau_fast,
-            "tau_slow_ms": mean_tau_slow,
-            "_baseline_median": baseline_median,
-            "_plot_threshold_level": plot_thr_level,
-            "_event_charges": event_charges,
-            "_event_times": time[_idx].tolist() if len(_idx) > 0 else [],
-            "_event_peaks": data[_idx].tolist() if len(_idx) > 0 else [],
-            "_event_fit_times": event_fit_times if event_fit_times else None,
-            "_event_fit_values": event_fit_values if event_fit_values else None,
-            "_local_baselines": local_baselines.tolist() if local_baselines.size > 0 else [],
-            "_local_amplitudes": local_amplitudes.tolist() if local_amplitudes.size > 0 else [],
-            "artifact_mask": artifact_mask,
-            "_result_obj": result,
-        },
+        "metrics": metrics_out,
     }
 
 
@@ -1193,7 +1626,10 @@ def _snap_filtered_peaks_to_raw(
     label="Event (Template)",
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
+        {"type": "trace_overlay", "start_time": "_event_window_starts_s", "end_time": "_event_window_ends_s"},
         {"type": "markers", "x": "_event_times", "y": "_event_peaks", "role": "primary", "symbol": "o"},
+        {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
         {"type": "artifact_overlay"},
     ],
     ui_params=[
@@ -1376,36 +1812,44 @@ def run_event_detection_template_wrapper(
             data, detection_data, _idx[(_idx >= 0) & (_idx < len(data))], direction, sampling_rate
         )
 
-    # Compute local pre-event baseline for each event (handles summating events).
     local_baselines = compute_local_pre_event_baseline(data, _idx, sampling_rate, polarity=direction)
-    if len(_idx) > 0:
-        if direction == "negative":
-            local_amplitudes = local_baselines - data[_idx]
-        else:
-            local_amplitudes = data[_idx] - local_baselines
-    else:
-        local_amplitudes = np.array([], dtype=float)
+    char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=_idx,
+        polarity=direction,
+        local_baselines=local_baselines,
+        stim_onsets_s=kwargs.get("stim_onsets"),
+        fit_biexp=bool(kwargs.get("compute_kinetics", True)),
+    )
+    meas_tr = char["summary"]["mean_tau_rise_ms"]
+    meas_td = char["summary"]["mean_tau_decay_ms"]
 
+    metrics_out: Dict[str, Any] = {
+        "event_count": result.event_count,
+        "frequency_hz": result.frequency_hz,
+        "mean_amplitude": result.mean_amplitude,
+        "amplitude_sd": result.amplitude_sd,
+        "template_tau_rise_ms": result.tau_rise_ms,
+        "template_tau_decay_ms": result.tau_decay_ms,
+        "tau_rise_ms": meas_tr if np.isfinite(meas_tr) else result.tau_rise_ms,
+        "tau_decay_ms": meas_td if np.isfinite(meas_td) else result.tau_decay_ms,
+        "threshold_sd": result.threshold_sd,
+        **char["summary"],
+        **char["arrays"],
+        "event_amplitudes": (
+            result.event_amplitudes.tolist()
+            if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
+            else []
+        ),
+        **char["overlays"],
+        "artifact_mask": artifact_mask,
+        "_result_obj": result,
+    }
     return {
         "module_used": "synaptic_events",
-        "metrics": {
-            "event_count": result.event_count,
-            "frequency_hz": result.frequency_hz,
-            "mean_amplitude": result.mean_amplitude,
-            "amplitude_sd": result.amplitude_sd,
-            "template_tau_rise_ms": result.tau_rise_ms,
-            "template_tau_decay_ms": result.tau_decay_ms,
-            "tau_rise_ms": result.tau_rise_ms,
-            "tau_decay_ms": result.tau_decay_ms,
-            "threshold_sd": result.threshold_sd,
-            "mean_local_amplitude": float(np.mean(local_amplitudes)) if local_amplitudes.size > 0 else float("nan"),
-            "_event_times": time[_idx].tolist() if len(_idx) > 0 else [],
-            "_event_peaks": data[_idx].tolist() if len(_idx) > 0 else [],
-            "_local_baselines": local_baselines.tolist() if local_baselines.size > 0 else [],
-            "_local_amplitudes": local_amplitudes.tolist() if local_amplitudes.size > 0 else [],
-            "artifact_mask": artifact_mask,
-            "_result_obj": result,
-        },
+        "metrics": metrics_out,
     }
 
 

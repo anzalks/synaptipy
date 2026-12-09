@@ -266,8 +266,23 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self.results_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.results_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.results_table.setAlternatingRowColors(True)
-        self.results_table.setMinimumHeight(250)
+        self.results_table.setMinimumHeight(220)
         self.results_layout.addRow(self.results_table)
+
+        self.event_details_label = QtWidgets.QLabel("Per-Event Breakdown:")
+        self.event_details_label.setVisible(False)
+        self.results_layout.addRow(self.event_details_label)
+
+        self.event_details_table = QtWidgets.QTableWidget()
+        self.event_details_table.verticalHeader().setVisible(False)
+        self.event_details_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.event_details_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+        self.event_details_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.event_details_table.setAlternatingRowColors(True)
+        self.event_details_table.setMinimumHeight(170)
+        self.event_details_table.setMaximumHeight(240)
+        self.event_details_table.setVisible(False)
+        self.results_layout.addRow(self.event_details_table)
 
         control_layout.addWidget(results_group)
 
@@ -495,6 +510,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self._update_accumulation_ui_state()
         if self.results_table:
             self.results_table.setRowCount(0)
+        self._clear_per_event_details_table()
         self._show_analysis_messages({})
         self._current_event_indices = []
 
@@ -1728,6 +1744,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 self.results_table.setRowCount(0)
             except RuntimeError:
                 pass
+        self._clear_per_event_details_table()
         self._clear_dynamic_plot_items()
         label = getattr(self, "analysis_message_label", None)
         if label is None:
@@ -1797,6 +1814,119 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         "vc": "(VC)",
         "ss": "Steady-State",
     }
+
+    _PER_EVENT_COLUMN_SPECS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+        ("Peak Time (s)", ("peak_times", "event_times", "spike_times", "_event_times", "_peak_times")),
+        ("Peak", ("event_peaks", "spike_voltages", "_event_peaks", "_peak_amps")),
+        ("Baseline", ("event_baselines", "_local_baselines")),
+        (
+            "Amplitude",
+            (
+                "event_local_amplitudes",
+                "event_amplitudes",
+                "spike_amplitudes",
+                "response_amplitudes",
+                "amplitudes",
+                "_local_amplitudes",
+            ),
+        ),
+        ("Stim->Peak (ms)", ("event_stim_to_peak_ms",)),
+        ("Onset->Peak (ms)", ("event_onset_to_peak_ms",)),
+        ("Rise 10-90 (ms)", ("event_rise_times_ms",)),
+        ("Tau Rise (ms)", ("event_tau_rise_ms",)),
+        ("Decay 90-10 (ms)", ("event_decay_times_ms",)),
+        ("Tau Decay (ms)", ("event_tau_decay_ms",)),
+        ("FWHM (ms)", ("event_fwhm_ms",)),
+        ("AUC", ("event_aucs", "event_charges")),
+    )
+
+    def _clear_per_event_details_table(self) -> None:
+        """Hide and reset the per-event breakdown table."""
+        lbl = getattr(self, "event_details_label", None)
+        tbl = getattr(self, "event_details_table", None)
+        try:
+            if tbl is not None:
+                tbl.setRowCount(0)
+                tbl.setColumnCount(0)
+                tbl.setVisible(False)
+            if lbl is not None:
+                lbl.setVisible(False)
+        except RuntimeError:
+            pass
+
+    @classmethod
+    def _extract_per_event_columns(cls, metrics: Dict[str, Any]) -> Tuple[int, List[Tuple[str, np.ndarray]]]:
+        """Collect aligned finite 1-D per-event numeric columns from *metrics*."""
+        n_events = 0
+        raw_auc = metrics.get("event_aucs")
+        if isinstance(raw_auc, (list, tuple, np.ndarray)) and len(raw_auc) > 0:
+            n_events = len(raw_auc)
+        if n_events == 0:
+            for tk in ("peak_times", "event_times", "spike_times", "_event_times", "_peak_times"):
+                raw_t = metrics.get(tk)
+                if isinstance(raw_t, (list, tuple, np.ndarray)) and len(raw_t) > 0:
+                    try:
+                        t_arr = np.asarray(raw_t, dtype=float)
+                        if t_arr.ndim == 1 and np.any(np.isfinite(t_arr)):
+                            n_events = len(t_arr)
+                            break
+                    except (TypeError, ValueError):
+                        continue
+        if n_events == 0:
+            return 0, []
+
+        cols: List[Tuple[str, np.ndarray]] = []
+        for header, cand_keys in cls._PER_EVENT_COLUMN_SPECS:
+            for ck in cand_keys:
+                raw_v = metrics.get(ck)
+                if not isinstance(raw_v, (list, tuple, np.ndarray)) or len(raw_v) != n_events:
+                    continue
+                try:
+                    v_arr = np.asarray(raw_v, dtype=float)
+                except (TypeError, ValueError):
+                    continue
+                if v_arr.ndim == 1 and np.any(np.isfinite(v_arr)):
+                    cols.append((header, v_arr))
+                    break
+        return n_events, cols
+
+    @staticmethod
+    def _format_event_cell(val: float, is_time: bool = False) -> str:
+        """Format a per-event numeric cell value cleanly for the GUI breakdown table."""
+        if not np.isfinite(val):
+            return "N/A"
+        if is_time:
+            return f"{val:.4f}"
+        if 0.0 < abs(val) < 0.01 or abs(val) >= 1e5:
+            return f"{val:.4g}"
+        return f"{val:.3f}"
+
+    def _populate_per_event_details_table(self, display_source: Any) -> None:
+        """Populate the per-event kinetic breakdown table when discrete events/pulses are present."""
+        tbl = getattr(self, "event_details_table", None)
+        lbl = getattr(self, "event_details_label", None)
+        if tbl is None or lbl is None or not isinstance(display_source, dict):
+            self._clear_per_event_details_table()
+            return
+
+        n_events, cols = self._extract_per_event_columns(display_source)
+        if n_events == 0 or len(cols) < 2:
+            self._clear_per_event_details_table()
+            return
+
+        headers = ["#"] + [h for h, _ in cols]
+        tbl.setColumnCount(len(headers))
+        tbl.setHorizontalHeaderLabels(headers)
+        tbl.setRowCount(n_events)
+        for row_idx in range(n_events):
+            tbl.setItem(row_idx, 0, QtWidgets.QTableWidgetItem(str(row_idx + 1)))
+            for col_offset, (header, arr) in enumerate(cols, start=1):
+                txt = self._format_event_cell(float(arr[row_idx]), is_time=(header == "Peak Time (s)"))
+                tbl.setItem(row_idx, col_offset, QtWidgets.QTableWidgetItem(txt))
+        tbl.resizeColumnsToContents()
+        lbl.setText(f"Per-Event Breakdown ({n_events} detected):")
+        lbl.setVisible(True)
+        tbl.setVisible(True)
 
     @classmethod
     def _format_metric_label(cls, raw_key: str) -> str:
@@ -1884,6 +2014,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         except Exception as e:
             log.error(f"Error displaying results: {e}")
             self.results_table.setRowCount(1)
+
+        self._populate_per_event_details_table(results.get("metrics", {}) if isinstance(results, dict) else {})
 
         # --- Sync Rin spinboxes AND interactive plot regions when auto-detect runs ---
         _results_flat = results.get("metrics", results) if isinstance(results, dict) else results
@@ -2569,23 +2701,55 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         return x_arr, y1_arr, y2_arr
 
     def _val_with_metrics(self, result, key):
-        """Extract *key* from canonical analysis metrics."""
+        """Extract *key* from canonical analysis metrics, plot_payload, or top-level dict."""
         if key is None:
             return None
-        metrics = result.get("metrics", {}) if isinstance(result, dict) else {}
-        return self._val(metrics, key)
+        if isinstance(result, dict):
+            metrics = result.get("metrics")
+            if isinstance(metrics, dict):
+                val = self._val(metrics, key)
+                if val is not None:
+                    return val
+            payload = result.get("plot_payload")
+            if isinstance(payload, dict):
+                val = self._val(payload, key)
+                if val is not None:
+                    return val
+        return self._val(result, key)
+
+    @staticmethod
+    def _is_multi_segment_fill(seq: Any) -> bool:
+        """True when *seq* is a sequence of per-event 1-D coordinate arrays rather than one 1-D curve."""
+        if isinstance(seq, np.ndarray):
+            return seq.dtype == object and seq.ndim == 1 and seq.size > 0
+        if not isinstance(seq, (list, tuple)) or len(seq) == 0:
+            return False
+        first = seq[0]
+        return isinstance(first, (list, tuple, np.ndarray))
+
+    def _iter_fill_segments(self, x_data: Any, y1_data: Any, y2_data: Any):
+        """Yield validated ``(x_arr, y1_arr, y2_arr)`` triples for single- or multi-event fills."""
+        if not self._is_multi_segment_fill(x_data):
+            arrays = self._prepare_fill_arrays(x_data, y1_data, y2_data)
+            if arrays is not None:
+                yield arrays
+            return
+
+        if not isinstance(y1_data, (list, tuple, np.ndarray)):
+            return
+        n_segs = min(len(x_data), len(y1_data))
+        y2_is_seq = isinstance(y2_data, (list, tuple, np.ndarray)) and len(y2_data) == n_segs
+        for idx in range(n_segs):
+            y2_item = y2_data[idx] if y2_is_seq else y2_data
+            arrays = self._prepare_fill_arrays(x_data[idx], y1_data[idx], y2_item)
+            if arrays is not None:
+                yield arrays
 
     def _viz_fill_between(self, cfg, result):
-        """Draw a shaded region between two curves (y1 and y2) along a shared x axis.
+        """Draw shaded region(s) between curves (y1 and y2) for single or multiple detected events.
 
-        Values are read from the canonical ``result['metrics']`` mapping.
-
-        Config keys:
-            x     -- key for the shared x-axis array (required)
-            y1    -- key for the upper/primary curve array (required)
-            y2    -- key for the lower/baseline curve, or a scalar (default 0.0)
-            brush -- (r, g, b, a) tuple for the fill colour (takes precedence)
-            color -- colour string or tuple (used when ``brush`` is not set)
+        Values are read from ``result['metrics']`` (with fallback to ``plot_payload`` / top-level).
+        Both single 1-D curves and lists of per-event 1-D segments are supported.
         """
         if not self.plot_widget:
             return
@@ -2598,26 +2762,24 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             log.debug("_viz_fill_between: missing x or y1 data, skipping.")
             return
 
-        arrays = self._prepare_fill_arrays(x_data, y1_data, y2_data)
-        if arrays is None:
+        segments = list(self._iter_fill_segments(x_data, y1_data, y2_data))
+        if not segments:
             log.debug("_viz_fill_between: arrays invalid or all-NaN, skipping.")
             return
 
-        x_arr, y1_arr, y2_arr = arrays
         brush = self._resolve_fill_brush(cfg)
         pen_none = pg.mkPen(None)
+        is_default_auc_role = cfg.get("brush") is None and cfg.get("color") is None
 
-        curve1 = pg.PlotCurveItem(x=x_arr, y=y1_arr, pen=pen_none)
-        curve2 = pg.PlotCurveItem(x=x_arr, y=y2_arr, pen=pen_none)
-        fill = pg.FillBetweenItem(curve1, curve2, brush=brush)
-        fill.setZValue(25)
-        if cfg.get("brush") is None and cfg.get("color") is None:
-            fill._synaptipy_role = "auc_fill"
-
-        # Only add fill to the plot; curve1/curve2 are kept alive via
-        # _dynamic_plot_items so FillBetweenItem can reference their data.
-        self.plot_widget.addItem(fill)
-        self._dynamic_plot_items.extend([curve1, curve2, fill])
+        for x_arr, y1_arr, y2_arr in segments:
+            curve1 = pg.PlotCurveItem(x=x_arr, y=y1_arr, pen=pen_none)
+            curve2 = pg.PlotCurveItem(x=x_arr, y=y2_arr, pen=pen_none)
+            fill = pg.FillBetweenItem(curve1, curve2, brush=brush)
+            fill.setZValue(25)
+            if is_default_auc_role:
+                fill._synaptipy_role = "auc_fill"
+            self.plot_widget.addItem(fill)
+            self._dynamic_plot_items.extend([curve1, curve2, fill])
 
     @staticmethod
     def _coerce_time_bounds_pairs(start: Any, end: Any) -> List[Tuple[float, float]]:

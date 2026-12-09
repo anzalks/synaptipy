@@ -46,6 +46,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.analysis.synaptic_events import characterize_detected_events
 
 log = logging.getLogger(__name__)
 _loaded_miniml_core_path: Optional[str] = None
@@ -445,18 +446,49 @@ def run_miniml_detection(  # noqa: C901
     u_norm = str(channel_units or "pA").strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
     amp_suffix = "mV" if u_norm in ("mv", "v", "uv") else "pA"
 
+    pk_idx_arr = (
+        np.clip(np.searchsorted(time, np.asarray(ev_times, dtype=float)), 0, max(0, len(data) - 1)).astype(int)
+        if len(ev_times) > 0
+        else np.array([], dtype=int)
+    )
+    char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=pk_idx_arr,
+        polarity=direction,
+    )
+    cs = char["summary"]
+    eff_rise_ms = (
+        mean_rise_ms
+        if mean_rise_ms is not None
+        else (round(float(cs["mean_rise_time_ms"]), 4) if np.isfinite(cs["mean_rise_time_ms"]) else None)
+    )
+
     metrics: Dict[str, Any] = {
         "Event_Count": len(ev_times),
         "Frequency_Hz": round(freq, 2),
         "Model_Used": model_label,
         f"Mean_Amplitude_{amp_suffix}": mean_amp,
         f"Std_Amplitude_{amp_suffix}": std_amp,
-        "Mean_Rise_Time_ms": mean_rise_ms,
+        "Mean_Rise_Time_ms": eff_rise_ms,
+        "Mean_Tau_Rise_ms": round(float(cs["mean_tau_rise_ms"]), 4) if np.isfinite(cs["mean_tau_rise_ms"]) else None,
+        "Mean_Decay_Time_ms": (
+            round(float(cs["mean_decay_time_ms"]), 4) if np.isfinite(cs["mean_decay_time_ms"]) else None
+        ),
+        "Mean_Tau_Decay_ms": (
+            round(float(cs["mean_tau_decay_ms"]), 4) if np.isfinite(cs["mean_tau_decay_ms"]) else None
+        ),
         "Mean_Half_Decay_ms": mean_halfdecay_ms,
+        "Mean_FWHM_ms": round(float(cs["mean_fwhm_ms"]), 4) if np.isfinite(cs["mean_fwhm_ms"]) else None,
+        "Mean_AUC": round(float(cs["mean_auc"]), 4) if np.isfinite(cs["mean_auc"]) else None,
+        "Total_AUC": round(float(cs["total_auc"]), 4) if np.isfinite(cs["total_auc"]) else None,
         "Mean_IEI_ms": mean_iei,
         "Std_IEI_ms": std_iei,
         "Mean_Score": mean_score,
         "Min_Score": min_score,
+        **char["arrays"],
+        "event_amplitudes": list(ev_amps),
     }
     warnings_list: List[str] = []
     if len(ev_times) == 0:
@@ -473,6 +505,13 @@ def run_miniml_detection(  # noqa: C901
         "_event_peaks": ev_peaks,
         "_event_scores": ev_scores,
         "_event_amplitudes": ev_amps,
+        "_event_window_starts_s": char["overlays"]["_event_window_starts_s"],
+        "_event_window_ends_s": char["overlays"]["_event_window_ends_s"],
+        "_event_int_x": char["overlays"]["_event_int_x"],
+        "_event_int_y": char["overlays"]["_event_int_y"],
+        "_event_int_base": char["overlays"]["_event_int_base"],
+        "_event_fit_times": char["overlays"]["_event_fit_times"],
+        "_event_fit_values": char["overlays"]["_event_fit_values"],
     }
 
 
@@ -576,13 +615,29 @@ _DEFAULT_CORE_PATH, _DEFAULT_MODEL_PATH = _load_saved_miniml_paths()
     ],
     plots=[
         {
+            "type": "fill_between",
+            "x": "_event_int_x",
+            "y1": "_event_int_y",
+            "y2": "_event_int_base",
+        },
+        {
+            "type": "trace_overlay",
+            "start_time": "_event_window_starts_s",
+            "end_time": "_event_window_ends_s",
+        },
+        {
+            "type": "event_fit_overlay",
+            "times_key": "_event_fit_times",
+            "values_key": "_event_fit_values",
+        },
+        {
             "type": "markers",
             "x": "_event_times",
             "y": "_event_peaks",
             "color": "r",
             "symbol": "o",
             "tooltip": "miniML Detected Events",
-        }
+        },
     ],
 )
 def run_miniml_events_wrapper(

@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.analysis.synaptic_events import characterize_detected_events
 
 log = logging.getLogger(__name__)
 
@@ -97,6 +98,45 @@ def _snap_low_freq_indices_to_raw_peaks(
         else:
             snapped.append(lo + int(np.argmax(np.abs(seg - med_val))))
     return snapped
+
+
+def _characterize_si_spikes(
+    data: np.ndarray,
+    time_vec: np.ndarray,
+    sampling_rate: float,
+    sample_indices: List[int],
+    spike_trace_y: List[float],
+    peak_sign: str,
+) -> Dict[str, Any]:
+    """Resolve spike polarity and compute per-spike waveform kinetics and Matplotlib Orange overlays."""
+    if peak_sign == "pos":
+        eff_pol = "positive"
+    elif peak_sign == "neg":
+        eff_pol = "negative"
+    else:
+        med_d = float(np.median(data))
+        net_s = float(np.mean([y - med_d for y in spike_trace_y])) if spike_trace_y else -1.0
+        eff_pol = "negative" if net_s < 0.0 else "positive"
+
+    return characterize_detected_events(
+        data=data,
+        time=time_vec,
+        sampling_rate=float(sampling_rate),
+        peak_indices=np.asarray(sample_indices, dtype=int),
+        polarity=eff_pol,
+        max_rise_ms=5.0,
+        max_decay_ms=10.0,
+        fit_biexp=False,
+    )
+
+
+def _round_finite(val: Any) -> Optional[float]:
+    """Round *val* to 4 decimals when finite, otherwise return None."""
+    try:
+        vf = float(val)
+        return round(vf, 4) if np.isfinite(vf) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def detect_spikes_spikeinterface(
@@ -218,13 +258,17 @@ def detect_spikes_spikeinterface(
         data, raw_indices, float(sampling_rate), float(freq_max), peak_sign, exclude_ms
     )
     if time is not None and len(time) == len(data):
-        spike_times_s: List[float] = [float(time[i]) for i in sample_indices]
+        time_vec = np.asarray(time, dtype=float)
     else:
-        spike_times_s = [float(i) / float(sampling_rate) + t0 for i in sample_indices]
+        time_vec = np.arange(len(data), dtype=float) / float(sampling_rate) + t0
+    spike_times_s: List[float] = [float(time_vec[i]) for i in sample_indices]
     spike_trace_y: List[float] = [float(data[i]) for i in sample_indices]
     spike_filtered_amplitudes: List[float] = [float(filt_traces[i]) for i in raw_indices if i < len(filt_traces)]
     spike_count = len(spike_times_s)
     firing_rate_hz = float(spike_count) / duration_s if duration_s > 0 else 0.0
+
+    si_char = _characterize_si_spikes(data, time_vec, float(sampling_rate), sample_indices, spike_trace_y, peak_sign)
+    cs = si_char["summary"]
 
     log.info("SpikeInterface: sorting complete - %d units found", spike_count)
 
@@ -235,14 +279,25 @@ def detect_spikes_spikeinterface(
             "Noise_Estimate": round(noise_estimate, 4),
             "Threshold": round(threshold_absolute, 4),
             "Mean_Firing_Rate_Hz": round(firing_rate_hz, 4),
+            "Mean_Amplitude": _round_finite(cs["mean_local_amplitude"]),
+            "Mean_Rise_Time_ms": _round_finite(cs["mean_rise_time_ms"]),
+            "Mean_Tau_Rise_ms": _round_finite(cs["mean_tau_rise_ms"]),
+            "Mean_Decay_Time_ms": _round_finite(cs["mean_decay_time_ms"]),
+            "Mean_Tau_Decay_ms": _round_finite(cs["mean_tau_decay_ms"]),
+            "Mean_FWHM_ms": _round_finite(cs["mean_fwhm_ms"]),
+            "Mean_AUC": _round_finite(cs["mean_auc"]),
+            **si_char["arrays"],
         },
-        # Private: used for vline overlay and scatter markers on the Synaptipy trace view.
-        # _spike_amplitudes uses raw trace y-values so markers sit on DC-offset traces;
-        # _spike_filtered_amplitudes preserves bandpass-filtered peak values.
+        # Private: used for vline, Matplotlib Orange trace/AUC overlays, and scatter markers on trace view.
         "_spike_times": spike_times_s,
         "_spike_amplitudes": spike_trace_y,
         "_spike_trace_y": spike_trace_y,
         "_spike_filtered_amplitudes": spike_filtered_amplitudes,
+        "_event_window_starts_s": si_char["overlays"]["_event_window_starts_s"],
+        "_event_window_ends_s": si_char["overlays"]["_event_window_ends_s"],
+        "_event_int_x": si_char["overlays"]["_event_int_x"],
+        "_event_int_y": si_char["overlays"]["_event_int_y"],
+        "_event_int_base": si_char["overlays"]["_event_int_base"],
     }
 
 
@@ -323,6 +378,17 @@ def detect_spikes_spikeinterface(
         },
     ],
     plots=[
+        {
+            "type": "fill_between",
+            "x": "_event_int_x",
+            "y1": "_event_int_y",
+            "y2": "_event_int_base",
+        },
+        {
+            "type": "trace_overlay",
+            "start_time": "_event_window_starts_s",
+            "end_time": "_event_window_ends_s",
+        },
         {
             "type": "vlines",
             "data": "_spike_times",

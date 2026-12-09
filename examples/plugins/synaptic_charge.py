@@ -29,11 +29,14 @@ See the LICENSE file in the root of the repository for full license details.
 """
 
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
+from scipy import signal
+from scipy.stats import median_abs_deviation
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.analysis.synaptic_events import characterize_detected_events
 
 log = logging.getLogger(__name__)
 
@@ -137,7 +140,63 @@ def _build_unit_aware_auc_metrics(
     }
 
 
-def calculate_synaptic_charge(
+def _detect_window_peaks(
+    win_bs: np.ndarray,
+    sampling_rate: float,
+    detection_method: str,
+    detect_all_events: bool,
+    min_prominence_sd: float,
+) -> Tuple[List[int], str]:
+    """Locate one or all prominent event peaks inside *win_bs* and resolve effective polarity."""
+    if detection_method == "Negative Peak":
+        pol = "negative"
+        primary_rel = int(np.argmin(win_bs))
+    elif detection_method == "Positive Peak":
+        pol = "positive"
+        primary_rel = int(np.argmax(win_bs))
+    else:
+        primary_rel = int(np.argmax(np.abs(win_bs)))
+        pol = "negative" if float(win_bs[primary_rel]) < 0.0 else "positive"
+
+    if not detect_all_events or len(win_bs) < 6:
+        return [primary_rel], pol
+
+    oriented = -win_bs if pol == "negative" else win_bs
+    primary_amp = float(oriented[primary_rel])
+    if primary_amp <= 1e-12:
+        return [primary_rel], pol
+
+    noise_sd = float(median_abs_deviation(oriented, scale="normal"))
+    prom_floor = max(float(min_prominence_sd) * noise_sd, 0.15 * primary_amp, 1e-9)
+    min_dist = max(2, int(round(0.005 * max(float(sampling_rate), 100.0))))
+    pks, _ = signal.find_peaks(oriented, height=prom_floor, prominence=prom_floor, distance=min_dist)
+    if len(pks) <= 1:
+        return [primary_rel], pol
+    return [int(p) for p in pks], pol
+
+
+def _bounded_event_spans(win_bs: np.ndarray, peak_rels: List[int]) -> List[Tuple[int, int]]:
+    """Compute non-overlapping zero-crossing ``(left_idx, right_idx)`` bounds for each peak in *peak_rels*."""
+    spans: List[Tuple[int, int]] = []
+    n_pts = len(win_bs)
+    for k, pk_rel in enumerate(peak_rels):
+        li = _find_zero_crossing_left(win_bs, pk_rel)
+        ri = _find_zero_crossing_right(win_bs, pk_rel)
+        if k > 0:
+            prev_pk = peak_rels[k - 1]
+            trough_off = int(np.argmin(np.abs(win_bs[prev_pk : pk_rel + 1])))
+            li = max(li, prev_pk + trough_off)
+        if k + 1 < len(peak_rels):
+            next_pk = peak_rels[k + 1]
+            trough_off = int(np.argmin(np.abs(win_bs[pk_rel : next_pk + 1])))
+            ri = min(ri, pk_rel + trough_off)
+        if ri <= li:
+            ri = min(li + 1, n_pts - 1)
+        spans.append((li, ri))
+    return spans
+
+
+def calculate_synaptic_charge(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
     sampling_rate: float,
@@ -148,6 +207,8 @@ def calculate_synaptic_charge(
     pre_window_duration: float = 0.05,
     local_baseline_window_ms: float = 10.0,
     channel_units: str = "pA",
+    detect_all_events: bool = True,
+    min_prominence_sd: float = 3.5,
 ) -> Dict[str, Any]:
     """
     Compute synaptic charge using peak-to-baseline zero-crossing integration.
@@ -232,59 +293,116 @@ def calculate_synaptic_charge(
     # ---- 3. Baseline-subtract the window ----
     win_bs = win_data - baseline_val
 
-    # ---- 4. Find the peak ----
-    if detection_method == "Negative Peak":
-        peak_idx_rel = int(np.argmin(win_bs))
-    elif detection_method == "Positive Peak":
-        peak_idx_rel = int(np.argmax(win_bs))
-    else:
-        peak_idx_rel = int(np.argmax(np.abs(win_bs)))
+    # ---- 4. Detect one or all prominent event peaks inside the window ----
+    peak_rels, eff_polarity = _detect_window_peaks(
+        win_bs=win_bs,
+        sampling_rate=sampling_rate,
+        detection_method=detection_method,
+        detect_all_events=bool(detect_all_events),
+        min_prominence_sd=float(min_prominence_sd),
+    )
+    spans = _bounded_event_spans(win_bs, peak_rels)
 
-    peak_t = float(win_time[peak_idx_rel])
-    peak_v_abs = float(win_data[peak_idx_rel])
-    peak_v_bs = float(win_bs[peak_idx_rel])
+    int_x_segs: List[np.ndarray] = []
+    int_y_segs: List[np.ndarray] = []
+    base_segs: List[np.ndarray] = []
+    seg_starts_s: List[float] = []
+    seg_ends_s: List[float] = []
+    raw_aucs_s: List[float] = []
 
-    # ---- 5. Zero-crossing search from peak ----
-    left_idx = _find_zero_crossing_left(win_bs, peak_idx_rel)
-    right_idx = _find_zero_crossing_right(win_bs, peak_idx_rel)
+    for li, ri in spans:
+        sx = win_time[li : ri + 1]
+        sy_bs = win_bs[li : ri + 1]
+        sy_abs = win_data[li : ri + 1]
+        if sx.size >= 2:
+            int_x_segs.append(sx)
+            int_y_segs.append(sy_abs)
+            base_segs.append(np.full(len(sx), baseline_val, dtype=float))
+            seg_starts_s.append(float(sx[0]))
+            seg_ends_s.append(float(sx[-1]))
+            raw_aucs_s.append(float(np.trapezoid(sy_bs, sx)))
 
-    # Ensure at least 2 points for integration
-    if right_idx <= left_idx:
-        right_idx = min(left_idx + 1, len(win_bs) - 1)
-
-    # ---- 6. Extract bounded slice ----
-    int_x = win_time[left_idx : right_idx + 1]
-    int_y_bs = win_bs[left_idx : right_idx + 1]
-    int_y_abs = win_data[left_idx : right_idx + 1]
-    baseline_arr = np.full(len(int_x), baseline_val)
-
-    if int_x.size < 2:
+    if not int_x_segs:
         return {"error": "Integration region too narrow after zero-crossing search"}
 
-    # ---- 7. Integrate (trapezoidal rule: pA*s = pC in VC, mV*s / mV*ms in CC) ----
-    raw_auc_s = float(np.trapezoid(int_y_bs, int_x))
+    primary_rel = peak_rels[int(np.argmax([abs(float(win_bs[p])) for p in peak_rels]))]
+    peak_v_abs = float(win_data[primary_rel])
+    peak_v_bs = float(win_bs[primary_rel])
+    raw_auc_s = float(np.sum(raw_aucs_s))
+
+    abs_peak_indices = np.asarray([win_i0 + p for p in peak_rels], dtype=int)
+    char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=abs_peak_indices,
+        polarity=eff_polarity,
+        local_baselines=np.full(len(abs_peak_indices), baseline_val, dtype=float),
+        stim_onsets_s=np.array([float(window_start)], dtype=float),
+        paired_stim=False,
+        max_decay_ms=max(100.0, (window_end - window_start) * 1000.0),
+    )
 
     metrics = _build_unit_aware_auc_metrics(
         raw_auc_s=raw_auc_s,
         peak_raw_abs=peak_v_abs,
         peak_raw_bs=peak_v_bs,
         baseline_val=baseline_val,
-        int_start_s=float(int_x[0]),
-        int_end_s=float(int_x[-1]),
+        int_start_s=float(seg_starts_s[0]),
+        int_end_s=float(seg_ends_s[-1]),
         channel_units=channel_units,
     )
+    cs = char["summary"]
+    ca = char["arrays"]
+    metrics.update(
+        {
+            "Event_Count": len(peak_rels),
+            "Peak_Time_s": round(float(win_time[primary_rel]), 6),
+            "Window_To_Peak_ms": round(float((win_time[primary_rel] - window_start) * 1000.0), 4),
+            "Onset_To_Peak_ms": (
+                round(float(cs["mean_onset_to_peak_ms"]), 4)
+                if np.isfinite(cs["mean_onset_to_peak_ms"])
+                else float("nan")
+            ),
+            "Rise_Time_10_90_ms": (
+                round(float(cs["mean_rise_time_ms"]), 4) if np.isfinite(cs["mean_rise_time_ms"]) else float("nan")
+            ),
+            "Tau_Rise_ms": (
+                round(float(cs["mean_tau_rise_ms"]), 4) if np.isfinite(cs["mean_tau_rise_ms"]) else float("nan")
+            ),
+            "Decay_Time_90_10_ms": (
+                round(float(cs["mean_decay_time_ms"]), 4) if np.isfinite(cs["mean_decay_time_ms"]) else float("nan")
+            ),
+            "Tau_Decay_ms": (
+                round(float(cs["mean_tau_decay_ms"]), 4) if np.isfinite(cs["mean_tau_decay_ms"]) else float("nan")
+            ),
+            "FWHM_ms": round(float(cs["mean_fwhm_ms"]), 4) if np.isfinite(cs["mean_fwhm_ms"]) else float("nan"),
+            **ca,
+        }
+    )
 
-    log.info("Synaptic charge / AUC: raw integral = %.6f (%s*s)", raw_auc_s, channel_units or "pA")
+    peak_t_arr = np.asarray([float(win_time[p]) for p in peak_rels], dtype=float)
+    peak_v_arr = np.asarray([float(win_data[p]) for p in peak_rels], dtype=float)
+    single_seg = len(int_x_segs) == 1
+    out_int_x: Any = int_x_segs[0] if single_seg else [s.tolist() for s in int_x_segs]
+    out_int_y: Any = int_y_segs[0] if single_seg else [s.tolist() for s in int_y_segs]
+    out_base: Any = base_segs[0] if single_seg else [s.tolist() for s in base_segs]
+
+    log.info("Synaptic charge / AUC: %d event(s), raw integral = %.6f (%s*s)", len(peak_rels), raw_auc_s, channel_units)
 
     return {
         "module_used": "synaptic_charge",
         "metrics": metrics,
-        # Private arrays at top level for plot overlays (hidden from results table)
-        "_int_x": int_x,
-        "_int_y": int_y_abs,
-        "_baseline": baseline_arr,
-        "_peak_t": np.array([peak_t]),
-        "_peak_v": np.array([peak_v_abs]),
+        # Private arrays at top level for plot overlays (1-D when 1 event; multi-segment list when >1 event)
+        "_int_x": out_int_x,
+        "_int_y": out_int_y,
+        "_baseline": out_base,
+        "_peak_t": peak_t_arr,
+        "_peak_v": peak_v_arr,
+        "_event_window_starts_s": seg_starts_s,
+        "_event_window_ends_s": seg_ends_s,
+        "_event_fit_times": char["overlays"]["_event_fit_times"],
+        "_event_fit_values": char["overlays"]["_event_fit_values"],
     }
 
 
@@ -364,6 +482,23 @@ def calculate_synaptic_charge(
             ),
             "visible_when": {"param": "baseline_method", "value": "Pre-Window"},
         },
+        {
+            "name": "detect_all_events",
+            "label": "Detect All Events in Window",
+            "type": "bool",
+            "default": True,
+            "tooltip": "Detect, shade, and compute rise/decay/AUC kinetics for every event inside the search window.",
+        },
+        {
+            "name": "min_prominence_sd",
+            "label": "Multi-Event Prominence (x SD):",
+            "type": "float",
+            "default": 3.5,
+            "min": 0.5,
+            "max": 50.0,
+            "decimals": 1,
+            "visible_when": {"param": "detect_all_events", "value": True},
+        },
     ],
     plots=[
         {
@@ -376,6 +511,16 @@ def calculate_synaptic_charge(
             "x": "_int_x",
             "y1": "_int_y",
             "y2": "_baseline",
+        },
+        {
+            "type": "trace_overlay",
+            "start_time": "_event_window_starts_s",
+            "end_time": "_event_window_ends_s",
+        },
+        {
+            "type": "event_fit_overlay",
+            "times_key": "_event_fit_times",
+            "values_key": "_event_fit_values",
         },
         {
             "type": "markers",
@@ -411,4 +556,6 @@ def run_synaptic_charge_wrapper(
         pre_window_duration=kwargs.get("pre_window_duration", 0.05),
         local_baseline_window_ms=float(kwargs.get("local_baseline_window_ms", 10.0)),
         channel_units=str(kwargs.get("channel_units", "pA") or "pA"),
+        detect_all_events=bool(kwargs.get("detect_all_events", True)),
+        min_prominence_sd=float(kwargs.get("min_prominence_sd", 3.5)),
     )

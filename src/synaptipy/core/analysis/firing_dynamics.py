@@ -205,6 +205,7 @@ def calculate_fi_curve(  # noqa: C901
     requires_multi_trial=True,
     expects_list=True,
     plots=[
+        {"type": "trace_overlay", "start_time": "_fi_overlay_starts_s", "end_time": "_fi_overlay_ends_s"},
         {
             "type": "popup_xy",
             "title": "F-I Curve",
@@ -331,6 +332,8 @@ def run_excitability_analysis_wrapper(  # noqa: C901
         if "error" in results:
             return {"module_used": "firing_dynamics", "metrics": {"excitability_error": results["error"]}}
 
+        fi_t0 = float(time_list[0][0]) if (time_list and len(time_list[0]) > 0) else 0.0
+        fi_t1 = float(time_list[0][-1]) if (time_list and len(time_list[0]) > 0) else 0.0
         return {
             "module_used": "firing_dynamics",
             "metrics": {
@@ -346,6 +349,8 @@ def run_excitability_analysis_wrapper(  # noqa: C901
                 "adaptation_ratios": results["adaptation_ratios"],
                 "broadening_indices": results.get("broadening_indices", []),
                 "current_steps": results["current_steps"],
+                "_fi_overlay_starts_s": [fi_t0] if fi_t1 > fi_t0 else [],
+                "_fi_overlay_ends_s": [fi_t1] if fi_t1 > fi_t0 else [],
             },
         }
 
@@ -582,7 +587,10 @@ def analyze_spikes_and_bursts(
             "tooltip": "Clip the trace to this end time before detecting spikes (0.0 = full trace).",
         },
     ],
-    plots=[{"type": "brackets", "data": "bursts", "color": "r"}],
+    plots=[
+        {"type": "trace_overlay", "start_time": "_burst_starts_s", "end_time": "_burst_ends_s"},
+        {"type": "brackets", "data": "bursts", "color": "r"},
+    ],
 )
 def run_burst_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs) -> Dict[str, Any]:
     """Wrapper for Burst Analysis."""
@@ -620,6 +628,8 @@ def run_burst_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate
             "metrics": {"burst_count": 0, "bursts": [], "burst_error": result.error_message},
         }
 
+    burst_starts = [float(b[0]) for b in (result.bursts or []) if len(b) >= 2]
+    burst_ends = [float(b[-1]) for b in (result.bursts or []) if len(b) >= 2]
     return {
         "module_used": "firing_dynamics",
         "metrics": {
@@ -628,6 +638,8 @@ def run_burst_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate
             "burst_duration_avg": result.burst_duration_avg,
             "burst_freq_hz": result.burst_freq_hz,
             "bursts": result.bursts,
+            "_burst_starts_s": burst_starts,
+            "_burst_ends_s": burst_ends,
             "_result_obj": result,
         },
     }
@@ -789,6 +801,7 @@ def calculate_train_dynamics(spike_times: np.ndarray, analysis_start_s: float = 
     ],
     plots=[
         {"name": "Trace", "type": "trace", "show_spikes": True},
+        {"type": "trace_overlay", "start_time": "_train_overlay_starts_s", "end_time": "_train_overlay_ends_s"},
         {
             "type": "popup_xy",
             "title": "ISI Plot",
@@ -817,7 +830,7 @@ def run_train_dynamics_wrapper(  # noqa: C901
     # absolute indices so that show_spikes overlays land on actual peaks.
     start_idx = 0
 
-    # Clip to analysis window when a valid window is specified.
+    full_time = time
     if analysis_end_s > analysis_start_s:
         mask = (time >= analysis_start_s) & (time <= analysis_end_s)
         start_idx = int(np.searchsorted(time, analysis_start_s)) if mask.any() else 0
@@ -896,7 +909,16 @@ def run_train_dynamics_wrapper(  # noqa: C901
         # Convert relative (clipped) indices to absolute (full-array) indices
         # so that the show_spikes overlay in metadata_driven.py lands on the
         # actual spike peaks rather than the start of the recording.
-        metrics["spike_indices"] = spike_indices + start_idx
+        abs_spk = spike_indices + start_idx
+        metrics["spike_indices"] = abs_spk
+        if full_time is not None and len(full_time) > 1 and len(abs_spk) > 0:
+            ft0, ft1 = float(full_time[0]), float(full_time[-1])
+            metrics["_train_overlay_starts_s"] = [
+                max(ft0, float(full_time[int(si)]) - 0.002) for si in abs_spk if 0 <= int(si) < len(full_time)
+            ]
+            metrics["_train_overlay_ends_s"] = [
+                min(ft1, float(full_time[int(si)]) + 0.004) for si in abs_spk if 0 <= int(si) < len(full_time)
+            ]
 
     return {"module_used": "firing_dynamics", "metrics": metrics}
 

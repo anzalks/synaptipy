@@ -42,7 +42,11 @@ from scipy.optimize import curve_fit
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.analysis.single_spike import detect_spikes_threshold
-from synaptipy.core.analysis.synaptic_events import detect_events_template, detect_events_threshold
+from synaptipy.core.analysis.synaptic_events import (
+    characterize_detected_events,
+    detect_events_template,
+    detect_events_threshold,
+)
 from synaptipy.core.results import AnalysisResult
 from synaptipy.core.signal_processor import find_artifact_windows
 
@@ -671,12 +675,18 @@ def calculate_n_pulse_ratio(  # noqa: C901
 
     out["_peak_times"] = []
     out["_peak_amps"] = []
+    out["_peak_indices"] = []
+    out["_prior_ref_curves"] = []
 
     for i in range(n):
         next_onset = float(stim_onsets[i + 1]) if i < n - 1 else None
         peak_raw, peak_time = _response_peak(float(stim_onsets[i]), next_onset)
         out["_peak_times"].append(float(peak_time))
         out["_peak_amps"].append(float(peak_raw))
+        pk_sample = min(len(data) - 1, max(0, _nearest_idx(float(peak_time))))
+        out["_peak_indices"].append(int(pk_sample))
+        prior_curve = (bl1 + _cumulative_residual_array(time)) if _decay_fits else np.full(len(data), bl1, dtype=float)
+        out["_prior_ref_curves"].append(prior_curve)
 
         cum_res = _cumulative_residual_scalar(peak_time) if _decay_fits else 0.0
 
@@ -1061,7 +1071,9 @@ def calculate_n_pulse_ratio(  # noqa: C901
     plots=[
         {"name": "Trace", "type": "trace", "show_events": True},
         {"type": "vlines", "data": "stimulus_onsets"},
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
         {"type": "trace_overlay", "start_time": "_window_starts_s", "end_time": "_window_ends_s"},
+        {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
         {"type": "markers", "x": "_peak_times", "y": "_peak_amps", "role": "primary", "symbol": "d"},
     ],
 )
@@ -1184,6 +1196,9 @@ def run_opto_sync_wrapper(  # noqa: C901
     # comparable across cells and conditions.
     _peak_times: List[float] = []
     _peak_amps: List[float] = []
+    _peak_indices: List[int] = []
+    _base_means: List[float] = []
+    _matched_onsets: List[float] = []
     _response_amps: List[float] = []
     _window_starts_s: List[float] = []
     _window_ends_s: List[float] = []
@@ -1223,6 +1238,9 @@ def run_opto_sync_wrapper(  # noqa: C901
             else:
                 _local_idx = int(np.argmax(_window_data))
             _abs_idx = _idx_start + _local_idx
+            _peak_indices.append(int(_abs_idx))
+            _base_means.append(float(_base_mean))
+            _matched_onsets.append(_onset_f)
             _peak_times.append(float(time[_abs_idx]))
             _peak_amps.append(float(data[_abs_idx]))
             if len(_base_data) > 0:
@@ -1235,8 +1253,30 @@ def run_opto_sync_wrapper(  # noqa: C901
         _mean_amp = np.nan
         _sd_amp = np.nan
 
+    if response_polarity == "min":
+        _eff_pol = "negative"
+    elif response_polarity == "max":
+        _eff_pol = "positive"
+    else:
+        _eff_pol = "negative" if (np.isfinite(_mean_amp) and _mean_amp < 0.0) else "positive"
+
+    _ev_char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=np.asarray(_peak_indices, dtype=int),
+        polarity=_eff_pol,
+        local_baselines=np.asarray(_base_means, dtype=float),
+        stim_onsets_s=np.asarray(_matched_onsets, dtype=float),
+        paired_stim=True,
+        max_decay_ms=max(amplitude_window_ms, 20.0),
+    )
+    _char_arrays = dict(_ev_char["arrays"])
+    _char_arrays.pop("event_times", None)
+
     # Response probability as a percentage for human-readable reporting.
     resp_prob_pct = round(result.response_probability * 100.0, 2) if result.response_probability is not None else np.nan
+    _ap_list = ap_times.tolist() if hasattr(ap_times, "tolist") else list(ap_times)
 
     return {
         "module_used": "evoked_responses",
@@ -1248,17 +1288,25 @@ def run_opto_sync_wrapper(  # noqa: C901
             "spike_jitter_sample_sd_ms": result.spike_jitter_sample_sd_ms,
             "mean_response_amplitude": _mean_amp,
             "response_amplitude_sd": _sd_amp,
+            **_ev_char["summary"],
             "stimulus_count": result.stimulus_count,
             "Success Count": result.success_count,
             "Failure Count": result.failure_count,
             "event_count": len(ap_times),
-            "event_times": ap_times.tolist() if hasattr(ap_times, "tolist") else list(ap_times),
+            "event_times": _ap_list if len(_ap_list) > 0 else list(_peak_times),
+            "peak_times": list(_peak_times),
             "stimulus_onsets": (result.stimulus_onsets.tolist() if result.stimulus_onsets is not None else []),
             "response_amplitudes": _response_amps,
+            **_char_arrays,
             "_peak_times": _peak_times,
             "_peak_amps": _peak_amps,
             "_window_starts_s": _window_starts_s,
             "_window_ends_s": _window_ends_s,
+            "_event_int_x": _ev_char["overlays"]["_event_int_x"],
+            "_event_int_y": _ev_char["overlays"]["_event_int_y"],
+            "_event_int_base": _ev_char["overlays"]["_event_int_base"],
+            "_event_fit_times": _ev_char["overlays"]["_event_fit_times"],
+            "_event_fit_values": _ev_char["overlays"]["_event_fit_values"],
             "_first_onset_s": (_window_starts_s[0] if _window_starts_s else None),
             "_first_window_end_s": (_window_ends_s[0] if _window_ends_s else None),
         },
@@ -1355,6 +1403,7 @@ def _build_stim_onsets(
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "vlines", "data": "_stim_onsets"},
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
         {
             "type": "trace_overlay",
             "role": "baseline_overlay",
@@ -1557,9 +1606,30 @@ def run_ppr_wrapper(  # noqa: C901
         )
         for i in range(n_actual)
     ]
+
+    pk_idx_list = result.get("_peak_indices") or [
+        min(len(data) - 1, max(0, int(np.searchsorted(time, pt)))) for pt in peak_times
+    ]
+    prior_refs = result.get("_prior_ref_curves")
+    bl_first = float(prior_refs[0][0]) if (prior_refs and len(prior_refs[0]) > 0) else float(np.median(data))
+    ppr_char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=np.asarray(pk_idx_list, dtype=int),
+        polarity=polarity,
+        local_baselines=np.full(len(pk_idx_list), bl_first, dtype=float),
+        baseline_curves=prior_refs,
+        stim_onsets_s=stim_onsets,
+        paired_stim=True,
+        max_decay_ms=max(response_window_ms, fit_decay_from_ms + fit_decay_window_ms, 30.0),
+    )
+
     metrics: Dict[str, Any] = {
         "n_pulses": n_actual,
         "ppr_error": result["ppr_error"],
+        **ppr_char["summary"],
+        **ppr_char["arrays"],
         "_stim_onsets": stim_onsets.tolist(),
         "_baseline_start_s": float(stim_onsets[0]) - baseline_window_ms / 1000.0,
         "_baseline_end_s": float(stim_onsets[0]),
@@ -1567,15 +1637,34 @@ def run_ppr_wrapper(  # noqa: C901
         "_window_ends_s": ppr_win_ends,
         "_peak_times": peak_times,
         "_peak_amps": peak_amps,
+        "_event_int_x": ppr_char["overlays"]["_event_int_x"],
+        "_event_int_y": ppr_char["overlays"]["_event_int_y"],
+        "_event_int_base": ppr_char["overlays"]["_event_int_base"],
     }
 
+    c_arr = ppr_char["arrays"]
     for i in range(n_actual):
         suffix = f"_p{i + 1}"
         metrics[f"amplitude_raw{suffix}"] = result["amplitudes_raw"][i]
         metrics[f"amplitude_corrected{suffix}"] = result["amplitudes_corrected"][i]
         metrics[f"ratio{suffix}"] = result["ratios"][i]
         metrics[f"residual{suffix}"] = result["residuals"][i]
-        metrics[f"decay_tau_ms{suffix}"] = result["decay_taus_ms"][i]
+        p_tau = result["decay_taus_ms"][i]
+        if p_tau is None and i < len(c_arr["event_tau_decay_ms"]):
+            p_tau = c_arr["event_tau_decay_ms"][i]
+        metrics[f"decay_tau_ms{suffix}"] = p_tau
+        if i < len(c_arr["event_times"]):
+            metrics[f"peak_time_s{suffix}"] = c_arr["event_times"][i]
+            metrics[f"peak_value{suffix}"] = c_arr["event_peaks"][i]
+            metrics[f"stim_to_peak_ms{suffix}"] = (
+                c_arr["event_stim_to_peak_ms"][i] if "event_stim_to_peak_ms" in c_arr else float("nan")
+            )
+            metrics[f"onset_to_peak_ms{suffix}"] = c_arr["event_onset_to_peak_ms"][i]
+            metrics[f"rise_time_ms{suffix}"] = c_arr["event_rise_times_ms"][i]
+            metrics[f"tau_rise_ms{suffix}"] = c_arr["event_tau_rise_ms"][i]
+            metrics[f"decay_time_ms{suffix}"] = c_arr["event_decay_times_ms"][i]
+            metrics[f"fwhm_ms{suffix}"] = c_arr["event_fwhm_ms"][i]
+            metrics[f"auc{suffix}"] = c_arr["event_aucs"][i]
 
     all_fit_t = []
     all_fit_v = []
@@ -1583,6 +1672,9 @@ def run_ppr_wrapper(  # noqa: C901
         if ft:
             all_fit_t.append(ft)
             all_fit_v.append(fv)
+    if not all_fit_t and ppr_char["overlays"]["_event_fit_times"]:
+        all_fit_t = ppr_char["overlays"]["_event_fit_times"]
+        all_fit_v = ppr_char["overlays"]["_event_fit_values"]
     metrics["_ppr_fit_times"] = all_fit_t if all_fit_t else None
     metrics["_ppr_fit_values"] = all_fit_v if all_fit_v else None
 
@@ -1654,21 +1746,38 @@ def calculate_stimulus_train_stp(  # noqa: C901
         return float(np.max(seg) - baseline)
 
     amplitudes: List[float] = []
+    baselines_list: List[float] = []
     peak_times: List[float] = []
     peak_values: List[float] = []
+    peak_indices: List[int] = []
     win_starts_s: List[float] = []
     win_ends_s: List[float] = []
     t_end_max = float(time[-1])
     for idx_i, onset in enumerate(stim_onsets):
         onset_f = float(onset)
         bl = _baseline(onset_f)
+        baselines_list.append(bl)
         amplitudes.append(_amplitude(onset_f, bl))
         pt, pv = _peak_pos_s(data, time, onset_f, polarity, blank_s, win_s)
         peak_times.append(pt)
         peak_values.append(pv)
+        peak_indices.append(min(len(data) - 1, max(0, _idx(pt))))
         next_s = float(stim_onsets[idx_i + 1]) if idx_i + 1 < len(stim_onsets) else t_end_max
         win_starts_s.append(onset_f + blank_s)
         win_ends_s.append(float(min(onset_f + win_s, next_s, t_end_max)))
+
+    fs_est = float(1.0 / (time[1] - time[0])) if len(time) > 1 and time[1] > time[0] else 10000.0
+    stp_char = characterize_detected_events(
+        data=data,
+        time=time,
+        sampling_rate=fs_est,
+        peak_indices=np.asarray(peak_indices, dtype=int),
+        polarity=polarity,
+        local_baselines=np.asarray(baselines_list, dtype=float),
+        stim_onsets_s=np.asarray(stim_onsets, dtype=float),
+        paired_stim=True,
+        max_decay_ms=max(response_window_ms * 2.0, 30.0),
+    )
 
     n = len(amplitudes)
     pulse_numbers = list(range(1, n + 1))
@@ -1697,20 +1806,43 @@ def calculate_stimulus_train_stp(  # noqa: C901
         else:
             stp_type = "depression"
 
+    per_pulse_kinetics: Dict[str, Any] = {}
+    if n <= 25:
+        ca = stp_char["arrays"]
+        for i in range(min(n, len(ca["event_times"]))):
+            sfx = f"_p{i + 1}"
+            per_pulse_kinetics[f"peak_time_s{sfx}"] = ca["event_times"][i]
+            per_pulse_kinetics[f"peak_value{sfx}"] = ca["event_peaks"][i]
+            if "event_stim_to_peak_ms" in ca:
+                per_pulse_kinetics[f"stim_to_peak_ms{sfx}"] = ca["event_stim_to_peak_ms"][i]
+            per_pulse_kinetics[f"rise_time_ms{sfx}"] = ca["event_rise_times_ms"][i]
+            per_pulse_kinetics[f"tau_rise_ms{sfx}"] = ca["event_tau_rise_ms"][i]
+            per_pulse_kinetics[f"decay_time_ms{sfx}"] = ca["event_decay_times_ms"][i]
+            per_pulse_kinetics[f"tau_decay_ms{sfx}"] = ca["event_tau_decay_ms"][i]
+            per_pulse_kinetics[f"auc{sfx}"] = ca["event_aucs"][i]
+
     return {
         "pulse_count": n,
         "r1_amplitude": float(amplitudes[0]) if amplitudes else None,
         "steady_state_ratio": steady_state_ratio,
         "stp_type": stp_type,
         **ratios,
+        **stp_char["summary"],
+        **per_pulse_kinetics,
         "amplitudes": [float(a) for a in amplitudes],
         "amplitudes_norm": amplitudes_norm,
         "pulse_numbers": pulse_numbers,
+        **stp_char["arrays"],
         "_stim_onsets": stim_onsets.tolist(),
         "_window_starts_s": win_starts_s,
         "_window_ends_s": win_ends_s,
         "_peak_times": peak_times,
         "_peak_amps": peak_values,
+        "_event_int_x": stp_char["overlays"]["_event_int_x"],
+        "_event_int_y": stp_char["overlays"]["_event_int_y"],
+        "_event_int_base": stp_char["overlays"]["_event_int_base"],
+        "_event_fit_times": stp_char["overlays"]["_event_fit_times"],
+        "_event_fit_values": stp_char["overlays"]["_event_fit_values"],
     }
 
 
@@ -1822,7 +1954,9 @@ def calculate_stimulus_train_stp(  # noqa: C901
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "vlines", "data": "_stim_onsets"},
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
         {"type": "trace_overlay", "start_time": "_window_starts_s", "end_time": "_window_ends_s"},
+        {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
         {"type": "markers", "x": "_peak_times", "y": "_peak_amps", "symbol": "d", "color": "#ff6600"},
         {
             "type": "popup_xy",

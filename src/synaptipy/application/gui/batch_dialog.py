@@ -1274,11 +1274,17 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
                     # The application ships a standards-compliant writer, so
                     # Excel export does not depend on an optional package.
                     write_dataframe_to_xlsx(export_df_clean, file_path, sheet_name="Batch Results")
+                    from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+                    CSVExporter().export_events(export_df.to_dict("records"), Path(file_path).with_suffix(".csv"))
                     log.debug(f"Exported batch results to Excel: {file_path}")
 
                 else:
-                    # CSV Export with metadata header
+                    # CSV Export with metadata header + companion _events.csv for per-event kinetics
                     self._write_csv_with_header(export_df_clean, file_path)
+                    from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+                    CSVExporter().export_events(export_df.to_dict("records"), Path(file_path))
 
                 QtWidgets.QMessageBox.information(self, "Export Successful", f"Results exported to:\n{file_path}")
             except Exception as e:

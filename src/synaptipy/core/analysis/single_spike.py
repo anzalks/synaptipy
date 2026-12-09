@@ -1019,6 +1019,8 @@ def _extract_ahp_window_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Tuple[float,
         },
     ],
     plots=[
+        {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
+        {"type": "trace_overlay", "start_time": "_event_window_starts_s", "end_time": "_event_window_ends_s"},
         {"type": "hlines", "data": ["_plot_threshold"], "color": "r", "styles": ["dash"]},
         {"type": "markers", "x": "spike_times", "y": "_plot_spike_voltages", "role": "primary"},
         {
@@ -1180,14 +1182,73 @@ def run_spike_detection_wrapper(
                 if result.spike_indices is not None and len(result.spike_indices) > 0
                 else np.array([])
             )
+            from synaptipy.core.analysis.synaptic_events import (
+                characterize_detected_events,
+                compute_local_pre_event_baseline,
+            )
+
+            spk_idx_arr = (
+                np.asarray(result.spike_indices, dtype=int)
+                if result.spike_indices is not None and len(result.spike_indices) > 0
+                else np.array([], dtype=int)
+            )
+            if spk_idx_arr.size > 0:
+                fb_bl = compute_local_pre_event_baseline(
+                    raw_data, spk_idx_arr, sampling_rate, pre_event_window_ms=5.0, polarity="positive"
+                )
+                raw_spk_bl = np.array(
+                    [
+                        (
+                            float(features_list[k].ap_threshold) + ljp_plot_offset
+                            if (
+                                k < len(features_list)
+                                and features_list[k].ap_threshold is not None
+                                and np.isfinite(features_list[k].ap_threshold)
+                            )
+                            else float(fb_bl[k])
+                        )
+                        for k in range(len(spk_idx_arr))
+                    ],
+                    dtype=float,
+                )
+            else:
+                raw_spk_bl = np.array([], dtype=float)
+
+            spk_char = characterize_detected_events(
+                data=raw_data,
+                time=time,
+                sampling_rate=sampling_rate,
+                peak_indices=spk_idx_arr,
+                polarity="positive",
+                local_baselines=raw_spk_bl,
+                stim_onsets_s=(np.array([stim_onset_s], dtype=float) if "stim_onset_s" in kwargs else None),
+                max_rise_ms=10.0,
+                max_decay_ms=15.0,
+                fit_biexp=False,
+            )
+            spk_arrays = dict(spk_char["arrays"])
+            spk_arrays.pop("event_times", None)
+            spk_amps = (
+                [float(getattr(f, "amplitude", np.nan)) for f in features_list]
+                if features_list
+                else list(spk_char["arrays"]["event_local_amplitudes"])
+            )
+
             metrics: Dict[str, Any] = {
                 "spike_count": n_spk,
                 "mean_freq_hz": result.mean_frequency if result.mean_frequency is not None else 0.0,
                 "window_frequency_hz": win_freq_hz,
                 "first_spike_latency_s": first_lat_s,
+                "mean_tau_rise_ms": spk_char["summary"]["mean_tau_rise_ms"],
+                "mean_tau_decay_ms": spk_char["summary"]["mean_tau_decay_ms"],
+                "mean_auc": spk_char["summary"]["mean_auc"],
+                "auc_sd": spk_char["summary"]["auc_sd"],
+                "total_auc": spk_char["summary"]["total_auc"],
                 "spike_times": result.spike_times,
                 "spike_indices": result.spike_indices,
                 "spike_voltages": v_data,
+                "spike_amplitudes": spk_amps,
+                **spk_arrays,
                 "threshold": threshold,
                 "_plot_threshold": threshold + ljp_plot_offset,
                 "_plot_spike_voltages": raw_spike_volts,
@@ -1195,6 +1256,11 @@ def run_spike_detection_wrapper(
                 "_plot_threshold_voltages": thresh_volts,
                 "_ahp_times": ahp_t_list,
                 "_plot_ahp_voltages": ahp_v_list,
+                "_event_window_starts_s": spk_char["overlays"]["_event_window_starts_s"],
+                "_event_window_ends_s": spk_char["overlays"]["_event_window_ends_s"],
+                "_event_int_x": spk_char["overlays"]["_event_int_x"],
+                "_event_int_y": spk_char["overlays"]["_event_int_y"],
+                "_event_int_base": spk_char["overlays"]["_event_int_base"],
                 "parameters": params,
             }
             metrics.update(stats)
@@ -1218,11 +1284,83 @@ def run_spike_detection_wrapper(
         }
 
 
+def _extract_phase_plane_markers_and_windows(
+    v: np.ndarray,
+    dvdt: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    dvdt_threshold: float,
+    thresh_indices: np.ndarray,
+    spike_indices: Optional[np.ndarray],
+) -> Tuple[List[float], List[float], List[float], List[float], List[float], float, List[float], List[float]]:
+    """Compute interpolated phase-plane threshold/max-dV/dt markers and main-trace spike overlay spans."""
+    threshold_vals: List[float] = []
+    thresh_marker_v: List[float] = []
+    thresh_marker_dvdt: List[float] = []
+    for idx in thresh_indices:
+        idx_i = int(idx)
+        if idx_i > 0 and dvdt[idx_i - 1] < dvdt_threshold <= dvdt[idx_i] and (dvdt[idx_i] - dvdt[idx_i - 1]) > 1e-12:
+            frac = float((dvdt_threshold - dvdt[idx_i - 1]) / (dvdt[idx_i] - dvdt[idx_i - 1]))
+            v_interp = float(v[idx_i - 1] + frac * (v[idx_i] - v[idx_i - 1]))
+            threshold_vals.append(v_interp)
+            thresh_marker_v.append(v_interp)
+            thresh_marker_dvdt.append(float(dvdt_threshold))
+        else:
+            threshold_vals.append(float(v[idx_i]))
+            thresh_marker_v.append(float(v[idx_i]))
+            thresh_marker_dvdt.append(float(dvdt[idx_i]))
+
+    max_marker_v: List[float] = []
+    max_marker_dvdt: List[float] = []
+    if spike_indices is not None and len(spike_indices) > 0:
+        win_s = max(1, int(0.002 * sampling_rate))
+        spk_max_vals = []
+        for pk in spike_indices:
+            s_lo = max(0, int(pk) - win_s)
+            s_hi = int(pk) + 1
+            if s_hi > s_lo:
+                local_max = s_lo + int(np.argmax(dvdt[s_lo:s_hi]))
+                spk_max_vals.append(float(dvdt[local_max]))
+                max_marker_v.append(float(v[local_max]))
+                max_marker_dvdt.append(float(dvdt[local_max]))
+        max_dvdt_val = float(np.max(spk_max_vals)) if spk_max_vals else float(np.max(dvdt))
+    else:
+        max_dvdt_val = float(np.max(dvdt)) if len(dvdt) > 0 else 0.0
+        if len(dvdt) > 0:
+            g_idx = int(np.argmax(dvdt))
+            max_marker_v.append(float(v[g_idx]))
+            max_marker_dvdt.append(float(dvdt[g_idx]))
+
+    pp_starts: List[float] = []
+    pp_ends: List[float] = []
+    pp_anchor_idx = spike_indices if (spike_indices is not None and len(spike_indices) > 0) else thresh_indices
+    if pp_anchor_idx is not None and len(time) > 1:
+        t0_pp, t1_pp = float(time[0]), float(time[-1])
+        for pk_i in pp_anchor_idx:
+            pi = int(pk_i)
+            if 0 <= pi < len(time):
+                tp = float(time[pi])
+                pp_starts.append(max(t0_pp, tp - 0.0025))
+                pp_ends.append(min(t1_pp, tp + 0.0045))
+
+    return (
+        threshold_vals,
+        thresh_marker_v,
+        thresh_marker_dvdt,
+        max_marker_v,
+        max_marker_dvdt,
+        max_dvdt_val,
+        pp_starts,
+        pp_ends,
+    )
+
+
 @AnalysisRegistry.register(
     "phase_plane_analysis",
     label="Phase Plane",
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "trace_overlay", "start_time": "_spike_window_starts_s", "end_time": "_spike_window_ends_s"},
         {"type": "popup_phase", "title": "Phase Plane"},
     ],
     ui_params=[
@@ -1334,42 +1472,24 @@ def phase_plane_analysis_wrapper(
         peak_indices=spike_res.spike_indices,
     )
 
-    threshold_vals = []
-    thresh_marker_v = []
-    thresh_marker_dvdt = []
-    for idx in thresh_indices:
-        idx_i = int(idx)
-        if idx_i > 0 and dvdt[idx_i - 1] < dvdt_threshold <= dvdt[idx_i] and (dvdt[idx_i] - dvdt[idx_i - 1]) > 1e-12:
-            frac = float((dvdt_threshold - dvdt[idx_i - 1]) / (dvdt[idx_i] - dvdt[idx_i - 1]))
-            v_interp = float(v[idx_i - 1] + frac * (v[idx_i] - v[idx_i - 1]))
-            threshold_vals.append(v_interp)
-            thresh_marker_v.append(v_interp)
-            thresh_marker_dvdt.append(float(dvdt_threshold))
-        else:
-            threshold_vals.append(float(v[idx_i]))
-            thresh_marker_v.append(float(v[idx_i]))
-            thresh_marker_dvdt.append(float(dvdt[idx_i]))
-
-    max_marker_v = []
-    max_marker_dvdt = []
-    if spike_res.spike_indices is not None and len(spike_res.spike_indices) > 0:
-        win_s = max(1, int(0.002 * sampling_rate))
-        spk_max_vals = []
-        for pk in spike_res.spike_indices:
-            s_lo = max(0, int(pk) - win_s)
-            s_hi = int(pk) + 1
-            if s_hi > s_lo:
-                local_max = s_lo + int(np.argmax(dvdt[s_lo:s_hi]))
-                spk_max_vals.append(float(dvdt[local_max]))
-                max_marker_v.append(float(v[local_max]))
-                max_marker_dvdt.append(float(dvdt[local_max]))
-        max_dvdt_val = float(np.max(spk_max_vals)) if spk_max_vals else float(np.max(dvdt))
-    else:
-        max_dvdt_val = float(np.max(dvdt)) if len(dvdt) > 0 else 0.0
-        if len(dvdt) > 0:
-            g_idx = int(np.argmax(dvdt))
-            max_marker_v.append(float(v[g_idx]))
-            max_marker_dvdt.append(float(dvdt[g_idx]))
+    (
+        threshold_vals,
+        thresh_marker_v,
+        thresh_marker_dvdt,
+        max_marker_v,
+        max_marker_dvdt,
+        max_dvdt_val,
+        pp_starts,
+        pp_ends,
+    ) = _extract_phase_plane_markers_and_windows(
+        v=v,
+        dvdt=dvdt,
+        time=time,
+        sampling_rate=sampling_rate,
+        dvdt_threshold=dvdt_threshold,
+        thresh_indices=thresh_indices,
+        spike_indices=spike_res.spike_indices,
+    )
 
     metrics = {
         "voltage": v,
@@ -1382,6 +1502,8 @@ def phase_plane_analysis_wrapper(
         "_thresh_marker_dvdt": thresh_marker_dvdt,
         "_max_dvdt_marker_v": max_marker_v,
         "_max_dvdt_marker_dvdt": max_marker_dvdt,
+        "_spike_window_starts_s": pp_starts,
+        "_spike_window_ends_s": pp_ends,
         "threshold_dvdt": float(dvdt_threshold),
         "max_dvdt": max_dvdt_val,
         "trace_max_dvdt": float(np.max(dvdt)) if len(dvdt) > 0 else 0.0,

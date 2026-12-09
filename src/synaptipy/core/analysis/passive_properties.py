@@ -1717,6 +1717,7 @@ def _resolve_sweep_baseline(
         },
     ],
     plots=[
+        {"type": "trace_overlay", "start_time": "_rmp_start_s", "end_time": "_rmp_end_s"},
         {"type": "hlines", "data": ["_plot_rmp_mv"], "color": "r", "styles": ["solid"]},
         {
             "type": "hlines",
@@ -1758,6 +1759,8 @@ def run_rmp_analysis_wrapper(  # noqa: C901
         step_duration = kwargs.get("step_duration", 0.1)
 
         rmp_per_sweep: List[float] = []
+        used_starts: List[float] = []
+        used_ends: List[float] = []
         for sweep_data, sweep_time in zip(data_list, time_list):
             eff_start, eff_end = _resolve_sweep_baseline(
                 sweep_data,
@@ -1770,6 +1773,8 @@ def run_rmp_analysis_wrapper(  # noqa: C901
                 step_duration,
                 rs_artifact_blanking_ms,
             )
+            used_starts.append(float(eff_start))
+            used_ends.append(float(eff_end))
             sweep_result = calculate_rmp(sweep_data, sweep_time, (eff_start, eff_end))
             if sweep_result.is_valid and sweep_result.value is not None:
                 rmp_per_sweep.append(float(sweep_result.value))
@@ -1807,6 +1812,8 @@ def run_rmp_analysis_wrapper(  # noqa: C901
             "_plot_rmp_mv": rmp_mean + ljp_plot_offset,
             "_plot_rmp_plus_sd": rmp_mean + rmp_std + ljp_plot_offset,
             "_plot_rmp_minus_sd": rmp_mean - rmp_std + ljp_plot_offset,
+            "_rmp_start_s": used_starts[0] if used_starts else float(baseline_start),
+            "_rmp_end_s": used_ends[0] if used_ends else float(baseline_end),
         }
         return {"module_used": "passive_properties", "metrics": metrics}
 
@@ -1820,6 +1827,7 @@ def run_rmp_analysis_wrapper(  # noqa: C901
     label="Sag Ratio (Ih)",
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "trace_overlay", "start_time": "_sag_overlay_starts_s", "end_time": "_sag_overlay_ends_s"},
         {
             "type": "result_hlines",
             "keys": ["_plot_v_baseline", "_plot_v_peak", "_plot_v_ss"],
@@ -1929,6 +1937,24 @@ def run_sag_ratio_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
             metrics["_plot_v_baseline"] = metrics.get("v_baseline") if show_sag else float("nan")
             metrics["_plot_v_peak"] = metrics.get("v_peak") if show_sag else float("nan")
             metrics["_plot_v_ss"] = metrics.get("v_ss") if show_sag else float("nan")
+            metrics["_sag_overlay_starts_s"] = (
+                [
+                    float(kwargs.get("baseline_start", 0.0)),
+                    float(kwargs.get("peak_window_start", 0.1)),
+                    float(kwargs.get("ss_window_start", 0.8)),
+                ]
+                if show_sag
+                else []
+            )
+            metrics["_sag_overlay_ends_s"] = (
+                [
+                    float(kwargs.get("baseline_end", 0.1)),
+                    float(kwargs.get("peak_window_end", 0.3)),
+                    float(kwargs.get("ss_window_end", 1.0)),
+                ]
+                if show_sag
+                else []
+            )
         else:
             metrics = {"sag_ratio": None, "sag_error": "Sag ratio calculation failed (check windows)"}
 
@@ -1970,6 +1996,7 @@ def _is_current_unit(units: Optional[str]) -> bool:
     label="Input Resistance",
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "trace_overlay", "start_time": "_rin_overlay_starts_s", "end_time": "_rin_overlay_ends_s"},
         {
             "type": "result_hlines",
             "keys": ["baseline_voltage_mv", "steady_state_voltage_mv"],
@@ -2175,6 +2202,8 @@ def run_rin_analysis_wrapper(  # noqa: C901
                 "_used_baseline_end": baseline_end,
                 "_used_response_start": response_start,
                 "_used_response_end": response_end,
+                "_rin_overlay_starts_s": [float(baseline_start), float(response_start)],
+                "_rin_overlay_ends_s": [float(baseline_end), float(response_end)],
             }
         else:
             metrics = {
@@ -2219,11 +2248,8 @@ def run_rin_analysis_wrapper(  # noqa: C901
         },
         {
             "type": "trace_overlay",
-            "start_time": "_baseline_start_s",
-            "end_time": "_baseline_end_s",
-            "color": "#00cfff",
-            "width": 3,
-            "opacity": 50,
+            "start_time": "_tau_overlay_starts_s",
+            "end_time": "_tau_overlay_ends_s",
         },
     ],
     ui_params=[
@@ -2392,9 +2418,16 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
 
         metrics["_baseline_start_s"] = _baseline_start_s
         metrics["_baseline_end_s"] = _baseline_end_s
+        tau_starts = [float(_baseline_start_s), float(stim_start_time)]
+        tau_ends = [float(_baseline_end_s), float(stim_start_time + fit_duration)]
         if isinstance(decay_result, dict):
             metrics["_post_fit_time"] = decay_result.get("_fit_time", [])
             metrics["_post_fit_values"] = decay_result.get("_fit_values", [])
+            if metrics["_post_fit_time"] is not None and len(metrics["_post_fit_time"]) >= 2:
+                tau_starts.append(float(stim_end_time))
+                tau_ends.append(float(stim_end_time + fit_duration))
+        metrics["_tau_overlay_starts_s"] = tau_starts
+        metrics["_tau_overlay_ends_s"] = tau_ends
         return {"module_used": "passive_properties", "metrics": metrics}
 
     except (ValueError, TypeError, KeyError, IndexError) as e:
@@ -2409,6 +2442,7 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
     expects_list=True,
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "trace_overlay", "start_time": "_iv_overlay_starts_s", "end_time": "_iv_overlay_ends_s"},
         {
             "type": "popup_xy",
             "title": "I-V Curve",
@@ -2530,6 +2564,8 @@ def run_iv_curve_wrapper(
             "steady_state_voltages": results["steady_state_voltages"],
             "delta_vs": results["delta_vs"],
             "current_steps": results["current_steps"],
+            "_iv_overlay_starts_s": [float(baseline_window[0]), float(response_window[0])],
+            "_iv_overlay_ends_s": [float(baseline_window[1]), float(response_window[1])],
         }
         return {"module_used": "passive_properties", "metrics": metrics}
 
@@ -2541,6 +2577,11 @@ def run_iv_curve_wrapper(
 @AnalysisRegistry.register(
     "capacitance_analysis",
     label="Capacitance",
+    plots=[
+        {"name": "Trace", "type": "trace"},
+        {"type": "fill_between", "x": "_cap_int_x", "y1": "_cap_int_y", "y2": "_cap_int_base"},
+        {"type": "trace_overlay", "start_time": "_cap_overlay_starts_s", "end_time": "_cap_overlay_ends_s"},
+    ],
     ui_params=[
         {
             "name": "mode",
@@ -2658,6 +2699,8 @@ def run_capacitance_analysis_wrapper(
             "tau_ms": tau_ms,
             "rin_mohm": rin_result.value,
             "mode": mode,
+            "_cap_overlay_starts_s": [float(base_window[0]), float(resp_window[0])],
+            "_cap_overlay_ends_s": [float(base_window[1]), float(resp_window[1])],
         }
         if rs_mohm is not None:
             metrics["rs_cc_mohm"] = rs_mohm
@@ -2671,6 +2714,12 @@ def run_capacitance_analysis_wrapper(
                 "module_used": "passive_properties",
                 "metrics": {"error": "Failed to calculate Cm from Voltage-Clamp transient"},
             }
+        resp_mask = (time >= resp_window[0]) & (time <= resp_window[1])
+        ss_tail_start = resp_window[0] + 0.7 * max(0.0, resp_window[1] - resp_window[0])
+        ss_mask = (time >= ss_tail_start) & (time <= resp_window[1])
+        i_ss = float(np.mean(data[ss_mask])) if np.any(ss_mask) else float(np.median(data))
+        cap_x = time[resp_mask].tolist() if int(np.sum(resp_mask)) >= 2 else None
+        cap_y = data[resp_mask].tolist() if cap_x is not None else None
         return {
             "module_used": "passive_properties",
             "metrics": {
@@ -2678,6 +2727,11 @@ def run_capacitance_analysis_wrapper(
                 "capacitance_charge_pf": vc_result.get("capacitance_charge_pf"),
                 "series_resistance_mohm": vc_result["series_resistance_mohm"],
                 "mode": mode,
+                "_cap_overlay_starts_s": [float(base_window[0]), float(resp_window[0])],
+                "_cap_overlay_ends_s": [float(base_window[1]), float(resp_window[1])],
+                "_cap_int_x": cap_x,
+                "_cap_int_y": cap_y,
+                "_cap_int_base": i_ss if cap_x is not None else None,
             },
         }
     else:
