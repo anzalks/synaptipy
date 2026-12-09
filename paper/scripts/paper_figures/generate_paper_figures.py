@@ -28,6 +28,7 @@ def validate_inputs(repo_root: Path, scripts_dir: Path, paper_figures_dir: Path,
         scripts_dir / "generate_paper_tables.py",
         paper_figures_dir / "figure_01.py",
         paper_figures_dir / "figure_01_panel_a.py",
+        paper_figures_dir / "extended_data_figure_1_1.py",
         paper_figures_dir / "figure_02.py",
         paper_figures_dir / "figure_03.py",
         manifest_path,
@@ -87,6 +88,11 @@ def main():
         default=[1, 2, 3],
         help="List of figure numbers to plot (e.g., --figures 1 2). Default is all (1-3).",
     )
+    parser.add_argument(
+        "--extended-data",
+        action="store_true",
+        help="Also generate Extended Data Figure 1-1 (extended_data_figure_1_1.py).",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent.parent.parent
@@ -129,6 +135,9 @@ def main():
     for fig_num in args.figures:
         fig_script = paper_figures_dir / f"figure_{fig_num:02d}.py"
         run_script(fig_script)
+
+    if args.extended_data:
+        run_script(paper_figures_dir / "extended_data_figure_1_1.py")
 
     write_orchestrator_provenance(repo_root, args)
     print(f"\nSuccessfully generated requested figures: {args.figures}")
