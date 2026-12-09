@@ -65,23 +65,24 @@ def main():
         span = max_val - min_val
         lims = [min_val - span * 0.07, max_val + span * 0.19]
 
-        # 1:1 identity line
+        # 1:1 unity line (replaces self-plotted SynaptiPy reference triangles)
         ax.plot(
             lims,
             lims,
             "--",
-            color=COLORS["grey"],
-            linewidth=1.0,
-            alpha=0.65,
+            color=COLORS["dark_grey"] if "dark_grey" in COLORS else "#4D4D4D",
+            linewidth=1.15,
+            alpha=0.80,
+            label="1:1 unity line",
             zorder=1,
         )
 
-        # Concentric markers: eFEL (outer circle), IPFX (middle square), SynaptiPy (inner 1:1 triangle)
+        # Paired benchmark scatter series: eFEL (blue circles) and IPFX (red squares)
         ax.scatter(
             x_efel,
             y_syn,
             color=COLORS["blue"],
-            s=SCATTER_AREA * 1.75,
+            s=SCATTER_AREA * 1.45,
             alpha=0.86,
             edgecolors=COLORS["white"],
             linewidths=SCATTER_EDGE_WIDTH,
@@ -94,26 +95,13 @@ def main():
             x_ipfx,
             y_syn,
             color=COLORS["red"],
-            s=SCATTER_AREA * 0.80,
+            s=SCATTER_AREA * 0.85,
             alpha=0.88,
             edgecolors=COLORS["white"],
             linewidths=SCATTER_EDGE_WIDTH * 0.85,
             marker="s",
             label=f"IPFX (r = {r_i:.4f}, bias {mb_i:+.2f} {unit})",
             zorder=3,
-        )
-
-        ax.scatter(
-            y_syn,
-            y_syn,
-            color=COLORS["black"],
-            s=SCATTER_AREA * 0.42,
-            alpha=0.95,
-            edgecolors=COLORS["white"],
-            linewidths=SCATTER_EDGE_WIDTH * 0.70,
-            marker="^",
-            label="SynaptiPy (1:1 reference)",
-            zorder=4,
         )
 
         ax.set_xlim(lims)

@@ -11,9 +11,9 @@ Synaptipy manuscript.  To regenerate the figure::
 Two recording types are benchmarked separately:
 
   Dataset A  2023_04_11_0021.abf  spike_detection, all_trials, threshold=-20 mV
-             Single channel, 20 trials x 20 000 samples @ 20 kHz.
+             Single channel (IN0), 20 trials x 10 000 samples @ 20 kHz (0.5 s/trial).
   Dataset B  2023_04_11_0022.abf  event_detection_threshold, all_trials,
-             threshold=2.0 mV.  Four channels, 3 trials x 20 000 samples @ 20 kHz.
+             threshold=2.0 mV.  Four channels, 3 trials x 342 000 samples @ 20 kHz (17.1 s/trial).
 
 10 copies of each file are written to a temporary directory.
 Wall-clock time is measured for max_workers in [1, 2, 4, 6, 8] with 3 timed
@@ -76,7 +76,7 @@ from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E4
 _ABF_0021 = _REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
 _ABF_0022 = _REPO_ROOT / "examples" / "data" / "2023_04_11_0022.abf"
 
-# spike_detection on every individual trial (20 trials x 20 000 samples @ 20 kHz)
+# spike_detection on every individual trial (1 channel, 20 trials x 10 000 samples @ 20 kHz)
 _PIPELINE_0021 = [
     {
         "analysis": "spike_detection",
