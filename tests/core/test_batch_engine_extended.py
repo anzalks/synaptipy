@@ -375,3 +375,83 @@ class TestCrossFileBatchMode:
         df = engine.run_batch([rec1, rec2], pipeline, cross_file_average=True)
 
         assert "2 files" in df.iloc[0]["file_path"]
+
+
+# ---------------------------------------------------------------------------
+# Multi-worker parallel vs sequential determinism (Comment #16)
+# ---------------------------------------------------------------------------
+
+
+class TestParallelDeterminism:
+    def test_protocol_scoped_virtual_paths_respect_ram_budget(self, tmp_path):
+        """Protocol-scoped virtual paths (e.g. 'cell.nwb::Long Square') must resolve disk byte size."""
+        large_nwb = tmp_path / "cell_01.nwb"
+        with large_nwb.open("wb") as handle:
+            handle.truncate(200 * 1024 * 1024)
+
+        virtual_paths = [Path(f"{large_nwb}::Long Square"), Path(f"{large_nwb}::Short Square")]
+        engine = BatchAnalysisEngine(max_workers=4, max_ram_allocation_gb=0.5)
+        assert engine._effective_worker_count(virtual_paths) == 1
+
+    def test_random_seed_propagates_deterministically_per_file_index(self):
+        """Per-file seed derivation must produce identical stochastic draws regardless of worker order."""
+        reg_name = "_test_seeded_stochastic_metric"
+
+        @AnalysisRegistry.register(reg_name)
+        def _seeded_fn(data, time, sampling_rate, **kwargs):
+            return {"metrics": {"jitter_draw": float(np.random.uniform(0.0, 1.0))}}
+
+        try:
+            rec0, _ = _make_recording()
+            rec1, _ = _make_recording()
+            pipeline = [{"analysis": reg_name, "scope": "first_trial", "params": {}}]
+
+            df_a = BatchAnalysisEngine(max_workers=1, random_seed=12345).run_batch([rec0, rec1], pipeline)
+            df_b = BatchAnalysisEngine(max_workers=1, random_seed=12345).run_batch([rec0, rec1], pipeline)
+            np.testing.assert_allclose(df_a["jitter_draw"].to_numpy(), df_b["jitter_draw"].to_numpy(), rtol=0, atol=0)
+            assert df_a["jitter_draw"].iloc[0] != df_a["jitter_draw"].iloc[1]
+        finally:
+            AnalysisRegistry._registry.pop(reg_name, None)
+            AnalysisRegistry._metadata.pop(reg_name, None)
+
+    def test_parallel_vs_sequential_batch_exact_dataframe_determinism(self, tmp_path):
+        """Spawned ProcessPoolExecutor (max_workers=2) must match max_workers=1 row-for-row."""
+        import shutil
+
+        repo_root = Path(__file__).resolve().parents[2]
+        sample_abf = repo_root / "examples" / "data" / "2023_04_11_0021.abf"
+        assert sample_abf.is_file()
+
+        f1 = tmp_path / "cell_a.abf"
+        f2 = tmp_path / "cell_b.abf"
+        shutil.copy2(sample_abf, f1)
+        shutil.copy2(sample_abf, f2)
+
+        pipeline = [
+            {
+                "analysis": "spike_detection",
+                "scope": "selected_trials",
+                "params": {"trial_indices": "0,17", "threshold": -20.0, "dvdt_threshold": 20.0},
+            },
+            {
+                "analysis": "rmp_analysis",
+                "scope": "all_trials",
+                "params": {"baseline_start": 0.0, "baseline_end": 0.05},
+            },
+        ]
+
+        df_seq = BatchAnalysisEngine(max_workers=1, random_seed=2026).run_batch([f1, f2], pipeline)
+        df_par = BatchAnalysisEngine(max_workers=2, random_seed=2026).run_batch([f1, f2], pipeline)
+
+        assert list(df_seq.columns) == list(df_par.columns)
+        assert len(df_seq) == len(df_par) >= 6
+
+        timing_cols = {"batch_timestamp", "compute_time_s", "io_time_s"}
+        compare_cols = [c for c in df_seq.columns if c not in timing_cols and not c.startswith("_")]
+        pd.testing.assert_frame_equal(
+            df_seq[compare_cols].reset_index(drop=True),
+            df_par[compare_cols].reset_index(drop=True),
+            check_exact=False,
+            rtol=1e-12,
+            atol=1e-12,
+        )
