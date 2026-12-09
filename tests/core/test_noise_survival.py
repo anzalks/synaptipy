@@ -300,3 +300,62 @@ class TestPPRNoiseRobustness:
         result = self._calc_ppr(variants["pink"], t, known)
         if result["error"] is None:
             assert np.isfinite(result["ppr"]), "PPR is not finite under pink noise."
+
+
+# ---------------------------------------------------------------------------
+# Synaptic Event Detection: Ground-truth recovery under slow baseline drift + noise
+# ---------------------------------------------------------------------------
+
+
+class TestBaselineDriftAndQuiescentNoiseRecovery:
+    """Rolling median detrending + quiescent noise floor must recover known EPSCs under drift."""
+
+    def test_event_recovery_under_slow_baseline_drift_and_noise(self):
+        from synaptipy.core.analysis.synaptic_events import (
+            compute_local_pre_event_baseline,
+            run_event_detection_threshold_wrapper,
+        )
+
+        fs = 20000.0
+        t = np.arange(int(2.0 * fs), dtype=float) / fs
+        rng = np.random.default_rng(2026)
+
+        # Slow holding-current drift (20 pA linear ramp + 12 pA 0.5 Hz oscillation) + 0.8 pA thermal noise
+        drift = -40.0 + 10.0 * t + 12.0 * np.sin(2.0 * np.pi * 0.5 * t)
+        trace = drift + rng.normal(0.0, 0.8, size=len(t))
+
+        true_onsets_s = [0.25, 0.60, 0.95, 1.30, 1.65]
+        true_amp_pa = 14.0
+        for onset in true_onsets_s:
+            dt = np.maximum(0.0, t - onset)
+            shape = np.exp(-dt / 0.006) - np.exp(-dt / 0.00025)
+            shape[t < onset] = 0.0
+            shape /= float(np.max(shape))
+            trace -= true_amp_pa * shape
+
+        res = run_event_detection_threshold_wrapper(
+            trace,
+            t,
+            fs,
+            threshold=6.0,
+            direction="negative",
+            refractory_period=0.010,
+            rolling_baseline_window_ms=100.0,
+            use_quiescent_noise_floor=True,
+            quiescent_window_ms=25.0,
+        )["metrics"]
+
+        assert res["event_count"] == len(true_onsets_s)
+        np.testing.assert_allclose(abs(res["mean_amplitude"]), true_amp_pa, rtol=0.12)
+
+        peak_idx = np.round(np.asarray(res["_event_times"], dtype=float) * fs).astype(int)
+        pre_baselines = compute_local_pre_event_baseline(
+            trace,
+            peak_idx,
+            fs,
+            pre_event_window_ms=3.0,
+            polarity="negative",
+            baseline_method="pre_onset_mean",
+            onset_guard_ms=1.0,
+        )
+        np.testing.assert_allclose(float(np.mean(pre_baselines - trace[peak_idx])), true_amp_pa, rtol=0.12)

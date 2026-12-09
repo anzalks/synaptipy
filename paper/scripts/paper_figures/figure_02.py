@@ -116,6 +116,11 @@ def main():
         add_legend(ax, loc="upper left")
         leg = ax.get_legend()
         if leg is not None:
+            leg.set_frame_on(True)
+            leg.get_frame().set_facecolor("white")
+            leg.get_frame().set_alpha(0.86)
+            leg.get_frame().set_edgecolor("none")
+            leg.set_zorder(5)
             for handle in getattr(leg, "legend_handles", getattr(leg, "legendHandles", [])):
                 if hasattr(handle, "set_sizes"):
                     handle.set_sizes([SCATTER_AREA * 0.85])
