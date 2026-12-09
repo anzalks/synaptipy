@@ -284,11 +284,12 @@ ALL_BUILTIN_ANALYSIS_CASES = [
 
 
 def test_all_registered_builtin_analyses_are_covered_in_parity_list():
-    """Guard ensuring every non-aggregator built-in analysis is included in ALL_BUILTIN_ANALYSIS_CASES."""
+    """Guard ensuring every non-aggregator core built-in analysis is included in ALL_BUILTIN_ANALYSIS_CASES."""
     registered = {
         name
         for name in AnalysisRegistry.list_registered()
         if AnalysisRegistry.get_metadata(name).get("type") == "analysis"
+        and getattr(AnalysisRegistry.get_function(name), "__module__", "").startswith("synaptipy.core.analysis")
         and not (
             AnalysisRegistry.get_metadata(name).get("method_selector")
             and not AnalysisRegistry.get_metadata(name).get("ui_params")

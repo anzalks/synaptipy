@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 from scipy.stats import pearsonr, shapiro, spearmanr
+from scipy.stats import t as student_t
 
 # Fix for xarray/allensdk with NumPy 2.0+
 if not hasattr(np, "unicode_"):
@@ -35,9 +36,9 @@ if not hasattr(np, "VisibleDeprecationWarning"):
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
-from synaptipy.core.data_model import Channel, Recording
-from synaptipy.infrastructure.file_readers.neo_source_handle import NeoSourceHandle
+from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E402
+from synaptipy.core.data_model import Channel, Recording  # noqa: E402
+from synaptipy.infrastructure.file_readers.neo_source_handle import NeoSourceHandle  # noqa: E402
 
 CACHE_DIR = REPO_ROOT / "paper" / "data" / "allen_cache"
 OUT_DIR = REPO_ROOT / "paper" / "analysis_results"
@@ -301,7 +302,7 @@ def get_valid_sweeps(ephys_data, cell_id):
 # ── Plotting Helper ───────────────────────────────────────────────────────────
 
 
-def plot_cell_summaries(downloaded_cells):
+def plot_cell_summaries(downloaded_cells):  # noqa: C901
     log.info("Generating overlaid summary plots for each cell...")
 
     import matplotlib.pyplot as plt
@@ -322,9 +323,7 @@ def plot_cell_summaries(downloaded_cells):
 
         # Map sweep names to trial index
         sweep_to_trial = {}
-        for idx, t_name in enumerate(
-            ch_v._trial_names if hasattr(ch_v, "_trial_names") else range(len(ch_v.data_trials))
-        ):
+        for idx, t_name in enumerate(ch_v._trial_names if hasattr(ch_v, "_trial_names") else range(len(ch_v.data_trials))):
             seg_name = getattr(syn_rec.source_handle._block.segments[idx], "name", f"Sweep_{idx}")
             if seg_name.startswith("Sweep_"):
                 s_num = int(seg_name.split("_")[-1])
@@ -372,22 +371,16 @@ def plot_cell_summaries(downloaded_cells):
                     ax_act_i.plot(t, i, color=c, linewidth=0.8, alpha=0.7, rasterized=True)
 
             # Panel A: Active Sweeps (Voltage)
-            ax_act.text(
-                -0.05, 1.15, "A", transform=ax_act.transAxes, fontsize=18, fontweight="bold", va="top", ha="right"
-            )
+            ax_act.text(-0.05, 1.15, "A", transform=ax_act.transAxes, fontsize=18, fontweight="bold", va="top", ha="right")
             ax_act.set_title("Active Sweeps", loc="left", fontsize=14)
             ax_act.set_ylabel("Membrane Potential (mV)", fontsize=12)
 
             # Panel B: Passive Sweeps (Voltage)
-            ax_pass.text(
-                -0.05, 1.15, "B", transform=ax_pass.transAxes, fontsize=18, fontweight="bold", va="top", ha="right"
-            )
+            ax_pass.text(-0.05, 1.15, "B", transform=ax_pass.transAxes, fontsize=18, fontweight="bold", va="top", ha="right")
             ax_pass.set_title("Passive Sweeps", loc="left", fontsize=14)
 
             # Panel C: Active Protocol (Current)
-            ax_act_i.text(
-                -0.05, 1.15, "C", transform=ax_act_i.transAxes, fontsize=18, fontweight="bold", va="top", ha="right"
-            )
+            ax_act_i.text(-0.05, 1.15, "C", transform=ax_act_i.transAxes, fontsize=18, fontweight="bold", va="top", ha="right")
             ax_act_i.set_title("Active Protocol", loc="left", fontsize=14)
             ax_act_i.set_ylabel("Injected Current (pA)", fontsize=12)
             ax_act_i.set_xlabel("Time (s)", fontsize=12)
@@ -414,7 +407,7 @@ def plot_cell_summaries(downloaded_cells):
 
 class SynaptiPyRunner:
     @staticmethod
-    def run_spikes(
+    def run_spikes(  # noqa: C901
         syn_rec,
         sweep_name: str,
         s_t: float = None,
@@ -466,9 +459,7 @@ class SynaptiPyRunner:
             return {}
 
         trial_idx = -1
-        for i, t_name in enumerate(
-            ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))
-        ):
+        for i, t_name in enumerate(ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))):
             if getattr(syn_rec.source_handle._block.segments[i], "name", f"Sweep_{i}") == sweep_name:
                 trial_idx = i
                 break
@@ -505,7 +496,7 @@ class SynaptiPyRunner:
         return row_dict
 
     @staticmethod
-    def run_passive(syn_rec, sweep_name: str, i: np.ndarray, t: np.ndarray) -> dict:
+    def run_passive(syn_rec, sweep_name: str, i: np.ndarray, t: np.ndarray) -> dict:  # noqa: C901
         import neo
         import quantities as pq
 
@@ -514,9 +505,7 @@ class SynaptiPyRunner:
             return {}
 
         trial_idx = -1
-        for idx, t_name in enumerate(
-            ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))
-        ):
+        for idx, t_name in enumerate(ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))):
             if getattr(syn_rec.source_handle._block.segments[idx], "name", f"Sweep_{idx}") == sweep_name:
                 trial_idx = idx
                 break
@@ -633,6 +622,7 @@ class EFELRunner:
             "AP_amplitude",
             "fast_AHP",
             "ADP_peak_amplitude",
+            "Spikecount_stimint",
             "mean_frequency",
             "adaptation_index2",
             "ISI_CV",
@@ -649,10 +639,16 @@ class EFELRunner:
         for k in want:
             vals = r.get(k)
             out[k] = float(np.mean(vals)) if (vals is not None and len(vals) > 0) else np.nan
+        stim_dur_s = max(1e-6, (stim_end_ms - stim_start_ms) / 1000.0)
+        sc_stim = r.get("Spikecount_stimint")
+        if sc_stim is not None and len(sc_stim) > 0:
+            out["stim_window_rate_hz"] = float(sc_stim[0]) / stim_dur_s
+        else:
+            out["stim_window_rate_hz"] = float(out["n_spikes"]) / stim_dur_s if out["n_spikes"] > 0 else np.nan
         return out
 
     @staticmethod
-    def run_sweep_passive(v: np.ndarray, i: np.ndarray, t: np.ndarray) -> dict:
+    def run_sweep_passive(v: np.ndarray, i: np.ndarray, t: np.ndarray) -> dict:  # noqa: C901
         import efel
 
         step_info = detect_sustained_step(i, t, polarity="negative", min_duration_s=0.2, threshold_pa=10.0)
@@ -769,7 +765,7 @@ class IPFXRunner:
         return out
 
     @staticmethod
-    def run_sweep_passive(v: np.ndarray, i: np.ndarray, t: np.ndarray) -> dict:
+    def run_sweep_passive(v: np.ndarray, i: np.ndarray, t: np.ndarray) -> dict:  # noqa: C901
         import ipfx.subthresh_features as subT
 
         step_info = detect_sustained_step(i, t, polarity="negative", min_duration_s=0.2, threshold_pa=10.0)
@@ -931,7 +927,8 @@ def build_table1(downloaded_cells: list) -> pd.DataFrame:
                     "ipfx_adp_mV": ipfx_r.get("adp_amp", np.nan),
                     "syn_rate_hz": float(syn_r.get("window_frequency_hz", syn_r.get("mean_freq_hz", np.nan))),
                     "syn_inst_rate_hz": float(syn_r.get("mean_freq_hz", np.nan)),
-                    "efel_rate_hz": efel_r.get("mean_frequency", np.nan),
+                    "efel_rate_hz": efel_r.get("stim_window_rate_hz", np.nan),
+                    "efel_mean_freq_last_spike_hz": efel_r.get("mean_frequency", np.nan),
                     "ipfx_rate_hz": ipfx_r.get("avg_rate", np.nan),
                     "syn_max_freq_hz": float(syn_r.get("max_freq_hz", np.nan)),
                     "efel_max_freq_hz": np.nan,
@@ -995,6 +992,7 @@ def build_table2(downloaded_cells: list) -> pd.DataFrame:
             ipfx_r = IPFXRunner.run_sweep_passive(v, i, t)
 
             efel_rin = efel_r.get("ohmic_input_resistance", np.nan)
+            efel_rin_ssse = efel_r.get("ohmic_input_resistance_vb_ssse", np.nan)
             efel_sag_r1 = efel_r.get("sag_ratio1", np.nan)
             efel_sag_r2 = efel_r.get("sag_ratio2", np.nan)
             rows.append(
@@ -1004,15 +1002,15 @@ def build_table2(downloaded_cells: list) -> pd.DataFrame:
                     "syn_rmp_mV": float(syn_r.get("rmp_mv", np.nan)),
                     "efel_rmp_mV": efel_r.get("voltage_base", np.nan),
                     "ipfx_rmp_mV": ipfx_r.get("v_baseline", np.nan),
+                    # Steady-state Rin: eFEL ohmic_input_resistance_vb_ssse matches terminal steady-state deflection;
+                    # IPFX subthresh_features has no steady-state Rin function (subT.input_resistance uses min peak).
                     "syn_rin_mohm": syn_r.get("rin_mohm", np.nan),
-                    "efel_rin_mohm": efel_rin * 1000.0 if not np.isnan(efel_rin) else np.nan,
-                    "ipfx_rin_mohm": ipfx_r.get("input_resistance", np.nan),
+                    "efel_rin_mohm": efel_rin_ssse * 1000.0 if not np.isnan(efel_rin_ssse) else np.nan,
+                    "efel_ohmic_rin_mohm": efel_rin * 1000.0 if not np.isnan(efel_rin) else np.nan,
+                    "ipfx_rin_mohm": np.nan,
+                    # Peak Rin: IPFX voltage_deflection('min') / input_resistance; eFEL has no peak sag-trough Rin.
                     "syn_rin_peak_mohm": syn_r.get("rin_peak_mohm", np.nan),
-                    "efel_rin_peak_mohm": (
-                        efel_r.get("ohmic_input_resistance_vb_ssse", np.nan) * 1000.0
-                        if not np.isnan(efel_r.get("ohmic_input_resistance_vb_ssse", np.nan))
-                        else np.nan
-                    ),
+                    "efel_rin_peak_mohm": np.nan,
                     "ipfx_rin_peak_mohm": ipfx_r.get("peak_rin", np.nan),
                     "syn_tau_ms": syn_r.get("tau_ms", np.nan),
                     "efel_tau_ms": efel_r.get("time_constant", np.nan),
@@ -1040,14 +1038,94 @@ def build_table2(downloaded_cells: list) -> pd.DataFrame:
     return df
 
 
-# -- Render Markdown ----------------------------------------------------------
+# -- Render Markdown & Hierarchical Repeated-Measures Statistics --------------
 
 
-def _format_stat_entry(vs: dict, cell_r: float = np.nan) -> tuple:
-    """Build (data_structure_desc, stat_value_str) for the statistical table."""
+def _repeated_measures_loa_sd(sub: pd.DataFrame, diff: np.ndarray) -> float:
+    """One-way random-effects variance-component SD across and within cells (Bland and Altman, 2007)."""
+    n_sweeps = len(diff)
+    if "cell_id" not in sub.columns or n_sweeps < 3:
+        return float(np.std(diff, ddof=1)) if n_sweeps >= 2 else np.nan
+    work = sub.assign(_diff=diff)
+    counts = work.groupby("cell_id")["_diff"].count().to_numpy(dtype=float)
+    means = work.groupby("cell_id")["_diff"].mean().to_numpy(dtype=float)
+    k = len(counts)
+    if k < 2 or n_sweeps <= k:
+        return float(np.std(diff, ddof=1))
+    grand_mean = float(np.mean(diff))
+    ss_w = float(sum(((g["_diff"].to_numpy() - g["_diff"].mean()) ** 2).sum() for _, g in work.groupby("cell_id")))
+    ms_w = ss_w / (n_sweeps - k)
+    ss_b = float(np.sum(counts * (means - grand_mean) ** 2))
+    ms_b = ss_b / (k - 1)
+    m0 = (n_sweeps**2 - float(np.sum(counts**2))) / ((k - 1) * n_sweeps)
+    sigma2_total = ms_w + max(0.0, (ms_b - ms_w) / m0)
+    return float(np.sqrt(sigma2_total))
+
+
+def _cell_level_inference(sub: pd.DataFrame, ref_col: str, syn_col: str) -> tuple:
+    """Compute per-cell mean (r_cell, p_cell, bias_ci_low, bias_ci_high) across N independent cells."""
+    if "cell_id" not in sub.columns:
+        return np.nan, np.nan, np.nan, np.nan
+    cell_df = sub.groupby("cell_id")[[ref_col, syn_col]].mean(numeric_only=True).dropna()
+    n_cells = len(cell_df)
+    cell_diff = cell_df[syn_col] - cell_df[ref_col]
+    if n_cells >= 2:
+        se_cell = float(cell_diff.std(ddof=1) / np.sqrt(n_cells))
+        t_crit = float(student_t.ppf(0.975, df=n_cells - 1))
+        ci_low = float(cell_diff.mean()) - t_crit * se_cell
+        ci_high = float(cell_diff.mean()) + t_crit * se_cell
+    else:
+        ci_low, ci_high = np.nan, np.nan
+
+    if n_cells < 3:
+        return np.nan, np.nan, ci_low, ci_high
+    xv = cell_df[ref_col].to_numpy(dtype=float)
+    yv = cell_df[syn_col].to_numpy(dtype=float)
+    if np.allclose(xv, yv, rtol=1e-12, atol=1e-12):
+        return 1.0, 0.0, ci_low, ci_high
+    if np.std(xv) < 1e-12 or np.std(yv) < 1e-12:
+        return np.nan, np.nan, ci_low, ci_high
+    r_cell, p_cell = pearsonr(xv, yv)
+    return float(r_cell), float(p_cell), ci_low, ci_high
+
+
+def hierarchical_corr_summary(cmp_df: pd.DataFrame, ref_col: str, syn_col: str) -> dict:
+    """Summarize paired sweep and cell-clustered agreement statistics for (ref_col, syn_col)."""
+    if not ref_col or ref_col not in cmp_df.columns or syn_col not in cmp_df.columns:
+        return {"n": 0, "n_cells": 0, "r": np.nan, "p": np.nan, "r_cell": np.nan, "p_cell": np.nan}
+    cols = ["cell_id", ref_col, syn_col] if "cell_id" in cmp_df.columns else [ref_col, syn_col]
+    sub = cmp_df[cols].dropna().copy()
+    n_sweeps = len(sub)
+    n_cells = int(sub["cell_id"].nunique()) if "cell_id" in sub.columns and n_sweeps > 0 else 0
+    if n_sweeps < 3:
+        return {"n": n_sweeps, "n_cells": n_cells, "r": np.nan, "p": np.nan, "r_cell": np.nan, "p_cell": np.nan}
+
+    base = corr_summary(sub[ref_col].to_numpy(dtype=float), sub[syn_col].to_numpy(dtype=float))
+    diff = sub[syn_col].to_numpy(dtype=float) - sub[ref_col].to_numpy(dtype=float)
+    sd_rm = _repeated_measures_loa_sd(sub, diff)
+    mean_diff = float(np.mean(diff))
+    r_cell, p_cell, ci_low, ci_high = _cell_level_inference(sub, ref_col, syn_col)
+
+    base.update(
+        {
+            "n_cells": n_cells,
+            "r_cell": round(r_cell, 4) if not np.isnan(r_cell) else np.nan,
+            "p_cell": p_cell,
+            "bias_ci_lower": round(ci_low, 3) if not np.isnan(ci_low) else np.nan,
+            "bias_ci_upper": round(ci_high, 3) if not np.isnan(ci_high) else np.nan,
+            "rm_loa_lower": round(mean_diff - 1.96 * sd_rm, 3) if not np.isnan(sd_rm) else np.nan,
+            "rm_loa_upper": round(mean_diff + 1.96 * sd_rm, 3) if not np.isnan(sd_rm) else np.nan,
+        }
+    )
+    return base
+
+
+def _format_stat_entry(vs: dict, unit: str = "") -> tuple:
+    """Build (data_structure_desc, stat_value_str) for the eNeuro Statistical Table."""
     sw_w = vs.get("shapiro_w", np.nan)
     sw_p = vs.get("shapiro_p", np.nan)
     n = vs.get("n", 0)
+    n_cells = vs.get("n_cells", 0)
     if not np.isnan(sw_p) and n >= 8:
         norm_label = "Normal paired differences" if sw_p > 0.05 else "Non-normal paired differences"
         sw_str = f"Shapiro-Wilk *W* = {sw_w:.4f} (*p* = {fmt_p(sw_p)})"
@@ -1055,31 +1133,68 @@ def _format_stat_entry(vs: dict, cell_r: float = np.nan) -> tuple:
         norm_label = "Zero-variance paired differences"
         sw_str = "Shapiro-Wilk N/A (exact identity)"
     else:
-        norm_label = "Small sample (*n* < 8)"
+        norm_label = f"Small sample (*N* = {n_cells}, *n* = {n})"
         sw_str = "Shapiro-Wilk N/A"
 
-    parts = [f"*r* = {vs['r']:.4f} (*p* = {fmt_p(vs['p'])})"]
+    r_cell = vs.get("r_cell", np.nan)
+    p_cell = vs.get("p_cell", np.nan)
+    parts = []
+    if not np.isnan(r_cell):
+        parts.append(f"cell-mean *r* = {r_cell:.4f} (*p*_cell = {fmt_p(p_cell)}, *N* = {n_cells} cells)")
+    else:
+        parts.append(f"cell-mean *r* = N/A (*N* = {n_cells} cell)")
+    parts.append(f"sweep *r* = {vs['r']:.4f} (*n* = {n} sweeps)")
     if not np.isnan(vs.get("rho", np.nan)):
-        parts.append(f"Spearman *rho* = {vs['rho']:.4f} (*p* = {fmt_p(vs['p_rho'])})")
+        parts.append(f"Spearman *rho* = {vs['rho']:.4f}")
+    ci_l, ci_u = vs.get("bias_ci_lower", np.nan), vs.get("bias_ci_upper", np.nan)
+    if not np.isnan(ci_l) and not np.isnan(ci_u):
+        u_sfx = f" {unit}" if unit else ""
+        parts.append(f"cell-cluster bias 95% CI [{ci_l:+.2f}, {ci_u:+.2f}]{u_sfx}")
     parts.append(sw_str)
-    if not np.isnan(cell_r):
-        parts.append(f"cell-mean *r* = {cell_r:.4f}")
     return norm_label, "; ".join(parts)
 
 
-def _cell_level_r(cmp_df: pd.DataFrame, x_col: str, y_col: str) -> float:
-    """Compute cell-clustered Pearson r across per-cell means to guard against pseudoreplication."""
-    if "cell_id" not in cmp_df.columns or x_col not in cmp_df.columns or y_col not in cmp_df.columns:
-        return np.nan
-    grouped = cmp_df.groupby("cell_id")[[x_col, y_col]].mean(numeric_only=True).dropna()
-    if len(grouped) < 3:
-        return np.nan
-    xv = grouped[x_col].values
-    yv = grouped[y_col].values
-    if np.std(xv) < 1e-12 or np.std(yv) < 1e-12:
-        return np.nan
-    r_val, _ = pearsonr(xv, yv)
-    return float(r_val)
+def _next_stat_letter(stat_letter_idx: list) -> str:
+    idx = stat_letter_idx[0]
+    stat_letter_idx[0] += 1
+    if idx < 26:
+        return chr(ord("a") + idx)
+    return chr(ord("a") + (idx // 26) - 1) + chr(ord("a") + (idx % 26))
+
+
+def _record_stat_cell(vs: dict, unit: str, stat_table_rows: list, stat_letter_idx: list, show_counts: bool = True) -> str:
+    if np.isnan(vs.get("r", np.nan)):
+        return "N/A"
+    letter = _next_stat_letter(stat_letter_idx)
+    n = vs.get("n", 0)
+    n_cells = vs.get("n_cells", 0)
+    r_cell = vs.get("r_cell", np.nan)
+    p_cell = vs.get("p_cell", np.nan)
+    if not np.isnan(r_cell):
+        cell_part = f"*r*_cell = {r_cell:.4f}, *p*_cell = {fmt_p(p_cell)}"
+    else:
+        cell_part = "*r*_cell = N/A, *p*_cell = N/A"
+    cnt_part = f"; *N* = {n_cells}, *n* = {n}" if show_counts else ""
+    cell_text = f"{vs['r']:.4f} ({cell_part}{cnt_part})<sup>{letter}</sup>"
+
+    data_desc, stat_val = _format_stat_entry(vs, unit=unit)
+    test_name = (
+        f"Cell-clustered Pearson (*N* = {n_cells}) + sweep Pearson/Spearman (*n* = {n})"
+        if "Non-normal" in data_desc
+        else f"Cell-clustered Pearson (*N* = {n_cells}) + sweep Pearson (*n* = {n})"
+    )
+    stat_table_rows.append({"letter": letter, "data_structure": data_desc, "test": test_name, "power": stat_val})
+    return cell_text
+
+
+def _fmt_bias_cell(vs: dict, unit: str) -> str:
+    return f"{vs['bias']:+.3f} {unit}" if not np.isnan(vs.get("bias", np.nan)) else "N/A"
+
+
+def _fmt_rm_loa_cell(vs: dict, unit: str) -> str:
+    if np.isnan(vs.get("rm_loa_upper", np.nan)):
+        return "N/A"
+    return f"[{vs['rm_loa_lower']:+.2f}, {vs['rm_loa_upper']:+.2f}] {unit}"
 
 
 def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx: list) -> str:
@@ -1105,97 +1220,39 @@ def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     ]
     md = (
         "**Table 2-1: Statistical summary of SynaptiPy AP extraction vs. eFEL and IPFX "
-        "benchmarks (Allen Dataset, per-sweep means).**\n\n"
-    )
-    md += (
-        "| Metric | SynaptiPy vs IPFX Pearson *r* | Mean bias vs IPFX | LoA vs IPFX | "
-        "SynaptiPy vs eFEL Pearson *r* | Mean bias vs eFEL | LoA vs eFEL |\n"
-    )
-    md += (
+        "benchmarks (Allen Dataset, per-sweep means nested within cells).**\n\n"
+        "| Metric | SynaptiPy vs IPFX (*r*_sweep; *r*_cell, *p*_cell; *N*, *n*) | Mean bias vs IPFX | RM-LoA vs IPFX | "
+        "SynaptiPy vs eFEL (*r*_sweep; *r*_cell, *p*_cell; *N*, *n*) | Mean bias vs eFEL | RM-LoA vs eFEL |\n"
         "|--------|-------------------------------|-------------------|-------------|"
         "-------------------------------|-------------------|-------------|\n"
     )
 
-    def _next_letter():
-        idx = stat_letter_idx[0]
-        stat_letter_idx[0] += 1
-        if idx < 26:
-            return chr(ord("a") + idx)
-        return chr(ord("a") + (idx // 26) - 1) + chr(ord("a") + (idx % 26))
-
-    def _fmt_r_with_letter(vs, cell_r=np.nan):
-        if np.isnan(vs.get("r", np.nan)):
-            return "N/A"
-        letter = _next_letter()
-        p = vs.get("p", np.nan)
-        n = vs.get("n", 0)
-        s = f"{vs['r']:.4f} (*p* = {fmt_p(p)}, *n* = {n})<sup>{letter}</sup>"
-        data_desc, stat_val = _format_stat_entry(vs, cell_r=cell_r)
-        test_name = (
-            f"Pearson + Spearman correlation (two-sided, *n* = {n} sweeps)"
-            if "Non-normal" in data_desc
-            else f"Pearson correlation (two-sided, *n* = {n} sweeps)"
-        )
-        stat_table_rows.append(
-            {
-                "letter": letter,
-                "data_structure": data_desc,
-                "test": test_name,
-                "power": stat_val,
-            }
-        )
-        return s
-
-    def _fmt_bias(vs, unit):
-        return f"{vs['bias']:+.3f} {unit}" if not np.isnan(vs.get("bias", np.nan)) else "N/A"
-
-    def _fmt_loa(vs, unit):
-        if np.isnan(vs.get("loa_upper", np.nan)):
-            return "N/A"
-        return f"[{vs['loa_lower']:+.2f}, {vs['loa_upper']:+.2f}] {unit}"
-
     for label, s_col, e_col, i_col, unit in metrics:
         if s_col not in cmp_df.columns:
             continue
-        s = cmp_df[s_col].values
-
-        if e_col and e_col in cmp_df.columns:
-            e = cmp_df[e_col].values
-            vs_e = corr_summary(e, s)
-            cell_r_e = _cell_level_r(cmp_df, e_col, s_col)
-        else:
-            vs_e = dict(r=np.nan, p=np.nan, bias=np.nan, loa_upper=np.nan, loa_lower=np.nan, n=0)
-            cell_r_e = np.nan
-
-        if i_col and i_col in cmp_df.columns:
-            iv = cmp_df[i_col].values
-            vs_i = corr_summary(iv, s)
-            cell_r_i = _cell_level_r(cmp_df, i_col, s_col)
-        else:
-            vs_i = dict(r=np.nan, p=np.nan, bias=np.nan, loa_upper=np.nan, loa_lower=np.nan, n=0)
-            cell_r_i = np.nan
-
-        fmt_ipfx = _fmt_r_with_letter(vs_i, cell_r=cell_r_i) if not np.isnan(vs_i.get("r", np.nan)) else "N/A"
-        fmt_efel = _fmt_r_with_letter(vs_e, cell_r=cell_r_e) if not np.isnan(vs_e.get("r", np.nan)) else "N/A"
-
+        vs_i = hierarchical_corr_summary(cmp_df, i_col, s_col)
+        vs_e = hierarchical_corr_summary(cmp_df, e_col, s_col)
+        fmt_ipfx = _record_stat_cell(vs_i, unit, stat_table_rows, stat_letter_idx, show_counts=True)
+        fmt_efel = _record_stat_cell(vs_e, unit, stat_table_rows, stat_letter_idx, show_counts=True)
         md += (
-            f"| {label} | "
-            f"{fmt_ipfx} | {_fmt_bias(vs_i, unit)} | {_fmt_loa(vs_i, unit)} | "
-            f"{fmt_efel} | {_fmt_bias(vs_e, unit)} | {_fmt_loa(vs_e, unit)} |\n"
+            f"| {label} | {fmt_ipfx} | {_fmt_bias_cell(vs_i, unit)} | {_fmt_rm_loa_cell(vs_i, unit)} | "
+            f"{fmt_efel} | {_fmt_bias_cell(vs_e, unit)} | {_fmt_rm_loa_cell(vs_e, unit)} |\n"
         )
 
     n_sweeps = len(cmp_df)
     n_cells = int(cmp_df["cell_id"].nunique()) if "cell_id" in cmp_df.columns and not cmp_df.empty else 0
     md += (
-        f"\n*All correlations are Pearson's r (two-sided) with exact *p*-values and valid pair counts reported "
-        f"across *n* = {n_sweeps} sweeps nested within *N* = {n_cells} independent cells "
-        f"(cell-clustered mean correlations and non-parametric Spearman *rho* are reported in the Statistical Table). "
-        f"Bias = mean signed difference (SynaptiPy minus benchmark, per-sweep means). "
-        f"LoA = 95% Bland-Altman limits of agreement. "
-        f"SynaptiPy: BatchAnalysisEngine spike_detection (dV/dt threshold 20 V/s, refractory 2 ms). "
-        f"eFEL: BlueBrain eFEL at native sampling interval. "
-        f"IPFX: Allen IPFX SpikeFeatureExtractor, 9.9 kHz Bessel filter. "
-        f"Superscript letters refer to the statistical table. N/A = no direct benchmark equivalent.*"
+        f"\n*Pooled sweep-level Pearson r and cell-averaged Pearson r_cell with two-sided cell-level p_cell "
+        f"(df = N - 2) are reported across up to n = {n_sweeps} suprathreshold Long Square sweeps nested within "
+        f"N = {n_cells} primary visual cortex (VISp) cells (3-11 sweeps/cell; cell-cluster 95% bias CIs and "
+        f"Spearman rho are reported in the Statistical Table). Bias = mean signed difference (SynaptiPy minus "
+        f"benchmark, per-sweep means). RM-LoA = repeated-measures 95% Bland-Altman limits of agreement accounting "
+        f"for between- and within-cell variance components (Bland and Altman, 2007). SynaptiPy: BatchAnalysisEngine "
+        f"spike_detection (dV/dt threshold 20 V/s, refractory 2 ms, 9.9 kHz 4-pole Bessel onset filter, 0.1 ms "
+        f"derivative smoothing window). eFEL: BlueBrain eFEL (v5.7.24, DerivativeThreshold 20 V/s, "
+        f"interp_step = max(dt, 0.02 ms), stimulus-window firing rate via Spikecount_stimint). IPFX: Allen IPFX "
+        f"SpikeFeatureExtractor (v2.1.2, 9.9 kHz 4-pole Bessel low-pass filter). Superscript letters refer to the "
+        f"Statistical Table. N/A = insufficient independent cells (N < 3) or no direct benchmark equivalent.*"
     )
     return md
 
@@ -1208,95 +1265,42 @@ def make_table2_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
         ("Membrane Time Constant (ms)", "syn_tau_ms", "efel_tau_ms", "ipfx_tau_ms", "ms"),
         ("Sag Percentage (%)", "syn_sag_pct", "efel_sag_pct", "ipfx_sag_pct", "%"),
     ]
-    md = "**Table 2-2: Subthreshold passive properties benchmark on hyperpolarizing steps (Allen Dataset).**\n\n"
-    md += (
-        "| Metric | Valid *N* (eFEL / IPFX) | "
-        "SynaptiPy vs eFEL Pearson *r* | Mean bias vs eFEL | LoA vs eFEL | "
-        "SynaptiPy vs IPFX Pearson *r* | Mean bias vs IPFX | LoA vs IPFX |\n"
-    )
-    md += (
+    md = (
+        "**Table 2-2: Subthreshold passive properties benchmark on hyperpolarising steps (Allen Dataset).**\n\n"
+        "| Metric | Valid (*N*, *n*) | "
+        "SynaptiPy vs eFEL (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs eFEL | RM-LoA vs eFEL | "
+        "SynaptiPy vs IPFX (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs IPFX | RM-LoA vs IPFX |\n"
         "|--------|-------------------------|-------------------------------|-------------------"
         "|-------------|-------------------------------|-------------------|-------------|\n"
     )
 
-    def _next_letter():
-        idx = stat_letter_idx[0]
-        stat_letter_idx[0] += 1
-        if idx < 26:
-            return chr(ord("a") + idx)
-        return chr(ord("a") + (idx // 26) - 1) + chr(ord("a") + (idx % 26))
-
-    def _fmt_r_with_letter(vs, cell_r=np.nan):
-        if np.isnan(vs.get("r", np.nan)):
-            return "N/A"
-        letter = _next_letter()
-        p = vs.get("p", np.nan)
-        n = vs.get("n", 0)
-        s = f"{vs['r']:.4f} (*p* = {fmt_p(p)})<sup>{letter}</sup>"
-        data_desc, stat_val = _format_stat_entry(vs, cell_r=cell_r)
-        test_name = (
-            f"Pearson + Spearman correlation (two-sided, *n* = {n} sweeps)"
-            if "Non-normal" in data_desc
-            else f"Pearson correlation (two-sided, *n* = {n} sweeps)"
-        )
-        stat_table_rows.append(
-            {
-                "letter": letter,
-                "data_structure": data_desc,
-                "test": test_name,
-                "power": stat_val,
-            }
-        )
-        return s
-
-    def _fmt_bias(vs, unit):
-        return f"{vs['bias']:+.3f} {unit}" if not np.isnan(vs.get("bias", np.nan)) else "N/A"
-
-    def _fmt_loa(vs, unit):
-        if np.isnan(vs.get("loa_upper", np.nan)):
-            return "N/A"
-        return f"[{vs['loa_lower']:+.2f}, {vs['loa_upper']:+.2f}] {unit}"
-
     for label, s_col, e_col, i_col, unit in metrics:
         if s_col not in cmp_df.columns:
             continue
-        s = cmp_df[s_col].values
-
-        if e_col and e_col in cmp_df.columns:
-            e = cmp_df[e_col].values
-            vs_e = corr_summary(e, s)
-            cell_r_e = _cell_level_r(cmp_df, e_col, s_col)
-        else:
-            vs_e = dict(r=np.nan, p=np.nan, bias=np.nan, loa_upper=np.nan, loa_lower=np.nan, n=0)
-            cell_r_e = np.nan
-
-        if i_col and i_col in cmp_df.columns:
-            iv = cmp_df[i_col].values
-            vs_i = corr_summary(iv, s)
-            cell_r_i = _cell_level_r(cmp_df, i_col, s_col)
-        else:
-            vs_i = dict(r=np.nan, p=np.nan, bias=np.nan, loa_upper=np.nan, loa_lower=np.nan, n=0)
-            cell_r_i = np.nan
-
-        n_str = f"{vs_e['n']} / {vs_i['n']}" if vs_e["n"] != vs_i["n"] else f"{vs_e['n']}"
-
-        fmt_efel = _fmt_r_with_letter(vs_e, cell_r=cell_r_e) if not np.isnan(vs_e.get("r", np.nan)) else "N/A"
-        fmt_ipfx = _fmt_r_with_letter(vs_i, cell_r=cell_r_i) if not np.isnan(vs_i.get("r", np.nan)) else "N/A"
-
+        vs_e = hierarchical_corr_summary(cmp_df, e_col, s_col)
+        vs_i = hierarchical_corr_summary(cmp_df, i_col, s_col)
+        ref_vs = vs_e if vs_e.get("n", 0) > 0 else vs_i
+        n_str = f"*N* = {ref_vs.get('n_cells', 0)}, *n* = {ref_vs.get('n', 0)}"
+        fmt_efel = _record_stat_cell(vs_e, unit, stat_table_rows, stat_letter_idx, show_counts=False)
+        fmt_ipfx = _record_stat_cell(vs_i, unit, stat_table_rows, stat_letter_idx, show_counts=False)
         md += (
             f"| {label} | {n_str} | "
-            f"{fmt_efel} | {_fmt_bias(vs_e, unit)} | {_fmt_loa(vs_e, unit)} | "
-            f"{fmt_ipfx} | {_fmt_bias(vs_i, unit)} | {_fmt_loa(vs_i, unit)} |\n"
+            f"{fmt_efel} | {_fmt_bias_cell(vs_e, unit)} | {_fmt_rm_loa_cell(vs_e, unit)} | "
+            f"{fmt_ipfx} | {_fmt_bias_cell(vs_i, unit)} | {_fmt_rm_loa_cell(vs_i, unit)} |\n"
         )
 
+    n_sweeps = len(cmp_df)
     n_cells = int(cmp_df["cell_id"].nunique()) if "cell_id" in cmp_df.columns and not cmp_df.empty else 0
     md += (
-        f"\n*All correlations are Pearson's r (two-sided) with exact *p*-values reported across sweeps "
-        f"from *N* = {n_cells} independent cells (cell-clustered mean correlations and Spearman *rho* "
-        "are reported in the Statistical Table). "
-        "LoA = 95% Bland-Altman limits of agreement (mean +/- 1.96 SD of sweep-level differences). "
-        "Steady-State Rin uses the terminal step steady-state deflection; Peak Rin uses maximum hyperpolarizing "
-        "deflection. Superscript letters refer to the statistical table. N/A = no direct benchmark equivalent.*"
+        f"\n*Pooled sweep-level Pearson r and cell-averaged Pearson r_cell with two-sided cell-level p_cell "
+        f"(df = N - 2) are reported across n = {n_sweeps} hyperpolarising Long Square sweeps nested within "
+        f"N = {n_cells} VISp cells (4-11 sweeps/cell; cell-cluster 95% bias CIs and Spearman rho are reported in "
+        f"the Statistical Table). RM-LoA = repeated-measures 95% Bland-Altman limits of agreement (Bland and "
+        f"Altman, 2007). Steady-State Rin compares SynaptiPy terminal steady-state deflection against eFEL "
+        f"ohmic_input_resistance_vb_ssse (IPFX subthresh_features provides only peak trough deflection and is "
+        f"marked N/A). Peak Rin compares SynaptiPy 2-ms smoothed minimum sag trough deflection against IPFX "
+        f"unfiltered single-sample voltage_deflection('min') (eFEL provides only steady-state Rin and is marked "
+        f"N/A). Superscript letters refer to the Statistical Table.*"
     )
     return md
 
@@ -1310,19 +1314,15 @@ def make_stat_table_md(stat_table_rows: list) -> str:
     return md
 
 
-def main(argv=None):
+def main(argv=None):  # noqa: C901
     global CACHE_DIR, OUT_DIR, PLOTS_DIR, ctc
 
     parser = argparse.ArgumentParser(description="Generate SynaptiPy paper benchmark tables.")
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="Dataset manifest JSON.")
     parser.add_argument("--force", action="store_true", help="Regenerate CSV tables even if cached outputs exist.")
     parser.add_argument("--skip-plots", action="store_true", help="Skip raw per-cell verification plots.")
-    parser.add_argument(
-        "--no-paper-update", action="store_true", help="Do not rewrite the TABLES block in paper/paper.md."
-    )
-    parser.add_argument(
-        "--check-only", action="store_true", help="Validate manifest and paths without downloading data."
-    )
+    parser.add_argument("--no-paper-update", action="store_true", help="Do not rewrite the TABLES block in paper/paper.md.")
+    parser.add_argument("--check-only", action="store_true", help="Validate manifest and paths without downloading data.")
     parser.add_argument("--cache-dir", type=Path, default=CACHE_DIR, help="Allen NWB cache directory.")
     parser.add_argument("--output-dir", type=Path, default=OUT_DIR, help="Directory for generated CSV/JSON outputs.")
     parser.add_argument("--plots-dir", type=Path, default=PLOTS_DIR, help="Directory for raw verification plots.")
@@ -1366,8 +1366,7 @@ def main(argv=None):
         try:
             if not nwb_path.exists():
                 log.info(
-                    f"[Download {len(downloaded_cells) + 1}/{len(manifest_cell_targets)}] "
-                    f"Fetching Cell {cell_id} ..."
+                    f"[Download {len(downloaded_cells) + 1}/{len(manifest_cell_targets)}] " f"Fetching Cell {cell_id} ..."
                 )
             ephys_data = ctc.get_ephys_data(cell_id, file_name=str(nwb_path))
             downloaded_cells.append((cell_id, structure, ephys_data, nwb_path))

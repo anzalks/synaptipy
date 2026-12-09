@@ -556,3 +556,37 @@ def test_dsp_bessel_mag_gaussian_hp_comb_dc_and_drift_qc() -> None:
     drifting = -70.0 + 2.5 * t + rng.normal(0.0, 0.2, size=t.size)
     qc = check_trace_quality(drifting, sampling_rate=fs)
     assert any("baseline drift" in w.lower() for w in qc["warnings"])
+
+
+def test_hierarchical_repeated_measures_table_stats() -> None:
+    """Verify cell-clustered inference (r_cell, p_cell) and Bland-Altman (2007) repeated-measures LoA."""
+    import importlib.util
+
+    import pandas as pd
+
+    script_path = Path(__file__).resolve().parents[2] / "paper" / "scripts" / "generate_paper_tables.py"
+    spec = importlib.util.spec_from_file_location("generate_paper_tables_mod", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Single-cell subset (N=1, n=4) must report r_cell=NaN, p_cell=NaN (no pseudoreplication)
+    df_one = pd.DataFrame({"cell_id": [101, 101, 101, 101], "ref": [1.0, 2.0, 3.0, 4.0], "syn": [1.1, 2.1, 2.9, 4.2]})
+    res_one = mod.hierarchical_corr_summary(df_one, "ref", "syn")
+    assert res_one["n_cells"] == 1 and res_one["n"] == 4
+    assert math.isnan(res_one["r_cell"]) and math.isnan(res_one["p_cell"])
+
+    # Clustered cohort (N=4 cells, 3 sweeps/cell) with between-cell offset variance
+    rows = []
+    for cid, base_v, cell_bias in [(1, 10.0, -2.0), (2, 20.0, -0.5), (3, 30.0, +0.8), (4, 40.0, +2.2)]:
+        for j, delta in enumerate((-0.1, 0.0, +0.1)):
+            ref_v = base_v + j
+            rows.append({"cell_id": cid, "ref": ref_v, "syn": ref_v + cell_bias + delta})
+    df_multi = pd.DataFrame(rows)
+    res_multi = mod.hierarchical_corr_summary(df_multi, "ref", "syn")
+    assert res_multi["n_cells"] == 4 and res_multi["n"] == 12
+    assert res_multi["r_cell"] > 0.99 and res_multi["p_cell"] < 0.01
+    # Repeated-measures LoA span must be >= naive sweep-level LoA span when between-cell variance dominates
+    rm_span = res_multi["rm_loa_upper"] - res_multi["rm_loa_lower"]
+    naive_span = res_multi["loa_upper"] - res_multi["loa_lower"]
+    assert rm_span >= naive_span - 1e-3
