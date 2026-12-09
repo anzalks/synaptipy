@@ -1,0 +1,54 @@
+{
+  "canonical_recording": "examples/data/2023_04_11_0021.abf (Trial 18 / 0-based Sweep 17)",
+  "parameters": {
+    "baseline_end_s": 0.04,
+    "window_start_s": 0.05,
+    "window_end_s": 0.45
+  },
+  "code_metrics": {
+    "synaptipy": {
+      "file": "synaptipy_window_auc_plugin.py",
+      "executable_loc": 59,
+      "declarative_schema_loc": 7,
+      "explicit_gui_or_plot_boilerplate_loc": 0,
+      "top_level_classes": 0,
+      "top_level_functions": 1
+    },
+    "sanpy": {
+      "file": "sanpy_window_auc_plugin.py",
+      "executable_loc": 76,
+      "declarative_schema_loc": 3,
+      "explicit_gui_or_plot_boilerplate_loc": 13,
+      "top_level_classes": 2,
+      "top_level_functions": 1
+    },
+    "spykeviewer": {
+      "file": "spykeviewer_window_auc_plugin.py",
+      "executable_loc": 34,
+      "declarative_schema_loc": 4,
+      "explicit_gui_or_plot_boilerplate_loc": 2,
+      "top_level_classes": 1,
+      "top_level_functions": 0
+    }
+  },
+  "synaptipy_execution": {
+    "baseline_mv": -66.650276,
+    "auc_mv_s": 5.672587,
+    "peak_deflection_mv": 110.143929,
+    "batch_auc_mv_s": 5.672587,
+    "batch_peak_deflection_mv": 110.143929,
+    "gui_vs_batch_abs_diff": 0.0
+  },
+  "sanpy_execution": {
+    "executed": true,
+    "sanpy_version": "0.2.3.post13",
+    "user_analysis_sweep17_auc_mv_s": 5.672587,
+    "user_analysis_sweep17_peak_deflection_mv": 110.143929,
+    "gui_plugin_sweep17": {
+      "baseline_mv": -66.650276,
+      "auc_mv_s": 5.672587,
+      "peak_deflection_mv": 110.143929
+    }
+  },
+  "synaptipy_vs_sanpy_auc_abs_diff": 0.0
+}

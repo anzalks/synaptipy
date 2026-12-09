@@ -17,7 +17,6 @@ from plot_utils import (  # noqa: E402
     COLORS,
     ENEURO_TWO_COL_IN,
     SCATTER_AREA,
-    SCATTER_EDGE_WIDTH,
     add_legend,
     add_panel_label,
     create_paper_figure,
@@ -76,15 +75,18 @@ def main():
             zorder=1,
         )
 
-        # Paired reference scatter series: SynaptiPy vs. eFEL (blue circles) and SynaptiPy vs. IPFX (red squares)
+        # Paired reference scatter series: semi-transparent fill with black marker outlines
+        efel_face = matplotlib.colors.to_rgba(COLORS["blue"], 0.48)
+        ipfx_face = matplotlib.colors.to_rgba(COLORS["red"], 0.50)
+        black_edge = matplotlib.colors.to_rgba(COLORS["black"], 0.85)
+
         ax.scatter(
             x_efel,
             y_syn,
-            color=COLORS["blue"],
-            s=SCATTER_AREA * 1.45,
-            alpha=0.86,
-            edgecolors=COLORS["white"],
-            linewidths=SCATTER_EDGE_WIDTH,
+            facecolors=efel_face,
+            s=SCATTER_AREA * 1.40,
+            edgecolors=black_edge,
+            linewidths=0.55,
             marker="o",
             label=f"SynaptiPy vs. eFEL (r = {r_e:.4f}, bias {mb_e:+.2f} {unit})",
             zorder=2,
@@ -93,11 +95,10 @@ def main():
         ax.scatter(
             x_ipfx,
             y_syn,
-            color=COLORS["red"],
+            facecolors=ipfx_face,
             s=SCATTER_AREA * 0.85,
-            alpha=0.88,
-            edgecolors=COLORS["white"],
-            linewidths=SCATTER_EDGE_WIDTH * 0.85,
+            edgecolors=black_edge,
+            linewidths=0.55,
             marker="s",
             label=f"SynaptiPy vs. IPFX (r = {r_i:.4f}, bias {mb_i:+.2f} {unit})",
             zorder=3,
