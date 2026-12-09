@@ -422,9 +422,7 @@ class AnalyserTab(QtWidgets.QWidget):
 
         # --- Sub-Tab Widget (Analysis Tabs) - Takes full width ---
         self.sub_tab_widget = QtWidgets.QTabWidget()
-        self.sub_tab_widget.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
-        )
+        self.sub_tab_widget.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
         self.sub_tab_widget.setTabPosition(QtWidgets.QTabWidget.TabPosition.North)
         self.sub_tab_widget.setMovable(True)
 
@@ -675,9 +673,7 @@ class AnalyserTab(QtWidgets.QWidget):
         # Filter for Recording items only
         recording_items = [item for item in self._analysis_items if item["target_type"] == "Recording"]
         if not recording_items:
-            QtWidgets.QMessageBox.warning(
-                self, "No Recordings", "No valid recording files selected for batch analysis."
-            )
+            QtWidgets.QMessageBox.warning(self, "No Recordings", "No valid recording files selected for batch analysis.")
             return
 
         from synaptipy.application.gui.batch_dialog import BatchAnalysisDialog
@@ -738,7 +734,16 @@ class AnalyserTab(QtWidgets.QWidget):
 
                     if registry_name:
                         scope = "all_trials"
-                        if meta_check and meta_check.get("requires_multi_trial", False):
+                        batch_cfg = (
+                            meta_check.get("batch_config")
+                            if meta_check and isinstance(meta_check.get("batch_config"), dict)
+                            else {}
+                        )
+                        if meta_check and (
+                            meta_check.get("requires_multi_trial", False)
+                            or meta_check.get("expects_list", False)
+                            or batch_cfg.get("expects_list", False)
+                        ):
                             scope = "channel_set"
                         elif getattr(current_tab, "data_source_combobox", None) is not None:
                             ds_val = current_tab.data_source_combobox.currentData()
@@ -1160,8 +1165,7 @@ class AnalyserTab(QtWidgets.QWidget):
                 count = self.central_analysis_item_combo.count()
                 items_len = len(self._analysis_items)
                 log.debug(
-                    f"Skipping tab update: combo box not ready (enabled={is_enabled}, "
-                    f"count={count}, items={items_len})"
+                    f"Skipping tab update: combo box not ready (enabled={is_enabled}, " f"count={count}, items={items_len})"
                 )
 
             if not item_selection_triggered and synced_x_range is not None:

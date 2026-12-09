@@ -825,9 +825,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             return
 
         vb = (
-            self.plot_widget.getViewBox()
-            if hasattr(self.plot_widget, "getViewBox")
-            else getattr(self.plot_widget, "vb", None)
+            self.plot_widget.getViewBox() if hasattr(self.plot_widget, "getViewBox") else getattr(self.plot_widget, "vb", None)
         )
         if vb is None:
             return
@@ -996,11 +994,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         and stores it in ``params[param_name]`` so the analysis wrapper
         receives it via **kwargs.
         """
-        if (
-            not self._secondary_channel_combobox
-            or not self._secondary_channel_param_name
-            or not self._selected_item_recording
-        ):
+        if not self._secondary_channel_combobox or not self._secondary_channel_param_name or not self._selected_item_recording:
             return
 
         sec_chan_id = self._secondary_channel_combobox.currentData()
@@ -1070,11 +1064,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
             # Fetch channel object
             channel = None
-            if (
-                channel_name
-                and self._selected_item_recording
-                and channel_name in self._selected_item_recording.channels
-            ):
+            if channel_name and self._selected_item_recording and channel_name in self._selected_item_recording.channels:
                 channel = self._selected_item_recording.channels[channel_name]
 
             if channel:
@@ -1167,11 +1157,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             is_voltage_clamp = False
             if self.signal_channel_combobox:
                 channel_name = self.signal_channel_combobox.currentData()
-                if (
-                    channel_name
-                    and self._selected_item_recording
-                    and channel_name in self._selected_item_recording.channels
-                ):
+                if channel_name and self._selected_item_recording and channel_name in self._selected_item_recording.channels:
                     ch = self._selected_item_recording.channels[channel_name]
                     units = ch.units or "V"
                     if "A" in units or "amp" in units.lower():
@@ -1233,12 +1219,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             target["frequency_hz"] = float(freq)
             target["mean_amplitude"] = float(mean_amp)
             target["amplitude_sd"] = float(amp_sd)
-            target["event_indices"] = (
-                indices.tolist() if isinstance(target.get("event_indices"), list) else indices.copy()
-            )
-            target["event_times"] = (
-                event_times.tolist() if isinstance(target.get("event_times"), list) else event_times.copy()
-            )
+            target["event_indices"] = indices.tolist() if isinstance(target.get("event_indices"), list) else indices.copy()
+            target["event_times"] = event_times.tolist() if isinstance(target.get("event_times"), list) else event_times.copy()
             target["event_amplitudes"] = (
                 amplitudes.tolist() if isinstance(target.get("event_amplitudes"), list) else amplitudes.copy()
             )
@@ -1378,9 +1360,14 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             log.debug(f"_execute_core_analysis: '{self.analysis_name}' not in registry — skipping silently.")
             return None
 
-        # Check if the analysis requires all trials
+        # Check if the analysis requires all trials (supports both requires_multi_trial and expects_list)
         metadata = AnalysisRegistry.get_metadata(self.analysis_name)
-        requires_multi_trial = metadata.get("requires_multi_trial", False)
+        batch_cfg = metadata.get("batch_config") if isinstance(metadata.get("batch_config"), dict) else {}
+        requires_multi_trial = bool(
+            metadata.get("requires_multi_trial", False)
+            or metadata.get("expects_list", False)
+            or batch_cfg.get("expects_list", False)
+        )
         supported_units = tuple(metadata.get("supported_channel_units", ()))
         channel_obj = (
             self._selected_item_recording.channels.get(self.signal_channel_combobox.currentData())
@@ -1396,14 +1383,17 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 actual_units = channel_units or "unknown units"
                 raise AnalysisNotConfigured(f"{analysis_label} requires a channel in {supported}, not {actual_units}.")
 
-        if channel_units and "channel_units" not in params:
-            try:
-                sig = inspect.signature(func)
-                has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                if has_var_kw or "channel_units" in sig.parameters:
-                    params["channel_units"] = channel_units
-            except (TypeError, ValueError):
-                pass
+        if channel_units and channel_units != "unknown":
+            if self.analysis_name == "rin_analysis":
+                params.setdefault("units", channel_units)
+            if "channel_units" not in params:
+                try:
+                    sig = inspect.signature(func)
+                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                    if has_var_kw or "channel_units" in sig.parameters:
+                        params["channel_units"] = channel_units
+                except (TypeError, ValueError):
+                    pass
 
         protocol_contexts = self._update_protocol_readiness(data)
         incompatible = [context for context in protocol_contexts if context.status == "incompatible"]
@@ -1509,11 +1499,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 if not data_list:
                     raise ValueError("Failed to load trial data.")
 
-                if (
-                    sec_channel is not None
-                    and self._secondary_channel_param_name
-                    and len(sec_data_list) == len(data_list)
-                ):
+                if sec_channel is not None and self._secondary_channel_param_name and len(sec_data_list) == len(data_list):
                     params[self._secondary_channel_param_name] = sec_data_list
 
                 # Call the function with lists
@@ -2263,21 +2249,14 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
     def _viz_event_markers(self, cfg, result):
         """Update interactive event markers from result."""
-        if (
-            isinstance(result, dict)
-            and "metrics" in result
-            and "event_indices" not in result
-            and "_result_obj" not in result
-        ):
+        if isinstance(result, dict) and "metrics" in result and "event_indices" not in result and "_result_obj" not in result:
             result = result["metrics"]
         raw_metrics = result if isinstance(result, dict) else {}
         # Unwrap _result_obj stored inside a metrics dict
         if isinstance(result, dict) and "_result_obj" in result:
             result = result["_result_obj"]
         is_obj = hasattr(result, "event_indices")
-        event_indices = (
-            result.event_indices if is_obj else (result.get("event_indices") if isinstance(result, dict) else None)
-        )
+        event_indices = result.event_indices if is_obj else (result.get("event_indices") if isinstance(result, dict) else None)
         orig_amps = (
             getattr(result, "event_amplitudes", None)
             if is_obj
@@ -2781,13 +2760,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         slope = self._val(result, slope_key)
         intercept = self._val(result, intercept_key)
 
-        if (
-            slope is not None
-            and intercept is not None
-            and np.isfinite(float(slope))
-            and np.isfinite(float(intercept))
-            and px
-        ):
+        if slope is not None and intercept is not None and np.isfinite(float(slope)) and np.isfinite(float(intercept)) and px:
             scale = float(cfg.get("x_scale", 1.0))
             y_min = float(slope) * (min(px) * scale) + float(intercept)
             y_max = float(slope) * (max(px) * scale) + float(intercept)

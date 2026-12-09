@@ -20,6 +20,7 @@ Author: Anzal K Shahul <anzal.ks@gmail.com>
 """
 
 import gc
+import inspect
 import logging
 import multiprocessing
 import traceback  # Added for stack trace logging
@@ -105,9 +106,7 @@ def _channel_matches_filter(channel_key: Any, channel: Any, channel_filter: Opti
     return bool(candidates & filter_set)
 
 
-def _build_read_whitelist(
-    channel_filter: Optional[List[str]], pipeline_config: List[Dict[str, Any]]
-) -> Optional[List[str]]:
+def _build_read_whitelist(channel_filter: Optional[List[str]], pipeline_config: List[Dict[str, Any]]) -> Optional[List[str]]:
     """Build reader whitelist unioning primary *channel_filter* with secondary channels."""
     if not channel_filter:
         return None
@@ -174,6 +173,29 @@ def _method_selector_error(analysis_name: Any, meta: Dict[str, Any]) -> str:
     methods = list(selector_map.values()) if isinstance(selector_map, dict) else []
     hint = f" Use one of: {', '.join(methods)}." if methods else ""
     return f"'{analysis_name}' is a UI group aggregator, not a standalone analysis.{hint}"
+
+
+def _inject_channel_units_param(
+    analysis_func: Optional[Callable],
+    analysis_name: Any,
+    params_dict: Dict[str, Any],
+    channel_units: Optional[str],
+) -> None:
+    """Forward physical channel units identically to MetadataDrivenAnalysisTab."""
+    units_str = str(channel_units or "").strip()
+    if not units_str or units_str == "unknown":
+        return
+    if analysis_name == "rin_analysis":
+        params_dict.setdefault("units", units_str)
+    if "channel_units" in params_dict or analysis_func is None:
+        return
+    try:
+        sig = inspect.signature(analysis_func)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw or "channel_units" in sig.parameters:
+            params_dict["channel_units"] = units_str
+    except (TypeError, ValueError):
+        pass
 
 
 class BatchAnalysisEngine:
@@ -245,9 +267,7 @@ class BatchAnalysisEngine:
             self.max_workers = cpu_count
         else:
             self.max_workers = max(1, int(max_workers))
-        self.max_ram_allocation_gb = (
-            max(0.5, float(max_ram_allocation_gb)) if max_ram_allocation_gb is not None else None
-        )
+        self.max_ram_allocation_gb = max(0.5, float(max_ram_allocation_gb)) if max_ram_allocation_gb is not None else None
 
     def cancel(self):
         """Request cancellation of the current batch run."""
@@ -389,10 +409,7 @@ class BatchAnalysisEngine:
         try:
             arr = np.asarray(value, dtype=float)
             summary = (
-                f"n={arr.size}, "
-                f"mean={np.nanmean(arr):.4g}, "
-                f"min={np.nanmin(arr):.4g}, "
-                f"max={np.nanmax(arr):.4g}"
+                f"n={arr.size}, " f"mean={np.nanmean(arr):.4g}, " f"min={np.nanmin(arr):.4g}, " f"max={np.nanmax(arr):.4g}"
             )
             return summary, (f"_{key}_raw", arr)
         except (ValueError, TypeError):
@@ -643,9 +660,7 @@ class BatchAnalysisEngine:
                 all_rows[orig_idx] = df_inline.to_dict("records") if not df_inline.empty else []
             except Exception as exc:  # noqa: BLE001
                 log.error("Inline recording failed: %s", exc, exc_info=True)
-                all_rows[orig_idx] = [
-                    {"file_name": file_name, "error": str(exc), "debug_trace": traceback.format_exc()}
-                ]
+                all_rows[orig_idx] = [{"file_name": file_name, "error": str(exc), "debug_trace": traceback.format_exc()}]
 
         if progress_callback:
             msg = "Batch cancelled." if self._cancelled else "Batch analysis complete."
@@ -705,9 +720,7 @@ class BatchAnalysisEngine:
         # Route to parallel executor when CPU and RAM limits allow it.
         effective_workers = self._effective_worker_count(files)
         if effective_workers > 1 and total_files > 1:
-            log.info(
-                "BatchAnalysisEngine: starting parallel batch (%d workers, %d files).", effective_workers, total_files
-            )
+            log.info("BatchAnalysisEngine: starting parallel batch (%d workers, %d files).", effective_workers, total_files)
             return self._run_batch_parallel(
                 files,
                 pipeline_config,
@@ -819,8 +832,7 @@ class BatchAnalysisEngine:
                             "analysis": analysis_name,
                             "scope": scope,
                             "error": (
-                                "This analysis requires a secondary channel. "
-                                "Set secondary_channel to its ID or name."
+                                "This analysis requires a secondary channel. " "Set secondary_channel to its ID or name."
                             ),
                         }
                     )
@@ -861,15 +873,11 @@ class BatchAnalysisEngine:
                         try:
                             if scope == "specific_trial":
                                 indices = [int(params.get("trial_index", 0))]
-                            elif scope in ("selected_trials", "selected_trials_average") and params.get(
-                                "trial_indices"
-                            ):
+                            elif scope in ("selected_trials", "selected_trials_average") and params.get("trial_indices"):
                                 from synaptipy.shared.utils import parse_trial_selection_string
 
                                 indices = sorted(
-                                    parse_trial_selection_string(
-                                        params["trial_indices"], channel.num_trials, strict=True
-                                    )
+                                    parse_trial_selection_string(params["trial_indices"], channel.num_trials, strict=True)
                                 )
                             elif scope == "first_trial":
                                 indices = [0]
@@ -936,9 +944,7 @@ class BatchAnalysisEngine:
                                 seg_t = np.asarray(segment_time, dtype=float)
                                 fs_ch = float(getattr(channel, "sampling_rate", 0.0) or 0.0)
                                 for prep_fn, prep_params in active_preprocessors:
-                                    scaled_seg = np.asarray(
-                                        prep_fn(scaled_seg, seg_t, fs_ch, **prep_params), dtype=float
-                                    )
+                                    scaled_seg = np.asarray(prep_fn(scaled_seg, seg_t, fs_ch, **prep_params), dtype=float)
                                 bucket["traces"].append(scaled_seg)
                                 bucket["times"].append(seg_t)
                                 if sec_channel is not None and sec_raw_data is not None and sec_raw_time is not None:
@@ -985,9 +991,7 @@ class BatchAnalysisEngine:
                         continue
                     master_secondary_trace: Optional[np.ndarray] = None
                     if per_file_sec_traces:
-                        sec_master_t, sec_master_tr = average_time_aligned_trials(
-                            per_file_sec_traces, per_file_sec_times
-                        )
+                        sec_master_t, sec_master_tr = average_time_aligned_trials(per_file_sec_traces, per_file_sec_times)
                         if sec_master_tr is not None and sec_master_t is not None:
                             if sec_master_tr.shape == master_trace.shape:
                                 master_secondary_trace = sec_master_tr
@@ -1001,8 +1005,7 @@ class BatchAnalysisEngine:
                     }
                     if secondary_key and master_secondary_trace is not None and secondary_key not in clean_params:
                         clean_params[secondary_key] = master_secondary_trace
-                    if analysis_name == "rin_analysis" and units:
-                        clean_params.setdefault("units", units)
+                    _inject_channel_units_param(analysis_func, analysis_name, clean_params, units)
                     meta = {
                         "file_name": "CROSS_FILE_MASTER_AVERAGE",
                         "file_path": f"CROSS_FILE_PROTOCOL_AVERAGE ({len(per_file_traces)} files)",
@@ -1435,8 +1438,7 @@ class BatchAnalysisEngine:
                                 "analysis": analysis_name,
                                 "scope": scope,
                                 "error": (
-                                    "This analysis requires a secondary channel. "
-                                    "Set secondary_channel to its ID or name."
+                                    "This analysis requires a secondary channel. " "Set secondary_channel to its ID or name."
                                 ),
                             }
                         ], None
@@ -1461,8 +1463,7 @@ class BatchAnalysisEngine:
                             "analysis": analysis_name,
                             "scope": scope,
                             "error": (
-                                "This analysis requires a secondary channel. "
-                                "Set secondary_channel to its ID or name."
+                                "This analysis requires a secondary channel. " "Set secondary_channel to its ID or name."
                             ),
                         }
                     ], None
@@ -1546,9 +1547,7 @@ class BatchAnalysisEngine:
                         from synaptipy.shared.utils import parse_trial_selection_string
 
                         try:
-                            parsed_indices = parse_trial_selection_string(
-                                trial_indices_str, len(context["data"]), strict=True
-                            )
+                            parsed_indices = parse_trial_selection_string(trial_indices_str, len(context["data"]), strict=True)
                             selected_indices = sorted(list(parsed_indices))
                         except ValueError as e:
                             log.error(f"Invalid trial selection string in {file_path.name}/{channel_name}: {e}")
@@ -1681,9 +1680,7 @@ class BatchAnalysisEngine:
                     from synaptipy.shared.utils import parse_trial_selection_string
 
                     try:
-                        parsed_indices = parse_trial_selection_string(
-                            trial_indices_str, channel.num_trials, strict=True
-                        )
+                        parsed_indices = parse_trial_selection_string(trial_indices_str, channel.num_trials, strict=True)
                         selected_indices = sorted(list(parsed_indices))
                     except ValueError as e:
                         log.error(f"Invalid trial selection string in {file_path.name}/{channel_name}: {e}")
@@ -1714,9 +1711,7 @@ class BatchAnalysisEngine:
                     from synaptipy.shared.utils import parse_trial_selection_string
 
                     try:
-                        parsed_indices = parse_trial_selection_string(
-                            trial_indices_str, channel.num_trials, strict=True
-                        )
+                        parsed_indices = parse_trial_selection_string(trial_indices_str, channel.num_trials, strict=True)
                         selected_indices = sorted(list(parsed_indices))
                     except ValueError as e:
                         log.error(f"Invalid trial selection string in {file_path.name}/{channel_name}: {e}")
@@ -1742,9 +1737,7 @@ class BatchAnalysisEngine:
                 else:
                     data = channel.get_averaged_data(trial_indices=selected_indices)
                     time = channel.get_relative_averaged_time_vector(trial_indices=selected_indices)
-                selected_trial_indices = (
-                    selected_indices if selected_indices is not None else list(range(channel.num_trials))
-                )
+                selected_trial_indices = selected_indices if selected_indices is not None else list(range(channel.num_trials))
 
             elif scope == "first_trial":
                 data = channel.get_data(0)
@@ -1919,8 +1912,7 @@ class BatchAnalysisEngine:
                     p = params.copy()
                     p.pop("trial_index", None)
                     p.pop("trial_indices", None)
-                    if analysis_name == "rin_analysis" and channel_units and channel_units != "unknown":
-                        p.setdefault("units", channel_units)
+                    _inject_channel_units_param(analysis_func, analysis_name, p, channel_units)
                     if secondary_channel is not None:
                         trace = secondary_trace(trial_idx)
                         if trace is None:
@@ -2004,13 +1996,10 @@ class BatchAnalysisEngine:
                         list_params = params.copy()
                         list_params.pop("trial_indices", None)
                         list_params.pop("trial_index", None)
-                        if analysis_name == "rin_analysis" and channel_units and channel_units != "unknown":
-                            list_params.setdefault("units", channel_units)
+                        _inject_channel_units_param(analysis_func, analysis_name, list_params, channel_units)
                         if secondary_channel is not None:
                             list_params[secondary_param_name] = secondary_trial_list()
-                        analysis_result = AnalysisRegistry.execute(
-                            analysis_name, data, time, sampling_rate, **list_params
-                        )
+                        analysis_result = AnalysisRegistry.execute(analysis_name, data, time, sampling_rate, **list_params)
                         res = analysis_result.export_row(
                             file_name=file_path.name,
                             file_path=str(file_path),
@@ -2035,9 +2024,7 @@ class BatchAnalysisEngine:
                                 from synaptipy.shared.utils import parse_trial_selection_string
 
                                 try:
-                                    parsed_indices = parse_trial_selection_string(
-                                        trial_indices_str, total_trials, strict=True
-                                    )
+                                    parsed_indices = parse_trial_selection_string(trial_indices_str, total_trials, strict=True)
                                     indices_list = sorted(list(parsed_indices))
                                 except ValueError as e:
                                     log.error(f"Invalid trial selection string in {file_path.name}/{channel_name}: {e}")

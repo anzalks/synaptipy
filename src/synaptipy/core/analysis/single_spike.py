@@ -177,9 +177,7 @@ def detect_spikes_threshold(  # noqa: C901
 
         peak_indices_list = []
         if peak_search_window_samples is None:
-            peak_search_window_samples = (
-                refractory_samples if refractory_samples > 0 else int(0.005 / (time[1] - time[0]))
-            )
+            peak_search_window_samples = refractory_samples if refractory_samples > 0 else int(0.005 / (time[1] - time[0]))
 
         last_accepted_crossing = -refractory_samples - 1 if refractory_samples > 0 else -1
         for idx_c, crossing_idx in enumerate(crossings):
@@ -223,9 +221,7 @@ def detect_spikes_threshold(  # noqa: C901
 
     except (ValueError, TypeError, KeyError, IndexError) as e:
         log.error(f"Error during spike detection: {e}", exc_info=True)
-        return SpikeTrainResult(
-            value=0, unit="spikes", is_valid=False, error_message=str(e), parameters=parameters or {}
-        )
+        return SpikeTrainResult(value=0, unit="spikes", is_valid=False, error_message=str(e), parameters=parameters or {})
 
 
 # ---------------------------------------------------------------------------
@@ -545,9 +541,7 @@ def calculate_spike_features(  # noqa: C901
         else:
             smoothed_ahp = ahp_waveforms
 
-        post_ap_mask = valid_ahp_mask & (
-            np.isnan(thresh_bcast) | (col_idxs_ahp >= np.maximum(1, ap_end_rel_indices[:, None]))
-        )
+        post_ap_mask = valid_ahp_mask & (np.isnan(thresh_bcast) | (col_idxs_ahp >= np.maximum(1, ap_end_rel_indices[:, None])))
         temp_ahp = np.where(post_ap_mask, smoothed_ahp, np.inf)
         fallback_all_ahp = np.where(valid_ahp_mask, smoothed_ahp, np.inf)
 
@@ -604,9 +598,7 @@ def calculate_spike_features(  # noqa: C901
 
         ahp_durations = np.full(n_spikes, np.nan)
         valid_ahp_dur = has_recovery & has_ap_end & (rec_rel_indices > ap_end_rel_indices)
-        ahp_durations[valid_ahp_dur] = (
-            (rec_rel_indices[valid_ahp_dur] - ap_end_rel_indices[valid_ahp_dur]) * dt * 1000.0
-        )
+        ahp_durations[valid_ahp_dur] = (rec_rel_indices[valid_ahp_dur] - ap_end_rel_indices[valid_ahp_dur]) * dt * 1000.0
 
         # --- ADP (variation-diminishing Gaussian-smoothed waveform, bounded before next AP onset) ---
         if ahp_max_samples > 3:
@@ -800,9 +792,7 @@ def analyze_multi_sweep_spikes(
             results.append(result)
         except (ValueError, TypeError, KeyError, IndexError) as e:
             log.error(f"Error analyzing sweep {i}: {e}")
-            error_result = SpikeTrainResult(
-                value=0, unit="spikes", is_valid=False, error_message=f"Sweep {i}: {str(e)}"
-            )
+            error_result = SpikeTrainResult(value=0, unit="spikes", is_valid=False, error_message=f"Sweep {i}: {str(e)}")
             error_result.metadata["sweep_index"] = i
             results.append(error_result)
     return results
@@ -906,9 +896,7 @@ def detect_threshold_kink(
     Returns array of threshold indices.
     """
     if peak_indices is None:
-        res = detect_spikes_threshold(
-            voltage, np.arange(len(voltage)) / sampling_rate, -20.0, int(0.002 * sampling_rate)
-        )
+        res = detect_spikes_threshold(voltage, np.arange(len(voltage)) / sampling_rate, -20.0, int(0.002 * sampling_rate))
         peak_indices = res.spike_indices
 
     dvdt = calculate_dvdt(voltage, sampling_rate, sigma_ms=0.1)
@@ -1046,7 +1034,8 @@ def run_spike_detection_wrapper(
     """Wrapper for spike detection. Returns namespaced schema."""
     try:
         ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
-        data = apply_ljp_correction(data, ljp_mv)
+        ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+        data = apply_ljp_correction(data, ljp_mv, units=ch_units)
         if "refractory_ms" in kwargs and float(kwargs["refractory_ms"]) >= 0:
             refractory_period = float(kwargs["refractory_ms"]) / 1000.0
         refractory_samples = int(refractory_period * sampling_rate)
@@ -1106,9 +1095,7 @@ def run_spike_detection_wrapper(
 
                 for key in valid_keys:
                     values = [
-                        getattr(f, key)
-                        for f in features_list
-                        if getattr(f, key) is not None and not np.isnan(getattr(f, key))
+                        getattr(f, key) for f in features_list if getattr(f, key) is not None and not np.isnan(getattr(f, key))
                     ]
                     if values:
                         stats[f"{key}_mean"] = float(np.mean(values))
@@ -1157,18 +1144,12 @@ def run_spike_detection_wrapper(
             ahp_t_list = [
                 float(f.ahp_time)
                 for f in features_list
-                if f.ahp_time is not None
-                and np.isfinite(f.ahp_time)
-                and f.trough_v is not None
-                and np.isfinite(f.trough_v)
+                if f.ahp_time is not None and np.isfinite(f.ahp_time) and f.trough_v is not None and np.isfinite(f.trough_v)
             ]
             ahp_v_list = [
                 float(f.trough_v) + ljp_mv
                 for f in features_list
-                if f.ahp_time is not None
-                and np.isfinite(f.ahp_time)
-                and f.trough_v is not None
-                and np.isfinite(f.trough_v)
+                if f.ahp_time is not None and np.isfinite(f.ahp_time) and f.trough_v is not None and np.isfinite(f.trough_v)
             ]
             metrics: Dict[str, Any] = {
                 "spike_count": n_spk,
@@ -1297,7 +1278,8 @@ def phase_plane_analysis_wrapper(
     kink_slope = kwargs.get("kink_slope", 10.0)
 
     ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
-    voltage = apply_ljp_correction(voltage, ljp_mv)
+    ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+    voltage = apply_ljp_correction(voltage, ljp_mv, units=ch_units)
     if time is None or len(time) != len(voltage):
         time = np.arange(len(voltage), dtype=float) / float(sampling_rate)
 
