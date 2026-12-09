@@ -63,21 +63,20 @@ def main():
         min_val = min(np.min(y_syn), np.min(x_efel), np.min(x_ipfx))
         max_val = max(np.max(y_syn), np.max(x_efel), np.max(x_ipfx))
         span = max_val - min_val
-        lims = [min_val - span * 0.07, max_val + span * 0.19]
+        lims = [min_val - span * 0.06, max_val + span * 0.27]
 
-        # 1:1 unity line (replaces self-plotted SynaptiPy reference triangles)
+        # 1:1 unity line (noted in figure caption; omitted from legend per field standard)
         ax.plot(
             lims,
             lims,
             "--",
             color=COLORS["dark_grey"] if "dark_grey" in COLORS else "#4D4D4D",
             linewidth=1.15,
-            alpha=0.80,
-            label="1:1 unity line",
+            alpha=0.75,
             zorder=1,
         )
 
-        # Paired benchmark scatter series: eFEL (blue circles) and IPFX (red squares)
+        # Paired reference scatter series: SynaptiPy vs. eFEL (blue circles) and SynaptiPy vs. IPFX (red squares)
         ax.scatter(
             x_efel,
             y_syn,
@@ -87,7 +86,7 @@ def main():
             edgecolors=COLORS["white"],
             linewidths=SCATTER_EDGE_WIDTH,
             marker="o",
-            label=f"eFEL (r = {r_e:.4f}, bias {mb_e:+.2f} {unit})",
+            label=f"SynaptiPy vs. eFEL (r = {r_e:.4f}, bias {mb_e:+.2f} {unit})",
             zorder=2,
         )
 
@@ -100,7 +99,7 @@ def main():
             edgecolors=COLORS["white"],
             linewidths=SCATTER_EDGE_WIDTH * 0.85,
             marker="s",
-            label=f"IPFX (r = {r_i:.4f}, bias {mb_i:+.2f} {unit})",
+            label=f"SynaptiPy vs. IPFX (r = {r_i:.4f}, bias {mb_i:+.2f} {unit})",
             zorder=3,
         )
 
@@ -110,7 +109,7 @@ def main():
 
         # Self-explanatory scientific axis labels (no floating subplot titles)
         add_panel_label(ax, panel_label, x=-0.20, y=1.03)
-        xlabel = f"Benchmark {metric_name} ({unit})"
+        xlabel = f"Reference {metric_name} ({unit})"
         ylabel = f"SynaptiPy {metric_name} ({unit})"
         style_scatter_axis(ax, unity_line=False, lims=lims, xlabel=xlabel, ylabel=ylabel)
         add_legend(ax, loc="upper left")
