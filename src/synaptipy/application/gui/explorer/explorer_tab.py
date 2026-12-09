@@ -584,7 +584,10 @@ class ExplorerTab(QtWidgets.QWidget):
             if spike_indices is not None and len(spike_indices) > 0:
                 idx_arr = np.asarray(spike_indices, dtype=int)
                 valid_mask = (idx_arr >= 0) & (idx_arr < len(trace_data))
-                y_vals = np.asarray(trace_data, dtype=float)[idx_arr[valid_mask]]
+                valid_idx = idx_arr[valid_mask]
+                y_vals = np.asarray(trace_data, dtype=float)[valid_idx]
+                if t_vec is not None and len(t_vec) == len(trace_data):
+                    return np.asarray(t_vec, dtype=float)[valid_idx], y_vals
                 return x_vals[valid_mask], y_vals
             if t_vec is not None and len(t_vec) == len(trace_data):
                 y_vals = np.interp(x_vals, np.asarray(t_vec, dtype=float), np.asarray(trace_data, dtype=float))

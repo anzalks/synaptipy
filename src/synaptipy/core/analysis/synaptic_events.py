@@ -944,6 +944,7 @@ def run_event_detection_threshold_wrapper(  # noqa: C901
             "_event_fit_values": event_fit_values if event_fit_values else None,
             "_local_baselines": local_baselines.tolist() if local_baselines.size > 0 else [],
             "_local_amplitudes": local_amplitudes.tolist() if local_amplitudes.size > 0 else [],
+            "artifact_mask": artifact_mask,
             "_result_obj": result,
         },
     }
@@ -1402,6 +1403,7 @@ def run_event_detection_template_wrapper(
             "_event_peaks": data[_idx].tolist() if len(_idx) > 0 else [],
             "_local_baselines": local_baselines.tolist() if local_baselines.size > 0 else [],
             "_local_amplitudes": local_amplitudes.tolist() if local_amplitudes.size > 0 else [],
+            "artifact_mask": artifact_mask,
             "_result_obj": result,
         },
     }

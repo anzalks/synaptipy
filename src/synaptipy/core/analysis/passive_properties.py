@@ -50,6 +50,20 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def ljp_offset_in_units(ljp_mv: float, units: str = "mV") -> float:
+    """Return the signed LJP shift expressed in *units* (0.0 for current traces)."""
+    if ljp_mv == 0.0:
+        return 0.0
+    u_norm = str(units or "mV").strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
+    if _is_current_unit(u_norm):
+        return 0.0
+    if u_norm in ("v", "volt", "volts"):
+        return float(ljp_mv) * 1e-3
+    if u_norm in ("uv", "microvolt", "microvolts"):
+        return float(ljp_mv) * 1000.0
+    return float(ljp_mv)
+
+
 def apply_ljp_correction(voltage: np.ndarray, ljp_mv: float, units: str = "mV") -> np.ndarray:
     """Return a copy of *voltage* with the Liquid Junction Potential subtracted.
 
@@ -1125,7 +1139,9 @@ def calculate_tau(  # noqa: C901
             p0 = [V_ss_guess, V_0_est, tau_est]
 
             try:
-                popt, pcov = curve_fit(_exp_growth, t_fit, V_fit, p0=p0, bounds=(lower_bounds, upper_bounds), maxfev=5000)
+                popt, pcov = curve_fit(
+                    _exp_growth, t_fit, V_fit, p0=p0, bounds=(lower_bounds, upper_bounds), maxfev=5000
+                )
             except RuntimeError:
                 log.warning("Optimal parameters not found for Tau (mono exponential fit).")
                 return {"tau_ms": float(np.nan), "_fit_time": [], "_fit_values": [], "r_squared": 0.0}
@@ -1191,7 +1207,9 @@ def calculate_tau(  # noqa: C901
             upper_bounds = [_v_hi, _v_range * 3, tau_max, _v_range * 3, tau_max]
 
             try:
-                popt, pcov = curve_fit(_bi_exp_growth, t_fit, V_fit, p0=p0, bounds=(lower_bounds, upper_bounds), maxfev=10000)
+                popt, pcov = curve_fit(
+                    _bi_exp_growth, t_fit, V_fit, p0=p0, bounds=(lower_bounds, upper_bounds), maxfev=10000
+                )
             except RuntimeError:
                 log.warning("Optimal parameters not found for Tau (bi-exponential fit).")
                 nan = float(np.nan)
@@ -1728,6 +1746,7 @@ def run_rmp_analysis_wrapper(  # noqa: C901
 
         ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
         ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+        ljp_plot_offset = ljp_offset_in_units(ljp_mv, units=ch_units)
         # Apply unit-aware LJP: V_true = V_recorded - LJP (per-sweep, before any calculation)
         data_list = [apply_ljp_correction(d, ljp_mv, units=ch_units) for d in data_list]
 
@@ -1785,9 +1804,9 @@ def run_rmp_analysis_wrapper(  # noqa: C901
             "sweep_indices": sweep_indices,
             "rmp_mv_plus_sd": rmp_mean + rmp_std,
             "rmp_mv_minus_sd": rmp_mean - rmp_std,
-            "_plot_rmp_mv": rmp_mean + ljp_mv,
-            "_plot_rmp_plus_sd": rmp_mean + rmp_std + ljp_mv,
-            "_plot_rmp_minus_sd": rmp_mean - rmp_std + ljp_mv,
+            "_plot_rmp_mv": rmp_mean + ljp_plot_offset,
+            "_plot_rmp_plus_sd": rmp_mean + rmp_std + ljp_plot_offset,
+            "_plot_rmp_minus_sd": rmp_mean - rmp_std + ljp_plot_offset,
         }
         return {"module_used": "passive_properties", "metrics": metrics}
 
@@ -2148,7 +2167,9 @@ def run_rin_analysis_wrapper(  # noqa: C901
                 "voltage_deflection_mv": result.voltage_deflection if result.voltage_deflection is not None else 0.0,
                 "current_injection_pa": result.current_injection if result.current_injection is not None else 0.0,
                 "baseline_voltage_mv": result.baseline_voltage if result.baseline_voltage is not None else 0.0,
-                "steady_state_voltage_mv": (result.steady_state_voltage if result.steady_state_voltage is not None else 0.0),
+                "steady_state_voltage_mv": (
+                    result.steady_state_voltage if result.steady_state_voltage is not None else 0.0
+                ),
                 "auto_detected": auto_detect_pulse,
                 "_used_baseline_start": baseline_start,
                 "_used_baseline_end": baseline_end,
@@ -2586,7 +2607,9 @@ def run_iv_curve_wrapper(
         },
     ],
 )
-def run_capacitance_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs) -> Dict[str, Any]:
+def run_capacitance_analysis_wrapper(
+    data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
+) -> Dict[str, Any]:
     """Wrapper for Capacitance analysis. Returns namespaced schema."""
     mode = kwargs.get("mode", "Current-Clamp")
     base_window = (kwargs.get("baseline_start_s", 0.0), kwargs.get("baseline_end_s", 0.1))

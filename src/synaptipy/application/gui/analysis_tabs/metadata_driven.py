@@ -825,17 +825,49 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             return
 
         vb = (
-            self.plot_widget.getViewBox() if hasattr(self.plot_widget, "getViewBox") else getattr(self.plot_widget, "vb", None)
+            self.plot_widget.getViewBox()
+            if hasattr(self.plot_widget, "getViewBox")
+            else getattr(self.plot_widget, "vb", None)
         )
         if vb is None:
             return
         pos = vb.mapSceneToView(ev.scenePos())
         clicked_time = pos.x()
+        clicked_y = pos.y()
         times = self._current_plot_data["time"]
-        if clicked_time < times[0] or clicked_time > times[-1]:
+        trace_vals = self._current_plot_data["data"]
+        if len(times) == 0 or clicked_time < times[0] or clicked_time > times[-1]:
             return
 
-        idx = int(np.argmin(np.abs(times - clicked_time)))
+        from synaptipy.shared.cursor_manager import _extract_viewbox_pixel_size, find_nearest_2d_point
+
+        view_rect = vb.viewRange() if hasattr(vb, "viewRange") else None
+        x_range = (
+            float(view_rect[0][1] - view_rect[0][0])
+            if view_rect and len(view_rect) >= 2
+            else float(times[-1] - times[0])
+        )
+        y_range = (
+            float(view_rect[1][1] - view_rect[1][0])
+            if view_rect and len(view_rect) >= 2
+            else float(np.nanmax(trace_vals) - np.nanmin(trace_vals))
+        )
+        px_w, px_h = _extract_viewbox_pixel_size(vb)
+        snapped = (
+            find_nearest_2d_point(
+                times,
+                trace_vals,
+                clicked_time,
+                clicked_y,
+                x_range if x_range != 0 else 1.0,
+                y_range if y_range != 0 else 1.0,
+                px_width=px_w,
+                px_height=px_h,
+            )
+            if len(trace_vals) == len(times)
+            else None
+        )
+        idx = snapped[0] if snapped is not None else int(np.argmin(np.abs(times - clicked_time)))
         if idx not in self._current_event_indices:
             self._current_event_indices.append(idx)
             self._current_event_indices.sort()
@@ -994,7 +1026,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         and stores it in ``params[param_name]`` so the analysis wrapper
         receives it via **kwargs.
         """
-        if not self._secondary_channel_combobox or not self._secondary_channel_param_name or not self._selected_item_recording:
+        if (
+            not self._secondary_channel_combobox
+            or not self._secondary_channel_param_name
+            or not self._selected_item_recording
+        ):
             return
 
         sec_chan_id = self._secondary_channel_combobox.currentData()
@@ -1064,7 +1100,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
             # Fetch channel object
             channel = None
-            if channel_name and self._selected_item_recording and channel_name in self._selected_item_recording.channels:
+            if (
+                channel_name
+                and self._selected_item_recording
+                and channel_name in self._selected_item_recording.channels
+            ):
                 channel = self._selected_item_recording.channels[channel_name]
 
             if channel:
@@ -1157,7 +1197,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             is_voltage_clamp = False
             if self.signal_channel_combobox:
                 channel_name = self.signal_channel_combobox.currentData()
-                if channel_name and self._selected_item_recording and channel_name in self._selected_item_recording.channels:
+                if (
+                    channel_name
+                    and self._selected_item_recording
+                    and channel_name in self._selected_item_recording.channels
+                ):
                     ch = self._selected_item_recording.channels[channel_name]
                     units = ch.units or "V"
                     if "A" in units or "amp" in units.lower():
@@ -1219,8 +1263,12 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             target["frequency_hz"] = float(freq)
             target["mean_amplitude"] = float(mean_amp)
             target["amplitude_sd"] = float(amp_sd)
-            target["event_indices"] = indices.tolist() if isinstance(target.get("event_indices"), list) else indices.copy()
-            target["event_times"] = event_times.tolist() if isinstance(target.get("event_times"), list) else event_times.copy()
+            target["event_indices"] = (
+                indices.tolist() if isinstance(target.get("event_indices"), list) else indices.copy()
+            )
+            target["event_times"] = (
+                event_times.tolist() if isinstance(target.get("event_times"), list) else event_times.copy()
+            )
             target["event_amplitudes"] = (
                 amplitudes.tolist() if isinstance(target.get("event_amplitudes"), list) else amplitudes.copy()
             )
@@ -1499,7 +1547,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 if not data_list:
                     raise ValueError("Failed to load trial data.")
 
-                if sec_channel is not None and self._secondary_channel_param_name and len(sec_data_list) == len(data_list):
+                if (
+                    sec_channel is not None
+                    and self._secondary_channel_param_name
+                    and len(sec_data_list) == len(data_list)
+                ):
                     params[self._secondary_channel_param_name] = sec_data_list
 
                 # Call the function with lists
@@ -1527,22 +1579,34 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 # Call the function with single arrays
                 results = AnalysisRegistry.execute(self.analysis_name, voltage, time, fs, **params)
                 res_dict = results.as_dict()
-                if win_offset > 0 and isinstance(res_dict.get("metrics"), dict):
+                full_len = len(self._current_plot_data.get("data", [])) if self._current_plot_data else 0
+                is_window_sliced = (win_offset > 0) or (0 < len(voltage) < full_len)
+                if is_window_sliced and isinstance(res_dict.get("metrics"), dict):
                     m = res_dict["metrics"]
-                    for idx_k in ("spike_indices", "event_indices", "threshold_indices"):
-                        if idx_k in m and m[idx_k] is not None:
+                    if win_offset > 0:
+                        for idx_k in ("spike_indices", "event_indices", "threshold_indices"):
+                            if idx_k in m and m[idx_k] is not None:
+                                try:
+                                    m[idx_k] = np.asarray(m[idx_k], dtype=int) + win_offset
+                                except Exception:
+                                    pass
+                        if "_result_obj" in m and hasattr(m["_result_obj"], "event_indices"):
                             try:
-                                m[idx_k] = np.asarray(m[idx_k], dtype=int) + win_offset
+                                if m["_result_obj"].event_indices is not None:
+                                    m["_result_obj"].event_indices = (
+                                        np.asarray(m["_result_obj"].event_indices, dtype=int) + win_offset
+                                    )
                             except Exception:
                                 pass
-                    if "_result_obj" in m and hasattr(m["_result_obj"], "event_indices"):
-                        try:
-                            if m["_result_obj"].event_indices is not None:
-                                m["_result_obj"].event_indices = (
-                                    np.asarray(m["_result_obj"].event_indices, dtype=int) + win_offset
-                                )
-                        except Exception:
-                            pass
+                    am_raw = m.get("artifact_mask")
+                    if am_raw is None and "_result_obj" in m and hasattr(m["_result_obj"], "artifact_mask"):
+                        am_raw = m["_result_obj"].artifact_mask
+                    if am_raw is not None and full_len > len(am_raw) and (win_offset + len(am_raw)) <= full_len:
+                        full_mask = np.zeros(full_len, dtype=bool)
+                        full_mask[win_offset : win_offset + len(am_raw)] = np.asarray(am_raw, dtype=bool)
+                        m["artifact_mask"] = full_mask
+                        if "_result_obj" in m and hasattr(m["_result_obj"], "artifact_mask"):
+                            m["_result_obj"].artifact_mask = full_mask
                 return res_dict
 
             return results.as_dict()
@@ -2249,14 +2313,21 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
     def _viz_event_markers(self, cfg, result):
         """Update interactive event markers from result."""
-        if isinstance(result, dict) and "metrics" in result and "event_indices" not in result and "_result_obj" not in result:
+        if (
+            isinstance(result, dict)
+            and "metrics" in result
+            and "event_indices" not in result
+            and "_result_obj" not in result
+        ):
             result = result["metrics"]
         raw_metrics = result if isinstance(result, dict) else {}
         # Unwrap _result_obj stored inside a metrics dict
         if isinstance(result, dict) and "_result_obj" in result:
             result = result["_result_obj"]
         is_obj = hasattr(result, "event_indices")
-        event_indices = result.event_indices if is_obj else (result.get("event_indices") if isinstance(result, dict) else None)
+        event_indices = (
+            result.event_indices if is_obj else (result.get("event_indices") if isinstance(result, dict) else None)
+        )
         orig_amps = (
             getattr(result, "event_amplitudes", None)
             if is_obj
@@ -2326,12 +2397,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if not self._artifact_curve_item:
             return
         artifact_mask = self._val(result, "artifact_mask")
+        if artifact_mask is None and isinstance(result, dict) and "_result_obj" in result:
+            artifact_mask = getattr(result["_result_obj"], "artifact_mask", None)
         if artifact_mask is not None and self._current_plot_data:
             full_data = self._current_plot_data["data"]
             full_time = self._current_plot_data["time"]
-            if len(full_data) == len(artifact_mask):
+            mask_arr = np.asarray(artifact_mask, dtype=bool)
+            if len(full_data) == len(mask_arr):
                 overlay = full_data.copy().astype(float)
-                overlay[~artifact_mask] = np.nan
+                overlay[~mask_arr] = np.nan
                 self._artifact_curve_item.setData(full_time, overlay, connect="finite")
                 self._artifact_curve_item.setVisible(True)
             else:
@@ -2760,7 +2834,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         slope = self._val(result, slope_key)
         intercept = self._val(result, intercept_key)
 
-        if slope is not None and intercept is not None and np.isfinite(float(slope)) and np.isfinite(float(intercept)) and px:
+        if (
+            slope is not None
+            and intercept is not None
+            and np.isfinite(float(slope))
+            and np.isfinite(float(intercept))
+            and px
+        ):
             scale = float(cfg.get("x_scale", 1.0))
             y_min = float(slope) * (min(px) * scale) + float(intercept)
             y_max = float(slope) * (max(px) * scale) + float(intercept)
