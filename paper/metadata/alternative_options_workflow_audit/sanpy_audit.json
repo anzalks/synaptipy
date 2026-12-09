@@ -1,0 +1,72 @@
+{
+  "tool": "SanPy",
+  "version": "0.2.3.post13",
+  "environment": {
+    "python": "3.11.13",
+    "sanpy-ephys": "0.2.3.post13",
+    "PyQt5": "5.15.11",
+    "qtpy": "2.4.3",
+    "pyqtgraph": "0.14.0",
+    "pyabf": "2.3.8",
+    "numpy": "2.4.6",
+    "scipy": "1.17.1",
+    "pandas": "3.1.2",
+    "tables": "3.11.1",
+    "h5py": "3.16.0"
+  },
+  "test_files": {
+    "abf": "examples/data/2023_04_11_0021.abf",
+    "wcp": "examples/data/240326_003.wcp",
+    "nwb_v1": "paper/data/allen_cache/cell_323865917.nwb",
+    "nwb_v2": "/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb"
+  },
+  "file_loaders_registered": [
+    ".abf",
+    ".atf",
+    ".sanpy"
+  ],
+  "tasks": {
+    "open_abf_and_single_sweep": {
+      "status": "supported",
+      "elapsed_ms": 558.2,
+      "num_sweeps": 20,
+      "initial_default_sweep": "0",
+      "visualised_spiking_sweep_0based": 17,
+      "notes": "Opens ABF2 via pyABF (defaulting to Sweep 0); '<' / '>' and Sweep dropdown navigate cleanly to spiking Sweep 17."
+    },
+    "multi_sweep_overlay": {
+      "status": "error",
+      "error": "TypeError: '>' not supported between instances of 'NoneType' and 'int'",
+      "traceback": "Traceback (most recent call last):\n  File \"/Users/anzalks/PycharmProjects/Synaptipy/paper/metadata/alternative_options_workflow_audit/scripts/run_sanpy_audit.py\", line 185, in main\n    dw.selectSweep(\"All\")\n  File \"/tmp/alternative_options_audit/sanpy_py313_env/lib/python3.11/site-packages/sanpy/interface/bDetectionWidget.py\", line 1107, in selectSweep\n    self.ba.fileLoader.setSweep(sweepNumber)\n  File \"/tmp/alternative_options_audit/sanpy_py313_env/lib/python3.11/site-packages/sanpy/fileloaders/fileLoader_base.py\", line 285, in setSweep\n    if currentSweep > self.numSweeps - 1:\n       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nTypeError: '>' not supported between instances of 'NoneType' and 'int'\n",
+      "notes": "Selecting 'All' in Sweep dropdown passes None to fileLoader_base.setSweep(None), crashing at line 285."
+    },
+    "trial_exclusion": {
+      "status": "not_supported_at_sweep_level",
+      "notes": "Sweep selector accepts only a single sweep index (0..19) or 'All'; no sweep-subset expression or per-sweep exclusion flag exists in GUI ('Plot Every Nth' logs TODO)."
+    },
+    "exporting": {
+      "status": "supported_csv_xlsx_only",
+      "detected_spikes_across_file": 112,
+      "displayed_sweep_0based": 17,
+      "csv_exported": true,
+      "exported_files": [
+        "analysis/sanpy_2023_04_11_0021_report.csv"
+      ],
+      "notes": "Exports per-spike feature report to CSV/XLSX; no built-in NWB export."
+    },
+    "open_wcp": {
+      "status": "unsupported",
+      "notes": "No .wcp loader registered; ignored in file/folder load."
+    },
+    "open_nwb": {
+      "status": "unsupported_builtin",
+      "notes": "Bundled loaders are ['.abf', '.atf', '.sanpy']; both NWB v1 (cell_323865917.nwb) and NWB 2.x are ignored unless a custom Python fileLoader plugin is written."
+    }
+  },
+  "screenshots": [
+    "screenshots/sanpy_01_open_abf_spiking_sweep17.png",
+    "screenshots/sanpy_02_overlay_all_sweeps_typeerror.png",
+    "screenshots/sanpy_03_spike_detection_and_csv_export.png",
+    "screenshots/sanpy_04_multi_format_folder_wcp_nwb_obstacle.png"
+  ]
+}

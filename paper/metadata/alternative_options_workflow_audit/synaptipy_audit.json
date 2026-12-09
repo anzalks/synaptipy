@@ -1,0 +1,69 @@
+{
+  "tool": "SynaptiPy",
+  "version": "0.1.9",
+  "environment": {
+    "python": "3.13.18",
+    "PySide6": "6.11.3",
+    "pyqtgraph": "0.14.0",
+    "neo": "0.14.4",
+    "pynwb": "3.1.2",
+    "hdmf": "4.1.0",
+    "pyabf": "2.3.8",
+    "numpy": "2.5.5",
+    "scipy": "1.18.1"
+  },
+  "test_files": {
+    "abf": "examples/data/2023_04_11_0021.abf",
+    "wcp": "examples/data/240326_003.wcp",
+    "nwb": "paper/data/allen_cache/cell_323865917.nwb"
+  },
+  "tasks": {
+    "open_abf_and_overlay": {
+      "status": "supported",
+      "elapsed_ms": 521.8,
+      "num_sweeps": 20,
+      "sampling_rate_hz": 20000.0,
+      "units": "mV"
+    },
+    "sweep_navigation": {
+      "status": "supported",
+      "zero_based_sweep": 17,
+      "one_based_trial_shown": "18 / 20",
+      "notes": "Dedicated '< Prev' and 'Next >' sweep buttons in Cycle Single Trial mode."
+    },
+    "trial_exclusion": {
+      "status": "supported",
+      "selection_expression": "0-16, 18-19",
+      "notes": "Range/exclusion selection, interleaved every-Nth selection, and manual trial marking."
+    },
+    "open_wcp": {
+      "status": "supported",
+      "elapsed_ms": 583.5,
+      "num_sweeps": 42,
+      "units": "pA"
+    },
+    "open_allen_nwb": {
+      "status": "supported",
+      "elapsed_ms": 3951.2,
+      "protocol_selected": "Long Square",
+      "num_sweeps_in_protocol": 16,
+      "units": "mV / pA (HDF5 NWBv1 rescue + Project Tree protocol splitting)"
+    },
+    "exporting": {
+      "status": "supported_csv_xlsx_nwb_svg_pdf",
+      "trial_analysed": "Trial 18 (0-based 17)",
+      "saved_result_rows": 1,
+      "csv_exported": true,
+      "nwb_exported": true
+    }
+  },
+  "screenshots": [
+    "screenshots/synaptipy_01_open_abf_overlay.png",
+    "screenshots/synaptipy_02_single_sweep_trial18.png",
+    "screenshots/synaptipy_03_trial_exclusion_subset.png",
+    "screenshots/synaptipy_04_open_wcp.png",
+    "screenshots/synaptipy_05_open_nwb_long_square_overlay.png",
+    "screenshots/synaptipy_06_exporter_csv_and_nwb.png"
+  ],
+  "stimfit_diagnostic_screenshot": "screenshots/stimfit_01_macos_arm64_install_build_diagnostic.png"
+}

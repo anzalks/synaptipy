@@ -1,0 +1,68 @@
+{
+  "tool": "PatchView",
+  "version": "0.3.7",
+  "environment": {
+    "python": "3.10.20",
+    "patchview": "0.3.7",
+    "PyQt5": "5.15.11",
+    "pyqtgraph": "0.13.1",
+    "numpy": "1.23.5",
+    "scipy": "1.12.0",
+    "pycairo": "1.29.2",
+    "matplotlib": "3.10.9",
+    "neo": "0.14.0",
+    "pyabf": "2.3.8",
+    "pynwb": "2.8.2",
+    "hdmf": "3.14.6",
+    "pylru": "1.2.1"
+  },
+  "test_files": {
+    "abf": "examples/data/2023_04_11_0021.abf",
+    "wcp": "examples/data/240326_003.wcp",
+    "nwb_v1": "paper/data/allen_cache/cell_323865917.nwb",
+    "nwb_v2": "/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb"
+  },
+  "tasks": {
+    "open_abf_and_overlay": {
+      "status": "supported",
+      "elapsed_ms": 1080.8,
+      "num_sweeps_detected": 20,
+      "notes": "Loaded ABF2 via Neo AxonIO; selecting Block node overlays all 20 sweeps + reconstructed command steps."
+    },
+    "sweep_navigation": {
+      "status": "error",
+      "zero_based_sweep": 17,
+      "error": "LinAlgError: Singular matrix",
+      "traceback": "Traceback (most recent call last):\n  File \"/Users/anzalks/PycharmProjects/Synaptipy/paper/metadata/alternative_options_workflow_audit/scripts/run_patchview_audit.py\", line 208, in main\n    win.update_trace_plot()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 6062, in update_trace_plot\n    self.plotSingleTrace_ABF(\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 6695, in plotSingleTrace_ABF\n    self.plot_alignedSpikes_SingleTrace(\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 7530, in plot_alignedSpikes_SingleTrace\n    mplWidget.figure.tight_layout()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/matplotlib/figure.py\", line 3647, in tight_layout\n    engine.execute(self)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/matplotlib/layout_engine.py\", line 188, in execute\n    kwargs = get_tight_layout_figure(\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/matplotlib/_tight_layout.py\", line 266, in get_tight_layout_figure\n    kwargs = _auto_adjust_subplotpars(fig, renderer,\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/matplotlib/_tight_layout.py\", line 85, in _auto_adjust_subplotpars\n    tight_bbox = fig.transFigure.inverted().transform_bbox(tight_bbox_raw)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/matplotlib/transforms.py\", line 1877, in inverted\n    self._inverted = Affine2D(inv(mtx), shorthand_name=shorthand_name)\n  File \"<__array_function__ internals>\", line 180, in inv\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/numpy/linalg/linalg.py\", line 552, in inv\n    ainv = _umath_linalg.inv(a, signature=signature, extobj=extobj)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/numpy/linalg/linalg.py\", line 89, in _raise_linalgerror_singular\n    raise LinAlgError(\"Singular matrix\")\nnumpy.linalg.LinAlgError: Singular matrix\n"
+    },
+    "trial_exclusion": {
+      "status": "error",
+      "nonzero_spiking_subset_error": null,
+      "with_baseline_sweep0_error": "FeatureError: Could not find given time in time vector",
+      "traceback": "Traceback (most recent call last):\n  File \"/Users/anzalks/PycharmProjects/Synaptipy/paper/metadata/alternative_options_workflow_audit/scripts/run_patchview_audit.py\", line 248, in main\n    win.update_trace_plot()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 6062, in update_trace_plot\n    self.plotSingleTrace_ABF(\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 6695, in plotSingleTrace_ABF\n    self.plot_alignedSpikes_SingleTrace(\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 7374, in plot_alignedSpikes_SingleTrace\n    ) = self.getSingleTraceFeature_ABF(trace, time, traceIdx)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 7014, in getSingleTraceFeature_ABF\n    EphysObject.process_spikes()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/ephys/ephys_extractor.py\", line 115, in process_spikes\n    self._process_individual_spikes()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/ephys/ephys_extractor.py\", line 125, in _process_individual_spikes\n    putative_spikes = ft.detect_putative_spikes(\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/ephys/ephys_features.py\", line 76, in detect_putative_spikes\n    end_index = find_time_index(t, end)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/ephys/ephys_features.py\", line 951, in find_time_index\n    raise FeatureError(\"Could not find given time in time vector\")\npatchview.ephys.ephys_features.FeatureError: Could not find given time in time vector\n"
+    },
+    "exporting": {
+      "status": "error",
+      "error": "HekaFileError: Could not read .dat file format",
+      "traceback": "Traceback (most recent call last):\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/PVdat2NWB.py\", line 56, in _HekaBundle\n    self.pvdat = HekaBundleInfo(datFile)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/HekaIO/HekaHelpers.py\", line 27, in __init__\n    self.readDatFile(filePath)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/HekaIO/HekaHelpers.py\", line 37, in readDatFile\n    assert ext == \".dat\", \"input needs to be a .dat file\"\nAssertionError: input needs to be a .dat file\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/Users/anzalks/PycharmProjects/Synaptipy/paper/metadata/alternative_options_workflow_audit/scripts/run_patchview_audit.py\", line 274, in main\n    win.saveNWB_clicked()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 3484, in saveNWB_clicked\n    pvNWB = self.makeNWBobject(ext)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 3447, in makeNWBobject\n    pv_ephy = dat2NWB(self.currentPulseTree.dat_file) # a pvEphy object\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/PVdat2NWB.py\", line 45, in __init__\n    self._HekaBundle(datFile)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/PVdat2NWB.py\", line 59, in _HekaBundle\n    raise HekaFileError(\"Could not read .dat file format\")\npatchview.utilitis.PVdat2NWB.HekaFileError: Could not read .dat file format\n"
+    },
+    "open_wcp": {
+      "status": "unsupported",
+      "tree_items": 0,
+      "notes": "MainWindow.update_pul branches only on .dat, .abf, and .nwb; .wcp yields 0 tree items."
+    },
+    "open_nwb": {
+      "status": "error_both_nwb_v1_and_v2",
+      "nwb_v1_error": "AssertionError: failed to load NWB file",
+      "nwb_v1_traceback": "Traceback (most recent call last):\n  File \"/Users/anzalks/PycharmProjects/Synaptipy/paper/metadata/alternative_options_workflow_audit/scripts/run_patchview_audit.py\", line 315, in main\n    win.update_pul(str(NWB_FILE), ext=\".nwb\")\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 5828, in update_pul\n    self.currentPulseTree.pvEphy = self.createPVEphyInstance(dat_file, self.getNWBClass()) # how to make this more general?\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/patchview.py\", line 5857, in createPVEphyInstance\n    return nwbClasss(dat_file)\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/pvEphy.py\", line 32, in __init__\n    assert readNWBStatus == 0, 'failed to load NWB file'\nAssertionError: failed to load NWB file\n",
+      "nwb_v2_traceback": "Traceback (most recent call last):\n  File \"/Users/anzalks/PycharmProjects/Synaptipy/paper/metadata/alternative_options_workflow_audit/scripts/run_patchview_audit.py\", line 309, in main\n    inst.getSweepGroups()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/pvEphy.py\", line 111, in getSweepGroups\n    self.sweepGroups = self.setPachviewSweepGroup()\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/pvEphy.py\", line 136, in setPachviewSweepGroup\n    sweepGroups = self.defineSweepGroups() # overwrite this function to define custom sweep groups\n  File \"/private/tmp/alternative_options_audit/patchview_037_env/lib/python3.10/site-packages/patchview/utilitis/pvEphy.py\", line 291, in defineSweepGroups\n    sweepIndies = list(set(list(self.nwbfile.sweep_table.sweep_number))) #range(self.totalNumOfSweeps)\nAttributeError: 'NoneType' object has no attribute 'sweep_number'\n"
+    }
+  },
+  "screenshots": [
+    "screenshots/patchview_01_open_abf_all_sweeps_overlay.png",
+    "screenshots/patchview_02_single_sweep_trial18_error.png",
+    "screenshots/patchview_03_multi_sweep_subset_selection_error.png",
+    "screenshots/patchview_04_export_abf_to_nwb_error.png",
+    "screenshots/patchview_05_open_nwb_error.png"
+  ]
+}
