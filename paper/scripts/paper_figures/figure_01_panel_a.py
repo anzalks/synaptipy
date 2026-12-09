@@ -1,88 +1,207 @@
-"""Clean, illustrative vector schematic for Figure 1A.
+"""Programmatic vector scientific illustration for Figure 1A.
 
-Designed with minimal, well-contained labels and rich vector iconography
-(patch-clamp soma/pipette, folded file icons, noisy-to-clean filter stages,
-biophysical waveform tiles, desktop GUI window, JSON config node, and
-multi-file batch/NWB/CSV icons) so zero text ever clips or spills over.
+Every electrophysiological waveform, curve fit, derivative trajectory, and
+measurement landmark in Figure 1A is computed mathematically from real
+patch-clamp recordings (`examples/data/2023_04_11_0021.abf`) or biophysical
+differential equations paired with SciPy filtering and least-squares fitting:
+  - Multi-Modality Inputs (left): organic pear-shaped pyramidal neuron with
+    whole-cell micropipette and 470 nm optical fiber; staggered dual-column
+    silicon probe with spatially decaying extracellular spike waveforms;
+    optical/generic time-series transients; direct format cards (ABF, WinWCP,
+    NWB v1/2, HEKA/CSV); dedicated Neo I/O Adapter card (+30 vendor formats);
+    and Unified Data Model (`Recording -> Channel -> Trial [1..n]`).
+  - SynaptiPy Analytical Core (center): zero-phase `sosfiltfilt` DSP strip
+    (50 Hz notch + low-pass + baseline detrend); 2x2 biophysical feature tiles
+    with fitted landmarks (Passive RC + Ih ODE with least-squares tau_m fit and
+    Sag double-arrow; real cortical AP with Thr, FWHM HW, Peak, fAHP, and true
+    numerical dV/dt-vs-Vm phase-plane loop; bi-exponential sPSCs with threshold
+    and tau_decay fit; Opto paired-pulse facilitation with residual-decay tail
+    and A1/A2 bars); and @AnalysisRegistry plugin widget synthesis.
+  - Dual-Mode Execution & Export (right): Interactive GUI Mode workspace with
+    real overlaid sweeps, Trial QC inclusion/exclusion, and draggable region,
+    coupled via `pipeline.json` to parallel Headless Batch workers exporting
+    Tidy CSV matrices and NWB 2.x archives.
 """
 
+import sys
 from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
 import matplotlib
-
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.patches import Circle, Ellipse, FancyArrowPatch, FancyBboxPatch, Polygon, Rectangle
+from scipy.interpolate import CubicSpline
+from scipy.optimize import curve_fit
+from scipy.signal import butter, iirnotch, sosfiltfilt, tf2sos
 
-# Accessible, high-contrast scientific palette
-INK = "#162A3D"
-MUTED = "#556B7D"
-CARD_BG = "#F8FAFC"
-CARD_EDGE = "#CBD5E1"
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
 
-BLUE = "#1565C0"
-BLUE_SOFT = "#E8F1FB"
-BLUE_LINE = "#90CAF9"
+REPO_ROOT = Path(__file__).resolve().parents[3]
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
 
-TEAL = "#00796B"
-TEAL_SOFT = "#E4F4F1"
-TEAL_LINE = "#80CBC4"
+from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter  # noqa: E402
 
-PURPLE = "#5E35B1"
-PURPLE_SOFT = "#EFEBF9"
-PURPLE_LINE = "#B39DDB"
+# Muted 4-tone Nature Methods / eNeuro print-editorial scientific palette
+INK = "#1D242E"
+CHARCOAL = "#343F4B"
+MUTED = "#5B6875"
+HAIRLINE = "#CBD5E1"
+MIST = "#F7F9FC"
+SURFACE = "#EEF3F8"
 
-AMBER = "#C65D00"
-AMBER_SOFT = "#FFF3E4"
-AMBER_LINE = "#FFCC80"
+SLATE = "#24527A"
+SLATE_MID = "#5E8BB4"
+SLATE_SOFT = "#E7F0F8"
 
-CRIMSON = "#C62828"
+SAGE = "#217265"
+SAGE_MID = "#62A69A"
+SAGE_SOFT = "#E4F3F0"
+
+CORAL = "#BF4738"
+CORAL_MID = "#DF887C"
+CORAL_SOFT = "#FCEEEB"
+
+OCHRE = "#9B681C"
+OCHRE_MID = "#CCA256"
+OCHRE_SOFT = "#FBF3E3"
 
 
-def _rbox(ax, x, y, w, h, fc=CARD_BG, ec=CARD_EDGE, lw=1.0, r=1.4, zorder=2):
-    patch = FancyBboxPatch(
-        (x, y),
-        w,
-        h,
-        boxstyle=f"round,pad=0.0,rounding_size={r}",
-        facecolor=fc,
-        edgecolor=ec,
-        linewidth=lw,
-        zorder=zorder,
+def _load_real_cortical_recording() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Load canonical cortical whole-cell current-clamp sweeps from 2023_04_11_0021.abf."""
+    abf_path = REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+    rec = NeoAdapter().read_recording(abf_path)
+    ch = next(iter(rec.channels.values()))
+    t_s = ch.get_relative_time_vector(17)
+    return t_s, ch.get_data(17), ch.get_data(0), ch.get_data(6)
+
+
+def _extract_upsampled_real_ap(t_s: np.ndarray, v_mv: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
+    """Extract the first real cortical AP from Trial 18 and spline-upsample to 200 kHz."""
+    dt = float(t_s[1] - t_s[0])
+    dv_dt = np.gradient(v_mv, dt) / 1000.0
+    crossings = np.where((dv_dt[:-1] < 20.0) & (dv_dt[1:] >= 20.0) & (t_s[:-1] > 0.05))[0]
+    c0 = int(crossings[0])
+    win_mask = (t_s >= t_s[c0] - 0.0020) & (t_s <= t_s[c0] + 0.0048)
+    t_win = t_s[win_mask] - (t_s[c0] - 0.0020)
+    v_win = v_mv[win_mask]
+
+    cs = CubicSpline(t_win, v_win)
+    t_fine = np.linspace(0.0, float(t_win[-1]), 1400)
+    v_fine = cs(t_fine)
+    dv_fine = cs(t_fine, 1) / 1000.0
+
+    idx_thr = int(np.where((dv_fine[:-1] < 20.0) & (dv_fine[1:] >= 20.0))[0][0])
+    idx_pk = int(np.argmax(v_fine))
+    idx_ahp = idx_pk + int(np.argmin(v_fine[idx_pk:]))
+    v_half = 0.5 * (v_fine[idx_thr] + v_fine[idx_pk])
+
+    t_hw1 = float(np.interp(v_half, v_fine[idx_thr : idx_pk + 1], t_fine[idx_thr : idx_pk + 1]))
+    fall_v = v_fine[idx_pk : idx_ahp + 1][::-1]
+    fall_t = t_fine[idx_pk : idx_ahp + 1][::-1]
+    t_hw2 = float(np.interp(v_half, fall_v, fall_t))
+
+    landmarks: Dict[str, Any] = {
+        "t_thr": float(t_fine[idx_thr]),
+        "v_thr": float(v_fine[idx_thr]),
+        "dv_thr": float(dv_fine[idx_thr]),
+        "t_pk": float(t_fine[idx_pk]),
+        "v_pk": float(v_fine[idx_pk]),
+        "t_ahp": float(t_fine[idx_ahp]),
+        "v_ahp": float(v_fine[idx_ahp]),
+        "v_half": float(v_half),
+        "t_hw1": t_hw1,
+        "t_hw2": t_hw2,
+        "idx_max_dv": int(np.argmax(dv_fine)),
+        "idx_min_dv": int(np.argmin(dv_fine)),
+    }
+    return t_fine, v_fine, dv_fine, landmarks
+
+
+def _simulate_rc_ih_steps() -> Tuple[np.ndarray, List[np.ndarray], np.ndarray, np.ndarray, float, float, float]:
+    """Integrate biophysical passive membrane + HCN (Ih) ODE across 3 hyperpolarizing steps."""
+    dt = 0.0005
+    t = np.arange(0.0, 1.0, dt)
+    v_rest, e_h, tau_m0, r_l, g_h_bar, tau_h = -65.0, -30.0, 0.022, 140.0, 0.36, 0.135
+
+    def m_inf(v):
+        return 1.0 / (1.0 + np.exp((v + 78.0) / 7.5))
+
+    traces: List[np.ndarray] = []
+    for i_na in (-0.035, -0.075, -0.120):
+        v = np.full_like(t, v_rest)
+        m = m_inf(v_rest)
+        m_rest = m
+        for k in range(1, t.size):
+            i_ext = i_na if (0.16 <= t[k - 1] <= 0.78) else 0.0
+            dv = (-(v[k - 1] - v_rest) - g_h_bar * (m * (v[k - 1] - e_h) - m_rest * (v_rest - e_h)) + r_l * i_ext) / tau_m0
+            dm = (m_inf(v[k - 1]) - m) / tau_h
+            v[k] = v[k - 1] + dt * dv
+            m = m + dt * dm
+        traces.append(v)
+
+    v_main = traces[-1]
+    idx_nadir = int(np.argmin(v_main))
+    fit_mask = (t >= 0.160) & (t <= t[idx_nadir] - 0.012)
+
+    def exp_charge(ts, amp, tau_c):
+        return v_rest + amp * (1.0 - np.exp(-(ts - 0.160) / tau_c))
+
+    popt, _ = curve_fit(exp_charge, t[fit_mask], v_main[fit_mask], p0=[-16.0, 0.022])
+    t_fit_plot = np.linspace(0.160, float(t[idx_nadir]), 120)
+    v_fit_curve = exp_charge(t_fit_plot, *popt)
+    v_ss = float(np.mean(v_main[(t >= 0.62) & (t <= 0.76)]))
+    return t, traces, t_fit_plot, v_fit_curve, float(t[idx_nadir]), float(v_main[idx_nadir]), v_ss
+
+
+def _card(
+    ax,
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    fc: str = "white",
+    ec: str = HAIRLINE,
+    lw: float = 0.65,
+    r: float = 0.65,
+    zorder: float = 2.0,
+) -> None:
+    ax.add_patch(
+        FancyBboxPatch(
+            (x, y),
+            w,
+            h,
+            boxstyle=f"round,pad=0.0,rounding_size={r}",
+            facecolor=fc,
+            edgecolor=ec,
+            linewidth=lw,
+            zorder=zorder,
+        )
     )
-    ax.add_patch(patch)
-    return patch
 
 
-def _stage_header(ax, x, y, w, h, color, num_str, title, scale):
-    _rbox(ax, x, y, w, h, fc=color, ec="none", lw=0.0, r=1.0, zorder=3)
-    cx = x + 2.15
-    cy = y + h / 2.0
-    ax.add_patch(Circle((cx, cy), radius=1.15, facecolor="white", edgecolor="none", zorder=4))
-    ax.text(cx, cy, num_str, fontsize=5.3 * scale, color=color, weight="bold", ha="center", va="center", zorder=5)
-    ax.text(
-        x + w / 2.0 + 1.35,
-        cy,
-        title,
-        fontsize=5.45 * scale,
-        color="white",
-        weight="bold",
-        ha="center",
-        va="center",
-        zorder=5,
-    )
-
-
-def _arrow(ax, p0, p1, color=INK, lw=1.5, rad=0.0, ms=9.5):
+def _arrow(
+    ax,
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    color: str = CHARCOAL,
+    lw: float = 0.85,
+    ls: str = "-",
+    rad: float = 0.0,
+    both: bool = False,
+    ms: float = 5.8,
+) -> None:
+    style = "<|-|>" if both else "-|>"
     ax.add_patch(
         FancyArrowPatch(
             p0,
             p1,
             connectionstyle=f"arc3,rad={rad}",
-            arrowstyle="-|>",
+            arrowstyle=style,
             mutation_scale=ms,
             linewidth=lw,
+            linestyle=ls,
             color=color,
             shrinkA=0,
             shrinkB=0,
@@ -91,389 +210,1102 @@ def _arrow(ax, p0, p1, color=INK, lw=1.5, rad=0.0, ms=9.5):
     )
 
 
-def _file_icon(ax, x, y, w, h, label, color, soft_bg, scale):
-    """Draw a folded-corner document icon with a short centered format tag."""
-    fold = min(w, h) * 0.26
-    body = Polygon(
-        [(x, y), (x + w, y), (x + w, y + h - fold), (x + w - fold, y + h), (x, y + h)],
-        closed=True,
-        facecolor="white",
-        edgecolor=color,
-        linewidth=0.85,
-        zorder=3.5,
-    )
-    flap = Polygon(
-        [(x + w - fold, y + h), (x + w - fold, y + h - fold), (x + w, y + h - fold)],
-        closed=True,
-        facecolor=soft_bg,
-        edgecolor=color,
-        linewidth=0.7,
-        zorder=3.8,
-    )
-    ax.add_patch(body)
-    ax.add_patch(flap)
-    ax.add_patch(Rectangle((x + 0.35, y + 0.45), w - 0.7, h * 0.42, facecolor=soft_bg, edgecolor="none", zorder=3.6))
-    ax.text(
-        x + w / 2.0,
-        y + h * 0.27,
-        label,
-        fontsize=4.7 * scale,
+def _map_xy(x_arr, y_arr, x0: float, x1: float, y0: float, y1: float, xmin=None, xmax=None, ymin=None, ymax=None):
+    """Affinely map data coordinates into schematic box [x0..x1, y0..y1] identically for traces and fits."""
+    xa, ya = np.asarray(x_arr, dtype=float), np.asarray(y_arr, dtype=float)
+    xmin = float(np.min(xa)) if xmin is None else float(xmin)
+    xmax = float(np.max(xa)) if xmax is None else float(xmax)
+    ymin = float(np.min(ya)) if ymin is None else float(ymin)
+    ymax = float(np.max(ya)) if ymax is None else float(ymax)
+    mx = x0 + (x1 - x0) * (xa - xmin) / max(xmax - xmin, 1e-12)
+    my = y0 + (y1 - y0) * (ya - ymin) / max(ymax - ymin, 1e-12)
+    return mx, my
+
+
+def _vector_check(ax, cx: float, cy: float, s: float, color: str = SAGE, lw: float = 0.8, zorder: float = 5.0) -> None:
+    ax.plot(
+        [cx - 0.42 * s, cx - 0.08 * s, cx + 0.46 * s],
+        [cy + 0.02 * s, cy - 0.34 * s, cy + 0.38 * s],
         color=color,
-        weight="bold",
+        linewidth=lw,
+        zorder=zorder,
+    )
+
+
+def _vector_cross(ax, cx: float, cy: float, s: float, color: str = CORAL, lw: float = 0.75, zorder: float = 5.0) -> None:
+    d = 0.34 * s
+    ax.plot([cx - d, cx + d], [cy - d, cy + d], color=color, linewidth=lw, zorder=zorder)
+    ax.plot([cx - d, cx + d], [cy + d, cy - d], color=color, linewidth=lw, zorder=zorder)
+
+
+def _cursor_pointer(ax, tx: float, ty: float, s: float = 0.75, zorder: float = 6.5) -> None:
+    pts = [
+        (tx, ty),
+        (tx + 0.35 * s, ty - 1.55 * s),
+        (tx + 0.75 * s, ty - 1.15 * s),
+        (tx + 1.15 * s, ty - 1.75 * s),
+        (tx + 1.40 * s, ty - 1.58 * s),
+        (tx + 1.00 * s, ty - 0.98 * s),
+        (tx + 1.48 * s, ty - 0.88 * s),
+    ]
+    ax.add_patch(Polygon(pts, closed=True, facecolor="white", edgecolor=INK, linewidth=0.5, zorder=zorder))
+
+
+def _draw_organic_patched_neuron(ax, mx1: float) -> None:
+    """Draw a smooth pear-shaped pyramidal soma, centered pipette lumen wire, and 470 nm optical fiber."""
+    nx, ny = mx1 + 3.55, 50.05
+    ax.plot([mx1 + 5.75, mx1 + 5.10], [55.35, 54.35], color=CHARCOAL, linewidth=1.35, solid_capstyle="butt", zorder=3.8)
+    cone = Polygon(
+        [(mx1 + 5.02, 54.25), (nx - 0.75, ny + 1.35), (nx + 1.25, ny - 0.65)],
+        closed=True,
+        facecolor="#B9E0FA",
+        alpha=0.50,
+        zorder=2.4,
+    )
+    ax.add_patch(cone)
+
+    t_ap = np.linspace(0, 1, 40)
+    ax.plot(nx + 0.06 * np.sin(np.pi * t_ap), ny + 1.20 + 2.95 * t_ap, color=SLATE, linewidth=1.0, zorder=3.5)
+    ax.plot([nx + 0.02, nx - 0.85], [ny + 4.15, ny + 5.08], color=SLATE, linewidth=0.65, zorder=3.5)
+    ax.plot([nx + 0.02, nx + 0.85], [ny + 4.15, ny + 5.02], color=SLATE, linewidth=0.65, zorder=3.5)
+    ax.plot([nx + 0.05, nx + 0.88], [ny + 2.65, ny + 3.25], color=SLATE, linewidth=0.55, zorder=3.5)
+    ax.plot([nx - 0.72, nx - 1.45, nx - 1.82], [ny - 0.62, ny - 1.32, ny - 1.92], color=SLATE, linewidth=0.65, zorder=3.5)
+    ax.plot([nx + 0.72, nx + 1.42, nx + 1.78], [ny - 0.62, ny - 1.30, ny - 1.88], color=SLATE, linewidth=0.65, zorder=3.5)
+    ax.plot([nx, nx], [ny - 0.90, ny - 2.25], color=SLATE_MID, linewidth=0.55, zorder=3.4)
+
+    ang = np.linspace(0.0, 2.0 * np.pi, 120)
+    sy_u = np.sin(ang)
+    w_mod = 0.92 - 0.34 * sy_u - 0.10 * np.cos(2.0 * ang)
+    sx_pts = nx + 1.05 * w_mod * np.cos(ang)
+    sy_pts = ny + 1.18 * (sy_u + 0.14 * (np.cos(ang) ** 2) * np.where(sy_u < 0, -0.4, 0.7))
+    ax.add_patch(
+        Polygon(
+            np.column_stack([sx_pts, sy_pts]), closed=True, facecolor=SLATE_SOFT, edgecolor=SLATE, linewidth=0.82, zorder=3.8
+        )
+    )
+    ax.add_patch(Ellipse((nx, ny - 0.22), 0.70, 0.80, facecolor="white", edgecolor=SLATE_MID, linewidth=0.45, zorder=4.0))
+
+    p_back_top, p_back_bot = np.array([mx1 + 0.96, 54.15]), np.array([mx1 + 0.48, 53.62])
+    p_tip_top, p_tip_bot = np.array([nx - 0.62, ny + 0.26]), np.array([nx - 0.74, ny + 0.02])
+    ax.add_patch(
+        Polygon(
+            [p_back_bot, p_back_top, p_tip_top, p_tip_bot],
+            closed=True,
+            facecolor="white",
+            edgecolor=INK,
+            linewidth=0.58,
+            zorder=4.3,
+        )
+    )
+    c_start, c_tip = 0.5 * (p_back_top + p_back_bot), 0.5 * (p_tip_top + p_tip_bot)
+    c_end = c_start + 0.72 * (c_tip - c_start)
+    ax.plot([c_start[0], c_end[0]], [c_start[1], c_end[1]], color=CORAL, linewidth=0.5, zorder=4.4)
+
+
+def _draw_silicon_probe_icon(ax, mx2: float) -> None:
+    """Draw a staggered dual-column silicon probe + spatially decaying extracellular spike across channels."""
+    px_c = mx2 + 1.85
+    shank = Polygon(
+        [(px_c - 0.72, 55.4), (px_c + 0.72, 55.4), (px_c + 0.62, 49.3), (px_c, 47.2), (px_c - 0.62, 49.3)],
+        closed=True,
+        facecolor=OCHRE_SOFT,
+        edgecolor=OCHRE,
+        linewidth=0.65,
+        zorder=3.4,
+    )
+    ax.add_patch(shank)
+    for sx_p, sy_p in (
+        (px_c - 0.28, 54.3),
+        (px_c + 0.24, 53.4),
+        (px_c - 0.28, 52.5),
+        (px_c + 0.24, 51.6),
+        (px_c - 0.28, 50.7),
+        (px_c + 0.24, 49.8),
+    ):
+        ax.add_patch(Rectangle((sx_p - 0.16, sy_p - 0.16), 0.32, 0.32, facecolor=OCHRE, edgecolor="none", zorder=3.8))
+
+    tp = np.linspace(0.0, 1.0, 100)
+    rng = np.random.default_rng(21)
+    eap = -1.0 * np.exp(-(((tp - 0.42) / 0.042) ** 2)) + 0.36 * np.exp(-(((tp - 0.51) / 0.075) ** 2))
+    for cy_p, gain in ((54.1, 0.28), (52.5, 1.00), (50.9, 0.58), (49.3, 0.18)):
+        tr = gain * eap + rng.normal(0.0, 0.045, tp.size)
+        ax.plot(
+            px_c + 0.95 + 2.95 * tp,
+            cy_p + 0.92 * tr,
+            color=INK if gain > 0.8 else CHARCOAL,
+            linewidth=0.70 if gain > 0.8 else 0.52,
+            zorder=3.7,
+        )
+
+
+def _draw_generic_timeseries_icon(ax, mx3: float, mw: float) -> None:
+    """Draw an optical/analog transient burst train + L-scale calibration bar."""
+    tg = np.linspace(0.0, 1.0, 140)
+    rng = np.random.default_rng(14)
+    dff = rng.normal(0.0, 0.035, tg.size)
+    for t_on, amp in ((0.14, 0.95), (0.48, 0.62), (0.70, 1.15)):
+        dt_g = np.maximum(tg - t_on, 0.0)
+        dff += np.where(tg >= t_on, amp * (1.0 - np.exp(-dt_g / 0.025)) * np.exp(-dt_g / 0.14), 0.0)
+
+    ax.plot([mx3 + 0.65, mx3 + mw - 0.65], [48.6, 48.6], color=HAIRLINE, linestyle=":", linewidth=0.5, zorder=2.8)
+    ax.plot(mx3 + 0.65 + (mw - 1.3) * tg, 48.6 + 4.3 * dff, color=SAGE, linewidth=0.75, zorder=3.7)
+    ax.plot([mx3 + 0.85, mx3 + 1.95], [53.7, 53.7], color=CHARCOAL, linewidth=0.65, zorder=4)
+    ax.plot([mx3 + 0.85, mx3 + 0.85], [53.7, 54.9], color=CHARCOAL, linewidth=0.65, zorder=4)
+    ax.text(mx3 + 2.2, 54.4, "x(t)", fontsize=3.5, fontstyle="italic", fontweight="bold", color=SAGE, va="center", zorder=4)
+
+
+def _draw_format_card_icon(
+    ax, ix: float, iy: float, col: str, soft: str, kind: str, t_seg: np.ndarray, v_seg: np.ndarray
+) -> None:
+    """Draw custom vector sparkline, HDF5 cylinder, or tabular icon inside a format card."""
+    ts = np.linspace(0, 1, 80)
+    if kind in ("abf", "wcp"):
+        fold = 0.68
+        doc = Polygon(
+            [(ix, iy), (ix + 2.45, iy), (ix + 2.45, iy + 3.8 - fold), (ix + 2.45 - fold, iy + 3.8), (ix, iy + 3.8)],
+            closed=True,
+            facecolor=soft,
+            edgecolor=col,
+            linewidth=0.5,
+            zorder=3,
+        )
+        ax.add_patch(doc)
+        if kind == "abf":
+            sx_s, sy_s = _map_xy(t_seg, v_seg, ix + 0.25, ix + 2.2, iy + 0.55, iy + 2.85)
+        else:
+            dt_w = np.maximum(ts - 0.22, 0.0)
+            wv = np.where(ts >= 0.22, -(np.exp(-dt_w / 0.22) - np.exp(-dt_w / 0.03)), 0.0)
+            sx_s, sy_s = _map_xy(ts, wv, ix + 0.25, ix + 2.2, iy + 0.65, iy + 2.75)
+        ax.plot(sx_s, sy_s, color=col, linewidth=0.58, zorder=3.5)
+    elif kind == "nwb":
+        cx_i = ix + 1.22
+        ax.add_patch(Rectangle((cx_i - 1.15, iy + 0.55), 2.3, 2.4, facecolor=soft, edgecolor=col, linewidth=0.5, zorder=3))
+        ax.add_patch(Ellipse((cx_i, iy + 2.95), 2.3, 0.75, facecolor="white", edgecolor=col, linewidth=0.5, zorder=3.4))
+        ax.plot([cx_i - 1.15, cx_i + 1.15], [iy + 1.75, iy + 1.75], color=col, linewidth=0.42, zorder=3.3)
+        ax.add_patch(Ellipse((cx_i, iy + 0.55), 2.3, 0.75, facecolor=soft, edgecolor=col, linewidth=0.5, zorder=2.9))
+    else:
+        ax.add_patch(Rectangle((ix, iy + 0.3), 2.45, 3.3, facecolor=soft, edgecolor=col, linewidth=0.5, zorder=3))
+        ax.plot([ix, ix + 2.45], [iy + 2.5, iy + 2.5], color=col, linewidth=0.45, zorder=3.3)
+        ax.plot([ix + 1.0, ix + 1.0], [iy + 0.3, iy + 3.6], color=col, linewidth=0.45, zorder=3.3)
+        ax.plot([ix, ix + 2.45], [iy + 1.4, iy + 1.4], color=OCHRE_MID, linewidth=0.4, zorder=3.3)
+
+
+def _draw_left_column(ax, t_abf: np.ndarray, v_spk_abf: np.ndarray, fs: float) -> None:
+    """Column 1: Multi-Modality Inputs, 2x2 Direct Formats, Separate Neo Card, and Unified Data Model."""
+    x0, y0, w, h = 0.6, 2.6, 22.6, 59.8
+    _card(ax, x0, y0, w, h, fc=MIST, ec=SLATE_MID, lw=0.75, r=0.95, zorder=1)
+    ax.text(
+        x0 + w / 2.0,
+        59.8,
+        "Multi-Modality Inputs",
+        fontsize=6.05 * fs,
+        fontweight="bold",
+        color=SLATE,
         ha="center",
         va="center",
-        zorder=5,
     )
+    ax.plot([x0 + 1.3, x0 + w - 1.3], [57.8, 57.8], color=HAIRLINE, linewidth=0.6)
 
+    mw, mh, mg, mx0 = 6.3, 12.0, 0.55, 1.9
+    for idx_m, (mt, mc) in enumerate((("Patch", SLATE), ("Probe", OCHRE), ("Time-Series", SAGE))):
+        mx = mx0 + idx_m * (mw + mg)
+        _card(ax, mx, 44.4, mw, mh, fc="white", ec=HAIRLINE, lw=0.55, r=0.45, zorder=2.2)
+        ax.text(mx + mw / 2.0, 45.45, mt, fontsize=3.3 * fs, fontweight="bold", color=mc, ha="center", va="center", zorder=4)
 
-def _draw_import_card(ax, scale):
-    """Stage 1: Neuron + patch pipette illustration, file icons, multi-sweep trace."""
-    x0, y0, w, h = 1.3, 23.0, 21.6, 39.5
-    _rbox(ax, x0, y0, w, h, fc=CARD_BG, ec=BLUE_LINE, lw=0.9)
-    _stage_header(ax, x0 + 0.8, y0 + h - 4.7, w - 1.6, 3.8, BLUE, "1", "IMPORT", scale)
+    _draw_organic_patched_neuron(ax, mx0)
+    _draw_silicon_probe_icon(ax, mx0 + mw + mg)
+    _draw_generic_timeseries_icon(ax, mx0 + 2 * (mw + mg), mw)
 
-    # Mini patch-clamp neuron soma + glass recording pipette illustration
-    soma_x, soma_y = 4.4, 53.0
-    # Apical + basal dendrites
-    ax.plot([soma_x, soma_x], [soma_y + 1.2, soma_y + 3.3], color=BLUE, lw=1.1, zorder=3.8)
-    ax.plot([soma_x, soma_x - 1.0], [soma_y + 2.6, soma_y + 3.5], color=BLUE, lw=0.8, zorder=3.8)
-    ax.plot([soma_x, soma_x + 1.0], [soma_y + 2.5, soma_y + 3.4], color=BLUE, lw=0.8, zorder=3.8)
-    ax.plot([soma_x - 0.75, soma_x - 1.65], [soma_y - 0.8, soma_y - 1.85], color=BLUE, lw=0.8, zorder=3.8)
-    ax.plot([soma_x + 0.75, soma_x + 1.65], [soma_y - 0.8, soma_y - 1.85], color=BLUE, lw=0.8, zorder=3.8)
-    soma = Polygon(
-        [(soma_x - 1.25, soma_y - 1.0), (soma_x + 1.25, soma_y - 1.0), (soma_x, soma_y + 1.5)],
-        closed=True,
-        facecolor=BLUE_SOFT,
-        edgecolor=BLUE,
-        linewidth=0.95,
+    fw, fh, fgx, fgy = 9.6, 7.6, 0.8, 0.9
+    fx_l, fx_r, fy_b, fy_t = 1.9, 1.9 + fw + fgx, 26.2, 26.2 + fh + fgy
+    m_abf = (t_abf >= 0.068) & (t_abf <= 0.112)
+    direct_formats = [
+        (fx_l, fy_t, "Axon ABF", "episodic V / I", SLATE, SLATE_SOFT, "abf"),
+        (fx_r, fy_t, "WinWCP", "synaptic trials", SLATE, SLATE_SOFT, "wcp"),
+        (fx_l, fy_b, "NWB v1/2", "protocol HDF5", SAGE, SAGE_SOFT, "nwb"),
+        (fx_r, fy_b, "HEKA/CSV", "amplifiers & tables", OCHRE, OCHRE_SOFT, "heka"),
+    ]
+    for fx, fy, ftitle, fsub, col, soft, kind in direct_formats:
+        _card(ax, fx, fy, fw, fh, fc="white", ec=col, lw=0.58, r=0.45, zorder=2.4)
+        _draw_format_card_icon(ax, fx + 0.55, fy + 2.55, col, soft, kind, t_abf[m_abf], v_spk_abf[m_abf])
+        ax.text(
+            fx + 3.35, fy + 5.05, ftitle, fontsize=3.55 * fs, fontweight="bold", color=col, ha="left", va="center", zorder=4
+        )
+        ax.text(
+            fx + 0.6, fy + 1.15, fsub, fontsize=3.35 * fs, fontstyle="italic", color=MUTED, ha="left", va="center", zorder=4
+        )
+
+    _card(ax, 1.9, 14.8, 20.0, 10.0, fc="white", ec=CORAL, lw=0.68, r=0.5, zorder=2.5)
+    hx_n, hy_n = 5.35, 19.8
+    _card(ax, 2.5, 16.0, 5.2, 7.6, fc=CORAL_SOFT, ec=CORAL_MID, lw=0.5, r=0.4, zorder=2.8)
+    for py_in in (22.0, 19.8, 17.6):
+        ax.add_patch(Circle((3.3, py_in), radius=0.35, facecolor="white", edgecolor=CORAL, linewidth=0.55, zorder=3.5))
+        ax.plot([3.65, hx_n - 0.8], [py_in, hy_n], color=CORAL, linewidth=0.6, zorder=3.3)
+    ax.add_patch(Circle((hx_n + 0.55, hy_n), radius=1.25, facecolor=CORAL, edgecolor="white", linewidth=0.55, zorder=3.8))
+    ax.text(hx_n + 0.55, hy_n, "N", fontsize=4.5 * fs, fontweight="bold", color="white", ha="center", va="center", zorder=4.2)
+
+    ax.text(8.4, 22.4, "Neo I/O Adapter", fontsize=4.4 * fs, fontweight="bold", color=CORAL, ha="left", va="center", zorder=4)
+    ax.text(
+        8.4, 19.8, "+30 vendor formats", fontsize=3.8 * fs, fontweight="bold", color=CHARCOAL, ha="left", va="center", zorder=4
+    )
+    ax.text(
+        8.4,
+        17.2,
+        "Spike2, AxoGraph, Intan,",
+        fontsize=3.4 * fs,
+        fontstyle="italic",
+        color=MUTED,
+        ha="left",
+        va="center",
         zorder=4,
     )
-    ax.add_patch(soma)
-    # Glass patch pipette approaching soma from top-left (well clear of card border)
-    pipette = Polygon(
-        [(2.35, 55.6), (2.95, 56.1), (soma_x - 0.28, soma_y + 0.35), (soma_x - 0.48, soma_y + 0.1)],
-        closed=True,
-        facecolor="white",
-        edgecolor=INK,
-        linewidth=0.75,
-        zorder=4.5,
-    )
-    ax.add_patch(pipette)
-
-    # 3 crisp file-type document icons with generous horizontal padding
-    _file_icon(ax, 7.2, 50.2, 4.75, 5.6, "ABF", BLUE, BLUE_SOFT, scale * 0.78)
-    _file_icon(ax, 12.35, 50.2, 4.75, 5.6, "NWB", BLUE, BLUE_SOFT, scale * 0.73)
-    _file_icon(ax, 17.5, 50.2, 4.65, 5.6, "+30", MUTED, "#EDF2F7", scale * 0.78)
-
-    # Clean waveform canvas (purely visual multi-sweep traces)
-    _rbox(ax, 2.5, 28.4, 19.2, 20.2, fc="white", ec="#DCE5EC", lw=0.75, r=0.9, zorder=3)
-    t = np.linspace(0.0, 1.0, 360)
-    in_step = (t >= 0.18) & (t <= 0.78)
-    t_s = np.clip(t - 0.18, 0.0, None)
-    t_off = np.clip(t - 0.78, 0.0, None)
-
-    # Hyperpolarizing sag sweep
-    v_sag = np.where(in_step, -3.2 * (1.0 - np.exp(-t_s / 0.04)) + 1.1 * (1.0 - np.exp(-t_s / 0.18)), 0.0)
-    v_sag[t > 0.78] = -2.1 * np.exp(-t_off[t > 0.78] / 0.05) + 0.45 * np.exp(-t_off[t > 0.78] / 0.1)
-    ax.plot(3.4 + 17.4 * t, 36.6 + v_sag, color="#7BA7D7", lw=1.0, zorder=3.8)
-
-    # Passive subthreshold sweep
-    v_sub = np.where(in_step, -1.4 * (1.0 - np.exp(-t_s / 0.05)), 0.0)
-    v_sub[t > 0.78] = -1.4 * np.exp(-t_off[t > 0.78] / 0.05)
-    ax.plot(3.4 + 17.4 * t, 37.0 + v_sub, color="#A3C4E6", lw=0.9, zorder=3.7)
-
-    # Suprathreshold spiking sweep
-    v_spk = np.where(in_step, 1.6 * (1.0 - np.exp(-t_s / 0.04)), 0.0)
-    v_spk[t > 0.78] = 1.2 * np.exp(-t_off[t > 0.78] / 0.05)
-    for st in (0.27, 0.41, 0.56, 0.71):
-        v_spk += 8.2 * np.exp(-(((t - st) / 0.011) ** 2))
-        v_spk -= 1.6 * np.exp(-(((t - (st + 0.024)) / 0.02) ** 2))
-    ax.plot(3.4 + 17.4 * t, 37.4 + v_spk, color=BLUE, lw=1.2, zorder=4.2)
-
-    # Step command bar underneath
-    i_step = np.where(in_step, 1.0, 0.0)
-    ax.plot(3.4 + 17.4 * t, 30.2 + 1.1 * i_step, color=AMBER, lw=0.95, zorder=4)
-
     ax.text(
-        x0 + w / 2.0,
-        25.5,
-        "Multi-Format I/O",
-        fontsize=5.0 * scale,
-        color=INK,
-        weight="bold",
+        8.4,
+        15.7,
+        "Blackrock, Plexon, EDF...",
+        fontsize=3.4 * fs,
+        fontstyle="italic",
+        color=MUTED,
+        ha="left",
+        va="center",
+        zorder=4,
+    )
+
+    _card(ax, 1.9, 4.2, 20.0, 9.4, fc="white", ec=HAIRLINE, lw=0.55, r=0.5, zorder=2.2)
+    ax.text(
+        11.9, 11.95, "Unified Data Model", fontsize=4.35 * fs, fontweight="bold", color=INK, ha="center", va="center", zorder=4
+    )
+    ax.plot([3.5, 3.5, 4.9], [10.2, 8.4, 8.4], color=SLATE, linewidth=0.6, zorder=3.5)
+    ax.plot([5.4, 5.4, 6.8], [7.7, 5.9, 5.9], color=SAGE, linewidth=0.6, zorder=3.5)
+    ax.add_patch(Circle((3.5, 10.2), radius=0.32, facecolor=SLATE, zorder=4))
+    ax.text(4.2, 10.2, "Recording (metadata)", fontsize=3.75 * fs, family="monospace", color=CHARCOAL, va="center", zorder=4)
+    ax.add_patch(Circle((5.1, 8.4), radius=0.32, facecolor=SLATE_MID, zorder=4))
+    ax.text(5.8, 8.4, "Channel (units, fs)", fontsize=3.75 * fs, family="monospace", color=CHARCOAL, va="center", zorder=4)
+    ax.add_patch(Circle((7.0, 5.9), radius=0.32, facecolor=SAGE, zorder=4))
+    ax.text(
+        7.7, 5.9, "Trial [1..n]", fontsize=3.75 * fs, family="monospace", fontweight="bold", color=SAGE, va="center", zorder=4
+    )
+
+
+def _draw_dsp_strip(ax, fs: float) -> None:
+    """Draw top conditioning strip inside Center Column using real sosfiltfilt zero-phase filtering."""
+    _card(ax, 27.0, 46.8, 33.4, 9.6, fc="white", ec=HAIRLINE, lw=0.6, r=0.55, zorder=2.2)
+    ax.text(28.0, 54.9, "Zero-Phase DSP", fontsize=4.3 * fs, fontweight="bold", color=SAGE, va="center", zorder=4)
+    ax.text(
+        59.4,
+        54.9,
+        "Bessel / Butterworth / Comb",
+        fontsize=3.65 * fs,
+        fontstyle="italic",
+        color=MUTED,
+        ha="right",
+        va="center",
+        zorder=4,
+    )
+
+    fs_dsp = 5000.0
+    t_d = np.arange(0.0, 0.16, 1.0 / fs_dsp)
+    rng = np.random.default_rng(12)
+    dt_e = np.maximum(t_d - 0.052, 0.0)
+    true_epsc = np.where(t_d >= 0.052, -46.0 * (np.exp(-dt_e / 0.020) - np.exp(-dt_e / 0.0020)), 0.0)
+    raw_epsc = true_epsc + 16.0 * (t_d / 0.16 - 0.32) + 7.5 * np.sin(2 * np.pi * 50.0 * t_d) + rng.normal(0.0, 1.25, t_d.size)
+
+    b_n, a_n = iirnotch(50.0, 10.0, fs_dsp)
+    sos_lp = butter(4, 200.0, btype="low", fs=fs_dsp, output="sos")
+    filt_epsc = sosfiltfilt(sos_lp, sosfiltfilt(tf2sos(b_n, a_n), raw_epsc))
+    filt_epsc = filt_epsc - np.linspace(np.mean(filt_epsc[:60]), np.mean(filt_epsc[-60:]), filt_epsc.size)
+
+    ymin_d, ymax_d = -42.0, 16.0
+    rx_d, ry_d = _map_xy(t_d, raw_epsc, 28.0, 38.6, 48.6, 53.6, ymin=ymin_d, ymax=ymax_d)
+    cx_d, cy_d = _map_xy(t_d, filt_epsc, 47.6, 59.2, 48.6, 53.6, ymin=ymin_d, ymax=ymax_d)
+    _, y_zero_d = _map_xy([0.0], [0.0], 47.6, 59.2, 48.6, 53.6, ymin=ymin_d, ymax=ymax_d)
+
+    ax.plot(rx_d, ry_d, color="#8A99A6", linewidth=0.6, zorder=3.2)
+    ax.text(33.3, 47.55, "raw + 50 Hz + drift", fontsize=3.6 * fs, fontstyle="italic", color=MUTED, ha="center", zorder=4)
+
+    _card(ax, 39.8, 48.7, 6.2, 4.5, fc=SAGE_SOFT, ec=SAGE_MID, lw=0.55, r=0.4, zorder=3)
+    fb = np.linspace(0, 1, 80)
+    bode = (1.0 / (1.0 + (fb / 0.62) ** 6)) * (1.0 - 0.65 * np.exp(-(((fb - 0.25) / 0.035) ** 2)))
+    ax.plot(40.4 + 5.0 * fb, 49.4 + 2.8 * bode, color=SAGE, linewidth=0.8, zorder=3.6)
+    _arrow(ax, (38.8, 51.0), (39.6, 51.0), color=SAGE, lw=0.7, ms=4.2)
+    _arrow(ax, (46.2, 51.0), (47.3, 51.0), color=SAGE, lw=0.7, ms=4.2)
+
+    qx0, _ = _map_xy([0.004], [0.0], 47.6, 59.2, 48.6, 53.6, xmin=0.0, xmax=0.16, ymin=ymin_d, ymax=ymax_d)
+    qx1, _ = _map_xy([0.046], [0.0], 47.6, 59.2, 48.6, 53.6, xmin=0.0, xmax=0.16, ymin=ymin_d, ymax=ymax_d)
+    ax.add_patch(
+        Rectangle((float(qx0[0]), 48.6), float(qx1[0] - qx0[0]), 4.7, facecolor=SAGE_SOFT, edgecolor="none", zorder=2.6)
+    )
+    ax.plot([47.6, 59.2], [float(y_zero_d[0]), float(y_zero_d[0])], color=CORAL, linestyle=":", linewidth=0.6, zorder=3.1)
+    ax.plot(cx_d, cy_d, color=SAGE, linewidth=0.95, zorder=3.6)
+    ax.text(53.4, 47.55, "clean + min-var RMS", fontsize=3.6 * fs, fontstyle="italic", color=SAGE, ha="center", zorder=4)
+
+
+def _draw_passive_and_spike_tiles(
+    ax,
+    x_left: float,
+    x_right: float,
+    y_top: float,
+    tw: float,
+    th: float,
+    t_ap: np.ndarray,
+    v_ap: np.ndarray,
+    dv_ap: np.ndarray,
+    lm_ap: Dict[str, Any],
+    fs: float,
+) -> None:
+    """Draw top row of biophysical tiles: Passive (RC + Ih ODE + tau_m fit) and Spikes (real AP + phase plane)."""
+    # Tile 1: Passive Properties
+    _card(ax, x_left, y_top, tw, th, fc="white", ec=HAIRLINE, lw=0.6, r=0.55, zorder=2.4)
+    ax.text(
+        x_left + tw / 2.0,
+        y_top + th - 1.25,
+        "Passive (Rin, Tau, Sag)",
+        fontsize=4.25 * fs,
+        fontweight="bold",
+        color=SLATE,
         ha="center",
         va="center",
-        zorder=5,
+        zorder=4,
     )
 
+    t_p, tr_p, t_fit_p, v_fit_p, t_nad, v_nad, v_ss_p = _simulate_rc_ih_steps()
+    px0_1, px1_1, py0_1, py1_1 = x_left + 1.0, x_left + tw - 1.4, y_top + 3.6, y_top + 11.4
+    vmin_p, vmax_p = float(np.min(tr_p[-1])) - 1.2, float(np.max(tr_p[-1])) + 1.0
 
-def _draw_condition_card(ax, scale):
-    """Stage 2: Visual noisy-drifted waveform -> clean zero-phase conditioned waveform."""
-    x0, y0, w, h = 25.3, 23.0, 21.6, 39.5
-    _rbox(ax, x0, y0, w, h, fc=CARD_BG, ec=TEAL_LINE, lw=0.9)
-    _stage_header(ax, x0 + 0.8, y0 + h - 4.7, w - 1.6, 3.8, TEAL, "2", "FILTER", scale)
-
-    # Top mini-box: Raw noisy + drifted trace with stimulus artifact spike
-    _rbox(ax, 26.5, 46.8, 19.2, 9.4, fc="white", ec="#DCE5EC", lw=0.75, r=0.8, zorder=3)
-    t = np.linspace(0.0, 1.0, 300)
-    rng = np.random.default_rng(7)
-    dt = np.maximum(t - 0.36, 0.0)
-    psc = np.where(t >= 0.36, -4.5 * (1.0 - np.exp(-dt / 0.02)) * np.exp(-dt / 0.14), 0.0)
-    artifact = 3.6 * np.exp(-(((t - 0.33) / 0.005) ** 2)) - 2.4 * np.exp(-(((t - 0.338) / 0.005) ** 2))
-    noisy = psc + artifact + 1.8 * (t - 0.3) + 0.65 * np.sin(2 * np.pi * 15 * t) + rng.normal(0, 0.32, t.size)
-    ax.plot(27.3 + 17.6 * t, 51.5 + noisy * 0.66, color="#8FA3B3", lw=0.8, zorder=4)
-    ax.text(27.4, 54.4, "Raw", fontsize=4.5 * scale, color=MUTED, weight="bold", va="center", zorder=5)
-
-    # Filter badge with generous vertical clearance above and below so arrows never touch the pill
-    ax.plot([36.1, 36.1], [46.7, 45.2], color=TEAL, lw=1.2, zorder=4)
-    _rbox(ax, 27.9, 42.1, 16.4, 3.0, fc=TEAL_SOFT, ec=TEAL_LINE, lw=0.75, r=0.7, zorder=4.5)
-    ax.text(
-        36.1,
-        43.6,
-        "Bessel / Comb",
-        fontsize=4.5 * scale,
-        color=TEAL,
-        weight="bold",
-        ha="center",
-        va="center",
-        zorder=5,
-    )
-    _arrow(ax, (36.1, 42.0), (36.1, 39.7), color=TEAL, lw=1.2, ms=5.8)
-
-    # Bottom mini-box: Clean zero-overshoot trace with shaded epoch & baseline
-    _rbox(ax, 26.5, 28.4, 19.2, 11.1, fc="white", ec="#DCE5EC", lw=0.75, r=0.8, zorder=3)
-    ax.add_patch(Rectangle((32.5, 29.0), 9.8, 9.9, facecolor=TEAL_SOFT, edgecolor="none", alpha=0.85, zorder=3.2))
-    ax.plot([27.3, 44.9], [36.2, 36.2], color=CRIMSON, lw=0.75, ls=(0, (2.2, 1.8)), zorder=3.8)
-    ax.plot(27.3 + 17.6 * t, 36.2 + psc * 1.08, color=TEAL, lw=1.3, zorder=4.3)
-    ax.text(27.4, 38.0, "Clean", fontsize=4.5 * scale, color=TEAL, weight="bold", va="center", zorder=5)
-
-    ax.text(
-        x0 + w / 2.0,
-        25.5,
-        "Zero-Phase DSP",
-        fontsize=5.0 * scale,
-        color=INK,
-        weight="bold",
-        ha="center",
-        va="center",
-        zorder=5,
-    )
-
-
-def _draw_analyze_card(ax, scale):
-    """Stage 3: Four clean visual waveform tiles + compact Plugin API badge."""
-    x0, y0, w, h = 49.3, 23.0, 26.0, 39.5
-    _rbox(ax, x0, y0, w, h, fc=CARD_BG, ec=PURPLE_LINE, lw=0.9)
-    _stage_header(ax, x0 + 0.8, y0 + h - 4.7, w - 1.6, 3.8, PURPLE, "3", "ANALYZE", scale)
-
-    tiles = [
-        (50.6, 43.8, 11.2, 12.2, "Passive", PURPLE),
-        (62.8, 43.8, 11.2, 12.2, "Spikes", BLUE),
-        (50.6, 30.0, 11.2, 12.2, "Synaptic", TEAL),
-        (62.8, 30.0, 11.2, 12.2, "Evoked", AMBER),
-    ]
-    for tx, ty, tw, th, label, col in tiles:
-        _rbox(ax, tx, ty, tw, th, fc="white", ec="#DCE5EC", lw=0.75, r=0.8, zorder=3)
-        ax.text(
-            tx + tw / 2.0,
-            ty + th - 1.65,
-            label,
-            fontsize=4.7 * scale,
-            color=col,
-            weight="bold",
-            ha="center",
-            va="center",
-            zorder=5,
+    ss_mx, _ = _map_xy([0.62, 0.76], [v_ss_p, v_ss_p], px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
+    ax.add_patch(
+        Rectangle(
+            (float(ss_mx[0]), py0_1),
+            float(ss_mx[1] - ss_mx[0]),
+            py1_1 - py0_1,
+            facecolor=SLATE_SOFT,
+            edgecolor="none",
+            zorder=2.6,
         )
+    )
 
-    t = np.linspace(0.0, 1.0, 160)
-    # Tile 1: Passive exponential tau curve fit
-    v_p = np.where((t >= 0.18) & (t <= 0.82), -5.0 * (1.0 - np.exp(-np.maximum(t - 0.18, 0) / 0.15)), 0.0)
-    v_p[t > 0.82] = -5.0 * np.exp(-np.maximum(t[t > 0.82] - 0.82, 0) / 0.15)
-    ax.plot(51.4 + 9.6 * t, 50.6 + v_p, color="#B0BEC5", lw=0.95, zorder=3.8)
-    tf = t[(t >= 0.18) & (t <= 0.68)]
-    ax.plot(51.4 + 9.6 * tf, 50.6 - 5.0 * (1.0 - np.exp(-(tf - 0.18) / 0.15)), color=CRIMSON, lw=1.3, zorder=4.4)
+    for tr_v, col_s, lw_s in zip(tr_p, ("#CBD5E1", "#94A3B8", SLATE), (0.55, 0.65, 0.85)):
+        mx_t, my_t = _map_xy(t_p, tr_v, px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
+        ax.plot(mx_t, my_t, color=col_s, linewidth=lw_s, zorder=3.2)
 
-    # Tile 2: Action potential + phase-plane loop (clear vertical margin under "Spikes" label)
-    ap = 5.1 * np.exp(-(((t - 0.35) / 0.05) ** 2)) - 1.2 * np.exp(-(((t - 0.46) / 0.08) ** 2))
-    ax.plot(63.5 + 4.8 * t, 45.6 + ap, color=BLUE, lw=1.1, zorder=4.2)
-    ax.scatter([63.5 + 4.8 * 0.35], [45.6 + 5.1], s=7.5 * scale, color=CRIMSON, zorder=5)
-    th_ang = np.linspace(0, 2 * np.pi, 90)
+    mx_f, my_f = _map_xy(t_fit_p, v_fit_p, px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
+    ax.plot(mx_f, my_f, color=CORAL, linewidth=1.2, zorder=3.9)
+    ax.text(
+        float(mx_f[35]) - 0.5,
+        float(my_f[35]) - 1.5,
+        r"$\tau_m$",
+        fontsize=3.9 * fs,
+        fontweight="bold",
+        color=CORAL,
+        ha="right",
+        va="center",
+        zorder=4,
+    )
+
+    nad_x, nad_y = _map_xy([t_nad], [v_nad], px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
+    _, ss_y = _map_xy([0.70], [v_ss_p], px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
+    sag_x = px0_1 + (px1_1 - px0_1) * 0.83
     ax.plot(
-        71.0 + 1.85 * np.cos(th_ang) + 0.35 * np.sin(2 * th_ang),
-        47.9 + 2.35 * np.sin(th_ang) * np.exp(0.22 * np.cos(th_ang)),
-        color=PURPLE,
-        lw=1.0,
-        zorder=4.2,
+        [float(nad_x[0]), sag_x + 0.3],
+        [float(nad_y[0]), float(nad_y[0])],
+        color=CORAL_MID,
+        linestyle=":",
+        linewidth=0.55,
+        zorder=3.3,
     )
-
-    # Tile 3: Synaptic events + red peak markers
-    syn = np.zeros_like(t)
-    for et, amp in ((0.20, 4.8), (0.50, 3.3), (0.75, 5.2)):
-        de = np.maximum(t - et, 0.0)
-        syn -= np.where(t >= et, amp * (1.0 - np.exp(-de / 0.02)) * np.exp(-de / 0.09), 0.0)
-    ax.plot(51.4 + 9.6 * t, 37.8 + syn, color=TEAL, lw=1.05, zorder=4.2)
-    ax.scatter(
-        [51.4 + 9.6 * 0.23, 51.4 + 9.6 * 0.53, 51.4 + 9.6 * 0.78],
-        [34.2, 35.2, 33.8],
-        s=7.5 * scale,
-        color=CRIMSON,
-        zorder=5,
+    ax.plot(
+        [float(ss_mx[1]), sag_x + 0.3],
+        [float(ss_y[0]), float(ss_y[0])],
+        color=CORAL_MID,
+        linestyle=":",
+        linewidth=0.55,
+        zorder=3.3,
     )
-
-    # Tile 4: Evoked paired-pulse facilitation + blue optical pulses
-    ev = np.zeros_like(t)
-    for st, amp in ((0.25, 3.1), (0.62, 5.4)):
-        ds = np.maximum(t - st, 0.0)
-        ev += np.where(t >= st, amp * (1.0 - np.exp(-ds / 0.03)) * np.exp(-ds / 0.11), 0.0)
-        sx = 63.5 + 9.6 * st
-        ax.add_patch(Rectangle((sx - 0.25, 31.0), 0.5, 7.6, facecolor="#B3E5FC", edgecolor="none", zorder=3.4))
-    ax.plot(63.5 + 9.6 * t, 31.8 + ev, color=AMBER, lw=1.15, zorder=4.3)
-
-    # Wide, uncluttered bottom pill (centered label with ample horizontal padding)
-    _rbox(ax, 51.3, 24.2, 22.0, 4.1, fc=PURPLE_SOFT, ec=PURPLE_LINE, lw=0.8, r=0.9, zorder=4)
+    _arrow(ax, (sag_x, float(nad_y[0])), (sag_x, float(ss_y[0])), color=CORAL, lw=0.65, both=True, ms=3.4)
     ax.text(
-        62.3,
-        26.25,
-        "Registry + Plugins",
-        fontsize=4.8 * scale,
-        color=PURPLE,
-        weight="bold",
+        sag_x + 0.35,
+        0.5 * float(nad_y[0] + ss_y[0]),
+        "Sag",
+        fontsize=3.45 * fs,
+        fontweight="bold",
+        color=CORAL,
+        va="center",
+        zorder=4,
+    )
+
+    ic_x, _ = _map_xy(t_p, np.zeros_like(t_p), px0_1, px1_1, y_top + 1.4, y_top + 2.4, 0.0, 1.0, -1.0, 0.2)
+    ax.plot(
+        ic_x, np.where((t_p >= 0.16) & (t_p <= 0.78), y_top + 1.5, y_top + 2.35), color=OCHRE_MID, linewidth=0.65, zorder=3.3
+    )
+
+    # Tile 2: Real Cortical AP + True Numerical Phase Plane
+    _card(ax, x_right, y_top, tw, th, fc="white", ec=HAIRLINE, lw=0.6, r=0.55, zorder=2.4)
+    ax.text(
+        x_right + tw / 2.0,
+        y_top + th - 1.25,
+        "Spike Kinetics & dV/dt",
+        fontsize=4.25 * fs,
+        fontweight="bold",
+        color=CORAL,
         ha="center",
         va="center",
-        zorder=5,
+        zorder=4,
+    )
+
+    ax0_2, ax1_2, ay0_2, ay1_2 = x_right + 0.85, x_right + 7.95, y_top + 2.95, y_top + 11.7
+    tmin_a, tmax_a = float(t_ap[0]), float(t_ap[-1])
+    vmin_a, vmax_a = float(np.min(v_ap)) - 2.0, float(np.max(v_ap)) + 2.0
+
+    ap_mx, ap_my = _map_xy(t_ap, v_ap, ax0_2, ax1_2, ay0_2, ay1_2, tmin_a, tmax_a, vmin_a, vmax_a)
+    ax.plot(ap_mx, ap_my, color=INK, linewidth=0.9, zorder=3.5)
+
+    pts_t = [lm_ap["t_thr"], lm_ap["t_pk"], lm_ap["t_ahp"], lm_ap["t_hw1"], lm_ap["t_hw2"]]
+    pts_v = [lm_ap["v_thr"], lm_ap["v_pk"], lm_ap["v_ahp"], lm_ap["v_half"], lm_ap["v_half"]]
+    lm_x, lm_y = _map_xy(pts_t, pts_v, ax0_2, ax1_2, ay0_2, ay1_2, tmin_a, tmax_a, vmin_a, vmax_a)
+
+    ax.plot(
+        [ax0_2, float(lm_x[0]) + 1.5],
+        [float(lm_y[0]), float(lm_y[0])],
+        color=SLATE_MID,
+        linestyle=":",
+        linewidth=0.55,
+        zorder=3.1,
+    )
+    ax.add_patch(Circle((float(lm_x[0]), float(lm_y[0])), radius=0.27, facecolor=SLATE, zorder=4.2))
+    ax.text(ax0_2 + 0.1, float(lm_y[0]) + 0.55, "Thr", fontsize=3.35 * fs, fontweight="bold", color=SLATE, zorder=4)
+
+    ax.plot(
+        [float(lm_x[3]), float(lm_x[4])],
+        [float(lm_y[3]), float(lm_y[4])],
+        color=SAGE,
+        linewidth=1.0,
+        solid_capstyle="butt",
+        zorder=3.9,
+    )
+    ax.text(
+        float(lm_x[4]) + 0.32, float(lm_y[4]), "HW", fontsize=3.35 * fs, fontweight="bold", color=SAGE, va="center", zorder=4
+    )
+
+    ax.add_patch(Circle((float(lm_x[1]), float(lm_y[1])), radius=0.29, facecolor=CORAL, zorder=4.2))
+    ax.add_patch(Circle((float(lm_x[2]), float(lm_y[2])), radius=0.27, facecolor=OCHRE, zorder=4.2))
+    ax.text(
+        float(lm_x[2]),
+        float(lm_y[2]) - 0.52,
+        "AHP",
+        fontsize=3.25 * fs,
+        fontweight="bold",
+        color=OCHRE,
+        ha="center",
+        va="top",
+        zorder=4,
+    )
+
+    px0_2, px1_2, py0_2, py1_2 = x_right + 8.85, x_right + tw - 0.95, y_top + 3.25, y_top + 11.55
+    dv_min, dv_max = float(np.min(dv_ap)) * 1.12, float(np.max(dv_ap)) * 1.06
+    pp_x, pp_y = _map_xy(v_ap, dv_ap, px0_2, px1_2, py0_2, py1_2, vmin_a, vmax_a, dv_min, dv_max)
+    _, zero_dv_y = _map_xy([0.0], [0.0], px0_2, px1_2, py0_2, py1_2, vmin_a, vmax_a, dv_min, dv_max)
+
+    ax.plot([px0_2 - 0.2, px1_2 + 0.2], [float(zero_dv_y[0]), float(zero_dv_y[0])], color=HAIRLINE, linewidth=0.5, zorder=2.8)
+    ax.plot([px0_2, px0_2], [py0_2 - 0.15, py1_2 + 0.1], color=HAIRLINE, linewidth=0.5, zorder=2.8)
+    ax.plot(pp_x, pp_y, color=CORAL, linewidth=0.85, zorder=3.6)
+
+    imax, imin = lm_ap["idx_max_dv"], lm_ap["idx_min_dv"]
+    thr_pp_x, thr_pp_y = _map_xy(
+        [lm_ap["v_thr"]], [lm_ap["dv_thr"]], px0_2, px1_2, py0_2, py1_2, vmin_a, vmax_a, dv_min, dv_max
+    )
+    ax.add_patch(Circle((float(thr_pp_x[0]), float(thr_pp_y[0])), radius=0.23, facecolor=SLATE, zorder=4.2))
+    ax.add_patch(Circle((float(pp_x[imax]), float(pp_y[imax])), radius=0.26, facecolor=CORAL, zorder=4.2))
+    ax.add_patch(Circle((float(pp_x[imin]), float(pp_y[imin])), radius=0.25, facecolor=OCHRE, zorder=4.2))
+    ax.text(
+        0.5 * (px0_2 + px1_2),
+        y_top + 1.25,
+        "dV/dt vs Vm",
+        fontsize=3.4 * fs,
+        fontstyle="italic",
+        color=MUTED,
+        ha="center",
+        zorder=4,
     )
 
 
-def _draw_export_card(ax, scale):
-    """Stage 4: Visual spreadsheet, NWB database cylinder, and provenance JSON icons."""
-    x0, y0, w, h = 77.7, 23.0, 21.0, 39.5
-    _rbox(ax, x0, y0, w, h, fc=CARD_BG, ec=AMBER_LINE, lw=0.9)
-    _stage_header(ax, x0 + 0.8, y0 + h - 4.7, w - 1.6, 3.8, AMBER, "4", "EXPORT", scale)
-
-    # Row 1: Visual spreadsheet grid icon + CSV label
-    _rbox(ax, 78.9, 48.6, 18.6, 6.9, fc="white", ec="#DCE5EC", lw=0.75, r=0.8, zorder=3)
-    gx, gy, gw, gh = 79.9, 49.8, 4.8, 4.5
-    ax.add_patch(Rectangle((gx, gy), gw, gh, facecolor=BLUE_SOFT, edgecolor=BLUE, lw=0.8, zorder=4))
-    ax.add_patch(Rectangle((gx, gy + gh - 1.2), gw, 1.2, facecolor=BLUE, edgecolor="none", zorder=4.2))
-    ax.plot([gx, gx + gw], [gy + 1.65, gy + 1.65], color=BLUE_LINE, lw=0.6, zorder=4.3)
-    ax.plot([gx + gw * 0.45, gx + gw * 0.45], [gy, gy + gh], color=BLUE_LINE, lw=0.6, zorder=4.3)
-    ax.text(91.1, 52.05, "Tidy CSV", fontsize=4.9 * scale, color=INK, weight="bold", ha="center", va="center", zorder=5)
-
-    # Row 2: Visual HDF5 / NWB cylinder database icon + NWB 2 label
-    _rbox(ax, 78.9, 39.9, 18.6, 6.9, fc="white", ec="#DCE5EC", lw=0.75, r=0.8, zorder=3)
-    cx, cy = 82.3, 41.8
-    ax.add_patch(Rectangle((cx - 2.1, cy), 4.2, 2.9, facecolor=TEAL_SOFT, edgecolor=TEAL, lw=0.8, zorder=4))
-    ax.add_patch(Ellipse((cx, cy), 4.2, 1.3, facecolor=TEAL_SOFT, edgecolor=TEAL, lw=0.8, zorder=3.9))
-    ax.add_patch(Ellipse((cx, cy + 2.9), 4.2, 1.3, facecolor="#B2DFDB", edgecolor=TEAL, lw=0.8, zorder=4.3))
-    ax.text(91.1, 43.35, "NWB 2.x", fontsize=4.9 * scale, color=INK, weight="bold", ha="center", va="center", zorder=5)
-
-    # Row 3: Visual Provenance / Methods document icon + JSON label
-    _rbox(ax, 78.9, 31.2, 18.6, 6.9, fc="white", ec="#DCE5EC", lw=0.75, r=0.8, zorder=3)
-    _file_icon(ax, 80.2, 32.0, 4.2, 5.2, "{ }", PURPLE, PURPLE_SOFT, scale * 0.92)
+def _draw_synaptic_and_evoked_tiles(ax, x_left: float, x_right: float, y_bot: float, tw: float, th: float, fs: float) -> None:
+    """Draw bottom row of biophysical tiles: sPSC detection/decay fit and Opto paired-pulse facilitation."""
+    # Tile 3: Spontaneous Synaptic Events
+    _card(ax, x_left, y_bot, tw, th, fc="white", ec=HAIRLINE, lw=0.6, r=0.55, zorder=2.4)
     ax.text(
-        91.1, 34.65, "Provenance", fontsize=4.75 * scale, color=INK, weight="bold", ha="center", va="center", zorder=5
-    )
-
-    ax.text(
-        x0 + w / 2.0,
-        25.5,
-        "FAIR Outputs",
-        fontsize=5.0 * scale,
-        color=INK,
-        weight="bold",
+        x_left + tw / 2.0,
+        y_bot + th - 1.25,
+        "Synaptic Events (sPSC)",
+        fontsize=4.25 * fs,
+        fontweight="bold",
+        color=SAGE,
         ha="center",
         va="center",
-        zorder=5,
+        zorder=4,
     )
 
+    t_s = np.linspace(0.0, 0.12, 360)
+    rng_s = np.random.default_rng(33)
+    noise_s = rng_s.normal(0.0, 1.35, t_s.size)
+    rms_s = float(np.std(noise_s))
+    spsc = noise_s.copy()
+    events = [(0.012, 34.0, 0.0007, 0.0065), (0.045, 23.0, 0.0007, 0.0060), (0.074, 42.0, 0.0007, 0.0085)]
+    for t_on, g_amp, tr_r, tr_d in events:
+        dt_s = np.maximum(t_s - t_on, 0.0)
+        tpk_a = (tr_r * tr_d / (tr_d - tr_r)) * np.log(tr_d / tr_r)
+        norm = float(np.exp(-tpk_a / tr_d) - np.exp(-tpk_a / tr_r))
+        spsc += np.where(t_s >= t_on, -g_amp * (np.exp(-dt_s / tr_d) - np.exp(-dt_s / tr_r)) / norm, 0.0)
 
-def _draw_execution_bridge(ax, scale):
-    """Bottom band: Pictorial GUI window <-> Shared JSON <-> Multi-core Batch stack."""
-    _rbox(ax, 1.5, 2.2, 97.0, 15.8, fc="#F1F5F9", ec=CARD_EDGE, lw=0.95, r=1.4, zorder=2)
+    sx0_3, sx1_3, sy0_3, sy1_3 = x_left + 1.0, x_left + tw - 1.0, y_bot + 3.1, y_bot + 11.4
+    smin, smax = float(np.min(spsc)) - 3.5, 6.5
+    pk_indices = [
+        int(np.where((t_s >= t_on) & (t_s <= t_on + 0.012))[0][int(np.argmin(spsc[(t_s >= t_on) & (t_s <= t_on + 0.012)]))])
+        for t_on, _, _, _ in events
+    ]
 
-    # Left card: Mini Desktop GUI Window illustration
-    _rbox(ax, 3.2, 3.8, 27.6, 12.6, fc="white", ec=TEAL_LINE, lw=0.9, r=1.0, zorder=3)
-    wx, wy, ww, wh = 4.7, 5.4, 8.8, 9.2
-    ax.add_patch(Rectangle((wx, wy), ww, wh, facecolor=CARD_BG, edgecolor=TEAL, lw=0.85, zorder=4))
-    ax.add_patch(Rectangle((wx, wy + wh - 1.8), ww, 1.8, facecolor=TEAL, edgecolor="none", zorder=4.2))
-    for dx, dc in ((1.0, "#FF8A80"), (2.1, "#FFD180"), (3.2, "#CCFF90")):
-        ax.add_patch(Circle((wx + dx, wy + wh - 0.9), radius=0.32, facecolor=dc, edgecolor="none", zorder=4.5))
-    ax.add_patch(Rectangle((wx + 0.6, wy + 0.7), 2.1, wh - 3.0, facecolor=TEAL_SOFT, edgecolor="none", zorder=4.1))
-    tw = np.linspace(0, 1, 60)
-    ax.plot(wx + 3.2 + 4.9 * tw, wy + 2.8 + 3.2 * np.exp(-(((tw - 0.45) / 0.12) ** 2)), color=TEAL, lw=1.0, zorder=4.4)
+    i3 = pk_indices[2]
+    t3_pk, v3_pk = float(t_s[i3]), float(spsc[i3])
+    dec_mask = (t_s >= t3_pk) & (t_s <= t3_pk + 0.034)
+
+    def psc_decay(ts, tau_d_fit):
+        return v3_pk * np.exp(-(ts - t3_pk) / tau_d_fit)
+
+    popt_d, _ = curve_fit(psc_decay, t_s[dec_mask], spsc[dec_mask], p0=[0.008])
+    v_dec_fit = psc_decay(t_s[dec_mask], *popt_d)
+
+    tr_sx, tr_sy = _map_xy(t_s, spsc, sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
+    _, base_sy = _map_xy([0.0], [0.0], sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
+    _, thr_sy = _map_xy([0.0], [-4.5 * rms_s], sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
+    pks_mx, pks_my = _map_xy(t_s[pk_indices], spsc[pk_indices], sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
+    dec_mx, dec_my = _map_xy(t_s[dec_mask], v_dec_fit, sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
+
+    ax.plot([sx0_3, sx1_3], [float(base_sy[0]), float(base_sy[0])], color=HAIRLINE, linewidth=0.5, zorder=2.8)
+    ax.plot([sx0_3, sx1_3], [float(thr_sy[0]), float(thr_sy[0])], color=CORAL_MID, linestyle="--", linewidth=0.55, zorder=3.0)
     ax.text(
-        22.2, 11.4, "Interactive", fontsize=5.7 * scale, color=TEAL, weight="bold", ha="center", va="center", zorder=5
+        sx0_3 + (sx1_3 - sx0_3) * 0.28,
+        float(thr_sy[0]) - 1.25,
+        "thr",
+        fontsize=3.3 * fs,
+        fontweight="bold",
+        color=CORAL,
+        ha="center",
+        zorder=4,
     )
-    ax.text(22.2, 8.2, "GUI", fontsize=5.7 * scale, color=TEAL, weight="bold", ha="center", va="center", zorder=5)
-
-    # Center card: Shared JSON Pipeline badge
-    _rbox(ax, 36.4, 3.8, 26.2, 12.6, fc="white", ec=BLUE_LINE, lw=0.9, r=1.0, zorder=3)
-    _rbox(ax, 39.2, 8.4, 20.6, 5.4, fc=BLUE_SOFT, ec=BLUE_LINE, lw=0.8, r=0.9, zorder=4)
+    ax.plot(tr_sx, tr_sy, color=SAGE, linewidth=0.75, zorder=3.4)
+    ax.plot(dec_mx, dec_my, color=CORAL, linewidth=1.15, zorder=3.9)
+    ax.scatter(pks_mx, pks_my, s=8.5, color=CORAL, zorder=4.2)
     ax.text(
-        49.5, 11.1, "pipeline.json", fontsize=5.6 * scale, color=BLUE, weight="bold", ha="center", va="center", zorder=5
+        float(dec_mx[len(dec_mx) // 2]) + 0.85,
+        float(dec_my[len(dec_my) // 2]) - 1.4,
+        r"$\tau_{\mathrm{dec}}$",
+        fontsize=3.55 * fs,
+        fontweight="bold",
+        color=CORAL,
+        zorder=4,
     )
-    ax.text(49.5, 5.9, "Shared Parameters", fontsize=5.0 * scale, color=MUTED, ha="center", va="center", zorder=5)
+    ax.text(
+        x_left + tw - 1.0,
+        y_bot + 1.45,
+        "template & decay fit",
+        fontsize=3.4 * fs,
+        fontstyle="italic",
+        color=MUTED,
+        ha="right",
+        zorder=4,
+    )
 
-    # Right card: Stacked multi-file + parallel batch bars illustration
-    _rbox(ax, 68.2, 3.8, 28.6, 12.6, fc="white", ec=PURPLE_LINE, lw=0.9, r=1.0, zorder=3)
-    for k, off in enumerate((1.4, 0.7, 0.0)):
+    # Tile 4: Evoked & Opto Paired-Pulse Facilitation
+    _card(ax, x_right, y_bot, tw, th, fc="white", ec=HAIRLINE, lw=0.6, r=0.55, zorder=2.4)
+    ax.text(
+        x_right + tw / 2.0,
+        y_bot + th - 1.25,
+        "Evoked & Opto (PPR)",
+        fontsize=4.25 * fs,
+        fontweight="bold",
+        color=OCHRE,
+        ha="center",
+        va="center",
+        zorder=4,
+    )
+
+    t_e = np.linspace(0.0, 0.10, 300)
+    st1, st2, pw_opt, lat, tr_e, td_e = 0.016, 0.052, 0.003, 0.0025, 0.0022, 0.019
+    tpk_off = (tr_e * td_e / (td_e - tr_e)) * np.log(td_e / tr_e)
+    enorm = float(np.exp(-tpk_off / td_e) - np.exp(-tpk_off / tr_e))
+    d1, d2 = np.maximum(t_e - (st1 + lat), 0.0), np.maximum(t_e - (st2 + lat), 0.0)
+    e1 = np.where(t_e >= st1 + lat, 1.0 * (np.exp(-d1 / td_e) - np.exp(-d1 / tr_e)) / enorm, 0.0)
+    e2 = np.where(t_e >= st2 + lat, 1.62 * (np.exp(-d2 / td_e) - np.exp(-d2 / tr_e)) / enorm, 0.0)
+    evk_mean = e1 + e2
+
+    ex0_4, ex1_4, ey0_4, ey1_4, emin, emax = x_right + 1.0, x_right + tw - 1.0, y_bot + 3.5, y_bot + 11.4, -0.12, 2.05
+    for st_i in (st1, st2):
+        bx_p, _ = _map_xy([st_i, st_i + pw_opt], [0.0, 0.0], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
         ax.add_patch(
             Rectangle(
-                (70.0 + off, 5.6 + off),
-                7.2,
-                7.2,
-                facecolor="white" if k == 2 else PURPLE_SOFT,
-                edgecolor=PURPLE,
-                lw=0.8,
-                zorder=3.8 + k * 0.2,
+                (float(bx_p[0]), y_bot + 3.2), float(bx_p[1] - bx_p[0]), 8.1, facecolor="#B9E0FA", alpha=0.85, zorder=2.6
             )
         )
-    for by, bw in ((10.6, 4.6), (8.8, 5.4), (7.0, 3.8)):
-        ax.add_patch(Rectangle((71.0, by), bw, 0.95, facecolor=PURPLE, edgecolor="none", zorder=4.6))
+
+    ttl_v = np.where(((t_e >= st1) & (t_e <= st1 + pw_opt)) | ((t_e >= st2) & (t_e <= st2 + pw_opt)), 1.0, 0.0)
+    ttl_x, _ = _map_xy(t_e, ttl_v, ex0_4, ex1_4, y_bot + 1.45, y_bot + 2.35, 0.0, 0.10, 0.0, 1.0)
+    ax.plot(ttl_x, y_bot + 1.45 + 0.85 * ttl_v, color=SLATE_MID, linewidth=0.6, zorder=3.3)
+
+    for sc_tr in (0.83, 1.15):
+        tx_i, ty_i = _map_xy(t_e, evk_mean * sc_tr, ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
+        ax.plot(tx_i, ty_i, color="#DCE3EA", linewidth=0.5, zorder=2.9)
+
+    _, ezero_y = _map_xy([0.0], [0.0], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
+    ax.plot([ex0_4, ex1_4], [float(ezero_y[0]), float(ezero_y[0])], color=HAIRLINE, linestyle=":", linewidth=0.5, zorder=2.8)
+    mx_e, my_e = _map_xy(t_e, evk_mean, ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
+    ax.plot(mx_e, my_e, color=OCHRE, linewidth=0.95, zorder=3.6)
+
+    m_tail = t_e >= st2 + lat
+    tail_x, tail_y = _map_xy(t_e[m_tail], e1[m_tail], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
+    ax.plot(tail_x, tail_y, color=CORAL, linestyle="--", linewidth=0.7, zorder=3.8)
+
+    idx_p1, idx_p2 = int(np.argmax(e1)), int(np.argmax(evk_mean))
+    p1_x, p1_y, p2_x, p2_y = float(mx_e[idx_p1]), float(my_e[idx_p1]), float(mx_e[idx_p2]), float(my_e[idx_p2])
+    _, p2_base_y = _map_xy([t_e[idx_p2]], [e1[idx_p2]], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
+
+    _arrow(ax, (p1_x, float(ezero_y[0])), (p1_x, p1_y), color=CHARCOAL, lw=0.55, both=True, ms=3.2)
+    _arrow(ax, (p2_x, float(p2_base_y[0])), (p2_x, p2_y), color=CORAL, lw=0.6, both=True, ms=3.2)
     ax.text(
-        87.2, 11.4, "Headless", fontsize=5.7 * scale, color=PURPLE, weight="bold", ha="center", va="center", zorder=5
+        p1_x + 0.4, p1_y + 0.35, "A1", fontsize=3.4 * fs, fontweight="bold", color=CHARCOAL, ha="left", va="bottom", zorder=4
+    )
+    ax.text(p2_x + 0.45, p2_y + 0.2, "A2", fontsize=3.4 * fs, fontweight="bold", color=CORAL, ha="left", va="bottom", zorder=4)
+    ax.text(
+        x_right + tw - 0.9, y_bot + 8.6, "A2 / A1", fontsize=3.35 * fs, fontstyle="italic", color=OCHRE, ha="right", zorder=4
+    )
+
+
+def _draw_center_column(ax, t_ap: np.ndarray, v_ap: np.ndarray, dv_ap: np.ndarray, lm_ap: Dict[str, Any], fs: float) -> None:
+    """Column 2: SynaptiPy Analytical Core (DSP, 2x2 Biophysical Tiles, @AnalysisRegistry Extensibility)."""
+    x0, y0, w, h = 25.6, 2.6, 36.2, 59.8
+    _card(ax, x0, y0, w, h, fc=MIST, ec=SAGE, lw=0.85, r=0.95, zorder=1)
+    ax.text(
+        x0 + w / 2.0,
+        59.8,
+        "SynaptiPy Analytical Core",
+        fontsize=6.15 * fs,
+        fontweight="bold",
+        color=SAGE,
+        ha="center",
+        va="center",
+    )
+    ax.plot([x0 + 1.4, x0 + w - 1.4], [57.8, 57.8], color=HAIRLINE, linewidth=0.6)
+
+    _draw_dsp_strip(ax, fs)
+
+    tw, th, gx, gy = 16.1, 14.6, 1.2, 1.2
+    x_left, x_right, y_bot, y_top = 27.0, 27.0 + tw + gx, 14.8, 14.8 + th + gy
+    _draw_passive_and_spike_tiles(ax, x_left, x_right, y_top, tw, th, t_ap, v_ap, dv_ap, lm_ap, fs)
+    _draw_synaptic_and_evoked_tiles(ax, x_left, x_right, y_bot, tw, th, fs)
+
+    _card(ax, 27.0, 4.2, 33.4, 9.4, fc=SAGE_SOFT, ec=SAGE, lw=0.7, r=0.55, zorder=2.5)
+    ax.text(
+        43.7,
+        11.9,
+        "@AnalysisRegistry Extensibility",
+        fontsize=4.55 * fs,
+        fontweight="bold",
+        color=SAGE,
+        ha="center",
+        va="center",
+        zorder=4,
+    )
+
+    _card(ax, 28.1, 5.2, 10.6, 5.1, fc="white", ec=SAGE_MID, lw=0.55, r=0.4, zorder=3)
+    for dx, dc in ((0.7, "#E29587"), (1.35, "#E6C786"), (2.0, "#8CC0B4")):
+        ax.add_patch(Circle((28.1 + dx, 9.5), radius=0.22, facecolor=dc, zorder=3.5))
+    ax.text(
+        33.4,
+        7.9,
+        "@register(...)",
+        fontsize=3.8 * fs,
+        family="monospace",
+        fontweight="bold",
+        color=SAGE,
+        ha="center",
+        va="center",
+        zorder=4,
     )
     ax.text(
-        87.2, 8.2, "Batch & CLI", fontsize=5.7 * scale, color=PURPLE, weight="bold", ha="center", va="center", zorder=5
+        33.4,
+        6.2,
+        "ui_params, plots",
+        fontsize=3.55 * fs,
+        family="monospace",
+        color=CHARCOAL,
+        ha="center",
+        va="center",
+        zorder=4,
     )
 
-    # Clean horizontal & vertical connectors
-    _arrow(ax, (31.2, 10.1), (36.0, 10.1), color=TEAL, lw=1.5)
-    _arrow(ax, (63.0, 10.1), (67.8, 10.1), color=PURPLE, lw=1.5)
-    _arrow(ax, (36.0, 22.2), (17.5, 16.8), color=TEAL, lw=1.25, rad=0.08)
-    _arrow(ax, (60.5, 22.2), (49.5, 16.8), color=PURPLE, lw=1.25, rad=-0.06)
-    _arrow(ax, (64.5, 22.2), (81.5, 16.8), color=PURPLE, lw=1.25, rad=0.06)
-    _arrow(ax, (88.1, 16.8), (88.1, 22.1), color=AMBER, lw=1.4)
+    _arrow(ax, (39.0, 7.75), (41.0, 7.75), color=SAGE, lw=0.75, ms=4.6)
+
+    _card(ax, 41.3, 5.2, 18.0, 5.1, fc="white", ec=SLATE_MID, lw=0.55, r=0.4, zorder=3)
+    ax.add_patch(Rectangle((42.1, 7.5), 6.2, 1.9, facecolor=MIST, edgecolor=SLATE_MID, linewidth=0.5, zorder=3.4))
+    ax.plot([46.9, 46.9], [7.5, 9.4], color=HAIRLINE, linewidth=0.45, zorder=3.5)
+    ax.plot([46.9, 48.3], [8.45, 8.45], color=HAIRLINE, linewidth=0.4, zorder=3.5)
+    ax.add_patch(Polygon([(47.35, 8.75), (47.85, 8.75), (47.6, 9.15)], facecolor=SLATE, zorder=3.8))
+    ax.add_patch(Polygon([(47.35, 8.15), (47.85, 8.15), (47.6, 7.75)], facecolor=SLATE, zorder=3.8))
+    ax.text(42.5, 8.45, "0.05 s", fontsize=3.5 * fs, family="monospace", color=INK, va="center", zorder=4)
+    ax.add_patch(Rectangle((49.4, 7.6), 1.65, 1.65, facecolor=SLATE, edgecolor=SLATE, linewidth=0.45, zorder=3.5))
+    _vector_check(ax, 50.22, 8.42, 0.9, color="white", lw=0.75, zorder=4)
+    ax.text(51.6, 8.45, "Auto-GUI", fontsize=3.75 * fs, fontweight="bold", color=SLATE, va="center", zorder=4)
+    ax.text(
+        50.3,
+        6.15,
+        "+ Headless Batch parity",
+        fontsize=3.6 * fs,
+        fontstyle="italic",
+        color=SAGE,
+        ha="center",
+        va="center",
+        zorder=4,
+    )
 
 
-def draw_panel_a(ax, font_scale=1.0):
-    """Draw Figure 1A with illustrative iconography and minimal, well-contained labels."""
+def _draw_gui_mode_box(
+    ax, x0: float, w: float, t_abf: np.ndarray, v_spk: np.ndarray, v_hyp: np.ndarray, v_sub: np.ndarray, fs: float
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Draw top card of Column 3: Interactive GUI Mode miniature workspace."""
+    _card(ax, x0, 37.8, w, 24.6, fc=MIST, ec=SLATE_MID, lw=0.75, r=0.95, zorder=1)
+    ax.text(
+        x0 + w / 2.0, 59.8, "Interactive GUI Mode", fontsize=6.1 * fs, fontweight="bold", color=SLATE, ha="center", va="center"
+    )
+    ax.plot([x0 + 1.4, x0 + w - 1.4], [57.8, 57.8], color=HAIRLINE, linewidth=0.6)
+
+    wx, wy, ww, wh, tab_h = 66.4, 39.2, 31.4, 17.2, 2.2
+    _card(ax, wx, wy, ww, wh - tab_h + 0.3, fc="white", ec=CHARCOAL, lw=0.65, r=0.45, zorder=2.3)
+
+    for tx_i, tw_i, tlbl, act in (
+        (wx, 7.6, "Explorer", False),
+        (wx + 7.6, 8.2, "Analyser", True),
+        (wx + 15.8, 7.8, "Exporter", False),
+    ):
+        ax.add_patch(
+            Rectangle(
+                (tx_i, wy + wh - tab_h),
+                tw_i,
+                tab_h,
+                facecolor="white" if act else SURFACE,
+                edgecolor=CHARCOAL,
+                linewidth=0.5,
+                zorder=2.6,
+            )
+        )
+        if act:
+            ax.plot(
+                [tx_i + 0.15, tx_i + tw_i - 0.15], [wy + wh - tab_h, wy + wh - tab_h], color="white", linewidth=1.0, zorder=2.9
+            )
+            ax.plot([tx_i, tx_i + tw_i], [wy + wh, wy + wh], color=SLATE, linewidth=1.2, zorder=3.0)
+        ax.text(
+            tx_i + tw_i / 2.0,
+            wy + wh - tab_h / 2.0,
+            tlbl,
+            fontsize=3.9 * fs,
+            fontweight="bold" if act else "normal",
+            color=SLATE if act else MUTED,
+            ha="center",
+            va="center",
+            zorder=3.2,
+        )
+
+    ax.add_patch(
+        Rectangle((wx + 0.6, wy + 0.6), 9.2, wh - tab_h - 1.2, facecolor=MIST, edgecolor=HAIRLINE, linewidth=0.45, zorder=2.5)
+    )
+    for sy_i, sv_txt in ((51.6, "20 V/s"), (49.1, "2.0 ms")):
+        ax.add_patch(Rectangle((wx + 1.2, sy_i), 8.0, 1.9, facecolor="white", edgecolor=SLATE_MID, linewidth=0.45, zorder=2.8))
+        ax.plot([wx + 7.7, wx + 7.7], [sy_i, sy_i + 1.9], color=HAIRLINE, linewidth=0.4, zorder=2.9)
+        ax.plot([wx + 7.7, wx + 9.2], [sy_i + 0.95, sy_i + 0.95], color=HAIRLINE, linewidth=0.35, zorder=2.9)
+        ax.add_patch(
+            Polygon([(wx + 8.2, sy_i + 1.22), (wx + 8.7, sy_i + 1.22), (wx + 8.45, sy_i + 1.62)], facecolor=SLATE, zorder=3.2)
+        )
+        ax.add_patch(
+            Polygon([(wx + 8.2, sy_i + 0.68), (wx + 8.7, sy_i + 0.68), (wx + 8.45, sy_i + 0.28)], facecolor=SLATE, zorder=3.2)
+        )
+        ax.text(wx + 1.6, sy_i + 0.95, sv_txt, fontsize=3.5 * fs, family="monospace", color=INK, va="center", zorder=3.2)
+
+    for qy, qlbl, keep in ((46.2, "Swp 17", True), (43.8, "Swp 18", True), (41.4, "Swp 19", False)):
+        col_q = SAGE if keep else CORAL
+        ax.add_patch(
+            Rectangle(
+                (wx + 1.2, qy),
+                1.5,
+                1.5,
+                facecolor=SAGE_SOFT if keep else CORAL_SOFT,
+                edgecolor=col_q,
+                linewidth=0.45,
+                zorder=2.9,
+            )
+        )
+        if keep:
+            _vector_check(ax, wx + 1.95, qy + 0.75, 0.85, color=SAGE, lw=0.7, zorder=3.5)
+        else:
+            _vector_cross(ax, wx + 1.95, qy + 0.75, 0.85, color=CORAL, lw=0.65, zorder=3.5)
+        ax.text(
+            wx + 3.2,
+            qy + 0.75,
+            qlbl,
+            fontsize=3.55 * fs,
+            family="monospace",
+            color=CHARCOAL if keep else CORAL,
+            va="center",
+            zorder=3.5,
+        )
+
+    px, py, pw, ph = wx + 10.4, wy + 0.8, 20.3, wh - tab_h - 1.6
+    ax.add_patch(Rectangle((px, py), pw, ph, facecolor="white", edgecolor=HAIRLINE, linewidth=0.45, zorder=2.5))
+    for gx_i in np.linspace(px + 3.4, px + pw - 2.4, 4):
+        ax.plot([gx_i, gx_i], [py + 0.2, py + ph - 0.2], color="#F1F5F9", linewidth=0.4, zorder=2.55)
+    for gy_i in np.linspace(py + 2.6, py + ph - 2.4, 3):
+        ax.plot([px + 0.2, px + pw - 0.2], [gy_i, gy_i], color="#F1F5F9", linewidth=0.4, zorder=2.55)
+
+    m_gui = t_abf <= 0.43
+    tg_r, v_spk_r, v_hyp_r, v_sub_r = t_abf[m_gui][::3], v_spk[m_gui][::3], v_hyp[m_gui][::3], v_sub[m_gui][::3]
+    v_bad_r = v_sub_r + 14.5 - 3.5 * np.sin(2 * np.pi * 2.2 * tg_r)
+    vmin_g, vmax_g = -86.0, 48.0
+    gx0_p, gx1_p, gy0_p, gy1_p = px + 0.9, px + pw - 0.9, py + 1.0, py + ph - 1.2
+
+    reg_x, _ = _map_xy([0.0, 0.055], [0.0, 0.0], gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
+    rx0, rx1 = float(reg_x[0]), float(reg_x[1])
+    ax.add_patch(Rectangle((rx0, py + 0.5), rx1 - rx0, ph - 1.4, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.6))
+    for rx in (rx0, rx1):
+        ax.plot([rx, rx], [py + 0.5, py + ph - 0.9], color=CORAL, linestyle="--", linewidth=0.6, zorder=3.3)
+        ax.add_patch(Circle((rx, py + ph * 0.48), radius=0.30, facecolor="white", edgecolor=CORAL, linewidth=0.6, zorder=3.8))
+
+    for v_bg_i in (v_hyp_r, v_sub_r):
+        bx_g, by_g = _map_xy(tg_r, v_bg_i, gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
+        ax.plot(bx_g, by_g, color="#CBD5E1", linewidth=0.52, zorder=2.8)
+
+    bad_x, bad_y = _map_xy(tg_r, v_bad_r, gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
+    ax.plot(bad_x, bad_y, color=CORAL_MID, linestyle="--", linewidth=0.52, zorder=2.9)
+
+    spk_x, spk_y = _map_xy(tg_r, v_spk_r, gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
+    ax.plot(spk_x, spk_y, color=INK, linewidth=0.72, zorder=3.4)
+
+    t_fg, v_fg = t_abf[m_gui], v_spk[m_gui]
+    pk_idx_g = np.where((v_fg[1:-1] > v_fg[:-2]) & (v_fg[1:-1] >= v_fg[2:]) & (v_fg[1:-1] > 10.0))[0] + 1
+    pk_gx, pk_gy = _map_xy(t_fg[pk_idx_g], v_fg[pk_idx_g], gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
+    ax.scatter(pk_gx, pk_gy, s=3.8, color=CORAL, zorder=4.0)
+
+    _cursor_pointer(ax, rx1 + 0.15, py + ph * 0.45, s=0.65, zorder=5.2)
+    ax.plot([px + pw - 3.2, px + pw - 1.1], [py + 1.0, py + 1.0], color=CHARCOAL, linewidth=0.8, zorder=4)
+    ax.plot([px + pw - 3.2, px + pw - 3.2], [py + 1.0, py + 2.6], color=CHARCOAL, linewidth=0.8, zorder=4)
+    ax.text(
+        px + pw - 0.8,
+        py + ph - 1.05,
+        "60 FPS",
+        fontsize=3.6 * fs,
+        fontweight="bold",
+        fontstyle="italic",
+        color=SLATE,
+        ha="right",
+        va="center",
+        zorder=4,
+    )
+    return tg_r, v_spk_r, v_hyp_r
+
+
+def _draw_right_column(ax, t_abf: np.ndarray, v_spk: np.ndarray, v_hyp: np.ndarray, v_sub: np.ndarray, fs: float) -> None:
+    """Column 3: Interactive GUI Mode <-> pipeline.json <-> Parallel Headless Batch & FAIR Export."""
+    x0, w, vmin_g, vmax_g = 65.0, 34.2, -86.0, 48.0
+    tg_r, v_spk_r, v_hyp_r = _draw_gui_mode_box(ax, x0, w, t_abf, v_spk, v_hyp, v_sub, fs)
+
+    _card(ax, 68.0, 28.5, 28.2, 6.8, fc="white", ec=CORAL, lw=0.75, r=0.7, zorder=2.8)
+    jx, jy = 69.2, 29.5
+    jdoc = Polygon(
+        [(jx, jy), (jx + 3.6, jy), (jx + 3.6, jy + 3.9), (jx + 2.7, jy + 4.8), (jx, jy + 4.8)],
+        closed=True,
+        facecolor=CORAL_SOFT,
+        edgecolor=CORAL,
+        linewidth=0.55,
+        zorder=3.2,
+    )
+    ax.add_patch(jdoc)
+    ax.text(
+        jx + 1.8,
+        jy + 2.2,
+        "{ }",
+        fontsize=4.3 * fs,
+        family="monospace",
+        fontweight="bold",
+        color=CORAL,
+        ha="center",
+        va="center",
+        zorder=3.6,
+    )
+    ax.text(
+        74.0,
+        33.1,
+        "pipeline.json",
+        fontsize=4.9 * fs,
+        family="monospace",
+        fontweight="bold",
+        color=CORAL,
+        ha="left",
+        va="center",
+        zorder=4,
+    )
+    ax.text(
+        74.0,
+        30.5,
+        "serialised parameters  (GUI = Batch)",
+        fontsize=3.95 * fs,
+        fontstyle="italic",
+        color=CHARCOAL,
+        ha="left",
+        va="center",
+        zorder=4,
+    )
+
+    _arrow(ax, (82.1, 37.6), (82.1, 35.6), color=CORAL, lw=0.8, ms=5.0)
+    ax.text(83.2, 36.6, "save", fontsize=3.8 * fs, fontstyle="italic", color=CORAL, va="center")
+    _arrow(ax, (82.1, 28.3), (82.1, 26.3), color=CORAL, lw=0.8, ms=5.0)
+    ax.text(83.2, 27.3, "load", fontsize=3.8 * fs, fontstyle="italic", color=CORAL, va="center")
+
+    _card(ax, x0, 2.6, w, 23.4, fc=MIST, ec=OCHRE_MID, lw=0.75, r=0.95, zorder=1)
+    ax.text(
+        x0 + w / 2.0,
+        23.6,
+        "Headless Batch & Export",
+        fontsize=6.0 * fs,
+        fontweight="bold",
+        color=OCHRE,
+        ha="center",
+        va="center",
+    )
+    ax.plot([x0 + 1.4, x0 + w - 1.4], [21.7, 21.7], color=HAIRLINE, linewidth=0.6)
+
+    for k, off in enumerate((1.1, 0.55, 0.0)):
+        _card(
+            ax,
+            66.5 + off,
+            4.2 + off,
+            12.2,
+            15.2,
+            fc="white" if k == 2 else OCHRE_SOFT,
+            ec=OCHRE,
+            lw=0.6,
+            r=0.45,
+            zorder=2.4 + k * 0.2,
+        )
+
+    ax.text(
+        72.6, 17.8, "N cells × n sweeps", fontsize=3.9 * fs, fontweight="bold", color=OCHRE, ha="center", va="center", zorder=4
+    )
+    cb_x, cb_y = _map_xy(tg_r, v_spk_r, 67.3, 77.9, 12.1, 16.5, 0.0, 0.43, vmin_g, vmax_g)
+    ch_x, ch_y = _map_xy(tg_r, v_hyp_r, 67.3, 77.9, 12.1, 16.5, 0.0, 0.43, vmin_g, vmax_g)
+    ax.plot(ch_x, ch_y, color=OCHRE_MID, linewidth=0.5, zorder=3.4)
+    ax.plot(cb_x, cb_y, color=INK, linewidth=0.62, zorder=3.6)
+
+    for wy_b, fill_w in ((8.8, 7.6), (7.1, 8.8), (5.4, 6.2)):
+        ax.add_patch(Rectangle((67.5, wy_b), 9.8, 1.05, facecolor=SURFACE, edgecolor=HAIRLINE, linewidth=0.4, zorder=3.5))
+        ax.add_patch(Rectangle((67.5, wy_b), fill_w, 1.05, facecolor=OCHRE, edgecolor="none", zorder=3.7))
+    ax.text(72.6, 10.4, "parallel CPU workers", fontsize=3.55 * fs, fontstyle="italic", color=MUTED, ha="center", zorder=4)
+
+    _arrow(ax, (80.2, 14.8), (82.5, 16.4), color=OCHRE, lw=0.8, ms=5.0)
+    _arrow(ax, (80.2, 10.0), (82.5, 8.4), color=OCHRE, lw=0.8, ms=5.0)
+
+    tx, ty, tw_o, th_o = 82.8, 12.8, 15.0, 7.7
+    _card(ax, tx, ty, tw_o, th_o, fc="white", ec=OCHRE, lw=0.65, r=0.45, zorder=2.8)
+    ax.add_patch(Rectangle((tx + 0.1, ty + th_o - 1.95), tw_o - 0.2, 1.85, facecolor=OCHRE_SOFT, edgecolor="none", zorder=3.0))
+    ax.plot([tx, tx + tw_o], [ty + th_o - 1.95, ty + th_o - 1.95], color=OCHRE_MID, linewidth=0.5, zorder=3.2)
+    ax.text(
+        tx + tw_o / 2.0,
+        ty + th_o - 1.0,
+        "Tidy CSV Matrix",
+        fontsize=4.25 * fs,
+        fontweight="bold",
+        color=OCHRE,
+        ha="center",
+        va="center",
+        zorder=4,
+    )
+    ax.add_patch(Rectangle((tx + 0.15, ty + 2.0), tw_o - 0.3, 1.8, facecolor=MIST, edgecolor="none", zorder=2.9))
+    for ry in (ty + 2.0, ty + 3.8):
+        ax.plot([tx, tx + tw_o], [ry, ry], color=HAIRLINE, linewidth=0.4, zorder=3.1)
+    for cx_l in (tx + 5.2, tx + 9.4):
+        ax.plot([cx_l, cx_l], [ty, ty + th_o - 1.95], color=HAIRLINE, linewidth=0.4, zorder=3.1)
+    for r_idx, (c0, c1, c2) in enumerate((("cell1", "18", "0.10"), ("cell2", "04", "0.08"), ("cell3", "12", "0.11"))):
+        yy = ty + 4.75 - r_idx * 1.85
+        ax.text(tx + 2.6, yy, c0, fontsize=3.45 * fs, family="monospace", color=MUTED, ha="center", va="center", zorder=4)
+        ax.text(tx + 7.3, yy, c1, fontsize=3.45 * fs, family="monospace", color=MUTED, ha="center", va="center", zorder=4)
+        ax.text(
+            tx + 12.2,
+            yy,
+            c2,
+            fontsize=3.45 * fs,
+            family="monospace",
+            fontweight="bold",
+            color=INK,
+            ha="center",
+            va="center",
+            zorder=4,
+        )
+
+    nx, ny, nw_o, nh_o = 82.8, 4.2, 15.0, 7.6
+    _card(ax, nx, ny, nw_o, nh_o, fc="white", ec=OCHRE, lw=0.65, r=0.45, zorder=2.8)
+    ax.add_patch(Rectangle((nx + 0.1, ny + nh_o - 2.1), nw_o - 0.2, 2.0, facecolor=OCHRE_SOFT, edgecolor="none", zorder=3.0))
+    ax.plot([nx, nx + nw_o], [ny + nh_o - 2.1, ny + nh_o - 2.1], color=OCHRE_MID, linewidth=0.5, zorder=3.2)
+    ax.add_patch(
+        Rectangle((nx + 1.0, ny + nh_o - 1.65), 1.7, 1.0, facecolor="white", edgecolor=OCHRE, linewidth=0.5, zorder=3.5)
+    )
+    ax.add_patch(
+        Ellipse((nx + 1.85, ny + nh_o - 0.65), 1.7, 0.48, facecolor=OCHRE_SOFT, edgecolor=OCHRE, linewidth=0.5, zorder=3.7)
+    )
+    ax.text(
+        nx + 3.3,
+        ny + nh_o - 1.1,
+        "NWB 2.x & Methods",
+        fontsize=4.1 * fs,
+        fontweight="bold",
+        color=OCHRE,
+        va="center",
+        zorder=4,
+    )
+    ax.plot([nx + 1.4, nx + 1.4, nx + 2.6], [ny + 4.8, ny + 3.6, ny + 3.6], color=CHARCOAL, linewidth=0.5, zorder=3.5)
+    ax.plot([nx + 1.4, nx + 1.4, nx + 2.6], [ny + 3.6, ny + 1.5, ny + 1.5], color=CHARCOAL, linewidth=0.5, zorder=3.5)
+    ax.text(nx + 2.9, ny + 3.6, "/acquisition", fontsize=3.55 * fs, family="monospace", color=CHARCOAL, va="center", zorder=4)
+    ax.text(
+        nx + 2.9,
+        ny + 1.5,
+        "/processing",
+        fontsize=3.55 * fs,
+        family="monospace",
+        fontweight="bold",
+        color=SAGE,
+        va="center",
+        zorder=4,
+    )
+    sp_nx, sp_ny = _map_xy(tg_r, v_spk_r, nx + 10.6, nx + 14.2, ny + 2.9, ny + 4.6, 0.0, 0.43, vmin_g, vmax_g)
+    ax.plot(sp_nx, sp_ny, color=SLATE_MID, linewidth=0.45, zorder=4)
+
+
+def draw_panel_a(ax, font_scale: float = 1.0) -> None:
+    """Draw Figure 1A on *ax* with real cortical waveforms and fitted biophysical landmarks."""
+    t_abf, v_spk, v_hyp, v_sub = _load_real_cortical_recording()
+    t_ap, v_ap, dv_ap, lm_ap = _extract_upsampled_real_ap(t_abf, v_spk)
+
     ax.set_xlim(0.0, 100.0)
-    ax.set_ylim(0.8, 64.8)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_frame_on(False)
-    ax.set_facecolor("white")
-    ax.set_box_aspect(0.648)
-    ax.set_anchor("N")
+    ax.set_ylim(1.4, 63.6)
+    ax.set_aspect("equal")
+    ax.axis("off")
 
-    _draw_import_card(ax, font_scale)
-    _draw_condition_card(ax, font_scale)
-    _draw_analyze_card(ax, font_scale)
-    _draw_export_card(ax, font_scale)
-    _draw_execution_bridge(ax, font_scale)
+    _draw_left_column(ax, t_abf, v_spk, font_scale)
+    _draw_center_column(ax, t_ap, v_ap, dv_ap, lm_ap, font_scale)
+    _draw_right_column(ax, t_abf, v_spk, v_hyp, v_sub, font_scale)
 
-    # Bold stage-to-stage chevrons
-    _arrow(ax, (23.1, 42.6), (25.1, 42.6), color=BLUE, lw=1.4, ms=8.0)
-    _arrow(ax, (47.1, 42.6), (49.1, 42.6), color=TEAL, lw=1.4, ms=8.0)
-    _arrow(ax, (75.5, 42.6), (77.5, 42.6), color=PURPLE, lw=1.4, ms=8.0)
+    _arrow(ax, (23.5, 32.5), (25.3, 32.5), color=SLATE, lw=1.0, ms=6.2)
+    _arrow(ax, (62.1, 49.0), (64.7, 49.0), color=SLATE, lw=0.95, both=True, ms=5.8)
+    _arrow(ax, (62.1, 14.3), (64.7, 14.3), color=OCHRE, lw=0.95, ms=6.0)
 
 
-def save_panel_a_svg(path=None):
-    """Save standalone vector SVG with editable text."""
+def save_panel_a_svg(path=None) -> Path:
+    """Save standalone vector SVG of Figure 1A with editable text."""
     if path is None:
-        path = Path(__file__).resolve().parents[2] / "figures" / "figure_01_panel_a.svg"
+        path = REPO_ROOT / "paper" / "figures" / "figure_01_panel_a.svg"
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     with plt.rc_context(
@@ -483,9 +1315,9 @@ def save_panel_a_svg(path=None):
             "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
         }
     ):
-        fig, ax = plt.subplots(figsize=(6.93, 4.22))
+        fig, ax = plt.subplots(figsize=(6.93, 4.31), facecolor="white")
         fig.subplots_adjust(left=0.01, right=0.99, bottom=0.01, top=0.99)
-        draw_panel_a(ax, font_scale=1.18)
+        draw_panel_a(ax, font_scale=1.10)
         fig.savefig(path, format="svg", facecolor="white", bbox_inches="tight")
         plt.close(fig)
     return path

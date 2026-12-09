@@ -1,47 +1,87 @@
-"""Generate composite Figure 1 (Vector Architecture Panel A + Populated GUI Panels B-D)."""
+"""Programmatic generator for composite Figure 1.
 
+Assembles the publication-ready eNeuro two-column Figure 1:
+  (A) Top (full width): Vector scientific illustration of multi-modality
+      inputs, SynaptiPy analytical core, and dual-mode GUI/batch execution
+      (`figure_01_panel_a.draw_panel_a`).
+  (B) Middle-left: Focused live capture of the `Explorer` tab displaying 20
+      overlaid current-clamp sweeps (`2023_04_11_0021.abf`) and the queued
+      multi-file `Analysis Set`, with editorial callout annotations.
+  (C) Middle-right (aspect-matched to B): Focused live capture of the
+      `Exporter` tab displaying saved measurements collected across files and
+      analysis modules into a summary table for CSV and NWB 2.x export.
+  (D) Bottom (full width): High-legibility live capture of the `Analyser` tab
+      (`Spike Analysis` on canonical Trial 18) scrolled to metadata-generated
+      parameter controls, overlaid with a vector single-AP zoom inset (`Thr`,
+      `HW`, `Peak`, `fAHP`) and editorial callouts.
+"""
+
+import io
 import os
 import sys
 import time
-from datetime import datetime
 from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import matplotlib
+import numpy as np
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("QT_SCALE_FACTOR", "2")
-
-import matplotlib
-
 matplotlib.use("Agg")
-import matplotlib.image as mpimg
-import matplotlib.pyplot as plt
+import matplotlib.image as mpimg  # noqa: E402
+import matplotlib.pyplot as plt  # noqa: E402
 
-# Add parent scripts directory to path to import plot_utils
-sys.path.append(str(Path(__file__).resolve().parent.parent))
-from figure_01_panel_a import draw_panel_a, save_panel_a_svg  # noqa: E402
-from plot_utils import (  # noqa: E402
-    ENEURO_TWO_COL_IN,
-    add_panel_label,
-    set_paper_styles,
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parents[2]
+if str(SCRIPT_DIR.parent) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR.parent))
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from figure_01_panel_a import (  # noqa: E402
+    CORAL,
+    CORAL_SOFT,
+    HAIRLINE,
+    INK,
+    OCHRE,
+    OCHRE_SOFT,
+    SAGE,
+    SAGE_SOFT,
+    SLATE,
+    SLATE_SOFT,
+    _extract_upsampled_real_ap,
+    draw_panel_a,
+    save_panel_a_svg,
+)
+from plot_utils import ENEURO_TWO_COL_IN, add_panel_label, set_paper_styles  # noqa: E402
+from PySide6.QtCore import QBuffer, QIODevice, QLocale, Qt  # noqa: E402
+from PySide6.QtWidgets import (  # noqa: E402
+    QApplication,
+    QGroupBox,
+    QHeaderView,
+    QMessageBox,
+    QSplitter,
 )
 
-repo_root = Path(__file__).resolve().parent.parent.parent.parent
-sys.path.insert(0, str(repo_root / "src"))
-
-from PySide6.QtWidgets import QApplication, QHeaderView, QMessageBox  # noqa: E402
-
-# Suppress modal dialogs during automated offscreen GUI capture
-QMessageBox.information = lambda *args, **kwargs: QMessageBox.StandardButton.Ok
-QMessageBox.warning = lambda *args, **kwargs: QMessageBox.StandardButton.Ok
-QMessageBox.critical = lambda *args, **kwargs: QMessageBox.StandardButton.Ok
-QMessageBox.question = lambda *args, **kwargs: QMessageBox.StandardButton.Yes
+QMessageBox.information = lambda *a, **k: QMessageBox.StandardButton.Ok
+QMessageBox.warning = lambda *a, **k: QMessageBox.StandardButton.Ok
+QMessageBox.critical = lambda *a, **k: QMessageBox.StandardButton.Ok
+QMessageBox.question = lambda *a, **k: QMessageBox.StandardButton.Yes
 
 import synaptipy.core.analysis  # noqa: E402, F401
 from synaptipy.application.gui.main_window import MainWindow  # noqa: E402
 from synaptipy.application.session_manager import SessionManager  # noqa: E402
+from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E402
+from synaptipy.infrastructure.file_readers import NeoAdapter  # noqa: E402
 from synaptipy.shared.theme_manager import ThemeMode, apply_theme  # noqa: E402
 
+SPIKING_SWEEP_0BASED = 17  # Canonical 1-based Trial 18
 
-def _pump(app: QApplication, n: int = 10) -> None:
+
+def _pump(app: QApplication, n: int = 12) -> None:
     for _ in range(n):
         app.processEvents()
 
@@ -49,10 +89,8 @@ def _pump(app: QApplication, n: int = 10) -> None:
 def _wait_explorer(app: QApplication, explorer, timeout_s: float = 15.0) -> None:
     _pump(app, 4)
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
+    while time.monotonic() < deadline and getattr(explorer, "_is_loading", False):
         app.processEvents()
-        if not getattr(explorer, "_is_loading", False):
-            break
         time.sleep(0.03)
     _pump(app, 20)
 
@@ -60,205 +98,308 @@ def _wait_explorer(app: QApplication, explorer, timeout_s: float = 15.0) -> None
 def _wait_tab_ready(app: QApplication, tab, timeout_s: float = 15.0) -> None:
     _pump(app, 4)
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        app.processEvents()
-        if tab is not None and tab.isEnabled():
-            break
+    while time.monotonic() < deadline and tab is not None and not tab.isEnabled():
+        _pump(app, 3)
         time.sleep(0.03)
     _pump(app, 15)
 
 
-def _populate_exporter_summary_rows(win: MainWindow, spike_tab=None) -> None:
-    """Populate MainWindow.saved_analysis_results with real multi-module analysis outputs."""
-    import numpy as np
+def _grab_to_numpy(widget) -> np.ndarray:
+    pix = widget.grab()
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.ReadWrite)
+    pix.save(buf, "PNG")
+    raw = bytes(buf.data())
+    buf.close()
+    return mpimg.imread(io.BytesIO(raw), format="png")
 
-    from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
-    from synaptipy.infrastructure.file_readers import NeoAdapter
 
-    data_dir = repo_root / "examples" / "data"
+def _match_aspect_crop(img: np.ndarray, target_aspect: float) -> np.ndarray:
+    """Trim symmetric or bottom/right excess margin so two side-by-side panels share exact height."""
+    h, w = img.shape[:2]
+    cur = w / max(float(h), 1.0)
+    if abs(cur - target_aspect) < 0.015:
+        return img
+    if cur < target_aspect:
+        new_h = int(round(w / target_aspect))
+        return img[: max(1, min(h, new_h)), :]
+    new_w = int(round(h * target_aspect))
+    return img[:, : max(1, min(w, new_w))]
+
+
+def _callout_badge(
+    ax,
+    xy_target: Tuple[float, float],
+    xy_box: Tuple[float, float],
+    text: str,
+    color: str,
+    soft: str,
+    fs: float = 5.8,
+) -> None:
+    """Overlay a clean editorial callout badge with pointer arrow in axes-fraction coordinates."""
+    ax.annotate(
+        text,
+        xy=xy_target,
+        xycoords="axes fraction",
+        xytext=xy_box,
+        textcoords="axes fraction",
+        fontsize=fs,
+        fontweight="bold",
+        color=color,
+        ha="center",
+        va="center",
+        bbox={"boxstyle": "round,pad=0.26,rounding_size=0.35", "facecolor": soft, "edgecolor": color, "linewidth": 0.75},
+        arrowprops={"arrowstyle": "-|>", "color": color, "lw": 0.85, "shrinkA": 2, "shrinkB": 3},
+        zorder=8,
+    )
+
+
+def _build_exporter_rows(data_dir: Path) -> List[Dict[str, Any]]:
+    """Compute real multi-file, multi-module summary rows via BatchAnalysisEngine."""
     abf_19 = data_dir / "2023_04_11_0019.abf"
     abf_21 = data_dir / "2023_04_11_0021.abf"
     abf_22 = data_dir / "2023_04_11_0022.abf"
 
     engine = BatchAnalysisEngine(max_workers=1)
-    stamp = datetime(2026, 11, 25, 14, 30, 0).isoformat()
-    rows = []
+    stamp = "14:30:00"
+    rows: List[Dict[str, Any]] = []
 
-    # 1. Use the exact Trial 15 spike result computed in Panel C (or run directly on trial 14)
-    last_spk = getattr(spike_tab, "_last_analysis_result", None) if spike_tab is not None else None
-    if isinstance(last_spk, dict) and last_spk:
+    df_spk = engine.run_batch(
+        [abf_21],
+        [{"analysis": "spike_detection", "scope": "all_trials", "params": {"threshold": -20.0, "refractory_period": 0.002}}],
+    ).sort_values("trial_index")
+    t18_metrics = df_spk.loc[df_spk["trial_index"] == SPIKING_SWEEP_0BASED].iloc[0].to_dict()
+    rows.append(
+        {
+            "analysis_type": "Spike Detection",
+            "source_file_name": abf_21.name,
+            "data_source_used": "Trial",
+            "trial_index_used": SPIKING_SWEEP_0BASED,
+            "timestamp_saved": stamp,
+            "metrics": t18_metrics,
+        }
+    )
+
+    df_fi = engine.run_batch(
+        [abf_21],
+        [
+            {
+                "analysis": "excitability_analysis",
+                "scope": "channel_set",
+                "params": {"threshold": -20.0, "start_current": -40.0, "step_current": 20.0},
+            }
+        ],
+    )
+    rows.append(
+        {
+            "analysis_type": "F-I Excitability",
+            "source_file_name": abf_21.name,
+            "data_source_used": "All Trials (20)",
+            "timestamp_saved": stamp,
+            "metrics": df_fi.iloc[0].to_dict(),
+        }
+    )
+
+    rec_19 = NeoAdapter().read_recording(abf_19)
+    ch_19 = next(iter(rec_19.channels.values()))
+    t_19 = ch_19.get_relative_time_vector(0)
+    avg_19 = np.mean([ch_19.get_data(i) for i in range(ch_19.num_trials)], axis=0)
+    sm_19 = np.convolve(avg_19, np.ones(40) / 40.0, mode="same")
+    dv_19 = np.diff(sm_19)
+    idx_on = 50 + int(np.argmin(dv_19[50:-50]))
+    idx_off = idx_on + 200 + int(np.argmax(dv_19[idx_on + 200 : -50]))
+    onset_s, offset_s = float(t_19[idx_on]), float(t_19[idx_off])
+
+    passive_specs = [
+        ("rmp_analysis", "Baseline (RMP)", {"baseline_start": 0.0, "baseline_end": max(0.02, onset_s - 0.01)}),
+        ("rin_analysis", "Input Resistance", {"current_amplitude": -20.0, "auto_detect_pulse": True}),
+        (
+            "tau_analysis",
+            "Membrane Tau",
+            {"stim_start_time": onset_s, "stim_end_time": offset_s, "fit_duration": 0.06, "min_r_squared": 0.5},
+        ),
+    ]
+    for aname, label, params in passive_specs:
+        df_p = engine.run_batch([abf_19], [{"analysis": aname, "scope": "average", "params": params}])
         rows.append(
             {
-                "analysis_type": "Spike Detection",
-                "source_file_name": abf_21.name,
-                "data_source_used": "Trial",
-                "trial_index_used": 14,
+                "analysis_type": label,
+                "source_file_name": abf_19.name,
+                "data_source_used": "Average (5)",
                 "timestamp_saved": stamp,
-                "metrics": last_spk.get("metrics", last_spk),
+                "metrics": df_p.iloc[0].to_dict(),
             }
         )
-    elif abf_21.exists():
-        df_spk = engine.run_batch(
-            [abf_21],
-            [
-                {
-                    "analysis": "spike_detection",
-                    "scope": "all_trials",
-                    "params": {"threshold": -20.0, "refractory_period": 0.002},
-                }
-            ],
-        )
-        if len(df_spk) > 14:
-            rows.append(
-                {
-                    "analysis_type": "Spike Detection",
-                    "source_file_name": abf_21.name,
-                    "data_source_used": "Trial",
-                    "trial_index_used": 14,
-                    "timestamp_saved": stamp,
-                    "metrics": df_spk.iloc[14].to_dict(),
-                }
-            )
 
-    if abf_21.exists():
-        df_fi = engine.run_batch(
-            [abf_21],
-            [
-                {
-                    "analysis": "excitability_analysis",
-                    "scope": "channel_set",
-                    "params": {"threshold": -20.0, "start_current": -40.0, "step_current": 20.0},
-                }
-            ],
-        )
-        if not df_fi.empty:
-            rows.append(
-                {
-                    "analysis_type": "F-I Curve (Excitability)",
-                    "source_file_name": abf_21.name,
-                    "data_source_used": "All Trials (20)",
-                    "timestamp_saved": stamp,
-                    "metrics": df_fi.iloc[0].to_dict(),
-                }
-            )
-
-    if abf_19.exists():
-        # Detect exact hyperpolarizing step onset on 0019 average trace so Tau & Sag windows align cleanly
-        rec_19 = NeoAdapter().read_recording(abf_19)
-        ch_19 = next(iter(rec_19.channels.values()))
-        t_19 = ch_19.get_relative_time_vector(0)
-        avg_19 = np.mean([ch_19.get_data(i) for i in range(ch_19.num_trials)], axis=0)
-        dv_19 = np.diff(avg_19)
-        onset_s = float(t_19[int(np.argmin(dv_19))])
-        offset_s = float(t_19[int(np.argmin(dv_19)) + int(np.argmax(dv_19[int(np.argmin(dv_19)) :]))])
-
-        for aname, label, params in [
-            ("rmp_analysis", "Baseline (RMP)", {"baseline_start": 0.0, "baseline_end": max(0.02, onset_s - 0.01)}),
-            ("rin_analysis", "Input Resistance", {"current_amplitude": -20.0, "auto_detect_pulse": True}),
-            (
-                "tau_analysis",
-                "Tau (Time Constant)",
-                {"stim_start_time": onset_s, "stim_end_time": offset_s, "fit_duration": 0.06, "min_r_squared": 0.5},
-            ),
-        ]:
-            df_p = engine.run_batch([abf_19], [{"analysis": aname, "scope": "average", "params": params}])
-            if not df_p.empty:
-                rows.append(
-                    {
-                        "analysis_type": label,
-                        "source_file_name": abf_19.name,
-                        "data_source_used": "Average Trace",
-                        "timestamp_saved": stamp,
-                        "metrics": df_p.iloc[0].to_dict(),
-                    }
-                )
-
-    if abf_22.exists():
-        df_ev = engine.run_batch(
-            [abf_22],
-            [
-                {
-                    "analysis": "event_detection_threshold",
-                    "scope": "first_trial",
-                    "params": {"threshold": 2.0, "direction": "positive", "refractory_period": 0.005},
-                }
-            ],
-            channel_filter=["0"],
-        )
-        if not df_ev.empty:
-            rows.append(
-                {
-                    "analysis_type": "Synaptic Event Detection",
-                    "source_file_name": abf_22.name,
-                    "data_source_used": "Trial",
-                    "trial_index_used": 0,
-                    "timestamp_saved": stamp,
-                    "metrics": df_ev.iloc[0].to_dict(),
-                }
-            )
-
-    win.saved_analysis_results = rows
+    df_ev = engine.run_batch(
+        [abf_22],
+        [
+            {
+                "analysis": "event_detection_threshold",
+                "scope": "first_trial",
+                "params": {"threshold": 2.0, "direction": "positive", "refractory_period": 0.005},
+            }
+        ],
+        channel_filter=["0"],
+    )
+    rows.append(
+        {
+            "analysis_type": "Synaptic Events",
+            "source_file_name": abf_22.name,
+            "data_source_used": "Trial",
+            "trial_index_used": 0,
+            "timestamp_saved": stamp,
+            "metrics": df_ev.iloc[0].to_dict(),
+        }
+    )
+    return rows
 
 
-def main():
-    app = QApplication.instance() or QApplication(sys.argv)
-    apply_theme(ThemeMode.LIGHT)
+def _set_explorer_splitters(explorer_tab, h_sizes: List[int], v_sizes: List[int]) -> int:
+    """Apply horizontal and vertical splitter sizes on ExplorerTab and return center pane x-origin."""
+    crop_x = int(explorer_tab.width() * 0.21)
+    for sp in explorer_tab.findChildren(QSplitter):
+        if sp.orientation() == Qt.Orientation.Horizontal and sp.count() == 3:
+            sp.setSizes(h_sizes)
+            crop_x = max(0, sp.widget(1).geometry().left() - 4)
+        elif sp.orientation() == Qt.Orientation.Vertical and sp.count() == 2:
+            sp.setSizes(v_sizes)
+    return crop_x
 
-    data_dir = repo_root / "examples" / "data"
+
+def _trim_explorer_chrome(explorer_tab) -> None:
+    """Hide secondary Explorer sub-controls so primary navigation and Analysis Set stay unclipped."""
+    if getattr(explorer_tab, "preprocessing_widget", None) is not None:
+        explorer_tab.preprocessing_widget.setVisible(False)
+    for attr in ("avg_add_analysis_btn", "add_marked_trials_btn", "protocol_map_btn"):
+        btn = getattr(explorer_tab, attr, None)
+        if btn is not None:
+            btn.setVisible(False)
+    for gb in explorer_tab.findChildren(QGroupBox):
+        if gb.title() in {"Zoom Controls", "Interactive Cursor"}:
+            gb.setVisible(False)
+
+
+def _capture_explorer_panel(app: QApplication, win: MainWindow, data_dir: Path) -> np.ndarray:
+    """Capture Panel B: cropped Explorer view showing 20 overlaid sweeps and unclipped right sidebar."""
     abf_19 = data_dir / "2023_04_11_0019.abf"
     abf_21 = data_dir / "2023_04_11_0021.abf"
     file_list = [p for p in sorted(data_dir.glob("*")) if p.suffix.lower() in {".abf", ".wcp"}]
-    idx_21 = file_list.index(abf_21) if abf_21 in file_list else 0
+    idx_21 = file_list.index(abf_21)
 
-    out_dir = repo_root / "paper" / "figures"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    save_panel_a_svg(out_dir / "figure_01_panel_a.svg")
-
-    MainWindow._offer_session_restore = lambda self: None
-    MainWindow._show_demo_download_banner = lambda self: None
-    MainWindow._check_for_updates_manual = lambda self: None
-
-    win = MainWindow()
-    win.resize(1080, 700)
-    win.show()
-    _pump(app, 15)
-
-    sm = SessionManager()
-
-    # ------------------------------------------------------------------
-    # PANEL B: Data Explorer with multi-sweep traces + populated Analysis Set
-    # ------------------------------------------------------------------
-    print(f"Loading Explorer recording: {abf_21}")
+    win.resize(1240, 560)
     win.tab_widget.setCurrentIndex(0)
-    _pump(app, 5)
+    _pump(app, 8)
+    _set_explorer_splitters(win.explorer_tab, [250, 620, 350], [415, 95])
+    _pump(app, 8)
+
     win.explorer_tab.load_recording_data(abf_21, file_list, idx_21)
     _wait_explorer(app, win.explorer_tab)
 
-    # Populate Analysis Set so Explorer sidebar & Analyser tab both show active items
-    analysis_items = [{"path": abf_21, "target_type": "Recording", "trial_index": None}]
-    if abf_19.exists():
-        analysis_items.append({"path": abf_19, "target_type": "Recording", "trial_index": None})
-    sm.selected_analysis_items = analysis_items
-    if hasattr(win.explorer_tab, "sidebar") and hasattr(win.explorer_tab.sidebar, "analysis_set_list"):
-        lw = win.explorer_tab.sidebar.analysis_set_list
-        lw.clear()
-        for it in analysis_items:
-            lw.addItem(f"{it['path'].name} [Recording]")
-        if hasattr(win.explorer_tab.sidebar, "set_count_label"):
-            win.explorer_tab.sidebar.set_count_label.setText(f"Analysis Set: {len(analysis_items)} items")
-    model = win.explorer_tab.sidebar.project_tree.model()
-    if model is not None and model.rowCount() > 0:
-        win.explorer_tab.sidebar.project_tree.expand(model.index(0, 0))
+    SessionManager().selected_analysis_items = [
+        {"path": abf_21, "target_type": "Recording", "trial_index": None},
+        {"path": abf_19, "target_type": "Recording", "trial_index": None},
+    ]
+    _trim_explorer_chrome(win.explorer_tab)
+    _set_explorer_splitters(win.explorer_tab, [240, 625, 355], [435, 75])
     _pump(app, 20)
+    crop_x_logical = _set_explorer_splitters(win.explorer_tab, [240, 625, 355], [435, 75])
 
-    img_b_path = out_dir / "temp_b.png"
-    win.explorer_tab.grab().save(str(img_b_path), "PNG")
+    full = _grab_to_numpy(win.explorer_tab)
+    scale = full.shape[1] / max(float(win.explorer_tab.width()), 1.0)
+    x0 = int(round(crop_x_logical * scale))
+    return full[:, x0:]
 
-    # ------------------------------------------------------------------
-    # PANEL C: Interactive Analyser with Spike Analysis trace, peaks & results
-    # ------------------------------------------------------------------
-    win.tab_widget.setCurrentIndex(1)
+
+def _capture_exporter_panel(
+    app: QApplication, win: MainWindow, rows: List[Dict[str, Any]], target_aspect: float
+) -> np.ndarray:
+    """Capture Panel C: full-width unclipped Exporter summary table showing all 6 rows cleanly."""
+    win.saved_analysis_results = rows
+    win.tab_widget.setCurrentIndex(2)
+    _pump(app, 12)
+
+    sub_tab = win.exporter_tab.sub_tab_widget
+    if sub_tab is not None and sub_tab.count() > 1:
+        sub_tab.setCurrentIndex(1)
+    win.exporter_tab._refresh_analysis_results()
+    if win.exporter_tab.analysis_results_path_edit is not None:
+        win.exporter_tab.analysis_results_path_edit.setText("results/visp_patch_clamp_summary.csv")
+
+    tbl = win.exporter_tab.analysis_results_table
+    if tbl is not None:
+        tbl.setAlternatingRowColors(True)
+        tbl.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        tbl.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        vh = tbl.verticalHeader()
+        if vh is not None:
+            vh.setDefaultSectionSize(23)
+        if tbl.columnCount() >= 6:
+            tbl.setColumnHidden(4, True)  # Timestamp
+            tbl.setColumnHidden(5, True)  # Verbose Details string
+        tbl.setMinimumHeight(176)
+        tbl.resizeColumnsToContents()
+        hdr = tbl.horizontalHeader()
+        if hdr is not None:
+            hdr.setStretchLastSection(True)
+            hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        tbl.selectRow(0)
+
+    # Size sub_tab directly to target_aspect so zero right-edge or bottom buttons are clipped
+    target_h = 460
+    target_w = int(round(target_h * target_aspect))
+    win.resize(target_w + 48, target_h + 150)
+    if sub_tab is not None:
+        sub_tab.setFixedSize(target_w, target_h)
+    win.exporter_tab.update_state()
+    _pump(app, 25)
+    if tbl is not None:
+        tbl.resizeColumnsToContents()
+        _pump(app, 10)
+
+    target_widget = sub_tab if sub_tab is not None else win.exporter_tab
+    return _grab_to_numpy(target_widget)
+
+
+def _select_trial_in_combobox(spike_tab, trial_idx_0based: int) -> None:
+    ds_cb = getattr(spike_tab, "data_source_combobox", None)
+    if ds_cb is None:
+        return
+    for i in range(ds_cb.count()):
+        if ds_cb.itemData(i) == trial_idx_0based:
+            ds_cb.setCurrentIndex(i)
+            return
+
+
+def _focus_spike_tab_controls(app: QApplication, spike_tab) -> None:
+    """Run Spike Analysis on Trial 18 and focus left panel cleanly on generated Parameters."""
+    if getattr(spike_tab, "preprocessing_widget", None) is not None:
+        spike_tab.preprocessing_widget.setVisible(False)
+    for sp in spike_tab.findChildren(QSplitter):
+        if sp.orientation() == Qt.Orientation.Horizontal and sp.count() == 2:
+            sp.setSizes([320, 810])
+    _select_trial_in_combobox(spike_tab, SPIKING_SWEEP_0BASED)
+    _pump(app, 15)
+    if hasattr(spike_tab, "_trigger_analysis"):
+        spike_tab._trigger_analysis()
+        _pump(app, 25)
+    for gb in spike_tab.findChildren(QGroupBox):
+        if gb.title() in {"Interactive Cursor", "Results"}:
+            gb.setVisible(False)
     _pump(app, 10)
+    sa = getattr(spike_tab, "_left_scroll_area", None)
+    pg_box = getattr(spike_tab, "_params_group", None)
+    if sa is not None and pg_box is not None:
+        sa.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        sa.verticalScrollBar().setValue(max(0, pg_box.y() - 2))
+        _pump(app, 15)
+
+
+def _capture_analyser_panel(app: QApplication, win: MainWindow) -> np.ndarray:
+    """Capture Panel D: full-width Analyser view on Trial 18 with unclipped controls and plot."""
+    win.resize(1160, 560)
+    win.tab_widget.setCurrentIndex(1)
+    _pump(app, 12)
     spike_tab = None
     for i in range(win.analyser_tab.sub_tab_widget.count()):
         if "Spike" in win.analyser_tab.sub_tab_widget.tabText(i):
@@ -266,114 +407,171 @@ def main():
             spike_tab = win.analyser_tab.sub_tab_widget.widget(i)
             break
     _wait_tab_ready(app, spike_tab)
-
     if spike_tab is not None:
-        # Select a clean spiking sweep (Trial 15 -> 0-based index 14) so AP markers & threshold are crisp
-        ds_cb = getattr(spike_tab, "data_source_combobox", None)
-        if ds_cb is not None:
-            for i in range(ds_cb.count()):
-                if ds_cb.itemData(i) == 14:
-                    ds_cb.setCurrentIndex(i)
-                    break
-        _pump(app, 15)
-        if hasattr(spike_tab, "_trigger_analysis"):
-            spike_tab._trigger_analysis()
-        _wait_tab_ready(app, spike_tab)
-        _pump(app, 25)
+        _focus_spike_tab_controls(app, spike_tab)
+    return _grab_to_numpy(win.analyser_tab.sub_tab_widget)
 
-    img_c_path = out_dir / "temp_c.png"
-    win.analyser_tab.grab().save(str(img_c_path), "PNG")
 
-    # ------------------------------------------------------------------
-    # PANEL D: Data Exporter showing populated Summary Results table
-    # ------------------------------------------------------------------
-    _populate_exporter_summary_rows(win, spike_tab=spike_tab)
-    win.tab_widget.setCurrentIndex(2)
-    _pump(app, 15)
-    if win.exporter_tab.sub_tab_widget is not None and win.exporter_tab.sub_tab_widget.count() > 1:
-        win.exporter_tab.sub_tab_widget.setCurrentIndex(1)  # "Export Analysis Results"
-    win.exporter_tab._refresh_analysis_results()
-    if win.exporter_tab.analysis_results_path_edit is not None:
-        win.exporter_tab.analysis_results_path_edit.setText("results/visp_patch_clamp_summary.csv")
-    tbl = win.exporter_tab.analysis_results_table
-    if tbl is not None:
-        tbl.setAlternatingRowColors(True)
-        tbl.resizeColumnsToContents()
-        hdr = tbl.horizontalHeader()
-        if hdr is not None:
-            hdr.setStretchLastSection(True)
-            hdr.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
-        tbl.selectRow(0)
-    win.exporter_tab.update_state()
-    _pump(app, 20)
+def _style_image_panel(ax, img: np.ndarray, label: str, label_x: float = -0.03) -> None:
+    ax.imshow(img, interpolation="lanczos")
+    ax.set_xticks([])
+    ax.set_yticks([])
+    for sp in ax.spines.values():
+        sp.set_visible(True)
+        sp.set_edgecolor(HAIRLINE)
+        sp.set_linewidth(0.75)
+    add_panel_label(ax, label, x=label_x, y=1.02)
 
-    img_d_path = out_dir / "temp_d.png"
-    win.exporter_tab.grab().save(str(img_d_path), "PNG")
 
-    print("UI grabs complete. Composing Figure 1 (vector Panel A + HiDPI Panels B-D)...")
+def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
+    """Draw a crisp vector Single-AP Landmark Zoom Loupe inside the open post-step space of Panel D."""
+    rec = NeoAdapter().read_recording(data_dir / "2023_04_11_0021.abf")
+    ch = next(iter(rec.channels.values()))
+    t_ap, v_ap, _, lm = _extract_upsampled_real_ap(
+        ch.get_relative_time_vector(SPIKING_SWEEP_0BASED), ch.get_data(SPIKING_SWEEP_0BASED)
+    )
+    t_ms = t_ap * 1000.0
 
-    set_paper_styles()
-    plt.rcParams["svg.fonttype"] = "none"
+    loupe = ax_d.inset_axes([0.755, 0.36, 0.200, 0.44])
+    loupe.set_facecolor("#FFFFFF")
+    loupe.plot(t_ms, v_ap, color=INK, linewidth=1.0, zorder=3)
+    loupe.axhline(lm["v_thr"], xmin=0.05, xmax=0.45, color=SLATE, linestyle=":", linewidth=0.75, zorder=2)
+    loupe.plot(
+        [lm["t_hw1"] * 1000.0, lm["t_hw2"] * 1000.0], [lm["v_half"], lm["v_half"]], color=SAGE, linewidth=1.25, zorder=4
+    )
+    loupe.scatter(
+        [lm["t_thr"] * 1000.0, lm["t_pk"] * 1000.0, lm["t_ahp"] * 1000.0],
+        [lm["v_thr"], lm["v_pk"], lm["v_ahp"]],
+        c=[SLATE, CORAL, OCHRE],
+        s=15,
+        zorder=5,
+    )
+    loupe.set_xlim(-0.3, 7.6)
+    loupe.set_ylim(-74.0, 52.0)
 
-    img_b = mpimg.imread(str(img_b_path))
-    img_c = mpimg.imread(str(img_c_path))
-    img_d = mpimg.imread(str(img_d_path))
-
-    # Classic 4-pane (2x2) two-column layout:
-    # A (top-left)  | B (top-right)
-    # C (bot-left)  | D (bot-right)
-    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 4.75))
-    gs = fig.add_gridspec(
-        2,
-        2,
-        height_ratios=[1.0, 1.0],
-        width_ratios=[1.0, 1.0],
-        wspace=0.055,
-        hspace=0.095,
+    # Biophysical landmark labels matching Panel A colour palette (zero overlap with title or scale bar)
+    loupe.text(lm["t_thr"] * 1000.0 - 0.18, lm["v_thr"] + 5.0, "Thr", fontsize=4.6, fontweight="bold", color=SLATE, ha="right")
+    loupe.text(lm["t_pk"] * 1000.0 - 0.24, lm["v_pk"] - 1.5, "Peak", fontsize=4.6, fontweight="bold", color=CORAL, ha="right")
+    loupe.text(
+        lm["t_hw2"] * 1000.0 + 0.18,
+        lm["v_half"] + 1.0,
+        "HW",
+        fontsize=4.6,
+        fontweight="bold",
+        color=SAGE,
+        ha="left",
+        va="center",
+    )
+    loupe.text(
+        lm["t_ahp"] * 1000.0, lm["v_ahp"] - 6.5, "AHP", fontsize=4.6, fontweight="bold", color=OCHRE, ha="center", va="top"
     )
 
-    def _frame_screenshot(ax, img, label):
-        ax.imshow(img, interpolation="lanczos")
-        ax.set_anchor("N")
-        ax.set_xticks([])
-        ax.set_yticks([])
-        for sp in ax.spines.values():
-            sp.set_visible(True)
-            sp.set_edgecolor("#CBD5E1")
-            sp.set_linewidth(0.5)
-        add_panel_label(ax, label, x=-0.045, y=1.02)
+    # Miniature 1 ms / 20 mV calibration scale bar placed in open right whitespace
+    loupe.plot([6.0, 7.0], [-25.0, -25.0], color=INK, linewidth=0.95)
+    loupe.plot([6.0, 6.0], [-25.0, -5.0], color=INK, linewidth=0.95)
+    loupe.text(6.5, -28.5, "1 ms", fontsize=4.6, ha="center", va="top", color=INK)
+    loupe.text(5.8, -15.0, "20 mV", fontsize=4.6, ha="right", va="center", color=INK)
+    loupe.text(
+        0.96,
+        0.94,
+        "Single-AP zoom",
+        transform=loupe.transAxes,
+        fontsize=5.0,
+        fontweight="bold",
+        color=CORAL,
+        ha="right",
+        va="top",
+    )
 
-    # Panel A: Vector architecture schematic in top-left quadrant (matched 0.648 aspect ratio)
-    ax1 = fig.add_subplot(gs[0, 0])
-    draw_panel_a(ax1, font_scale=0.80)
-    add_panel_label(ax1, "A", x=-0.045, y=1.02)
+    loupe.set_xticks([])
+    loupe.set_yticks([])
+    for sp in loupe.spines.values():
+        sp.set_visible(True)
+        sp.set_edgecolor(CORAL)
+        sp.set_linewidth(0.85)
 
-    # Panels B-D: Populated GUI views (descriptions belong in Figure 1 legend per eNeuro style)
-    ax2 = fig.add_subplot(gs[0, 1])
-    _frame_screenshot(ax2, img_b, "B")
 
-    ax3 = fig.add_subplot(gs[1, 0])
-    _frame_screenshot(ax3, img_c, "C")
+def build_figure_01() -> None:
+    """Capture live cropped GUI regions and compose Figure 1 (PNG 600 DPI + SVG)."""
+    os.environ["HOME"] = "/tmp/alternative_options_audit/fig1_build_home"
+    os.makedirs("/tmp/alternative_options_audit/fig1_build_home", exist_ok=True)
 
-    ax4 = fig.add_subplot(gs[1, 1])
-    _frame_screenshot(ax4, img_d, "D")
+    # Enforce dot decimal separators across all Qt spinboxes regardless of host OS locale
+    QLocale.setDefault(QLocale.c())
+    app = QApplication.instance() or QApplication(sys.argv)
+    apply_theme(ThemeMode.LIGHT)
+    fnt = app.font()
+    fnt.setPointSize(11)
+    app.setFont(fnt)
 
-    final_path = out_dir / "figure_01.png"
-    vector_path = out_dir / "figure_01.svg"
-    fig.savefig(final_path, dpi=600, bbox_inches="tight", facecolor="white")
-    fig.savefig(vector_path, dpi=600, bbox_inches="tight", facecolor="white")
-    plt.close(fig)
-    print(f"Figure 1 saved to {final_path} and {vector_path}")
+    data_dir = REPO_ROOT / "examples" / "data"
+    out_dir = REPO_ROOT / "paper" / "figures"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    save_panel_a_svg(out_dir / "figure_01_panel_a.svg")
 
-    for temp_img in (img_b_path, img_c_path, img_d_path):
-        temp_img.unlink(missing_ok=True)
+    MainWindow._offer_session_restore = lambda self: None
+    MainWindow._show_demo_download_banner = lambda self: None
+    MainWindow._check_for_updates_manual = lambda self: None
+
+    rows = _build_exporter_rows(data_dir)
+    win = MainWindow()
+    win.show()
+    _pump(app, 15)
+
+    img_b = _capture_explorer_panel(app, win, data_dir)
+    aspect_b = img_b.shape[1] / float(img_b.shape[0])
+    img_c = _capture_exporter_panel(app, win, rows, target_aspect=aspect_b)
+    img_d = _capture_analyser_panel(app, win)
 
     win.close()
     _pump(app, 5)
 
+    set_paper_styles()
+    plt.rcParams["svg.fonttype"] = "none"
+
+    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 9.55), facecolor="white")
+    gs = fig.add_gridspec(
+        3,
+        2,
+        height_ratios=[2.06, 1.08, 1.56],
+        hspace=0.12,
+        wspace=0.065,
+    )
+
+    # Panel A (Top, full two-column width)
+    ax_a = fig.add_subplot(gs[0, :])
+    draw_panel_a(ax_a, font_scale=1.0)
+    add_panel_label(ax_a, "A", x=-0.015, y=1.00)
+
+    # Panel B (Middle-Left: Explorer)
+    ax_b = fig.add_subplot(gs[1, 0])
+    _style_image_panel(ax_b, img_b, "B", label_x=-0.035)
+    _callout_badge(ax_b, (0.33, 0.72), (0.455, 0.78), "20 overlaid\nsweeps", SLATE, SLATE_SOFT, fs=5.1)
+    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Analysis Set (2 files)", SAGE, SAGE_SOFT, fs=5.3)
+
+    # Panel C (Middle-Right: Exporter, aspect-matched to Panel B so top & bottom edges align flush)
+    ax_c = fig.add_subplot(gs[1, 1])
+    _style_image_panel(ax_c, img_c, "C", label_x=-0.035)
+    _callout_badge(ax_c, (0.48, 0.94), (0.76, 0.94), "NWB 2.x & CSV export", OCHRE, OCHRE_SOFT, fs=5.4)
+    _callout_badge(ax_c, (0.49, 0.56), (0.49, 0.67), "6-module batch summary", SAGE, SAGE_SOFT, fs=5.4)
+
+    # Panel D (Bottom, full two-column width: Analyser on Trial 18 + Single-AP Zoom Loupe)
+    ax_d = fig.add_subplot(gs[2, :])
+    _style_image_panel(ax_d, img_d, "D", label_x=-0.015)
+    _callout_badge(ax_d, (0.285, 0.76), (0.44, 0.90), "Metadata-generated Qt controls", SLATE, SLATE_SOFT, fs=5.7)
+    _callout_badge(ax_d, (0.62, 0.77), (0.78, 0.90), "Detected AP peaks & thresholds", CORAL, CORAL_SOFT, fs=5.7)
+    _overlay_ap_loupe(ax_d, data_dir)
+
+    final_png = out_dir / "figure_01.png"
+    final_svg = out_dir / "figure_01.svg"
+    fig.savefig(final_png, dpi=600, bbox_inches="tight", facecolor="white")
+    fig.savefig(final_svg, dpi=600, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    print(f"Saved {final_png} and {final_svg}")
+
 
 if __name__ == "__main__":
-    main()
+    build_figure_01()
     sys.stdout.flush()
     sys.stderr.flush()
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
