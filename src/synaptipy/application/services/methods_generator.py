@@ -27,7 +27,7 @@ _ANALYSIS_CITATIONS: List[tuple] = [
     (("train_dynamics", "train dynamics"), "Holt et al., 1996; Shinomoto et al., 2003"),
     (("template", "deconvolution"), "Clements & Bekkers, 1997; Rall, 1967; Hampel, 1974"),
     (("event", "synaptic"), "Clements & Bekkers, 1997; Jonas et al., 1993; Hampel, 1974"),
-    (("opto", "evoked sync"), "Sabatini & Regehr, 1999; Boyden et al., 2005"),
+    (("opto", "evoked sync", "evoked"), "Sabatini & Regehr, 1999; Boyden et al., 2005"),
     (("paired_pulse", "paired-pulse", "ppr"), "Kim & Alger, 2001; Zucker & Regehr, 2002; Thanawala & Regehr, 2013"),
     (("stimulus_train", "stimulus train", "stp"), "Zucker & Regehr, 2002; Wesseling & Lo, 2002; Regehr, 2012"),
     (

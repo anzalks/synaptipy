@@ -1978,7 +1978,9 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         "Baseline": "separated_spike_thresholds",
         "Amplitude": "separated_spike_amplitudes",
         "Stim->Peak (ms)": "separated_spike_stim_to_peak_ms",
+        "Tau Decay (ms)": "separated_spike_falloff_taus_ms",
         "FWHM (ms)": "separated_spike_half_widths_ms",
+        "AUC": "separated_spike_aucs",
     }
 
     @classmethod

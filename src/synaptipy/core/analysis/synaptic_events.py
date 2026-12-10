@@ -603,6 +603,40 @@ def _find_auto_spike_bounds(
     return int(s_i), int(max(s_i + 1, e_i))
 
 
+def _sanitize_nonfinite_trace(data: np.ndarray) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Interpolate ``NaN`` / ``Inf`` samples linearly and return ``(finite_data, nonfinite_mask_or_None)``."""
+    if data is None or len(data) == 0:
+        return data, None
+    arr = np.asarray(data, dtype=float)
+    fin = np.isfinite(arr)
+    if bool(np.all(fin)):
+        return arr, None
+    bad = ~fin
+    if not bool(np.any(fin)):
+        return np.zeros_like(arr), bad
+    clean = arr.copy()
+    fin_idx = np.flatnonzero(fin)
+    clean[bad] = np.interp(np.flatnonzero(bad), fin_idx, arr[fin_idx])
+    return clean, bad
+
+
+def _align_manual_onsets_to_time_origin(
+    onsets: np.ndarray,
+    time: np.ndarray,
+    warnings: Optional[List[str]] = None,
+) -> np.ndarray:
+    """Shift sweep-relative manual stimulus onsets by ``time[0]`` when ``time`` starts at ``t0 > 0``."""
+    if len(time) < 2 or onsets.size == 0:
+        return onsets
+    t0 = float(time[0])
+    if t0 > 1e-4 and 0.0 <= float(onsets[0]) < (t0 - 1e-4):
+        shifted = onsets + t0
+        if warnings is not None:
+            warnings.append(f"Manual stimulus onset(s) offset by sweep start time ({t0:g} s).")
+        return shifted
+    return onsets
+
+
 def build_spike_exclusion_mask(
     data: np.ndarray,
     sampling_rate: float,
@@ -622,6 +656,7 @@ def build_spike_exclusion_mask(
     n = len(data) if data is not None else 0
     if n < 2:
         return np.zeros(n, dtype=bool), 0, []
+    data, _ = _sanitize_nonfinite_trace(data)
     fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
     is_neg = str(polarity).strip().lower() == "negative"
     v_rest = (
@@ -1211,6 +1246,7 @@ def compute_baseline_curves_for_events(  # noqa: C901
     """Build per-event reference baselines and display baseline overlay for the chosen *baseline_mode*.
 
     Modes:
+
     - ``"Extrapolated Decay"``: Anchors resting baseline at recording start / pre-Stim-1 and
       extrapolates fitted exponential decay tails of prior events AND post-spike tails smoothly
       underneath subsequent events and across masked spike intervals.
@@ -2630,7 +2666,9 @@ def resolve_optional_event_stim_onsets(
     freq = float(kwargs.get("stim_frequency_hz", 10.0))
     n_req = max(1, int(kwargs.get("n_pulses", 20)))
     isi = (1.0 / freq) if (n_req >= 2 and freq > 0.0) else 0.0
-    cand = np.array([s0 + i * isi for i in range(n_req)], dtype=float)
+    cand = _align_manual_onsets_to_time_origin(
+        np.array([s0 + i * isi for i in range(n_req)], dtype=float), time, warnings
+    )
     valid = cand[(cand >= float(time[0]) - 1e-6) & (cand < float(time[-1]))]
     return (valid if valid.size > 0 else None), warnings
 
@@ -4461,10 +4499,13 @@ def _evaluate_peeled_candidate(
     peeled_pk_sm = float(sm_or[pk_idx] - bg_exc[pk_idx])
     peeled_pk_raw = float(raw_or[pk_idx] - bg_exc[pk_idx])
     peeled_foot = float(sm_or[foot_idx] - bg_exc[foot_idx])
+    opp_pol_repol = has_left_sp and float(sm_or[seg_lo]) < (pre_sp_floor - 1.5 * noise_sd)
+    if opp_pol_repol:
+        peeled_foot = max(peeled_foot, pre_sp_floor - 1.5 * noise_sd)
     local_rise = _cap_interior_local_rise(
         peeled_pk_sm - peeled_foot, has_interior_tr, raw_tr, seg_lo, foot_idx, pk_idx, sm_or, fs_eff
     )
-    touch_sp = has_left_sp and (foot_idx - seg_lo) <= max(3, int(round(0.0022 * fs_eff)))
+    touch_sp = (not opp_pol_repol) and has_left_sp and (foot_idx - seg_lo) <= max(3, int(round(0.0022 * fs_eff)))
     amp_peeled = _check_peeled_amplitude_gate(
         kind,
         touch_sp,
@@ -4690,6 +4731,7 @@ def detect_events_threshold(  # noqa: C901
 
     try:
         fs = 1.0 / (time[1] - time[0]) if len(time) > 1 else 10000.0
+        data, nan_mask = _sanitize_nonfinite_trace(data)
         clean_src = interpolate_masked_transients(data, artifact_mask) if artifact_mask is not None else data
 
         baseline: Optional[np.ndarray] = None
@@ -4792,6 +4834,11 @@ def detect_events_threshold(  # noqa: C901
         )
 
         event_indices = peaks.astype(int)
+        if nan_mask is not None and len(event_indices) > 0:
+            long_nan = _merge_boolean_runs(nan_mask, 1)
+            for n0, n1 in long_nan:
+                if (n1 - n0 + 1) >= max(8, int(round(0.003 * fs))):
+                    event_indices = event_indices[(event_indices < n0) | (event_indices > n1)]
         if len(event_indices) > 0:
             event_times = time[event_indices]
             event_amplitudes = baseline_corrected_data[event_indices]
@@ -4915,7 +4962,8 @@ def prepare_artifact_corrected_trace_and_masks(
     stim_onsets_s: Optional[Sequence[float]] = None,
 ) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], int, List[Tuple[int, int]], Dict[str, Any]]:
     """Run optional ``AnalysePPR`` artefact subtraction or slope masking, then spike exclusion on ``work_data``."""
-    work_data = data
+    clean_in, _ = _sanitize_nonfinite_trace(data)
+    work_data = clean_in
     art_mask: Optional[np.ndarray] = None
     art_diag: Dict[str, Any] = {}
 
@@ -4925,12 +4973,12 @@ def prepare_artifact_corrected_trace_and_masks(
         method = str(kwargs.get("artifact_rejection_method", "AnalysePPR (Wavelet + Bi-Exp Subtraction)"))
         m_low = method.strip().lower()
         if "slope" in m_low:
-            art_mask = find_artifact_windows(data, sampling_rate, slope_thr, pad_ms)
+            art_mask = find_artifact_windows(clean_in, sampling_rate, slope_thr, pad_ms)
             art_diag = {"artifact_method_applied": "slope_masking"}
         else:
             pass2 = ("pass-2" in m_low) or ("pass2" in m_low) or bool(kwargs.get("artifact_pass2", False))
             sub_out = subtract_stimulus_artifacts_analyseppr(
-                data=data,
+                data=clean_in,
                 time=time,
                 sampling_rate=sampling_rate,
                 stim_onsets_s=stim_onsets_s,
@@ -4953,7 +5001,7 @@ def prepare_artifact_corrected_trace_and_masks(
                     "_artifact_cleaned_trace": work_data,
                 }
             else:
-                art_mask = find_artifact_windows(data, sampling_rate, slope_thr, pad_ms)
+                art_mask = find_artifact_windows(clean_in, sampling_rate, slope_thr, pad_ms)
                 art_diag = {"artifact_method_applied": "slope_fallback"}
 
     n_spikes = 0
@@ -5650,6 +5698,7 @@ def detect_events_template(  # noqa: C901
             )
 
         dt = 1.0 / sampling_rate
+        data, nan_mask_tpl = _sanitize_nonfinite_trace(data)
         n_points = len(data)
 
         def _build_kernel(td: float) -> np.ndarray:
@@ -5850,9 +5899,27 @@ def detect_events_template(  # noqa: C901
                     ):
                         kept_tpl.append(p_i)
                 peak_indices = np.asarray(kept_tpl, dtype=int)
+            clean_sl = data[~artifact_mask] if np.any(~artifact_mask) else data
+            t_span = float(np.percentile(clean_sl, 98) - np.percentile(clean_sl, 2)) if len(clean_sl) >= 4 else 1.0
+            sp_fl = min(2.2, max(0.35, 0.085 * t_span)) if t_span > 8.0 else 0.35
+            eff_tpl_thr = max(float(threshold_std) * max(q_rms, 1e-6) * 2.5, 1.45 * sp_fl)
+            peak_indices = _recover_pre_and_post_spike_events(
+                peak_indices,
+                data,
+                artifact_mask,
+                is_negative,
+                sampling_rate,
+                eff_tpl_thr,
+                max(q_rms, 1e-6),
+                min_dist_samples,
+            )
 
-        event_count = len(peak_indices)
         event_indices = peak_indices.astype(int)
+        if nan_mask_tpl is not None and len(event_indices) > 0:
+            for n0, n1 in _merge_boolean_runs(nan_mask_tpl, 1):
+                if (n1 - n0 + 1) >= max(8, int(round(0.003 * sampling_rate))):
+                    event_indices = event_indices[(event_indices < n0) | (event_indices > n1)]
+        event_count = len(event_indices)
         event_amplitudes = baseline_corrected_data[event_indices] if event_count > 0 else np.array([])
 
         if time is not None and len(time) == n_points:
@@ -6075,7 +6142,7 @@ def run_event_detection_template_wrapper(
         return {"module_used": "synaptic_events", "metrics": {"event_error": result.error_message}}
 
     _idx = np.asarray(result.event_indices if result.event_indices is not None else [], dtype=int)
-    if len(_idx) > 0:
+    if len(_idx) > 0 and sampling_rate > 0 and 0.0 < filter_freq_hz < 0.5 * sampling_rate:
         clean_raw = interpolate_masked_transients(work_data, combined_mask) if combined_mask is not None else work_data
         _idx = _snap_filtered_peaks_to_raw(
             clean_raw, detection_data, _idx[(_idx >= 0) & (_idx < len(work_data))], direction, sampling_rate

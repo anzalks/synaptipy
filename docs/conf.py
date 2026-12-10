@@ -40,6 +40,9 @@ _MOCK_MODULES = [
     "scipy.signal",
     "scipy.optimize",
     "scipy.stats",
+    "scipy.interpolate",
+    "scipy.ndimage",
+    "pywt",
     "pandas",
 ]
 

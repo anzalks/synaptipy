@@ -207,14 +207,27 @@ NWBFile
         metric     : string - scalar metric key
         value      : float64 - finite numeric metric value
       {channel}_{analysis}[_{n}] (DynamicTable - when _raw_arrays["event_times"] exists)
-        time_s       : float64 - synaptic event peak timestamp (s)
-        entity_type  : string  - extraction identity (subthreshold, spike_tail_subtracted, sharp_vertical_cut)
-        amplitude    : float64 - baseline-subtracted event amplitude in channel units (optional)
+        time_s             : float64 - synaptic event peak timestamp (s)
+        entity_type        : string  - extraction identity (subthreshold, spike_tail_subtracted, sharp_vertical_cut)
+        amplitude          : float64 - baseline-subtracted event amplitude in channel units (optional)
+        fitted_amplitude   : float64 - fitted rise-and-decay curve peak amplitude (optional)
+        peak_value         : float64 - signal value at sequentially localized event peak (optional)
+        summated_peak      : float64 - observed raw summated extremum prior to sequential peeling (optional)
+        peeled_peak_rest   : float64 - isolated event amplitude projected onto resting baseline (optional)
+        summated_time_s    : float64 - timestamp of un-peeled raw summated peak (s, optional)
+        local_baseline, stim_to_peak_ms, onset_to_peak_ms, rise_time_10_90_ms, tau_rise_ms,
+        decay_time_90_10_ms, tau_decay_ms, tau_fast_ms, tau_slow_ms, fwhm_ms, auc, charge : float64
       {channel}_{analysis}_spikes[_{n}] (DynamicTable - when _raw_arrays["separated_spike_times"] exists)
-        time_s       : float64 - separated action potential peak timestamp (s)
-        entity_type  : string  - "spike"
-        peak_value   : float64 - raw signal peak at spike crest
-        takeoff_time_s, shoulder_end_s, duration_ms, takeoff_value, shoulder_value : float64
+        time_s          : float64 - separated action potential peak timestamp (s)
+        peak_value      : float64 - raw signal peak at spike crest
+        threshold_value : float64 - spike takeoff threshold in channel units
+        amplitude       : float64 - spike peak minus takeoff threshold amplitude
+        half_width_ms   : float64 - spike full-width at half-maximum (ms)
+        cut_start_s     : float64 - start of excised spike window (s)
+        shoulder_end_s  : float64 - spike-to-event shoulder timestamp (s)
+        stim_to_peak_ms : float64 - stimulus-to-spike-peak latency (ms)
+        falloff_tau_ms  : float64 - fitted intrinsic post-shoulder exponential fall-off tau (ms)
+        spike_auc       : float64 - spike and fitted exponential fall-off area under the curve (<unit>*ms)
     preprocessing (ProcessingModule - populated when recording.metadata["processing_history"] exists)
       preprocessing_steps (DynamicTable)
         timestamp  : string - ISO 8601 timestamp when the step was applied

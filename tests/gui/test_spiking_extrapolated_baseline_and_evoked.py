@@ -1853,3 +1853,241 @@ def test_sequential_peeling_recovers_inflected_and_immediate_post_spike_events_a
     assert len(pair_times) == 2, f"Expected both close summating events, got {pair_times}"
     assert np.any(np.abs(pair_times - 0.512) < 0.003)
     assert np.any(np.abs(pair_times - 0.524) < 0.003)
+
+
+def test_edge_cases_nan_nonzero_tstart_cc_ipsps_template_reset_and_export_roundtrip(qtbot, tmp_path):
+    """Comprehensive edge-case & export round-trip verification:
+    1. NaN / Inf dropout samples inside baseline, spike tails, and inter-event valleys do not poison detection.
+    2. Non-zero sweep start time (time[0] = 12.5 s) automatically aligns sweep-relative manual stimulus timing.
+    3. Current-clamp inhibitory IPSPs (direction='negative') with positive-going APs + depolarizing ADPs yield
+       zero false IPSPs on AP repolarization while detecting true hyperpolarizing IPSPs.
+    4. Event (Template) / Evoked -> Events (Template) recovers post-spike inflections and multi-event bursts.
+    5. GUI Reset Parameters re-applies clamp-mode-aware defaults (2.0 mV in CC vs 5.0 pA / -1000 pA in VC).
+    6. Batch -> CSV (_events.csv & _spikes.csv) -> NWB DynamicTable round-trips Summated_Peak, Peeled_Peak_Rest,
+       Summated_Time_s, Falloff_Tau_ms, and Spike_AUC, and MethodsGenerator resolves 'Evoked' citations.
+    """
+    from datetime import datetime, timezone
+
+    from pynwb import NWBHDF5IO
+
+    from synaptipy.application.services.methods_generator import MethodsGenerator
+    from synaptipy.core.data_model import Channel, Recording
+    from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+
+    t, v, fs, v_rest = _make_trial_2_sequential_peeling_inflected_and_burst_trace()
+
+    # 1. NaN / Inf dropout robustness
+    v_nan = v.copy()
+    v_nan[200:204] = np.nan  # Inside recording-start baseline window
+    v_nan[16850:16853] = np.inf  # Near 0.8425 s post-spike inflection shoulder
+    v_nan[28300:28303] = np.nan  # In 1.415 s valley between 1.404 s and 1.425 s burst peaks
+    res_nan = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v_nan,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.1000,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        response_window_ms=20.0,
+        amplitude_window_ms=100.0,
+        event_detection_type="Events (Threshold)",
+        event_threshold=5.0,
+        event_direction="positive",
+        event_refractory_s=0.0020,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()
+    m_nan = res_nan["metrics"]
+    pks_nan = np.asarray(m_nan["peak_times"], dtype=float)
+    assert np.isfinite(m_nan["resting_baseline"]) and abs(m_nan["resting_baseline"] - v_rest) < 0.5
+    for exp_t in (0.848, 1.248, 1.404, 1.425, 1.482, 1.690, 1.816, 1.833, 1.981):
+        assert np.any(np.abs(pks_nan - exp_t) < 0.007), f"NaN trace missed {exp_t}s in {pks_nan}"
+
+    # 2. Non-zero sweep start time (time[0] = 12.5 s) with sweep-relative manual stim_start_s = 0.1000
+    t_shifted = t + 12.5
+    m_shift = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t_shifted,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.1000,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        amplitude_window_ms=100.0,
+        event_detection_type="Events (Threshold)",
+        event_threshold=5.0,
+        event_direction="positive",
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()
+    assert any("offset by sweep start time" in w for w in m_shift["warnings"])
+    pks_shift = np.asarray(m_shift["metrics"]["peak_times"], dtype=float) - 12.5
+    for exp_t in (0.848, 1.248, 1.404, 1.425, 1.482, 1.690, 1.816, 1.833, 1.981):
+        assert np.any(np.abs(pks_shift - exp_t) < 0.007)
+
+    ppr_shift = AnalysisRegistry.execute(
+        "paired_pulse_ratio",
+        v,
+        t_shifted,
+        fs,
+        use_ttl=False,
+        manual_timing_mode="Onset + Frequency (Hz)",
+        stim1_onset_s=1.20,
+        stim_frequency_hz=2.5,
+        n_pulses=2,
+        polarity="positive",
+        response_window_ms=95.0,
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert ppr_shift["ppr_error"] is None and np.isfinite(ppr_shift["ratio_p2"])
+
+    # 3. Current-clamp inhibitory IPSPs (direction='negative') with positive spikes + depolarizing ADPs
+    rng = np.random.default_rng(9944)
+    v_ipsp = np.full_like(t, -58.0) + rng.normal(0.0, 0.03, size=len(t))
+    # Add 3 positive action potentials (+12 mV) each with a +10 mV depolarizing ADP decaying back to -58 mV
+    for sp_t in (0.200, 0.600, 1.100):
+        dt_sp = t - sp_t
+        ap_m = (dt_sp >= 0.0) & (dt_sp < 0.0022)
+        v_ipsp[ap_m] += 10.0 + 60.0 * np.sin(np.pi * (dt_sp[ap_m] / 0.0022)) ** 1.3
+        tail_m = dt_sp >= 0.0022
+        v_ipsp[tail_m] += 10.0 * np.exp(-(dt_sp[tail_m] - 0.0022) / 0.028)
+    # Add 2 genuine hyperpolarizing IPSPs (-6.5 mV downward from -58 mV to -64.5 mV) at 0.420 s and 0.635 s (post-spike!)
+    for ip_on, ip_pk in ((0.408, 0.420), (0.623, 0.635)):
+        rd_i = ip_pk - ip_on
+        mr_i = (t >= ip_on) & (t < ip_pk)
+        v_ipsp[mr_i] -= 6.5 * ((1.0 - (1.0 - (t[mr_i] - ip_on) / rd_i) ** 2.0) ** 2.2)
+        md_i = t >= ip_pk
+        dt_i = t[md_i] - ip_pk
+        v_ipsp[md_i] -= 6.5 * (0.026 * np.exp(-dt_i / 0.026) - 0.002 * np.exp(-dt_i / 0.002)) / 0.024
+
+    ipsp_m = AnalysisRegistry.execute(
+        "event_detection_threshold",
+        v_ipsp,
+        t,
+        fs,
+        direction="negative",
+        threshold=3.0,
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    ipsp_t = np.asarray(ipsp_m["event_times"], dtype=float)
+    assert len(ipsp_t) == 2, f"Expected only 2 genuine IPSPs (zero AP-repol false positives), got {ipsp_t}"
+    assert np.any(np.abs(ipsp_t - 0.420) < 0.004)
+    assert np.any(np.abs(ipsp_t - 0.635) < 0.004)
+
+    # 4. Event (Template) parity on Trial 2 post-spike inflections and bursts
+    tpl_m = AnalysisRegistry.execute(
+        "event_detection_deconvolution",
+        v,
+        t,
+        fs,
+        direction="positive",
+        threshold_sd=3.5,
+        tau_rise_ms=2.0,
+        tau_decay_ms=22.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    tpl_pks = np.asarray(tpl_m["event_times"], dtype=float)
+    for exp_t in (0.848, 1.248, 1.404, 1.425, 1.482, 1.690, 1.816, 1.833, 1.981):
+        assert np.any(np.abs(tpl_pks - exp_t) < 0.008), f"Template mode missed {exp_t}s in {tpl_pks}"
+
+    # 5. GUI Reset Parameters clamp-mode re-defaulting (2.0 mV in CC vs 5.0 pA / -1000 pA in VC)
+    rec_cc = Recording(source_file=Path("cc_vc_reset.abf"))
+    ch_cc = Channel(id="0", name="Vm", units="mV", sampling_rate=fs, data_trials=[v])
+    ch_vc = Channel(id="1", name="Im", units="pA", sampling_rate=fs, data_trials=[-v])
+    rec_cc.channels = {"0": ch_cc, "1": ch_vc}
+
+    tab = MetadataDrivenAnalysisTab("optogenetic_sync", NeoAdapter())
+    qtbot.addWidget(tab)
+    try:
+        tab._selected_item_recording = rec_cc
+        tab.signal_channel_combobox.clear()
+        tab.signal_channel_combobox.addItem("Vm (mV)", userData="0")
+        tab.signal_channel_combobox.addItem("Im (pA)", userData="1")
+        tab.signal_channel_combobox.setCurrentIndex(0)
+        tab._update_parameter_visibility()
+        assert tab.param_generator.widgets["event_threshold"].value() == pytest.approx(2.0)
+        assert tab.param_generator.widgets["spike_cutoff"].value() == pytest.approx(-20.0)
+        # User edits threshold to 8.5, then clicks Reset Parameters -> must restore 2.0 mV for CC!
+        tab.param_generator.widgets["event_threshold"].setValue(8.5)
+        tab.reset_parameters()
+        assert tab.param_generator.widgets["event_threshold"].value() == pytest.approx(2.0)
+
+        # Switch to VC channel -> Reset Parameters sets 5.0 pA & -1000.0 pA
+        tab.signal_channel_combobox.setCurrentIndex(1)
+        tab.reset_parameters()
+        assert tab.param_generator.widgets["event_threshold"].value() == pytest.approx(5.0)
+        assert tab.param_generator.widgets["spike_cutoff"].value() == pytest.approx(-1000.0)
+
+        # 6. GUI Spike table + CSV + Batch + NWB round-trip of dual-peak and spike-AUC/tau columns
+        tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
+        tab._last_analysis_result = res_nan
+        tab._display_analysis_results(res_nan)
+        hdrs = [
+            tab.event_details_table.horizontalHeaderItem(c).text() for c in range(tab.event_details_table.columnCount())
+        ]
+        auc_col = hdrs.index("AUC")
+        td_col = hdrs.index("Tau Decay (ms)")
+        sp_rows_gui = [
+            r for r in range(tab.event_details_table.rowCount()) if tab.event_details_table.item(r, 1).text() == "Spike"
+        ]
+        assert len(sp_rows_gui) >= 8
+        assert float(tab.event_details_table.item(sp_rows_gui[0], auc_col).text()) > 50.0
+        assert float(tab.event_details_table.item(sp_rows_gui[0], td_col).text()) > 5.0
+
+        saved = tab.save_separated_events_to_path(tmp_path / "trial2_full.csv")
+        assert saved == {"events_or_spikes": True, "cleaned_trace": True}
+    finally:
+        tab.cleanup()
+        tab.close()
+
+    with open(tmp_path / "trial2_full_events.csv", "r", encoding="utf-8") as fh:
+        ev_csv = list(csv.DictReader(fh))
+    with open(tmp_path / "trial2_full_spikes.csv", "r", encoding="utf-8") as fh:
+        sp_csv = list(csv.DictReader(fh))
+    assert {"Summated_Peak", "Peeled_Peak_Rest", "Summated_Time_s"}.issubset(ev_csv[0].keys())
+    assert {"Falloff_Tau_ms", "Spike_AUC"}.issubset(sp_csv[0].keys())
+    assert all(np.isfinite(float(r["Spike_AUC"])) and float(r["Spike_AUC"]) > 50.0 for r in sp_csv)
+
+    san_row = BatchAnalysisEngine._sanitise_result_for_export(
+        {"file_name": "trial2.abf", "channel_name": "Vm", "analysis": "optogenetic_sync", **dict(m_nan)}
+    )
+    nwb_out = tmp_path / "trial2_roundtrip.nwb"
+    NWBExporter().export(
+        rec_cc,
+        nwb_out,
+        {
+            "session_description": "Sequential peeling roundtrip",
+            "identifier": "trial2-peel-rt",
+            "species": "Mus musculus",
+            "device_name": "MultiClamp 700B",
+        },
+        analysis_results=[san_row],
+        subject_id="sub-02",
+        session_start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        device_description="Axon MultiClamp 700B",
+    )
+    with NWBHDF5IO(str(nwb_out), "r") as io:
+        nwb_read = io.read()
+        pm = nwb_read.processing["analysis"]
+        ev_tbl = pm.data_interfaces["Vm_optogenetic_sync"]
+        sp_tbl = pm.data_interfaces["Vm_optogenetic_sync_spikes"]
+        assert {"summated_peak", "peeled_peak_rest", "summated_time_s"}.issubset(ev_tbl.colnames)
+        assert {"falloff_tau_ms", "spike_auc"}.issubset(sp_tbl.colnames)
+
+    methods_txt = MethodsGenerator().generate_methods_paragraph(
+        [{"name": "Evoked", "parameters": {"baseline_mode": "Extrapolated Decay"}}]
+    )
+    assert "Sabatini & Regehr, 1999" in methods_txt

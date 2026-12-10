@@ -1373,6 +1373,14 @@ and `characterize_detected_events`):
   area down to the floor baseline without horizontal tail splitting. Both waveforms and separated spike records export
   via `<stem>_events.csv`, `<stem>_spikes.csv`, `<stem>_cleaned_trace.csv`, and NWB
   `{channel}_{analysis}_spikes` `DynamicTable` containers.
+- **Boundary and acquisition edge-case guards:** Non-finite (`NaN`/`Inf`) samples from ragged NWB sweeps or amplifier
+  dropouts are linearly interpolated and masked prior to filtering, baseline estimation, and event detection
+  (`_sanitize_nonfinite_trace`). When manual stimulus timing (`stim_start_s` or `stim1_onset_s`) is entered relative to
+  sweep onset (`0 <= s_0 < t_0`) on a recording whose time vector starts at $t_0 > 0$, onsets are automatically aligned
+  by $+t_0$ (`_align_manual_onsets_to_time_origin`). For hyperpolarizing current-clamp IPSP detection
+  (`polarity="negative"`) in the presence of positive-going action potentials, opposite-polarity depolarizing ADP
+  repolarizations back toward $V_{\text{rest}}$ are clamped at the pre-spike floor so passive spike recovery is never
+  misclassified as an IPSP.
 
 ### Step E - Signal Filtering
 

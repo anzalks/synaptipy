@@ -412,6 +412,16 @@ class NWBExporter:
             ("cut_start_s", raw.get("separated_spike_cut_starts_s"), "Start of excised spike window (s)."),
             ("shoulder_end_s", raw.get("separated_spike_shoulder_ends_s"), "Spike-to-event shoulder timestamp (s)."),
             ("stim_to_peak_ms", raw.get("separated_spike_stim_to_peak_ms"), "Stimulus-to-spike-peak latency (ms)."),
+            (
+                "falloff_tau_ms",
+                raw.get("separated_spike_falloff_taus_ms"),
+                "Fitted intrinsic post-shoulder exponential fall-off time constant (ms).",
+            ),
+            (
+                "spike_auc",
+                raw.get("separated_spike_aucs"),
+                "Spike and fitted exponential fall-off area under the curve (<unit>*ms).",
+            ),
         )
         valid_sp_cols: List[Tuple[str, np.ndarray]] = []
         for col_n, raw_col, col_desc in sp_specs:
@@ -899,6 +909,21 @@ class NWBExporter:
                                 "Fitted rise-and-decay curve peak amplitude in channel units.",
                             ),
                             ("peak_value", raw.get("event_peaks"), "Raw signal value at event peak."),
+                            (
+                                "summated_peak",
+                                raw.get("event_raw_summated_peaks"),
+                                "Observed raw summated trace extremum prior to sequential baseline peeling.",
+                            ),
+                            (
+                                "peeled_peak_rest",
+                                raw.get("event_peeled_rest_peaks"),
+                                "Sequentially peeled isolated event amplitude projected onto resting baseline.",
+                            ),
+                            (
+                                "summated_time_s",
+                                raw.get("event_raw_summated_times_s"),
+                                "Timestamp of the un-peeled raw summated peak (s).",
+                            ),
                             (
                                 "local_baseline",
                                 raw.get("event_baselines"),

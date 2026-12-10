@@ -386,6 +386,9 @@ def _tidy_row_to_long(
 _OPTIONAL_EVENT_CSV_COLUMNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("Fitted_Amplitude", ("event_fitted_amplitudes",)),
     ("Peak_Value", ("event_peaks", "spike_voltages")),
+    ("Summated_Peak", ("event_raw_summated_peaks",)),
+    ("Peeled_Peak_Rest", ("event_peeled_rest_peaks",)),
+    ("Summated_Time_s", ("event_raw_summated_times_s",)),
     ("Local_Baseline", ("event_baselines",)),
     ("Onset_Time_s", ("event_onset_times_s",)),
     ("End_Time_s", ("event_end_times_s",)),
@@ -412,6 +415,8 @@ _SEPARATED_SPIKE_CSV_COLUMNS: Tuple[Tuple[str, str], ...] = (
     ("Cut_Start_s", "separated_spike_cut_starts_s"),
     ("Shoulder_End_s", "separated_spike_shoulder_ends_s"),
     ("Stim_To_Peak_ms", "separated_spike_stim_to_peak_ms"),
+    ("Falloff_Tau_ms", "separated_spike_falloff_taus_ms"),
+    ("Spike_AUC", "separated_spike_aucs"),
 )
 
 
@@ -838,9 +843,7 @@ class CSVExporter:
             return False
 
     @staticmethod
-    def _collect_separated_spike_rows_from_result(
-        row: Dict[str, Any], active_opt: List[str]
-    ) -> List[Dict[str, Any]]:
+    def _collect_separated_spike_rows_from_result(row: Dict[str, Any], active_opt: List[str]) -> List[Dict[str, Any]]:
         """Extract per-spike rows from one analysis result dictionary."""
         src = _extract_event_array_source(row)
         sp_times = _coerce_1d_float_array(src.get("separated_spike_times"))

@@ -45,11 +45,13 @@ from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.analysis.single_spike import detect_spikes_threshold
 from synaptipy.core.analysis.synaptic_events import (
     SHARED_ARTIFACT_REJECTION_UI_PARAMS,
+    _align_manual_onsets_to_time_origin,
     _edge_padded_smooth,
     _estimate_intrinsic_spike_adp_cap,
     _estimate_spike_falloff_taus_ms,
     _fit_tail_component_to_rest,
     _locate_post_spike_crest_and_decay,
+    _sanitize_nonfinite_trace,
     _unmasked_pre_stim_mean,
     build_blanked_spike_overlays,
     build_spike_exclusion_mask,
@@ -1454,6 +1456,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
 ) -> Dict[str, Any]:
     """Extract subthreshold or reconstructed evoked peaks, 3-mode baseline curves, and per-pulse kinetics."""
     n_data = len(data)
+    data, _ = _sanitize_nonfinite_trace(data)
     fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
     if ignore_spikes:
         spike_mask, n_spikes_trace, spike_eps = build_spike_exclusion_mask(
@@ -1716,7 +1719,9 @@ def _resolve_evoked_stim_onsets(
         if n_req >= 2 and stim_freq_hz <= 0.0:
             return None, "Stimulus frequency must be > 0 Hz", warnings
         isi = (1.0 / stim_freq_hz) if (n_req >= 2 and stim_freq_hz > 0.0) else 0.0
-        stim_onsets = np.array([stim_start_s + i * isi for i in range(n_req)], dtype=float)
+        stim_onsets = _align_manual_onsets_to_time_origin(
+            np.array([stim_start_s + i * isi for i in range(n_req)], dtype=float), time, warnings
+        )
         if n_req == 1:
             warnings.append(
                 f"Stimulus onset generated from manual parameters ({stim_start_s:g} s, 1 pulse); "
@@ -2335,6 +2340,7 @@ def _build_stim_onsets(
         stim_onsets = _build_manual_ppr_onsets(n_pulses, kwargs, warnings)
         if isinstance(stim_onsets, str):
             return stim_onsets
+        stim_onsets = _align_manual_onsets_to_time_origin(stim_onsets, time, warnings)
 
     n_requested = len(stim_onsets)
     stim_onsets = stim_onsets[stim_onsets < float(time[-1])]
