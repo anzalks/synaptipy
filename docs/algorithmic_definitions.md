@@ -1338,21 +1338,28 @@ When suprathreshold action potentials ride on postsynaptic potentials (`ignore_s
 spikes and synaptic events retain separate identities (`extract_separated_spikes_summary`
 and `characterize_detected_events`):
 
-- **Takeoff and shoulder boundaries:** Full-trace `sym4` level-3 wavelet approximation
+- **Takeoff, shoulder boundaries, and baseline calculation windows:** Full-trace `sym4` level-3 wavelet approximation
   envelopes (`compute_trace_variance_profiles`) and cross-spike ensemble standard
   deviation wavelet onsets (`_estimate_ensemble_spike_shoulder_n`) locate AP takeoff
   $s_i$ and the post-repolarization transition $e_i$ back onto the underlying PSP
-  shoulder without letting spikes bias `Individual` or `Extrapolated Decay` baselines.
-- **Dual extraction modes and curve-synchronized extrapolated baselines:** `Spike Tail Subtracted (Fit to Baseline)` fits a
-  $C^1$-continuous sigmoidal-foot rising phase $(1 - (1 - s)^q)^p$ coupled at a rounded crest to an
-  independently estimated post-peak exponential decay $\tau_d$ across unmasked pre-spike foot
-  and post-spike shoulder samples, whereas
-  `Sharp Vertical Cut` (`_build_sharp_vertical_cut_waveform`) tapers residual action-potential skirts and drops vertically to
-  the active baseline across $[s_i, e_i]$ so zero area is bridged across the excised
-  action potential. In `Extrapolated Decay` mode (`_LiveExtrapSynchronizer`), each event's fitted post-peak decay trajectory
-  propagates forward as the subsequent event's reference baseline curve (clamped to observed inter-event troughs), preventing
-  overlapping double-counted AUC regions across high-frequency trains. Both waveforms and separated spike records export via
-  `<stem>_events.csv`, `<stem>_spikes.csv`, `<stem>_cleaned_trace.csv`, and NWB
+  shoulder without letting spikes bias `Individual`, `Per-Trial (Recording Start)`, or `Extrapolated Decay` baselines.
+  `estimate_trial_resting_baseline_with_window` anchors `Per-Trial (Recording Start)` strictly at the quietest unmasked
+  recording-start window and falls back to that floor in `Extrapolated Decay` whenever a spontaneous spike precedes the
+  first stimulus; the exact baseline calculation window(s) (`_baseline_calc_windows`) and sampled trace segment(s) are
+  overlaid directly on the plot in green (`#2ca02c`). In threshold event detection (`_recover_pre_and_post_spike_events`),
+  pre-spike events truncated on the right by AP takeoff and post-spike events evaluated relative to the decaying
+  post-spike exponential shoulder are recovered whenever their local rise meets the configured threshold.
+- **Rounded-crest decay fitting (`<= +0.1%` peak cap), purple spike fall-off AUCs, and sharp-cut override:**
+  Subthreshold and reconstructed post-peak decays are fitted with the $C^1$-continuous rounded-crest kernel
+  $A(\tau_d e^{-t/\tau_d} - \tau_c e^{-t/\tau_c})/(\tau_d - \tau_c)$ under a strict peak-amplitude ceiling
+  $A \le 1.001\,\text{amp}$ (`_fit_rounded_crest_decay`), coupled to a sigmoidal-foot rising phase $(1 - (1 - s)^q)^p$.
+  Every masked spike renders its smooth post-shoulder exponential fall-off curve and fitted purple AUC (`#9467bd`,
+  `build_blanked_spike_overlays`, `separated_spike_aucs`), which is excluded underneath overlaid orange synaptic event
+  curves in `Extrapolated Decay` and `Spike Tail Subtracted (Fit to Baseline)`. In `Sharp Vertical Cut`
+  (`_build_sharp_vertical_cut_waveform` and `_truncate_prior_sharp_cut_at_foot`), everything to the left of the vertical
+  cut is ignored (`0` event area), and to the right of the cut the synaptic event's rise-and-fall AUC overrides the full
+  area down to the floor baseline without horizontal tail splitting. Both waveforms and separated spike records export
+  via `<stem>_events.csv`, `<stem>_spikes.csv`, `<stem>_cleaned_trace.csv`, and NWB
   `{channel}_{analysis}_spikes` `DynamicTable` containers.
 
 ### Step E - Signal Filtering

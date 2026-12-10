@@ -387,6 +387,7 @@ def calculate_synaptic_charge(  # noqa: C901
         bl_bundle["_baseline_curve_x"] = [float(time[0]), float(time[-1])]
         bl_bundle["_baseline_curve_y"] = [baseline_val, baseline_val]
 
+    bl_bundle["_removal_mode"] = spiked_event_mode
     eff_extend = bool(extend_to_baseline or ignore_spikes)
     char = characterize_detected_events(
         data=data,
@@ -415,6 +416,7 @@ def calculate_synaptic_charge(  # noqa: C901
         stim_onsets_s=stim_onsets,
         baseline_bundle=bl_bundle,
         removal_mode=spiked_event_mode,
+        event_onsets_s=char["arrays"]["event_onset_times_s"],
     )
 
     if use_curve_bl or eff_extend:
@@ -509,6 +511,7 @@ def calculate_synaptic_charge(  # noqa: C901
         "_baseline": out_base,
         "_baseline_curve_x": bl_bundle["_baseline_curve_x"],
         "_baseline_curve_y": bl_bundle["_baseline_curve_y"],
+        "_baseline_calc_windows": bl_bundle.get("_baseline_calc_windows"),
         "_peak_t": peak_t_arr,
         "_peak_v": peak_v_arr,
         "_event_window_starts_s": seg_starts_s,

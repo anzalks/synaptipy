@@ -3100,11 +3100,52 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self.plot_widget.addItem(curve)
             self._dynamic_plot_items.append(curve)
 
+    def _draw_baseline_calculation_windows(self, result) -> None:
+        """Shade the exact baseline calculation window(s) and highlight sampled baseline trace points."""
+        if not self.plot_widget:
+            return
+        calc_wins = self._val_with_metrics(result, "_baseline_calc_windows")
+        if not calc_wins:
+            bs0 = self._val_with_metrics(result, "_baseline_start_s")
+            bs1 = self._val_with_metrics(result, "_baseline_end_s")
+            if bs0 is not None and bs1 is not None:
+                calc_wins = [[bs0, bs1]]
+        if not calc_wins:
+            return
+
+        from synaptipy.shared.plot_customization import get_baseline_window_brush_and_pens
+
+        win_brush, edge_pen, trace_pen = get_baseline_window_brush_and_pens()
+        time_arr = self._current_plot_data.get("time") if self._current_plot_data else None
+        data_arr = self._current_plot_data.get("data") if self._current_plot_data else None
+
+        for pair in calc_wins:
+            if not isinstance(pair, (list, tuple, np.ndarray)) or len(pair) < 2:
+                continue
+            w0, w1 = float(pair[0]), float(pair[1])
+            if not (np.isfinite(w0) and np.isfinite(w1)) or w1 <= w0:
+                continue
+            reg = pg.LinearRegionItem(values=[w0, w1], movable=False, brush=win_brush, pen=edge_pen)
+            reg._synaptipy_role = "baseline_window_region"
+            reg.setZValue(-6)
+            self.plot_widget.addItem(reg)
+            self._dynamic_plot_items.append(reg)
+
+            if time_arr is not None and data_arr is not None and len(time_arr) == len(data_arr):
+                m_w = (time_arr >= w0) & (time_arr <= w1)
+                if int(np.count_nonzero(m_w)) >= 2:
+                    c_bl = pg.PlotCurveItem(x=time_arr[m_w], y=data_arr[m_w], pen=trace_pen, connect="finite")
+                    c_bl._synaptipy_role = "baseline_calc_trace"
+                    c_bl.setZValue(59)
+                    self.plot_widget.addItem(c_bl)
+                    self._dynamic_plot_items.append(c_bl)
+
     def _viz_baseline_curve_overlay(self, cfg, result):
-        """Overlay continuous or per-event baseline / extrapolated baseline curve(s) in a distinct color."""
+        """Overlay continuous or per-event baseline / extrapolated baseline curve(s) and calculation window(s)."""
         if not self.plot_widget:
             return
 
+        self._draw_baseline_calculation_windows(result)
         times_key = cfg.get("times_key", "_baseline_curve_x")
         values_key = cfg.get("values_key", "_baseline_curve_y")
         bx = self._val_with_metrics(result, times_key)
@@ -3195,7 +3236,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self.plot_widget.addItem(fill)
             outline = pg.PlotCurveItem(x=tx, y=ty, pen=outline_pen, connect="finite")
             outline._synaptipy_role = "blanked_spike_outline"
-            outline.setZValue(59)
+            outline.setZValue(56)
             self.plot_widget.addItem(outline)
             self._dynamic_plot_items.extend([c_raw, c_floor, fill, outline])
 

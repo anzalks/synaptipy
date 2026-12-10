@@ -203,9 +203,9 @@ class PlotCustomizationManager:
                 "line_style": "dash",
             },
             "blanked_spike": {
-                "color": "#9467bd",  # Distinct Matplotlib purple for blanked spike waveforms and excluded spike areas
-                "width": 2.4,
-                "opacity": 45,
+                "color": "#9467bd",  # Distinct Matplotlib purple for blanked spike + fall-off curves and fitted AUCs
+                "width": 2.2,
+                "opacity": 28,
                 "line_style": "solid",
             },
         }
@@ -627,6 +627,16 @@ class PlotCustomizationManager:
                 if role == "baseline_overlay":
                     item.setPen(baseline_overlay_pen)
                     continue
+                if role == "baseline_calc_trace":
+                    bl_solid_brush, bl_solid_pen, bl_trace_pen = get_baseline_window_brush_and_pens()
+                    item.setPen(bl_trace_pen)
+                    continue
+                if role == "baseline_window_region" and isinstance(item, pg.LinearRegionItem):
+                    bl_solid_brush, bl_solid_pen, _ = get_baseline_window_brush_and_pens()
+                    item.setBrush(bl_solid_brush)
+                    for line in getattr(item, "lines", []):
+                        line.setPen(bl_solid_pen)
+                    continue
                 if role == "blanked_spike_fill" and isinstance(item, pg.FillBetweenItem):
                     item.setBrush(blanked_spike_brush)
                     continue
@@ -919,8 +929,28 @@ def get_baseline_overlay_pen():
     return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 2.0), default=2.0), style=qt_style)
 
 
+def get_baseline_window_brush_and_pens():
+    """Return ``(region_brush, region_edge_pen, sampled_trace_pen)`` for baseline calculation window overlays."""
+    mgr = get_plot_customization_manager()
+    prefs = mgr.defaults.get("baseline_overlay", {})
+    import pyqtgraph as pg
+
+    hex_c = prefs.get("color", "#2ca02c")
+    reg_brush = pg.mkBrush(color=mgr._make_qcolor(hex_c, 16, fallback="#2ca02c"))
+    edge_pen = pg.mkPen(
+        color=mgr._make_qcolor(hex_c, 65, fallback="#2ca02c"),
+        width=1.3,
+        style=mgr._line_style_to_qt("dash"),
+    )
+    trace_pen = pg.mkPen(
+        color=mgr._make_qcolor(hex_c, 92, fallback="#2ca02c"),
+        width=max(2.4, mgr._safe_width(prefs.get("width", 2.0), default=2.0) + 0.6),
+    )
+    return reg_brush, edge_pen, trace_pen
+
+
 def get_blanked_spike_brush():
-    """Get translucent brush for blanked suprathreshold spike area shading."""
+    """Get translucent brush for blanked suprathreshold spike + exponential fall-off AUC shading."""
     mgr = get_plot_customization_manager()
     prefs = mgr.defaults.get("blanked_spike", {})
     import pyqtgraph as pg
@@ -935,20 +965,20 @@ def get_blanked_spike_region_brush():
     prefs = mgr.defaults.get("blanked_spike", {})
     import pyqtgraph as pg
 
-    base_op = max(6, min(25, int(round(mgr._safe_opacity(prefs.get("opacity", 28)) * 0.35))))
+    base_op = max(6, min(22, int(round(mgr._safe_opacity(prefs.get("opacity", 28)) * 0.35))))
     color = mgr._make_qcolor(prefs.get("color", "#9467bd"), base_op, fallback="#9467bd")
     return pg.mkBrush(color=color)
 
 
 def get_blanked_spike_pen():
-    """Get dotted/dashed outline pen for blanked spike segments and window edges."""
+    """Get crisp outline pen for purple spike + fitted exponential fall-off curves."""
     mgr = get_plot_customization_manager()
     prefs = mgr.defaults.get("blanked_spike", {})
     import pyqtgraph as pg
 
-    color = mgr._make_qcolor(prefs.get("color", "#9467bd"), 70, fallback="#9467bd")
-    qt_style = mgr._line_style_to_qt(str(prefs.get("line_style", "dot")))
-    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 1.8), default=1.8), style=qt_style)
+    color = mgr._make_qcolor(prefs.get("color", "#9467bd"), 88, fallback="#9467bd")
+    qt_style = mgr._line_style_to_qt(str(prefs.get("line_style", "solid")))
+    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 2.2), default=2.2), style=qt_style)
 
 
 def get_overlay_fit_pen():

@@ -1185,12 +1185,8 @@ def _find_unmasked_pulse_peaks(  # noqa: C901
             abs_cand = idx_start + t0 + j
             after_recent_sp = bool(np.any(full_spike_mask[max(0, abs_cand - recent_sp_win) : abs_cand]))
             actual_rise = float(s_run[j] - prefix_min[j])
-            req_rise = (
-                max(amp_floor * 1.35, 0.24 * max(0.0, float(s_iso[0])), 4.5 * noise_rms)
-                if after_recent_sp
-                else amp_floor
-            )
-            req_iso = (amp_floor * 1.30) if after_recent_sp else amp_floor
+            req_rise = max(amp_floor * 1.15, 4.5 * noise_rms) if after_recent_sp else amp_floor
+            req_iso = (amp_floor * 1.10) if after_recent_sp else amp_floor
             iso_trough = min(float(np.min(s_iso[: j + 1])), 0.0)
             if actual_rise < req_rise or float(s_iso[j] - iso_trough) < req_iso:
                 continue
@@ -1592,6 +1588,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
         first_stim_s=first_st,
         full_stim_onsets=stim_onsets,
     )
+    bl_bundle["_removal_mode"] = spiked_event_mode
     ev_char = characterize_detected_events(
         data=data,
         time=time,
@@ -1619,6 +1616,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
         stim_onsets_s=stim_onsets,
         baseline_bundle=bl_bundle,
         removal_mode=spiked_event_mode,
+        event_onsets_s=ev_char["arrays"]["event_onset_times_s"],
     )
     loc_amps = ev_char["arrays"].get("event_local_amplitudes", [])
     pos_to_primary_k: Dict[int, int] = {}
@@ -2220,6 +2218,7 @@ def run_opto_sync_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
             "_ap_event_times": (_ap_list if (event_detection_type == "Spikes" and not ignore_spikes) else []),
             "_baseline_curve_x": _bl_bundle["_baseline_curve_x"],
             "_baseline_curve_y": _bl_bundle["_baseline_curve_y"],
+            "_baseline_calc_windows": _bl_bundle.get("_baseline_calc_windows"),
             "_peak_times": _peak_times,
             "_peak_amps": _peak_amps,
             "_window_starts_s": _window_starts_s,
@@ -2624,6 +2623,7 @@ def run_ppr_wrapper(
         ppr_win_starts = list(ppr_char["overlays"]["_event_window_starts_s"])
         ppr_win_ends = list(ppr_char["overlays"]["_event_window_ends_s"])
         bx_ov, by_ov = bl_bundle["_baseline_curve_x"], bl_bundle["_baseline_curve_y"]
+        bl_calc_wins = bl_bundle.get("_baseline_calc_windows")
         v_rest_out = bl_bundle["resting_baseline"]
     else:
         result = calculate_n_pulse_ratio(
@@ -2676,6 +2676,9 @@ def run_ppr_wrapper(
         full_b_curve = prior_refs[-1] if (prior_refs and len(prior_refs) > 0) else np.full(len(time), v_rest_out)
         step = max(1, len(time) // 2500)
         bx_ov, by_ov = time[::step].tolist(), full_b_curve[::step].tolist()
+        bl_calc_wins = [
+            [max(float(time[0]), float(stim_onsets[0]) - abs(baseline_window_ms) / 1000.0), float(stim_onsets[0])]
+        ]
         n_spiked = 0
 
     metrics: Dict[str, Any] = {
@@ -2690,6 +2693,7 @@ def run_ppr_wrapper(
         "_stim_onsets": stim_onsets.tolist(),
         "_baseline_curve_x": bx_ov,
         "_baseline_curve_y": by_ov,
+        "_baseline_calc_windows": bl_calc_wins,
         "_baseline_start_s": float(stim_onsets[0]) - abs(baseline_window_ms) / 1000.0,
         "_baseline_end_s": float(stim_onsets[0]),
         "_window_starts_s": ppr_win_starts,
@@ -2853,6 +2857,7 @@ def calculate_stimulus_train_stp(
         "_stim_onsets": np.asarray(stim_onsets, dtype=float).tolist(),
         "_baseline_curve_x": bl_bundle["_baseline_curve_x"],
         "_baseline_curve_y": bl_bundle["_baseline_curve_y"],
+        "_baseline_calc_windows": bl_bundle.get("_baseline_calc_windows"),
         "_window_starts_s": stp_win_starts,
         "_window_ends_s": stp_win_ends,
         "_peak_times": list(ca["event_times"]),

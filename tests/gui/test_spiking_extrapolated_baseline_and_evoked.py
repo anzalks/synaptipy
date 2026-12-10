@@ -1419,3 +1419,221 @@ def test_trial_1_evoked_10hz_all_spiked_modes_curve_shapes_baselines_and_peaks(q
     ).as_dict()["metrics"]
     assert m_ev_amp["event_count"] == 15
     assert m_ev_amp["resting_baseline"] == pytest.approx(v_rest, abs=0.4)
+
+
+def _make_trial_2_pre_stim_spont_spike_and_burst_events(fs: float = 20000.0):
+    """Synthesize IN1 - Trial 2 / Trial 1 screenshot trace:
+    - Quiet -59.9 mV recording start (0.000-0.060 s), then a spontaneous spike at 0.068 s whose
+      repolarization tail sits around -53.9 mV during [0.090, 0.100 s] just before Stim 1 (0.1000 s).
+    - Stim 1 (0.100 s) fires a spike at 0.105 s followed by a post-spike EPSP peaking at 0.135 s.
+    - Isolated spiked responses at 0.298 s, 0.525 s, 0.830 s, 1.310 s, 1.560 s, 1.970 s.
+    - Clean rounded-crest subthreshold EPSPs at 1.248 s, 1.482 s, and 1.690 s.
+    - Post-spike burst EPSP at 1.425 s (+2.7 mV rise from post-spike valley after 1.390 s spike).
+    - Pre-spike EPSP at 1.792 s (+9.5 mV rise, shallow 0.9 mV notch before 1.810 s spike) followed
+      by a post-spike EPSP at 1.832 s (+2.5 mV rise after 1.810 s spike).
+    """
+    rng = np.random.default_rng(2026)
+    t = np.arange(int(2.0 * fs), dtype=float) / fs
+    v_rest = -59.9
+    v = np.full_like(t, v_rest) + rng.normal(0.0, 0.035, size=len(t))
+
+    def _add_rounded_epsp(onset_s: float, peak_s: float, amp_mv: float, tau_d_s: float) -> None:
+        rise_dur = max(1e-4, peak_s - onset_s)
+        m_r = (t >= onset_s) & (t < peak_s)
+        if np.any(m_r):
+            s = (t[m_r] - onset_s) / rise_dur
+            v[m_r] += amp_mv * ((1.0 - (1.0 - s) ** 2.0) ** 2.4)
+        m_d = t >= peak_s
+        if np.any(m_d):
+            dt = t[m_d] - peak_s
+            tc = min(0.22 * tau_d_s, 0.0028)
+            v[m_d] += amp_mv * (tau_d_s * np.exp(-dt / tau_d_s) - tc * np.exp(-dt / tc)) / max(1e-6, tau_d_s - tc)
+
+    def _add_spike_with_adp(sp_t: float, adp_mv: float = 14.5, tau_adp_s: float = 0.032) -> None:
+        dt = t - sp_t
+        pre_m = (dt >= -0.0012) & (dt < 0.0)
+        if np.any(pre_m):
+            v[pre_m] += adp_mv * ((dt[pre_m] + 0.0012) / 0.0012) ** 2.0
+        ap_m = (dt >= 0.0) & (dt < 0.0022)
+        if np.any(ap_m):
+            v[ap_m] += adp_mv + (68.0 - adp_mv) * np.sin(np.pi * (dt[ap_m] / 0.0022)) ** 1.3
+        tail_m = dt >= 0.0022
+        if np.any(tail_m):
+            v[tail_m] += adp_mv * np.exp(-(dt[tail_m] - 0.0022) / tau_adp_s)
+
+    # Pre-Stim-1 spontaneous spike at 0.068 s (leaves [0.090, 0.100 s] depolarized near -54 mV!)
+    _add_spike_with_adp(0.0680, adp_mv=14.8, tau_adp_s=0.034)
+    # Stim 1 spike at 0.105 s + post-spike EPSP at 0.135 s
+    _add_spike_with_adp(0.1045, adp_mv=13.5, tau_adp_s=0.030)
+    _add_rounded_epsp(0.122, 0.135, 5.2, 0.026)
+
+    # Isolated spikes across early/mid train
+    for sp_iso in (0.298, 0.525, 0.830, 1.310, 1.560, 1.970):
+        _add_spike_with_adp(sp_iso, adp_mv=14.5, tau_adp_s=0.033)
+
+    # Clean subthreshold rounded-crest EPSPs
+    _add_rounded_epsp(1.236, 1.248, 14.8, 0.025)
+    _add_rounded_epsp(1.470, 1.482, 14.2, 0.027)
+    _add_rounded_epsp(1.678, 1.690, 14.9, 0.026)
+
+    # 1.390 s spike followed by post-spike valley + 1.425 s subthreshold EPSP (+3.4 mV rise)
+    _add_spike_with_adp(1.3895, adp_mv=14.5, tau_adp_s=0.030)
+    _add_rounded_epsp(1.412, 1.425, 4.4, 0.022)
+
+    # 1.792 s pre-spike EPSP (truncated on the right by 1.810 s spike!) + 1.832 s post-spike EPSP
+    _add_rounded_epsp(1.781, 1.793, 9.8, 0.026)
+    _add_spike_with_adp(1.8090, adp_mv=11.0, tau_adp_s=0.028)
+    _add_rounded_epsp(1.820, 1.832, 4.2, 0.024)
+
+    return t, v, fs, v_rest
+
+
+def test_pre_stim_spontaneous_spike_baseline_window_peak_cap_and_purple_spike_falloff(qtbot):
+    """Regression test for IN1 - Trial 2 & Trial 1 feedback:
+    1. Resting baseline anchors at -59.9 mV (quiet recording start) in BOTH Per-Trial and Extrapolated
+       Decay despite a 0.068 s spontaneous spike before First Stim Onset = 0.100 s, and overlays the
+       green baseline calculation window + sampled trace segment on the plot.
+    2. Events (Threshold = 2.0 mV) recovers both pre-spike (1.793 s) and post-spike (0.135, 1.425, 1.832 s)
+       subthreshold EPSPs alongside clean subthreshold EPSPs (1.248, 1.482, 1.690 s).
+    3. Fitted peak amplitude NEVER exceeds 1.001 * actual_peak (+0.1% ceiling) across all modes, and
+       rounded-crest decay fits hug the trace down to -59.9 mV.
+    4. Masked spikes render smooth purple exponential fall-off curves & fitted purple AUCs (never 2 ms
+       vertical cliffs), while Sharp Vertical Cut ignores everything left of the cut and lets post-cut
+       orange event AUCs override the full rise-and-fall area down to baseline.
+    """
+    t, v, fs, v_rest = _make_trial_2_pre_stim_spont_spike_and_burst_events()
+    # Confirm [0.090, 0.100 s] IS depolarized near -54 mV from the 0.068 s spontaneous spike
+    pre_stim_depol = float(np.mean(v[(t >= 0.090) & (t < 0.100)]))
+    assert pre_stim_depol > v_rest + 4.5
+
+    common_ev = dict(
+        use_ttl=False,
+        stim_start_s=0.1000,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        response_window_ms=50.0,
+        amplitude_window_ms=100.0,
+        event_detection_type="Events (Threshold)",
+        event_threshold=2.0,
+        event_direction="positive",
+        event_refractory_s=0.0002,
+        baseline_window_ms=-10.0,
+        extend_to_baseline=True,
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+        spike_pad_mode="Auto (Derivative Knee)",
+    )
+
+    # 1. Extrapolated Decay + Exclude Spiked Windows (Trial 2 screenshot settings)
+    res_extrap = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        baseline_mode="Extrapolated Decay",
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        **common_ev,
+    ).as_dict()
+    m_ex = res_extrap["metrics"]
+    assert m_ex["resting_baseline"] == pytest.approx(v_rest, abs=0.35)
+    calc_wins = m_ex["_baseline_calc_windows"]
+    assert calc_wins is not None and len(calc_wins) == 1
+    assert 0.0 <= float(calc_wins[0][0]) < float(calc_wins[0][1]) <= 0.065
+
+    # Per-Trial (Recording Start) (Trial 1 screenshot settings) must also anchor at -59.9 mV
+    m_pt = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        baseline_mode="Per-Trial (Recording Start)",
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        **common_ev,
+    ).as_dict()["metrics"]
+    assert m_pt["resting_baseline"] == pytest.approx(v_rest, abs=0.35)
+
+    # 2. All pre-spike and post-spike subthreshold EPSPs must be detected (zero duplicate twin peaks!)
+    pk_times = np.asarray(m_ex["peak_times"], dtype=float)
+    assert len(pk_times) == 7, f"Expected 7 distinct subthreshold EPSPs, got {len(pk_times)}: {pk_times}"
+    for exp_pk in (0.135, 1.248, 1.425, 1.482, 1.690, 1.793, 1.832):
+        assert np.any(np.abs(pk_times - exp_pk) < 0.006), f"Missed pre/post-spike event {exp_pk}s in {pk_times}"
+
+    # 3. Strict <= 1.001 * actual_peak (+0.1%) peak cap + clean rounded-crest exponential fit to -59.9 mV
+    loc_amps = np.asarray(m_ex["event_local_amplitudes"], dtype=float)
+    fit_amps = np.asarray(m_ex["event_fitted_amplitudes"], dtype=float)
+    assert np.all(fit_amps <= 1.001 * loc_amps + 1e-6), f"Fitted peak exceeded +0.1% cap: {fit_amps / loc_amps}"
+    for k_ev, (ft_k, fv_k, fb_k) in enumerate(
+        zip(m_ex["_event_fit_times"], m_ex["_event_fit_values"], m_ex["_event_int_base"])
+    ):
+        curve_exc = np.asarray(fv_k, dtype=float) - np.asarray(fb_k, dtype=float)
+        assert float(np.max(curve_exc)) <= 1.001 * float(loc_amps[k_ev]) + 1e-5
+
+    idx_1248 = int(np.argmin(np.abs(pk_times - 1.248)))
+    ft_clean = np.asarray(m_ex["_event_fit_times"][idx_1248], dtype=float)
+    fv_clean = np.asarray(m_ex["_event_fit_values"][idx_1248], dtype=float)
+    m_obs_dec = (ft_clean >= 1.248) & (ft_clean <= 1.300)
+    raw_dec = np.interp(ft_clean[m_obs_dec], t, v)
+    assert float(np.sqrt(np.mean((fv_clean[m_obs_dec] - raw_dec) ** 2))) < 0.30
+    assert float(fv_clean[-1]) == pytest.approx(v_rest, abs=0.45)
+
+    # 4. Purple spike + fitted exponential fall-off curves & purple AUCs (never 2 ms sharp cliffs!)
+    sp_xs = m_ex["_blanked_spike_x"]
+    sp_ys = m_ex["_blanked_spike_y"]
+    sp_aucs = np.asarray(m_ex["separated_spike_aucs"], dtype=float)
+    assert sp_xs is not None and len(sp_xs) >= 8
+    assert np.all(sp_aucs > 180.0)
+    # Check an isolated spike (e.g. 0.298 s): purple curve spans > 60 ms smooth exponential decay to rest
+    iso_sp_idx = next(i for i, sx in enumerate(sp_xs) if abs(float(sx[0]) - 0.297) < 0.010)
+    sx_iso = np.asarray(sp_xs[iso_sp_idx], dtype=float)
+    sy_iso = np.asarray(sp_ys[iso_sp_idx], dtype=float)
+    assert float(sx_iso[-1] - sx_iso[0]) > 0.060
+    assert float(sy_iso[-1]) == pytest.approx(v_rest, abs=0.6)
+
+    # Post-spike orange event (1.425 s) sits on top of the 1.390 s purple spike's exponential fall-off
+    idx_1425_ex = int(np.argmin(np.abs(pk_times - 1.425)))
+    base_1425_ex = np.asarray(m_ex["_event_int_base"][idx_1425_ex], dtype=float)
+    assert float(base_1425_ex[0]) > v_rest + 2.5
+
+    # 5. Sharp Vertical Cut: left of cut ignored, purple truncated at cut, orange overrides full area to floor
+    m_cut = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        baseline_mode="Extrapolated Decay",
+        spiked_event_mode="Sharp Vertical Cut",
+        **common_ev,
+    ).as_dict()["metrics"]
+    cut_loc = np.asarray(m_cut["event_local_amplitudes"], dtype=float)
+    cut_fit = np.asarray(m_cut["event_fitted_amplitudes"], dtype=float)
+    assert np.all(cut_fit <= 1.001 * cut_loc + 1e-6)
+    for k_c, ev_kind in enumerate(m_cut["event_types"]):
+        if ev_kind == "sharp_vertical_cut":
+            ft_c = np.asarray(m_cut["_event_fit_times"][k_c], dtype=float)
+            fv_c = np.asarray(m_cut["_event_fit_values"][k_c], dtype=float)
+            bv_c = np.asarray(m_cut["_event_int_base"][k_c], dtype=float)
+            on_c = float(m_cut["event_onset_times_s"][k_c])
+            left_of_cut = ft_c < on_c - 1e-5
+            assert np.any(left_of_cut)
+            assert np.allclose(fv_c[left_of_cut], bv_c[left_of_cut], atol=1e-6)
+
+    # In Sharp Vertical Cut, 1.425 s post-spike orange event overrides full rise-and-fall area down to floor
+    cut_pks = np.asarray(m_cut["peak_times"], dtype=float)
+    idx_1425_cut = int(np.argmin(np.abs(cut_pks - 1.425)))
+    assert float(m_cut["event_aucs"][idx_1425_cut]) > float(m_ex["event_aucs"][idx_1425_ex]) * 1.15
+
+    # 6. GUI canvas renders green baseline calculation window + sampled trace + purple spike fall-off fills
+    tab = MetadataDrivenAnalysisTab("optogenetic_sync", NeoAdapter())
+    qtbot.addWidget(tab)
+    try:
+        tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
+        tab._last_analysis_result = res_extrap
+        tab._plot_analysis_visualizations(res_extrap)
+        roles = [getattr(it, "_synaptipy_role", None) for it in tab._dynamic_plot_items]
+        assert "baseline_window_region" in roles
+        assert "baseline_calc_trace" in roles
+        assert "blanked_spike_fill" in roles
+        assert "blanked_spike_outline" in roles
+    finally:
+        tab.cleanup()
+        tab.close()

@@ -525,6 +525,7 @@ def run_miniml_detection(  # noqa: C901
             spike_episodes=spike_eps,
             exclusion_mask=(spike_mask if ignore_spikes else None),
         )
+    bl_bundle["_removal_mode"] = spiked_event_mode
     char = characterize_detected_events(
         data=data,
         time=time,
@@ -550,6 +551,7 @@ def run_miniml_detection(  # noqa: C901
         stim_onsets_s=stim_onsets,
         baseline_bundle=bl_bundle,
         removal_mode=spiked_event_mode,
+        event_onsets_s=char["arrays"]["event_onset_times_s"],
     )
     if do_reconstruct and rec_map:
         ev_times = list(char["arrays"]["event_times"])
@@ -609,6 +611,7 @@ def run_miniml_detection(  # noqa: C901
         "_event_amplitudes": ev_amps,
         "_baseline_curve_x": bl_bundle["_baseline_curve_x"],
         "_baseline_curve_y": bl_bundle["_baseline_curve_y"],
+        "_baseline_calc_windows": bl_bundle.get("_baseline_calc_windows"),
         "_event_window_starts_s": char["overlays"]["_event_window_starts_s"],
         "_event_window_ends_s": char["overlays"]["_event_window_ends_s"],
         "_event_int_x": char["overlays"]["_event_int_x"],
