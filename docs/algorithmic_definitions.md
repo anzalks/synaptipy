@@ -148,6 +148,12 @@ $$
 R_{\text{in,ss}} = \frac{|\bar{V}_{\text{last 20\%}} - \bar{V}_{\text{baseline}}|}{|\Delta I_{\text{nA}}|}
 $$
 
+> **Windowing note:** To extract both `rin_peak_mohm` and `rin_steady_state_mohm`
+> from a single call, `response_window` should span the full current-injection
+> step $[t_{\text{stim,start}}, t_{\text{stim,end}}]$ so the early $I_h$ sag
+> trough (after `rs_artifact_blanking_ms`) and the terminal 20% steady-state
+> plateau are both contained within $\mathcal{W}_{\text{resp}}^{\text{blanked}}$.
+
 ---
 
 ## 3. Membrane Time Constant ($\tau$)
@@ -385,9 +391,12 @@ convention, Gouwens et al., 2019; artifact ceiling
    inter-spike voltage minimum for spike trains), Synaptipy locates the upstroke
    velocity maximum $k_{\max} = \arg\max_{k} \frac{dV}{dt}[k]$ and scans
    **backward** from $k_{\max}$ to find the last sample $k_{\text{below}} \le k_{\max}$
-   with $\frac{dV}{dt}[k_{\text{below}}] < 1000\,\theta_{dV/dt}$. Action potential
-   onset is the next sample $k_{\text{thresh}} = \min(k_{\text{below}} + 1,\; N_{\text{lookback}} - 1)$
-   (with a $2\,\text{ms}$ pre-peak fallback if no sample falls below threshold).
+   with $\frac{dV}{dt}[k_{\text{below}}] < 1000\,\theta_{dV/dt}$. The discrete
+   crossing index is $k_{\text{thresh}} = \min(k_{\text{below}} + 1,\; N_{\text{lookback}} - 1)$
+   (with a $2\,\text{ms}$ pre-peak fallback if no sample falls below threshold),
+   and both `ap_threshold` and `ap_delay` are refined by **sub-sample linear
+   interpolation** between $k_{\text{thresh}} - 1$ and $k_{\text{thresh}}$ at
+   $\frac{dV}{dt} = 1000\,\theta_{dV/dt}$ when bracketed.
 3. **Boundary artifact QC (`at_edge`):** When $k_{\text{thresh}} = 0$ (crossing
    pinned at the start edge of the lookback window) **and** either
    $\max \frac{dV}{dt} > 300\,\text{V/s}$ or $(i_{\text{peak}} - i_{\text{thresh}})\Delta t < 0.2\,\text{ms}$,
@@ -437,14 +446,17 @@ Savitzky & Golay, 1964.)*
 The post-peak search window `ahp_window_sec` (default `50 ms`) is bounded per
 spike before the next spike peak ($N_{\text{AHP},i} = \min(N_{\text{AHP}},\; i_{\text{peak},i+1} - i_{\text{peak},i})$):
 
-1. **Dynamic trough localisation (`ahp_time`, `trough_v`):** Searches for the
-   first upward zero-crossing of $dV/dt$ ($dV/dt_{k-1} < 0$ and $dV/dt_k \ge 0$,
-   marking the end of repolarisation), falling back to $\arg\min$ of the
-   Savitzky-Golay-smoothed waveform (polynomial order 3, odd window
-   $w = \max(5, \lfloor 5\,\text{ms}/\Delta t \rfloor)$). The trough voltage
-   `trough_v` ($V_{\text{AHP,min}}$) is computed as the **raw voltage mean over
-   a $\pm 1\,\text{ms}$ window** (`int(0.001 / dt)` samples on each side) around
-   the detected trough index to suppress single-sample electronic noise.
+1. **Dynamic trough localisation (`ahp_time`, `trough_v`):** After the post-peak
+   downward crossing below $V_{\text{threshold}}$, the waveform is lightly
+   smoothed with a `1.0 ms` cubic Savitzky-Golay filter (odd window
+   $w = \max(5, \lfloor 1\,\text{ms}/\Delta t \rfloor)$) to suppress single-sample
+   quantisation noise without ringing across repolarisation, and Synaptipy
+   locates the first upward zero-crossing of $dV/dt$ ($dV/dt_{k-1} < 0$ and
+   $dV/dt_k \ge 0$), falling back to $\arg\min$ of the smoothed post-spike
+   segment. It then snaps to the **exact raw-trace minimum within a $\pm 0.5\,\text{ms}$
+   neighbourhood** (`max(1, int(0.0005 / dt))` samples on each side) so
+   `trough_v` ($V_{\text{AHP,min}}$) and `ahp_time` lie directly on the recorded
+   waveform.
 2. **Component AHP depths (`fahp_depth`, `mahp_depth`):** Separate raw-voltage
    minima over `[1 ms, 5 ms)` and `[10 ms, 50 ms)` post-peak yield
    `fahp_depth` and `mahp_depth` relative to $V_{\text{threshold}}$ (Section 15.3).
@@ -478,7 +490,9 @@ humps:
 
 ### 6.9 Maximum and minimum $dV/dt$, ratio, and phase-plane area
 
-Raw waveform derivatives ($\nabla V / \Delta t / 1000$, in V/s) are smoothed with
+Central-difference derivatives (`numpy.gradient`) computed directly on the
+**unfiltered** spike waveform ($\nabla V / \Delta t / 1000$, in V/s, without the
+9.9 kHz Bessel onset pre-filter) are smoothed with
 a uniform rolling-mean kernel (`scipy.ndimage.convolve1d`, `mode="nearest"`) of
 odd width $w = \max(3, \lfloor 0.1\,\text{ms} / \Delta t \rfloor)$:
 
@@ -508,7 +522,7 @@ V_{\text{peak,abs}} = V[i_{\text{peak}}],
 \qquad
 \text{Overshoot} \;(\text{mV}) = \max(0,\; V_{\text{peak,abs}}),
 \qquad
-t_{\text{delay}} = t[i_{\text{thresh}}]
+t_{\text{delay}} = t_{\text{thresh,interp}}
 $$
 
 Together with `ap_width_arbitrary`, `SingleSpikeResult` provides 18 extracted
@@ -1060,7 +1074,9 @@ filter (when $9.9\,\text{kHz} < f_{\text{Nyquist}}$), computes
 $dV/dt = \nabla V_{\text{filt}} / \Delta t$, locates the upstroke velocity
 maximum $k_{\max} = \arg\max (dV/dt)$ within `onset_lookback`, and scans
 **backward** from $k_{\max}$ to the last sample strictly below $\theta_{dV/dt}$,
-selecting the next sample ($\ge \theta_{dV/dt}$) as action potential onset:
+selecting the next sample ($\ge \theta_{dV/dt}$) as the discrete onset index and
+applying sub-sample linear interpolation between $k_{\text{thresh}} - 1$ and
+$k_{\text{thresh}}$ at $\theta_{dV/dt}$:
 
 $$
 k_{\text{thresh}} = \min\!\Bigl(N_{\text{lookback}} - 1,\; 1 + \max\bigl\{ k \le k_{\max} : \tfrac{dV}{dt}[k] < \theta_{dV/dt} \bigr\}\Bigr)

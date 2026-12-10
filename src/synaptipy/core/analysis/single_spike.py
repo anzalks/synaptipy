@@ -368,7 +368,7 @@ def calculate_spike_features(  # noqa: C901
 
     # Biological QC on detected thresholds: flag as NaN when the
     # per-spike peak rising rate exceeds 300 V/s (artifact ceiling) or the
-    # threshold-to-peak rising phase is shorter than 0.1 ms (false detection).
+    # threshold-to-peak rising phase is shorter than 0.2 ms (MIN_RISING_PHASE_MS).
     onset_max_dvdt = np.max(onset_dvdt_windows, axis=1)
     rising_phase_s = ap_delays * 0.0 + (spike_indices - thresh_indices) * dt
     at_edge = first_crossing_rel_idx == 0

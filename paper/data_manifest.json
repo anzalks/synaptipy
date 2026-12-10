@@ -10,7 +10,7 @@
   },
   "selection": {
     "target_cell_count": 6,
-    "brain_region": "VISp",
+    "brain_region": "VISp (N=5), VISpl (N=1)",
     "protocol_filter": "Long Square sweeps; active sweeps require positive current steps and passive sweeps require hyperpolarizing steps",
     "purpose": "Benchmark SynaptiPy active and passive intracellular feature extraction against eFEL and IPFX.",
     "notes": [
@@ -23,31 +23,43 @@
     {
       "cell_id": 480087928,
       "structure": "VISp",
+      "sampling_rate_hz": 200000,
+      "sex": "M",
       "source_file": "paper/data/allen_cache/cell_480087928.nwb"
     },
     {
       "cell_id": 323865917,
       "structure": "VISp",
+      "sampling_rate_hz": 200000,
+      "sex": "F",
       "source_file": "paper/data/allen_cache/cell_323865917.nwb"
     },
     {
       "cell_id": 476135066,
       "structure": "VISp",
+      "sampling_rate_hz": 200000,
+      "sex": "M",
       "source_file": "paper/data/allen_cache/cell_476135066.nwb"
     },
     {
       "cell_id": 481127932,
       "structure": "VISp",
+      "sampling_rate_hz": 200000,
+      "sex": "M",
       "source_file": "paper/data/allen_cache/cell_481127932.nwb"
     },
     {
       "cell_id": 502614426,
-      "structure": "VISp",
+      "structure": "VISpl",
+      "sampling_rate_hz": 50000,
+      "sex": "F",
       "source_file": "paper/data/allen_cache/cell_502614426.nwb"
     },
     {
       "cell_id": 504615116,
       "structure": "VISp",
+      "sampling_rate_hz": 50000,
+      "sex": "F",
       "source_file": "paper/data/allen_cache/cell_504615116.nwb"
     }
   ]

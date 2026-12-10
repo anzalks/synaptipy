@@ -355,7 +355,7 @@ All analysis sub-tabs share the following interface behaviours:
    trace), the analysis falls back to the current spinbox values and updates the
    spinboxes to reflect the windows actually used
 5. Results display:
-   - Mean, peak, and steady-state input resistance (`rin_mohm`, `rin_peak_mohm`, `rin_steady_state_mohm`) in MOhm
+   - Mean, peak, and steady-state input resistance (`rin_mohm`, `rin_peak_mohm`, `rin_steady_state_mohm`) in MOhm (span the response window across the full current step so `rin_peak_mohm` captures the early pre-sag extremum after `rs_artifact_blanking_ms` and `rin_steady_state_mohm` averages the terminal 20% plateau)
    - Conductance (`conductance_us`) in uS
    - Voltage deflection (`voltage_deflection_mv`) and current step (`current_injection_pa`)
 6. Click "Add to Session" to store the analysis for later export
@@ -1119,10 +1119,12 @@ default `0.80`) typically indicates one of:
 **"Spike threshold is reported as NaN"**
 
 `calculate_spike_features` pre-filters the trace with a 4th-order 9.9 kHz
-zero-phase Bessel low-pass filter and searches **backward** from the peak
+zero-phase Bessel low-pass filter specifically for action potential onset
+localization (while `max_dvdt` and `min_dvdt` smooth central differences of the
+unfiltered waveform over `0.1 ms`), searches **backward** from the peak
 $dV/dt$ in the `onset_lookback` window (default `0.01 s`) for the last sample
-below `dvdt_threshold` (default `20.0 V/s`), taking the next sample
-($\ge \theta_{dV/dt}$) as action potential onset. `ap_threshold` is flagged as
+below `dvdt_threshold` (default `20.0 V/s`), and applies sub-sample linear
+interpolation at $\theta_{dV/dt}$ to determine action potential onset. `ap_threshold` is flagged as
 `NaN` when the detected crossing lands at the start boundary of the lookback
 window (`at_edge`, `first_crossing_rel_idx == 0`) **and** either:
 - Peak rising velocity in the lookback window exceeds `DVDT_ARTIFACT_CEILING_VS`

@@ -323,7 +323,8 @@ def plot_cell_summaries(downloaded_cells):  # noqa: C901
 
         # Map sweep names to trial index
         sweep_to_trial = {}
-        for idx, t_name in enumerate(ch_v._trial_names if hasattr(ch_v, "_trial_names") else range(len(ch_v.data_trials))):
+        trial_iter = ch_v._trial_names if hasattr(ch_v, "_trial_names") else range(len(ch_v.data_trials))
+        for idx, t_name in enumerate(trial_iter):
             seg_name = getattr(syn_rec.source_handle._block.segments[idx], "name", f"Sweep_{idx}")
             if seg_name.startswith("Sweep_"):
                 s_num = int(seg_name.split("_")[-1])
@@ -371,16 +372,22 @@ def plot_cell_summaries(downloaded_cells):  # noqa: C901
                     ax_act_i.plot(t, i, color=c, linewidth=0.8, alpha=0.7, rasterized=True)
 
             # Panel A: Active Sweeps (Voltage)
-            ax_act.text(-0.05, 1.15, "A", transform=ax_act.transAxes, fontsize=18, fontweight="bold", va="top", ha="right")
+            ax_act.text(
+                -0.05, 1.15, "A", transform=ax_act.transAxes, fontsize=18, fontweight="bold", va="top", ha="right"
+            )
             ax_act.set_title("Active Sweeps", loc="left", fontsize=14)
             ax_act.set_ylabel("Membrane Potential (mV)", fontsize=12)
 
             # Panel B: Passive Sweeps (Voltage)
-            ax_pass.text(-0.05, 1.15, "B", transform=ax_pass.transAxes, fontsize=18, fontweight="bold", va="top", ha="right")
+            ax_pass.text(
+                -0.05, 1.15, "B", transform=ax_pass.transAxes, fontsize=18, fontweight="bold", va="top", ha="right"
+            )
             ax_pass.set_title("Passive Sweeps", loc="left", fontsize=14)
 
             # Panel C: Active Protocol (Current)
-            ax_act_i.text(-0.05, 1.15, "C", transform=ax_act_i.transAxes, fontsize=18, fontweight="bold", va="top", ha="right")
+            ax_act_i.text(
+                -0.05, 1.15, "C", transform=ax_act_i.transAxes, fontsize=18, fontweight="bold", va="top", ha="right"
+            )
             ax_act_i.set_title("Active Protocol", loc="left", fontsize=14)
             ax_act_i.set_ylabel("Injected Current (pA)", fontsize=12)
             ax_act_i.set_xlabel("Time (s)", fontsize=12)
@@ -459,7 +466,8 @@ class SynaptiPyRunner:
             return {}
 
         trial_idx = -1
-        for i, t_name in enumerate(ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))):
+        trial_iter = ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))
+        for i, t_name in enumerate(trial_iter):
             if getattr(syn_rec.source_handle._block.segments[i], "name", f"Sweep_{i}") == sweep_name:
                 trial_idx = i
                 break
@@ -505,7 +513,8 @@ class SynaptiPyRunner:
             return {}
 
         trial_idx = -1
-        for idx, t_name in enumerate(ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))):
+        trial_iter = ch_0._trial_names if hasattr(ch_0, "_trial_names") else range(len(ch_0.data_trials))
+        for idx, t_name in enumerate(trial_iter):
             if getattr(syn_rec.source_handle._block.segments[idx], "name", f"Sweep_{idx}") == sweep_name:
                 trial_idx = idx
                 break
@@ -549,7 +558,7 @@ class SynaptiPyRunner:
                 "params": {
                     "baseline_start": base_start,
                     "baseline_end": base_end,
-                    "response_start": e_t - ss_win,
+                    "response_start": s_t,
                     "response_end": e_t,
                     "current_amplitude": float(amp),
                     "auto_detect_pulse": False,
@@ -1002,9 +1011,9 @@ def build_table2(downloaded_cells: list) -> pd.DataFrame:
                     "syn_rmp_mV": float(syn_r.get("rmp_mv", np.nan)),
                     "efel_rmp_mV": efel_r.get("voltage_base", np.nan),
                     "ipfx_rmp_mV": ipfx_r.get("v_baseline", np.nan),
-                    # Steady-state Rin: eFEL ohmic_input_resistance_vb_ssse matches terminal steady-state deflection;
+                    # Steady-state Rin: terminal 20% of full step (rin_steady_state_mohm) vs eFEL vb_ssse;
                     # IPFX subthresh_features has no steady-state Rin function (subT.input_resistance uses min peak).
-                    "syn_rin_mohm": syn_r.get("rin_mohm", np.nan),
+                    "syn_rin_mohm": syn_r.get("rin_steady_state_mohm", syn_r.get("rin_mohm", np.nan)),
                     "efel_rin_mohm": efel_rin_ssse * 1000.0 if not np.isnan(efel_rin_ssse) else np.nan,
                     "efel_ohmic_rin_mohm": efel_rin * 1000.0 if not np.isnan(efel_rin) else np.nan,
                     "ipfx_rin_mohm": np.nan,
@@ -1162,7 +1171,9 @@ def _next_stat_letter(stat_letter_idx: list) -> str:
     return chr(ord("a") + (idx // 26) - 1) + chr(ord("a") + (idx % 26))
 
 
-def _record_stat_cell(vs: dict, unit: str, stat_table_rows: list, stat_letter_idx: list, show_counts: bool = True) -> str:
+def _record_stat_cell(
+    vs: dict, unit: str, stat_table_rows: list, stat_letter_idx: list, show_counts: bool = True
+) -> str:
     if np.isnan(vs.get("r", np.nan)):
         return "N/A"
     letter = _next_stat_letter(stat_letter_idx)
@@ -1244,15 +1255,18 @@ def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     md += (
         f"\n*Pooled sweep-level Pearson r and cell-averaged Pearson r_cell with two-sided cell-level p_cell "
         f"(df = N - 2) are reported across up to n = {n_sweeps} suprathreshold Long Square sweeps nested within "
-        f"N = {n_cells} primary visual cortex (VISp) cells (3-11 sweeps/cell; cell-cluster 95% bias CIs and "
-        f"Spearman rho are reported in the Statistical Table). Bias = mean signed difference (SynaptiPy minus "
-        f"benchmark, per-sweep means). RM-LoA = repeated-measures 95% Bland-Altman limits of agreement accounting "
-        f"for between- and within-cell variance components (Bland and Altman, 2007). SynaptiPy: BatchAnalysisEngine "
-        f"spike_detection (dV/dt threshold 20 V/s, refractory 2 ms, 9.9 kHz 4-pole Bessel onset filter, 0.1 ms "
-        f"derivative smoothing window). eFEL: BlueBrain eFEL (v5.7.24, DerivativeThreshold 20 V/s, "
-        f"interp_step = max(dt, 0.02 ms), stimulus-window firing rate via Spikecount_stimint). IPFX: Allen IPFX "
-        f"SpikeFeatureExtractor (v2.1.2, 9.9 kHz 4-pole Bessel low-pass filter). Superscript letters refer to the "
-        f"Statistical Table. N/A = insufficient independent cells (N < 3) or no direct benchmark equivalent.*"
+        f"N = {n_cells} mouse visual cortex cells (VISp, N = 5; VISpl, N = 1; 200 kHz [N = 4] or 50 kHz [N = 2]; "
+        f"3-11 sweeps/cell; cell-cluster 95% bias CIs and Spearman rho are reported in the Statistical Table). "
+        f"Bias = mean signed difference (SynaptiPy minus benchmark, per-sweep means). RM-LoA = repeated-measures "
+        f"95% Bland-Altman limits of agreement accounting for between- and within-cell variance components "
+        f"(Bland and Altman, 2007). SynaptiPy: BatchAnalysisEngine spike_detection (5 kHz 4-pole Butterworth "
+        f"peak-detection filter, -20 mV peak threshold, 2 ms refractory period; 9.9 kHz 4-pole zero-phase Bessel "
+        f"onset filter with sub-sample interpolation at dV/dt = 20 V/s; 0.1 ms moving-average smoothing on "
+        f"unfiltered central differences for max/min dV/dt). eFEL: BlueBrain eFEL (v5.7.24, DerivativeThreshold "
+        f"20 V/s, interp_step = max(dt, 0.02 ms), stimulus-window firing rate via Spikecount_stimint). IPFX: Allen "
+        f"IPFX SpikeFeatureExtractor (v2.1.2, 9.9 kHz 4-pole zero-phase Bessel filter, dV/dt >= 20 V/s detection "
+        f"with 5%-of-upstroke threshold refinement). Superscript letters refer to the Statistical Table. "
+        f"N/A = insufficient independent cells (N < 3) or no direct benchmark equivalent.*"
     )
     return md
 
@@ -1294,12 +1308,13 @@ def make_table2_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     md += (
         f"\n*Pooled sweep-level Pearson r and cell-averaged Pearson r_cell with two-sided cell-level p_cell "
         f"(df = N - 2) are reported across n = {n_sweeps} hyperpolarising Long Square sweeps nested within "
-        f"N = {n_cells} VISp cells (4-11 sweeps/cell; cell-cluster 95% bias CIs and Spearman rho are reported in "
-        f"the Statistical Table). RM-LoA = repeated-measures 95% Bland-Altman limits of agreement (Bland and "
-        f"Altman, 2007). Steady-State Rin compares SynaptiPy terminal steady-state deflection against eFEL "
+        f"N = {n_cells} mouse visual cortex cells (VISp, N = 5; VISpl, N = 1; 4-11 sweeps/cell; cell-cluster 95% "
+        f"bias CIs and Spearman rho are reported in the Statistical Table). RM-LoA = repeated-measures 95% "
+        f"Bland-Altman limits of agreement (Bland and Altman, 2007). Steady-State Rin compares SynaptiPy terminal "
+        f"20% step-window deflection (rin_steady_state_mohm, 0.5 ms step-onset Rs blanking) against eFEL "
         f"ohmic_input_resistance_vb_ssse (IPFX subthresh_features provides only peak trough deflection and is "
-        f"marked N/A). Peak Rin compares SynaptiPy 2-ms smoothed minimum sag trough deflection against IPFX "
-        f"unfiltered single-sample voltage_deflection('min') (eFEL provides only steady-state Rin and is marked "
+        f"marked N/A). Peak Rin compares SynaptiPy maximum step-window deflection (rin_peak_mohm, 0.5 ms step-onset "
+        f"Rs blanking) against IPFX voltage_deflection('min') (eFEL provides only steady-state Rin and is marked "
         f"N/A). Superscript letters refer to the Statistical Table.*"
     )
     return md
@@ -1321,8 +1336,12 @@ def main(argv=None):  # noqa: C901
     parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST, help="Dataset manifest JSON.")
     parser.add_argument("--force", action="store_true", help="Regenerate CSV tables even if cached outputs exist.")
     parser.add_argument("--skip-plots", action="store_true", help="Skip raw per-cell verification plots.")
-    parser.add_argument("--no-paper-update", action="store_true", help="Do not rewrite the TABLES block in paper/paper.md.")
-    parser.add_argument("--check-only", action="store_true", help="Validate manifest and paths without downloading data.")
+    parser.add_argument(
+        "--no-paper-update", action="store_true", help="Do not rewrite the TABLES block in paper/paper.md."
+    )
+    parser.add_argument(
+        "--check-only", action="store_true", help="Validate manifest and paths without downloading data."
+    )
     parser.add_argument("--cache-dir", type=Path, default=CACHE_DIR, help="Allen NWB cache directory.")
     parser.add_argument("--output-dir", type=Path, default=OUT_DIR, help="Directory for generated CSV/JSON outputs.")
     parser.add_argument("--plots-dir", type=Path, default=PLOTS_DIR, help="Directory for raw verification plots.")
@@ -1366,7 +1385,8 @@ def main(argv=None):  # noqa: C901
         try:
             if not nwb_path.exists():
                 log.info(
-                    f"[Download {len(downloaded_cells) + 1}/{len(manifest_cell_targets)}] " f"Fetching Cell {cell_id} ..."
+                    f"[Download {len(downloaded_cells) + 1}/{len(manifest_cell_targets)}] "
+                    f"Fetching Cell {cell_id} ..."
                 )
             ephys_data = ctc.get_ephys_data(cell_id, file_name=str(nwb_path))
             downloaded_cells.append((cell_id, structure, ephys_data, nwb_path))

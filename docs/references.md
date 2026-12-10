@@ -66,7 +66,7 @@ electrophysiological and morphological neuron types in the mouse visual cortex.
 *Nature Neuroscience*, 22(7), 1182-1195.
 [doi:10.1038/s41593-019-0417-0](https://doi.org/10.1038/s41593-019-0417-0)
 > Standardised intracellular feature definitions (9.9 kHz 4-pole Bessel
-> derivative pre-filter, $dV/dt$ threshold crossing, upstroke/downstroke ratio,
+> threshold-onset pre-filter, $dV/dt$ threshold crossing, upstroke/downstroke ratio,
 > and adaptation index) benchmarked in `single_spike.py` and `firing_dynamics.py`.
 
 ---
@@ -216,7 +216,7 @@ Engineering*, 96(44), 487-490.
 [doi:10.1049/pi-3.1949.0101](https://doi.org/10.1049/pi-3.1949.0101)
 > Bessel-Thomson linear-phase filter design (`scipy.signal.bessel`), used for
 > zero-overshoot transient filtering in `signal_processor.py` (Section 14.1) and
-> the 4th-order 9.9 kHz derivative pre-filter in `calculate_spike_features`
+> the 4th-order 9.9 kHz threshold-onset pre-filter in `calculate_spike_features`
 > (`single_spike.py`, Section 6.2).
 
 **Colquhoun, D., & Sigworth, F. J. (1995).** Fitting and statistical analysis of

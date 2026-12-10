@@ -691,7 +691,7 @@ current-clamp or voltage-clamp step protocols.
 #### Methods
 
 - **Mean $R_{\text{in}}$** (`rin_mohm`): $|\bar{V}_{\text{resp}} - \bar{V}_{\text{base}}| / |\Delta I_{\text{nA}}|$ (MOhm) after blanking the first `rs_artifact_blanking_ms`.
-- **Peak $R_{\text{in}}$** (`rin_peak_mohm`): computed from the maximum absolute voltage deflection in the blanked response window (captures pre-sag peak).
+- **Peak $R_{\text{in}}$** (`rin_peak_mohm`): computed from the maximum absolute voltage deflection in the blanked response window (captures pre-sag peak when `[response_start, response_end)` spans the full current step).
 - **Steady-State $R_{\text{in}}$** (`rin_steady_state_mohm`): computed from the mean of the **last 20%** of the blanked response window (post-$I_h$ plateau).
 - **Conductance** (`conductance_us`): $1 / R_{\text{in}}$ ($\mu\text{S}$) in CC mode, or $(\Delta I / \Delta V) / 1000$ ($\mu\text{S}$) in VC mode.
 - **Auto-detection** locates step onset and offset from the smoothed command trace (or spike-clipped voltage trace) derivative and validates $\ge 2$ samples per window before updating spinboxes.
@@ -890,10 +890,10 @@ Two-stage $dV/dt$ + voltage threshold action potential detector and vectorised
 #### Methods
 
 - **Detection** (`detect_spikes_threshold`): 4th-order 5 kHz zero-phase Butterworth pre-filter (`_sosfiltfilt_safe`), upward crossing of `dvdt_threshold`, greedy `refractory_period` enforcement, and peak verification $V_{\text{peak}} \ge \texttt{threshold}$.
-- **Onset / Threshold** (`calculate_spike_features`): 4th-order 9.9 kHz zero-phase Bessel pre-filter, **backward search** from peak $dV/dt$ in `onset_lookback` to the last sample $< \texttt{dvdt\_threshold}$ (flagging boundary artifacts as `NaN` when `at_edge` and either $\max dV/dt > 300\,\text{V/s}$ or rising phase $< 0.2\,\text{ms}$).
+- **Onset / Threshold** (`calculate_spike_features`): 4th-order 9.9 kHz zero-phase Bessel pre-filter, **backward search** from peak $dV/dt$ in `onset_lookback` to the last sample $< \texttt{dvdt\_threshold}$ with sub-sample linear interpolation at `dvdt_threshold` (flagging boundary artifacts as `NaN` when `at_edge` and either $\max dV/dt > 300\,\text{V/s}$ or rising phase $< 0.2\,\text{ms}$).
 - **Sub-sample interpolated kinetics**: `half_width` (50% amplitude), `rise_time_10_90`, and `decay_time_90_10` use **sub-sample linear interpolation** between bracketing voltage samples.
-- **AHP & ADP**: separate raw-voltage `fahp_depth` (1-5 ms) and `mahp_depth` (10-50 ms); dynamic $dV/dt$ zero-crossing trough with $\pm 1\,\text{ms}$ raw mean (`trough_v`, `ahp_time`, `ahp_duration_half`); variation-diminishing Gaussian-smoothed (`sigma = max(1.0, 0.2 ms / dt)`) `adp_amplitude` bounded before the next AP onset and gated on prominence ($> 0.25\,\text{mV}$ rise and $\ge 0.20\,\text{mV}$ subsequent drop).
-- **Derivatives & geometry**: 0.1 ms rolling-mean `max_dvdt`, `min_dvdt`, `upstroke_downstroke_ratio`, `absolute_peak_mv`, `overshoot_mv`, `ap_delay`, and `phase_plane_area` (Shoelace formula).
+- **AHP & ADP**: separate raw-voltage `fahp_depth` (1-5 ms) and `mahp_depth` (10-50 ms); post-threshold `1.0 ms` Savitzky-Golay $dV/dt$ zero-crossing trough snapped to the exact raw minimum within $\pm 0.5\,\text{ms}$ (`trough_v`, `ahp_time`, `ahp_duration_half`); variation-diminishing Gaussian-smoothed (`sigma = max(1.0, 0.2 ms / dt)`) `adp_amplitude` bounded before the next AP onset and gated on prominence ($> 0.25\,\text{mV}$ rise and $\ge 0.20\,\text{mV}$ subsequent drop).
+- **Derivatives & geometry**: 0.1 ms rolling-mean smoothing on unfiltered central differences (`numpy.gradient`) for `max_dvdt` and `min_dvdt`, plus `upstroke_downstroke_ratio`, `absolute_peak_mv`, `overshoot_mv`, `ap_delay`, and `phase_plane_area` (Shoelace formula).
 
 #### Results
 
