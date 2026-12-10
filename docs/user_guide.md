@@ -773,8 +773,9 @@ output matches the GUI result.
 #### Parallel File and Sweep Execution (`max_workers`, `parallelize_sweeps`, `max_ram_allocation_gb`, `random_seed`)
 
 By default (`max_workers=1`), `BatchAnalysisEngine` runs sequentially. For larger
-workloads, the Python API and `synaptipy-batch` CLI expose optional multi-core
-execution across both recordings and individual sweeps:
+workloads, the GUI (**Edit > Preferences > Performance** -> **Tools > Batch
+Analysis...**), the Python API, and the `synaptipy-batch` CLI all expose the
+same multi-core execution options across recordings and individual sweeps:
 
 - **Recording-level parallelism (`max_workers > 1` or `"auto"`):** Distributes
   distinct files across spawned worker processes while bounding concurrency to
@@ -812,7 +813,9 @@ Open **Edit > Preferences** to configure application settings across two tabs:
 | **General** | **Appearance** | Switch between `Light`, `Dark`, or `System` color theme. Synaptipy selects native per-OS widget styles (`macOS` + `NSAppearance` on macOS, `windows11`/`windowsvista`/`Fusion` on Windows, and `Breeze`/`Adwaita`/`Fusion` on Linux) while keeping electrophysiology plot canvases white (`#ffffff`) with black axes (`#000000`) across all themes. **System** detects the active OS dark/light preference (including GNOME, GTK, and KDE on Linux), and switching modes updates live without restarting. |
 | **General** | **Extensions (`Enable Custom Plugins`)** | When checked (default), Synaptipy loads Python plugins from `~/.synaptipy/plugins/`. Toggling hot-reloads plugins in-process without restarting. |
 | **Performance** | **Parallel Processing (`Max CPU cores`)** | Number of worker processes used by `BatchAnalysisEngine` (`1` disables multiprocessing; default `1`). |
-| **Performance** | **Memory (`Max RAM allocation`)** | Target RAM ceiling in GB (`0.5` to `512.0 GB`, default `4.0 GB`) used to cap concurrent batch workers alongside per-file `gc.collect()`. |
+| **Performance** | **Parallel Processing (`Parallelize individual sweeps within recordings`)** | When checked and `Max CPU cores > 1`, distributes per-trial tasks across memory-bounded sweep chunks even on a single recording. |
+| **Performance** | **Parallel Processing (`Random seed (optional)`)** | Optional base integer seed (`Unseeded (None)` by default) propagated per `(recording, sweep)` for stochastic custom plugins across serial and parallel runs. |
+| **Performance** | **Memory (`Max RAM allocation`)** | Target RAM ceiling in GB (`0.5` to `512.0 GB`, default `4.0 GB`) used to cap concurrent batch workers and sweep chunk sizes alongside per-file `gc.collect()`. |
 | **Performance** | **Rendering (`Enable Hardware Acceleration (OpenGL) - Experimental`)** | Opt-in OpenGL rendering toggle (disabled by default; requires application restart to take effect). Keep disabled on Linux headless/X11 or unstable GPU drivers. |
 
 ### Version Checking

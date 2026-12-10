@@ -65,6 +65,8 @@ class SessionManager(QObject):
         self._performance_settings: Dict[str, Any] = {
             "max_cpu_cores": 1,
             "max_ram_allocation_gb": 4.0,
+            "parallelize_sweeps": False,
+            "random_seed": None,
         }
         self._load_persisted_qsettings()
         self._batch_load_context: Optional[Dict[str, Any]] = None  # Context for batch-to-explorer roundtrip
@@ -77,11 +79,15 @@ class SessionManager(QObject):
             qsettings = QtCore.QSettings(APP_NAME, SETTINGS_SECTION)
             max_cores = max(1, int(qsettings.value("performance/max_cpu_cores", 1, type=int)))
             max_ram = max(0.5, float(qsettings.value("performance/max_ram_allocation_gb", 4.0, type=float)))
+            par_sweeps = bool(qsettings.value("performance/parallelize_sweeps", False, type=bool))
+            seed_raw = int(qsettings.value("performance/random_seed", -1, type=int))
             opengl_exp = bool(qsettings.value("performance/enable_opengl_experimental", False, type=bool))
             self._global_settings["enable_opengl_experimental"] = opengl_exp
             self._performance_settings = {
                 "max_cpu_cores": max_cores,
                 "max_ram_allocation_gb": max_ram,
+                "parallelize_sweeps": par_sweeps,
+                "random_seed": None if seed_raw < 0 else seed_raw,
             }
         except Exception as exc:
             log.debug("SessionManager: falling back to default QSettings values (%s)", exc)

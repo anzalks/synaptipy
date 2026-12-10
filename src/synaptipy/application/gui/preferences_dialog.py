@@ -225,6 +225,21 @@ class PreferencesDialog(QtWidgets.QDialog):
         self.cpu_cores_spinbox.setSuffix(f" / {self._cpu_count}")
         self.cpu_cores_spinbox.setToolTip("Max CPU cores for parallel batch analysis")
         cpu_layout.addRow("Max CPU cores:", self.cpu_cores_spinbox)
+
+        self.parallelize_sweeps_checkbox = QtWidgets.QCheckBox("Parallelize individual sweeps within recordings")
+        self.parallelize_sweeps_checkbox.setToolTip(
+            "When Max CPU cores > 1, distribute per-trial tasks across sweep chunks on single or few recordings"
+        )
+        cpu_layout.addRow("", self.parallelize_sweeps_checkbox)
+
+        self.random_seed_spinbox = QtWidgets.QSpinBox()
+        self.random_seed_spinbox.setMinimum(-1)
+        self.random_seed_spinbox.setMaximum(2147483647)
+        self.random_seed_spinbox.setSpecialValueText("Unseeded (None)")
+        self.random_seed_spinbox.setToolTip(
+            "Optional base seed propagated per (recording, sweep) for custom stochastic plugins (-1 = None)"
+        )
+        cpu_layout.addRow("Random seed (optional):", self.random_seed_spinbox)
         layout.addWidget(cpu_group)
 
         # --- RAM Group ---
@@ -313,6 +328,10 @@ class PreferencesDialog(QtWidgets.QDialog):
         self.cpu_cores_spinbox.setValue(max(1, min(saved_cores, self._cpu_count)))
         saved_ram = self._settings.value("performance/max_ram_allocation_gb", 4.0, type=float)
         self.ram_spinbox.setValue(max(0.5, saved_ram))
+        saved_swp = self._settings.value("performance/parallelize_sweeps", False, type=bool)
+        self.parallelize_sweeps_checkbox.setChecked(bool(saved_swp))
+        saved_seed = self._settings.value("performance/random_seed", -1, type=int)
+        self.random_seed_spinbox.setValue(max(-1, int(saved_seed)))
 
         # OpenGL toggle (read from SessionManager with QSettings fallback)
         fallback_opengl = self._settings.value("performance/enable_opengl_experimental", False, type=bool)
@@ -369,12 +388,29 @@ class PreferencesDialog(QtWidgets.QDialog):
         # Save performance settings and emit if changed
         new_cores = self.cpu_cores_spinbox.value()
         new_ram = self.ram_spinbox.value()
+        new_swp = self.parallelize_sweeps_checkbox.isChecked()
+        new_seed_raw = self.random_seed_spinbox.value()
+        new_seed = None if new_seed_raw < 0 else int(new_seed_raw)
         old_cores = self._settings.value("performance/max_cpu_cores", 1, type=int)
         old_ram = self._settings.value("performance/max_ram_allocation_gb", 4.0, type=float)
+        old_swp = self._settings.value("performance/parallelize_sweeps", False, type=bool)
+        old_seed_raw = self._settings.value("performance/random_seed", -1, type=int)
         self._settings.setValue("performance/max_cpu_cores", new_cores)
         self._settings.setValue("performance/max_ram_allocation_gb", new_ram)
-        if new_cores != old_cores or new_ram != old_ram:
-            perf = {"max_cpu_cores": new_cores, "max_ram_allocation_gb": new_ram}
+        self._settings.setValue("performance/parallelize_sweeps", new_swp)
+        self._settings.setValue("performance/random_seed", new_seed_raw)
+        if (
+            new_cores != old_cores
+            or new_ram != old_ram
+            or bool(new_swp) != bool(old_swp)
+            or new_seed_raw != old_seed_raw
+        ):
+            perf = {
+                "max_cpu_cores": new_cores,
+                "max_ram_allocation_gb": new_ram,
+                "parallelize_sweeps": bool(new_swp),
+                "random_seed": new_seed,
+            }
             log.debug("Performance settings changed: %s", perf)
             self.sigPerformanceChanged.emit(perf)
 
@@ -409,6 +445,8 @@ class PreferencesDialog(QtWidgets.QDialog):
         self.theme_system_radio.setChecked(True)
         self.enable_plugins_checkbox.setChecked(True)
         self.cpu_cores_spinbox.setValue(1)
+        self.parallelize_sweeps_checkbox.setChecked(False)
+        self.random_seed_spinbox.setValue(-1)
         self.ram_spinbox.setValue(4.0)
         self.enable_opengl_checkbox.setChecked(False)
         apply_theme(ThemeMode.SYSTEM, preview=True)

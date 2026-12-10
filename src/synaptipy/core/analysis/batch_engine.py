@@ -402,6 +402,11 @@ class BatchAnalysisEngine:
             self.parallelize_sweeps = bool(settings["parallelize_sweeps"])
             log.info("BatchAnalysisEngine: parallelize_sweeps updated to %s.", self.parallelize_sweeps)
 
+        if "random_seed" in settings:
+            raw_seed = settings["random_seed"]
+            self.random_seed = None if (raw_seed is None or int(raw_seed) < 0) else int(raw_seed)
+            log.info("BatchAnalysisEngine: random_seed updated to %s.", self.random_seed)
+
     def _effective_worker_count(self, files: List[Union[Path, "Recording"]]) -> int:
         """Return a worker count that respects file count, workload size, and RAM budget."""
         if not files or len(files) <= 1 or self.max_workers <= 1:

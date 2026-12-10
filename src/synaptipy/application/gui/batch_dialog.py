@@ -603,6 +603,8 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
         self.engine = BatchAnalysisEngine(
             max_workers=performance.get("max_cpu_cores", 1),
             max_ram_allocation_gb=performance.get("max_ram_allocation_gb"),
+            parallelize_sweeps=bool(performance.get("parallelize_sweeps", False)),
+            random_seed=performance.get("random_seed"),
         )
 
         self.setWindowTitle("Batch Analysis")
