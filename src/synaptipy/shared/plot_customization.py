@@ -165,8 +165,8 @@ class PlotCustomizationManager:
             },
             # --- Advanced analysis marker styling ---
             "scatter_points": {
-                "color": "#e41a1c",  # High-contrast red on white plot canvas
-                "opacity": 100,
+                "color": "#000000",  # Semi-transparent black scatter markers on plot canvas
+                "opacity": 65,
                 "size": 8,  # Symbol size in pixels
                 "symbol": "o",  # 'o', 't', 'd', 's', '+', 'star'
             },
@@ -256,6 +256,16 @@ class PlotCustomizationManager:
                         log.debug("Migrating legacy event_fit_overlay color to Matplotlib orange (#ff7f0e)")
                         value = "#ff7f0e"
                         self._settings.setValue(key, value)
+                    elif (
+                        plot_type == "scatter_points"
+                        and property_name == "color"
+                        and str(value).strip().lower() in ("#e41a1c", "#ffffff", "white")
+                    ):
+                        log.debug("Migrating legacy scatter_points color to semi-transparent black (#000000)")
+                        value = "#000000"
+                        self._settings.setValue(key, value)
+                        if self._settings.value("scatter_points/opacity", 65, type=int) == 100:
+                            self._settings.setValue("scatter_points/opacity", 65)
 
                     self.defaults[plot_type][property_name] = value
                     log.debug(f"Loaded preference: {plot_type}/{property_name} = {value}")
@@ -727,14 +737,15 @@ class PlotCustomizationManager:
         color (such as yellow) is selected so markers remain legible on white canvases.
         """
         prefs = self.defaults.get("scatter_points", {})
-        color_str = prefs.get("color", "#e41a1c")
-        opacity = self._safe_opacity(prefs.get("opacity", 100))
-        fill_color = self._make_qcolor(color_str, opacity, fallback="#e41a1c")
+        color_str = prefs.get("color", "#000000")
+        opacity = self._safe_opacity(prefs.get("opacity", 65))
+        fill_color = self._make_qcolor(color_str, opacity, fallback="#000000")
         luminance = (0.299 * fill_color.red() + 0.587 * fill_color.green() + 0.114 * fill_color.blue()) / 255.0
+        border_opacity = min(100, max(opacity, int(round(opacity * 1.2))))
         if luminance > 0.72:
-            border_color = self._make_qcolor("#222222", 100, fallback="#222222")
+            border_color = self._make_qcolor("#222222", border_opacity, fallback="#222222")
         else:
-            border_color = self._make_qcolor(color_str, 100, fallback="#e41a1c")
+            border_color = self._make_qcolor(color_str, border_opacity, fallback="#000000")
         pen = pg.mkPen(color=border_color, width=1.2)
         brush = pg.mkBrush(color=fill_color)
         return pen, brush

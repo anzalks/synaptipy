@@ -47,9 +47,9 @@ import numpy as np
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.analysis.synaptic_events import (
-    SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     _OPTIONAL_EVENT_TTL_CHANNEL,
     _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
+    SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     _merge_reconstructed_spiked_events,
     build_blanked_spike_overlays,
     build_spike_exclusion_mask,
@@ -537,6 +537,7 @@ def run_miniml_detection(  # noqa: C901
         exclusion_mask=(spike_mask if ignore_spikes else None),
         extend_to_baseline=bool(extend_to_baseline or ignore_spikes),
         reconstructed_map=rec_map,
+        baseline_bundle=bl_bundle,
     )
     blanked_ov = build_blanked_spike_overlays(
         data,
@@ -801,7 +802,7 @@ def run_miniml_events_wrapper(
         ignore_spikes=bool(kwargs.get("ignore_spikes", False)),
         spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
         spike_pad_ms=float(kwargs.get("spike_pad_ms", 8.0)),
-        spiked_event_mode=str(kwargs.get("spiked_event_mode", "Reconstruct Expected PSP (Fit to Baseline)")),
+        spiked_event_mode=str(kwargs.get("spiked_event_mode", "Spike Tail Subtracted (Fit to Baseline)")),
         spike_pad_mode=str(kwargs.get("spike_pad_mode", "Auto (Derivative Knee)")),
         stim_onsets=stim_arr,
     )

@@ -35,6 +35,7 @@ from synaptipy.shared.plot_customization import (
     get_blanked_spike_brush,
     get_event_fit_overlay_pen,
     get_plot_customization_manager,
+    get_scatter_pen_and_brush,
     get_single_trial_pen,
 )
 
@@ -1144,3 +1145,277 @@ def test_separate_spike_and_event_identities_tail_subtraction_vertical_cut_and_e
         assert "IN1_stimulus_train_stp_spikes" in pm.data_interfaces
         assert len(pm.data_interfaces["IN1_stimulus_train_stp"]) == 6
         assert len(pm.data_interfaces["IN1_stimulus_train_stp_spikes"]) == 2
+
+
+def _make_trial_1_spiking_train_with_drift_and_post_spike_epsps(fs: float = 20000.0):
+    """Synthesize IN1 - Trial 1 (0.10 s, 10 Hz, 20 pulses, -57.3 mV rest + slight late drift):
+    - Pulses 0.10, 0.20, 0.30, 0.40 s: quiet baseline failures (-57.3 mV)
+    - 0.483 s pre-Stim-5 spiked EPSP (Spike 1 at 0.493 s) + separate Stim-5 (0.500 s) subthreshold EPSP
+      rising at 0.505 s to -44.2 mV at 0.520 s and decaying cleanly to -56.9 mV by 0.600 s
+    - Stim-6 (0.600 s) compound spiked EPSP (Spike 2 at 0.613 s, immediate continuation crest at 0.625 s)
+    - Stim-7 (0.700 s): failure
+    - 0.870 s inflected subthreshold EPSP -> 0.903 s Spike 3 -> 0.950 s subthreshold EPSP ->
+      0.975 s Spike 4 (+ tiny 1.0 mV wobble at 1.008 s) -> 1.050 s delayed subthreshold EPSP
+    - Inflected S-shaped subthreshold EPSPs on +0.55 mV drift at 1.140, 1.225, 1.430, 1.678 s
+    - Late spiked EPSPs at 1.480 s (Spike 5), 1.732 s (Spike 6), and 1.775 s (Spike 7).
+    """
+    rng = np.random.default_rng(1001)
+    t = np.arange(int(2.0 * fs), dtype=float) / fs
+    v_rest = -57.3
+    drift = 0.55 * np.clip((t - 0.85) / 0.95, 0.0, 1.0)
+    v = np.full_like(t, v_rest) + drift + rng.normal(0.0, 0.04, size=len(t))
+
+    def _add_inflected_epsp(onset_s: float, peak_s: float, amp_mv: float, tau_d_s: float) -> None:
+        rise_dur = max(1e-4, peak_s - onset_s)
+        m_r = (t >= onset_s) & (t < peak_s)
+        if np.any(m_r):
+            s = (t[m_r] - onset_s) / rise_dur
+            v[m_r] += amp_mv * ((1.0 - (1.0 - s) ** 2.1) ** 2.6)
+        m_d = t >= peak_s
+        if np.any(m_d):
+            dt = t[m_d] - peak_s
+            tc = min(0.16 * tau_d_s, 0.0018)
+            v[m_d] += amp_mv * (tau_d_s * np.exp(-dt / tau_d_s) - tc * np.exp(-dt / tc)) / max(1e-6, tau_d_s - tc)
+
+    def _add_ap_with_skirt(sp_t: float, peak_add_mv: float = 61.0) -> None:
+        dt = t - sp_t
+        pre_m = (dt >= -0.0008) & (dt < 0.0)
+        if np.any(pre_m):
+            v[pre_m] += 3.2 * ((dt[pre_m] + 0.0008) / 0.0008) ** 2.4
+        ap_m = (dt >= 0.0) & (dt < 0.0024)
+        if np.any(ap_m):
+            v[ap_m] += 3.2 + (peak_add_mv - 3.2) * np.sin(np.pi * (dt[ap_m] / 0.0024)) ** 1.35
+        post_m = (dt >= 0.0024) & (dt < 0.0033)
+        if np.any(post_m):
+            v[post_m] += 2.6 * (1.0 - (dt[post_m] - 0.0024) / 0.0009) ** 2.0
+
+    # 1. Pre-Stim-5 spiked EPSP (0.483 s -> Spike 1 at 0.4925 s) + separate Stim-5 subthreshold EPSP (0.505 -> 0.520 s)
+    _add_inflected_epsp(0.483, 0.493, 9.2, 0.022)
+    _add_ap_with_skirt(0.4920)
+    _add_inflected_epsp(0.505, 0.520, 8.8, 0.022)
+
+    # 2. Stim-6 compound spiked EPSP (0.604 s -> Spike 2 at 0.612 s -> immediate continuation crest at 0.625 s)
+    _add_inflected_epsp(0.604, 0.625, 13.0, 0.024)
+    _add_ap_with_skirt(0.6120, peak_add_mv=59.0)
+
+    # 3. 0.870 s subthreshold -> 0.903 s Spike 3 -> 0.950 s subthreshold -> 0.975 s Spike 4 (+ 1.008 s wobble) -> 1.050 s
+    _add_inflected_epsp(0.859, 0.870, 12.0, 0.024)
+    _add_inflected_epsp(0.896, 0.903, 12.2, 0.025)
+    _add_ap_with_skirt(0.9020)
+    _add_inflected_epsp(0.938, 0.950, 10.6, 0.024)
+    _add_inflected_epsp(0.968, 0.976, 11.2, 0.032)
+    _add_ap_with_skirt(0.9745)
+    # Tiny +0.9 mV post-spike repolarization wobble at 1.008 s that must NOT be falsely detected
+    wob_m = (t >= 1.003) & (t <= 1.015)
+    v[wob_m] += 0.85 * np.sin(np.pi * (t[wob_m] - 1.003) / 0.012) ** 2
+    _add_inflected_epsp(1.036, 1.050, 10.8, 0.023)
+
+    # 4. S-shaped inflected subthreshold EPSPs on drifted baseline + late spiked EPSPs
+    _add_inflected_epsp(1.129, 1.140, 13.6, 0.025)
+    _add_inflected_epsp(1.214, 1.225, 14.8, 0.026)
+    _add_inflected_epsp(1.419, 1.430, 13.6, 0.025)
+    _add_inflected_epsp(1.472, 1.481, 10.4, 0.024)
+    _add_ap_with_skirt(1.4795)
+    _add_inflected_epsp(1.667, 1.678, 14.5, 0.025)
+    _add_inflected_epsp(1.724, 1.733, 9.8, 0.024)
+    _add_ap_with_skirt(1.7315)
+    _add_inflected_epsp(1.766, 1.776, 11.4, 0.025)
+    _add_ap_with_skirt(1.7745)
+
+    return t, v, fs, v_rest
+
+
+def test_trial_1_evoked_10hz_all_spiked_modes_curve_shapes_baselines_and_peaks(qtbot):
+    """Modeled directly on IN1 - Trial 1 across all Spiked Responses modes:
+    - Resting baseline stays at -57.3 mV even in 'Exclude Spiked Windows' when pulses 0.1-0.4 s are quiet.
+    - Both 0.493 s (spiked) and 0.520 s (Stim-5 subthreshold) AND 0.950 s (subthreshold) are detected;
+      0.520 s decays cleanly to trace by 0.600 s without any bloated 95 ms whale hump.
+    - Zero left-bulging pre-takeoff convex domes on drifted S-shaped EPSPs (0.87, 1.14, 1.23, 1.43, 1.68 s).
+    - Zero false peak on the 1.008 s post-spike wobble.
+    - Zero -38 mV AP stumps in 'Sharp Vertical Cut'.
+    - Synchronized extrapolated decay: Event k's fitted decay matches Event k+1's green baseline curve
+      identically (zero overlapping double-counted AUC wedges).
+    - Clean 3-option 'Spiked Responses' UI dropdown + semi-transparent black scatter default (#000000, 65%).
+    """
+    t, v, fs, v_rest = _make_trial_1_spiking_train_with_drift_and_post_spike_epsps()
+
+    # 0. Verify 3 clean UI choices (no duplicate 'Reconstruct Expected PSP') & black translucent scatter default
+    tab = MetadataDrivenAnalysisTab("optogenetic_sync", neo_adapter=MagicMock())
+    qtbot.addWidget(tab)
+    sp_combo = tab.param_generator.widgets["spiked_event_mode"]
+    ui_choices = [sp_combo.itemText(i) for i in range(sp_combo.count())]
+    assert ui_choices == [
+        "Spike Tail Subtracted (Fit to Baseline)",
+        "Sharp Vertical Cut",
+        "Exclude Spiked Windows (Subthreshold Only)",
+    ]
+
+    mgr = get_plot_customization_manager()
+    mgr.reset_to_defaults()
+    assert mgr.defaults["scatter_points"]["color"] == "#000000"
+    assert mgr.defaults["scatter_points"]["opacity"] == 65
+    _, sc_brush = get_scatter_pen_and_brush()
+    assert (sc_brush.color().red(), sc_brush.color().green(), sc_brush.color().blue()) == (0, 0, 0)
+    assert 130 <= sc_brush.color().alpha() <= 195
+
+    common_kw = dict(
+        use_ttl=False,
+        stim_start_s=0.10,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        response_window_ms=50.0,
+        amplitude_window_ms=100.0,
+        event_detection_type="Spikes",
+        response_polarity="max",
+        baseline_mode="Extrapolated Decay",
+        baseline_window_ms=5.0,
+        extend_to_baseline=True,
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+        spike_pad_mode="Auto (Derivative Knee)",
+    )
+
+    # 1. Exclude Spiked Windows (Subthreshold Only): resting baseline MUST stay at -57.3 mV (never -49.3 mV!)
+    m_excl = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        **common_kw,
+    ).as_dict()["metrics"]
+    assert m_excl["resting_baseline"] == pytest.approx(v_rest, abs=0.4)
+    excl_times = np.asarray(m_excl["peak_times"], dtype=float)
+    expected_sub_peaks = (0.520, 0.870, 0.950, 1.050, 1.140, 1.225, 1.430, 1.678)
+    assert len(excl_times) == len(expected_sub_peaks), f"Unexpected subthreshold peaks: {excl_times}"
+    for exp_t in expected_sub_peaks:
+        assert np.any(np.abs(excl_times - exp_t) < 0.004), f"Missing subthreshold peak {exp_t}s in {excl_times}"
+    # No false peak on 1.008 s wobble or 0.625 s spiked continuation crest
+    assert not np.any(np.abs(excl_times - 1.008) < 0.012)
+    assert not np.any(np.abs(excl_times - 0.625) < 0.012)
+    assert np.all(np.asarray(m_excl["event_local_amplitudes"], dtype=float) > 7.0)
+
+    # 2. Spike Tail Subtracted (Fit to Baseline) & backend alias parity
+    m_tail = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        spiked_event_mode="Spike Tail Subtracted (Fit to Baseline)",
+        **common_kw,
+    ).as_dict()["metrics"]
+    m_alias = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        spiked_event_mode="Reconstruct Expected PSP (Fit to Baseline)",
+        **common_kw,
+    ).as_dict()["metrics"]
+    assert m_tail["peak_times"] == pytest.approx(m_alias["peak_times"], abs=1e-9)
+    assert m_tail["event_aucs"] == pytest.approx(m_alias["event_aucs"], rel=1e-9)
+
+    tail_times = np.asarray(m_tail["peak_times"], dtype=float)
+    # All 8 subthreshold EPSPs + all 7 spiked EPSPs = 15 distinct synaptic events!
+    assert len(tail_times) == 15, f"Expected 15 events (8 sub + 7 spiked), got {len(tail_times)}: {tail_times}"
+    assert np.any(np.abs(tail_times - 0.493) < 0.005), "Missing 0.493 s pre-Stim-5 spiked EPSP"
+    assert np.any(np.abs(tail_times - 0.520) < 0.004), "Missing 0.520 s Stim-5 subthreshold EPSP"
+    assert np.any(np.abs(tail_times - 0.950) < 0.004), "Missing 0.950 s inter-spike subthreshold EPSP"
+
+    # 0.520 s EPSP must decay cleanly to trace by 0.595 s (tau_decay < 35 ms; zero 95 ms whale hump!)
+    idx_052 = int(np.argmin(np.abs(tail_times - 0.520)))
+    assert float(m_tail["event_tau_decay_ms"][idx_052]) < 35.0
+    ft_052 = np.asarray(m_tail["_event_fit_times"][idx_052], dtype=float)
+    fv_052 = np.asarray(m_tail["_event_fit_values"][idx_052], dtype=float)
+    val_at_0595 = float(np.interp(0.595, ft_052, fv_052))
+    raw_at_0595 = float(v[int(0.595 * fs)])
+    assert abs(val_at_0595 - raw_at_0595) < 1.0
+
+    # Zero left-bulging pre-takeoff domes on drifted S-shaped subthreshold EPSPs
+    for sub_on, sub_pk in ((0.859, 0.870), (1.129, 1.140), (1.214, 1.225), (1.419, 1.430), (1.667, 1.678)):
+        idx_sub = int(np.argmin(np.abs(tail_times - sub_pk)))
+        ft_s = np.asarray(m_tail["_event_fit_times"][idx_sub], dtype=float)
+        fv_s = np.asarray(m_tail["_event_fit_values"][idx_sub], dtype=float)
+        # Fit onset must not crawl > 6 ms before true takeoff
+        assert float(ft_s[0]) >= sub_on - 0.006, f"Early dome onset {ft_s[0]:.4f}s before {sub_on}s"
+        # At midpoint of rise, fitted curve must hug the S-shaped trace within < 1.5 mV (no +6 mV convex bulge)
+        t_mid = 0.5 * (sub_on + sub_pk)
+        fit_mid = float(np.interp(t_mid, ft_s, fv_s))
+        raw_mid = float(v[int(round(t_mid * fs))])
+        assert abs(fit_mid - raw_mid) < 1.5
+
+    # Curve-synchronized extrapolated baseline: Event k's post-peak decay == Event k+1's baseline (zero AUC overlap!)
+    for k in range(len(tail_times) - 1):
+        tx_k = np.asarray(m_tail["_event_int_x"][k], dtype=float)
+        ty_k = np.asarray(m_tail["_event_int_y"][k], dtype=float)
+        tx_nxt = np.asarray(m_tail["_event_int_x"][k + 1], dtype=float)
+        tb_nxt = np.asarray(m_tail["_event_int_base"][k + 1], dtype=float)
+        t_lo = max(float(tail_times[k]) + 0.001, float(tx_nxt[0]))
+        t_hi = min(float(tx_k[-1]), float(tail_times[k + 1]))
+        if t_hi > t_lo + 0.001:
+            probe_t = np.linspace(t_lo, t_hi, 8)
+            y_prior = np.interp(probe_t, tx_k, ty_k)
+            b_next = np.interp(probe_t, tx_nxt, tb_nxt)
+            assert np.allclose(y_prior, b_next, atol=1e-4), (
+                f"Mismatched decay vs next baseline between events {k} ({tail_times[k]:.3f}s) and "
+                f"{k + 1} ({tail_times[k + 1]:.3f}s): max diff {np.max(np.abs(y_prior - b_next))}"
+            )
+
+    # 3. Sharp Vertical Cut: zero bridged area inside spike cuts AND zero -38 mV AP stumps!
+    m_cut = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        spiked_event_mode="Sharp Vertical Cut",
+        **common_kw,
+    ).as_dict()["metrics"]
+    cut_times = np.asarray(m_cut["peak_times"], dtype=float)
+    cut_peaks = np.asarray(m_cut["event_peaks"], dtype=float)
+    assert len(cut_times) == 15
+    for k_c, ev_t in enumerate(m_cut["event_types"]):
+        if ev_t == "sharp_vertical_cut":
+            assert (
+                float(cut_peaks[k_c]) < -40.5
+            ), f"Un-excised AP stump peak {cut_peaks[k_c]:.2f} mV at {cut_times[k_c]:.3f}s"
+
+    # 4. Cross-tab parity on Trial 1: Stimulus Train (STP), Event (Amplitude), and Synaptic Charge plugin
+    m_stp = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.10,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=100.0,
+        baseline_mode="Extrapolated Decay",
+        extend_to_baseline=True,
+        ignore_spikes=True,
+        spiked_event_mode="Spike Tail Subtracted (Fit to Baseline)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert len(m_stp["event_times"]) == 15
+    assert m_stp["resting_baseline"] == pytest.approx(v_rest, abs=0.4)
+
+    m_ev_amp = AnalysisRegistry.execute(
+        "event_detection_threshold",
+        v,
+        t,
+        fs,
+        direction="positive",
+        threshold=3.5,
+        stim_timing_mode="Manual (Onset + Frequency)",
+        stim_start_s=0.10,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        baseline_mode="Extrapolated Decay",
+        extend_to_baseline=True,
+        ignore_spikes=True,
+        spiked_event_mode="Spike Tail Subtracted (Fit to Baseline)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert m_ev_amp["event_count"] == 15
+    assert m_ev_amp["resting_baseline"] == pytest.approx(v_rest, abs=0.4)

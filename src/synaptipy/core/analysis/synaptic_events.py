@@ -539,7 +539,7 @@ def _find_auto_spike_bounds(
     lo_pre = max(0, c0 - max_pre)
     dv_pre = np.diff(oriented[lo_pre : pk_sp + 1]) * (fs / 1000.0)
     max_up = max(float(np.max(dv_pre)) if dv_pre.size > 0 else 0.0, 1e-6)
-    up_thr = max(8.0, 0.07 * max_up) if max_up < 5000.0 else (0.07 * max_up)
+    up_thr = min(10.0, max(4.0, 0.028 * max_up)) if max_up < 5000.0 else (0.028 * max_up)
     s_i = lo_pre
     for j in range(c0 - lo_pre, 0, -1):
         idx_cand = lo_pre + j
@@ -549,13 +549,13 @@ def _find_auto_spike_bounds(
             else (float(fast_var[max(0, idx_cand - 1)]) <= max(fast_thr * 1.5, 1.8 * float(syn_var[idx_cand])))
         )
         if j - 1 < len(dv_pre) and float(dv_pre[j - 1]) <= up_thr and var_ok:
-            s_i = idx_cand
+            s_i = max(lo_pre, idx_cand - 1) if float(dv_pre[j - 1]) > 0.55 * up_thr else idx_cand
             break
 
     hi_post = min(n - 1, c1 + max_post)
     dv_post = np.diff(oriented[pk_sp : hi_post + 1]) * (fs / 1000.0)
     min_down = min(float(np.min(dv_post)) if dv_post.size > 0 else -1.0, -1e-6)
-    down_thr = max(2.5, 0.035 * abs(min_down))
+    down_thr = min(4.0, max(1.8, 0.018 * abs(min_down)))
     rel_c1 = max(0, c1 - pk_sp)
     i_repol = min(n - 1, c1 + max(2, int(round(0.0018 * fs))))
     for m in range(rel_c1, len(dv_post)):
@@ -751,6 +751,34 @@ def interpolate_masked_transients(data: np.ndarray, mask: Optional[np.ndarray]) 
     return out
 
 
+def _quietest_initial_baseline(
+    data: np.ndarray,
+    time: np.ndarray,
+    fs: float,
+    clean_mask: np.ndarray,
+    win_s: float,
+    is_neg: bool,
+) -> float:
+    """Return the quietest baseline voltage near recording start."""
+    t0 = float(time[0]) if len(time) > 0 else 0.0
+    start_span_s = max(win_s, 0.050)
+    init_m = (
+        (time <= t0 + start_span_s) & clean_mask if len(time) == len(data) else clean_mask[: max(4, int(0.05 * fs))]
+    )
+    init_vals = data[init_m] if np.any(init_m) else data
+    chunk_n = max(4, min(len(init_vals), int(round(0.015 * fs))))
+    if len(init_vals) >= chunk_n * 2:
+        best_v, best_score = float(np.median(init_vals[:chunk_n])), np.inf
+        for i in range(0, len(init_vals) - chunk_n + 1, max(1, chunk_n // 2)):
+            ch = init_vals[i : i + chunk_n]
+            med = float(np.median(ch))
+            score = float(np.var(ch)) + 0.05 * (-med if is_neg else med)
+            if score < best_score:
+                best_score, best_v = score, float(np.mean(ch))
+        return best_v
+    return float(np.percentile(init_vals, 80 if is_neg else 20))
+
+
 def estimate_trial_resting_baseline(
     data: np.ndarray,
     time: np.ndarray,
@@ -771,30 +799,21 @@ def estimate_trial_resting_baseline(
     )
     win_s = max(0.002, abs(float(pre_stim_ms)) / 1000.0)
     t0 = float(time[0]) if len(time) > 0 else 0.0
+    is_neg = str(polarity).strip().lower() == "negative"
+    v_start = _quietest_initial_baseline(data, time, fs, clean_mask, win_s, is_neg)
 
     if first_stim_s is not None and np.isfinite(first_stim_s) and float(first_stim_s) > t0 + 1e-4:
-        b0 = max(t0, float(first_stim_s) - win_s)
-        m = (time >= b0) & (time < float(first_stim_s)) & clean_mask
+        st0 = float(first_stim_s)
+        b0 = max(t0, st0 - win_s)
+        m = (time >= b0) & (time < st0) & clean_mask
         if int(np.count_nonzero(m)) >= 2:
-            return float(np.mean(data[m]))
+            v_pre = float(np.mean(data[m]))
+            if st0 <= t0 + 0.150:
+                return v_pre
+            displaced = (v_start - v_pre) if is_neg else (v_pre - v_start)
+            return v_start if displaced > 1.0 else v_pre
 
-    start_span_s = max(win_s, 0.050)
-    init_m = (
-        (time <= t0 + start_span_s) & clean_mask if len(time) == len(data) else clean_mask[: max(4, int(0.05 * fs))]
-    )
-    init_vals = data[init_m] if np.any(init_m) else data
-    chunk_n = max(4, min(len(init_vals), int(round(0.015 * fs))))
-    if len(init_vals) >= chunk_n * 2:
-        best_v, best_score = float(np.median(init_vals[:chunk_n])), np.inf
-        is_neg = str(polarity).strip().lower() == "negative"
-        for i in range(0, len(init_vals) - chunk_n + 1, max(1, chunk_n // 2)):
-            ch = init_vals[i : i + chunk_n]
-            med = float(np.median(ch))
-            score = float(np.var(ch)) + 0.05 * (-med if is_neg else med)
-            if score < best_score:
-                best_score, best_v = score, float(np.mean(ch))
-        return best_v
-    return float(np.percentile(init_vals, 80 if str(polarity).strip().lower() == "negative" else 20))
+    return v_start
 
 
 def _fit_tail_component_to_rest(
@@ -1111,6 +1130,7 @@ def compute_baseline_curves_for_events(  # noqa: C901
     spike_episodes: Optional[List[Tuple[int, int]]] = None,
     exclusion_mask: Optional[np.ndarray] = None,
     reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
+    first_stim_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Build per-event reference baselines and display baseline overlay for the chosen *baseline_mode*.
 
@@ -1128,7 +1148,11 @@ def compute_baseline_curves_for_events(  # noqa: C901
     stim_arr = (
         np.asarray(stim_onsets_s, dtype=float).ravel() if stim_onsets_s is not None else np.array([], dtype=float)
     )
-    first_st = float(stim_arr[0]) if stim_arr.size > 0 else None
+    first_st = (
+        float(first_stim_s)
+        if (first_stim_s is not None and np.isfinite(first_stim_s))
+        else (float(stim_arr[0]) if stim_arr.size > 0 else None)
+    )
     excl = (
         np.asarray(exclusion_mask, dtype=bool)
         if (exclusion_mask is not None and len(exclusion_mask) == n_data)
@@ -1239,6 +1263,8 @@ def compute_baseline_curves_for_events(  # noqa: C901
             "continuous_baseline": cont_bl,
             "_baseline_curve_x": seg_bx,
             "_baseline_curve_y": seg_by,
+            "_is_extrapolated": True,
+            "_spike_episodes": sp_eps,
         }
 
     indiv_bl, seg_bx, seg_by, cont_bl = _compute_clean_individual_baselines(
@@ -1316,6 +1342,59 @@ def _estimate_tau_rise_ms(
     return fallback
 
 
+def _interp_zero_crossing_at(y: np.ndarray, time: np.ndarray, idx: int) -> float:
+    """Linearly interpolate sub-sample zero-crossing timestamp between ``idx`` (<= 0) and ``idx + 1``."""
+    if idx + 1 >= len(y):
+        return float(time[idx])
+    yi = float(y[idx])
+    y_next = float(y[idx + 1])
+    denom = y_next - yi
+    frac = (-yi / denom) if denom > 1e-12 else 0.0
+    return float(time[idx] + np.clip(frac, 0.0, 1.0) * (time[idx + 1] - time[idx]))
+
+
+def _refine_takeoff_knee(
+    y: np.ndarray,
+    time: np.ndarray,
+    domain_lo: int,
+    pk: int,
+    t_zero_cand: Optional[float],
+) -> Tuple[int, float]:
+    """Prevent onset crawling across flat pre-event drift plateaus by anchoring to the active rise knee."""
+    seg = y[domain_lo : pk + 1]
+    s_seg = _edge_padded_smooth(seg, 3)
+    y_base = max(0.0, float(np.min(s_seg)))
+    span_eff = float(s_seg[-1]) - y_base
+    if span_eff <= 1e-6:
+        return domain_lo, (t_zero_cand if t_zero_cand is not None else float(time[domain_lo]))
+
+    below_10 = np.flatnonzero(s_seg[:-1] <= y_base + 0.10 * span_eff)
+    below_80 = np.flatnonzero(s_seg[:-1] <= y_base + 0.80 * span_eff)
+    r10 = int(below_10[-1]) if below_10.size > 0 else 0
+    r80 = int(below_80[-1]) if below_80.size > 0 else max(1, len(s_seg) - 2)
+    r80 = max(r10 + 1, min(len(s_seg) - 1, r80))
+
+    t_r10 = float(time[domain_lo + r10])
+    t_r80 = float(time[domain_lo + r80])
+    dt_10_80 = max(0.0012, t_r80 - t_r10, float(time[pk]) - t_r80)
+    max_foot_s = max(0.0040, 1.45 * dt_10_80)
+    slope_thr = 0.055 * ((0.70 * span_eff) / max(1e-5, dt_10_80))
+
+    for j in range(r10, -1, -1):
+        abs_j = domain_lo + j
+        if float(y[abs_j]) <= 0.0:
+            return abs_j, _interp_zero_crossing_at(y, time, abs_j)
+        if (t_r10 - float(time[abs_j])) > max_foot_s:
+            return abs_j, float(time[abs_j])
+        hi_j = min(len(s_seg) - 1, j + max(1, min(4, r10 - j + 1)))
+        dt_loc = max(1e-6, float(time[domain_lo + hi_j] - time[abs_j]))
+        loc_slope = (float(s_seg[hi_j]) - float(s_seg[j])) / dt_loc
+        if j < r10 and float(s_seg[j]) <= y_base + 0.03 * span_eff and loc_slope <= slope_thr:
+            return abs_j, float(time[abs_j])
+
+    return domain_lo, (t_zero_cand if t_zero_cand is not None else float(time[domain_lo]))
+
+
 def _find_event_onset(y: np.ndarray, time: np.ndarray, pk: int, lo_bound: int, amp: float) -> Tuple[int, float]:
     """Locate event foot sample index and sub-sample onset timestamp walking backward from *pk*."""
     if pk <= lo_bound:
@@ -1323,20 +1402,24 @@ def _find_event_onset(y: np.ndarray, time: np.ndarray, pk: int, lo_bound: int, a
     min_y = float(amp)
     min_idx = pk
     rebound_guard = 0.15 * max(float(amp), 1e-9)
+    zero_idx: Optional[int] = None
+    t_zero: Optional[float] = None
     for i in range(pk - 1, lo_bound - 1, -1):
         yi = float(y[i])
         if yi <= 0.0:
-            y_next = float(y[i + 1])
-            denom = y_next - yi
-            frac = (-yi / denom) if denom > 1e-12 else 0.0
-            t_on = float(time[i] + np.clip(frac, 0.0, 1.0) * (time[i + 1] - time[i]))
-            return i, t_on
+            zero_idx = i
+            t_zero = _interp_zero_crossing_at(y, time, i)
+            break
         if yi < min_y:
             min_y = yi
             min_idx = i
         elif (yi - min_y) > rebound_guard:
-            return min_idx, float(time[min_idx])
-    return min_idx, float(time[min_idx])
+            break
+
+    domain_lo = zero_idx if zero_idx is not None else min_idx
+    if pk - domain_lo < 6:
+        return domain_lo, (t_zero if t_zero is not None else float(time[domain_lo]))
+    return _refine_takeoff_knee(y, time, domain_lo, pk, t_zero)
 
 
 def _find_event_decay_end(y: np.ndarray, pk: int, hi_bound: int, sample_rate: float) -> int:
@@ -1459,38 +1542,124 @@ def _biexp_unit_curve(dt_ms: np.ndarray, tau_r_ms: float, tau_d_ms: float) -> Tu
     return u, norm_m, float(t_pk_ms)
 
 
+_RISE_P_GRID = np.array([1.0, 1.3, 1.7, 2.2, 2.8, 3.6, 4.5], dtype=float)[:, None, None]
+_RISE_Q_GRID = np.array([1.5, 1.9, 2.3, 2.8, 3.4], dtype=float)[None, :, None]
+
+
+def _eval_sigmoidal_crest_rise(s_phase: np.ndarray, p_exp: float, q_exp: float) -> np.ndarray:
+    """Evaluate C1-smooth rising unit curve ``(1 - (1 - s)^q)^p`` on ``s in [0, 1]`` (zero slope at peak ``s=1``)."""
+    s_c = np.clip(s_phase, 0.0, 1.0)
+    return (1.0 - (1.0 - s_c) ** float(q_exp)) ** float(p_exp)
+
+
+def _fit_sigmoidal_crest_rise_exponents(
+    s_obs: np.ndarray,
+    y_norm_obs: np.ndarray,
+    default_p: float = 1.8,
+    default_q: float = 2.2,
+) -> Tuple[float, float]:
+    """Fit ``(p, q)`` of ``(1 - (1 - s)^q)^p`` to observed normalized rising samples via vectorized grid search."""
+    if s_obs.size < 3 or y_norm_obs.size != s_obs.size:
+        return default_p, default_q
+    s_row = np.clip(s_obs, 0.0, 1.0)[None, None, :]
+    y_row = np.clip(y_norm_obs, 0.0, 1.05)[None, None, :]
+    pred = (1.0 - (1.0 - s_row) ** _RISE_Q_GRID) ** _RISE_P_GRID
+    err = np.sum((pred - y_row) ** 2, axis=2)
+    best_flat = int(np.argmin(err))
+    pi, qi = divmod(best_flat, _RISE_Q_GRID.shape[1])
+    return float(_RISE_P_GRID[pi, 0, 0]), float(_RISE_Q_GRID[0, qi, 0])
+
+
+def _eval_rounded_decay_unit(dt_ms: np.ndarray, td_ms: float, rise_span_ms: float) -> Tuple[np.ndarray, float]:
+    """Evaluate C1-rounded post-peak decay ``(td*exp(-t/td) - tc*exp(-t/tc))/(td - tc)`` with ``u(0)=1, u'(0)=0``."""
+    td = max(0.25, float(td_ms))
+    tc = float(np.clip(min(0.16 * td, 0.30 * max(0.5, rise_span_ms)), 0.04, min(2.0, 0.45 * td)))
+    pos = np.maximum(0.0, dt_ms)
+    u = (td * np.exp(-pos / td) - tc * np.exp(-pos / tc)) / max(1e-9, td - tc)
+    return np.where(dt_ms >= 0.0, u, 0.0), tc
+
+
 def _locate_post_spike_crest_and_decay(
     y_full: np.ndarray,
     post_start: int,
     clamped_hi: int,
     fs: float,
     noise_rms: float,
+    time: Optional[np.ndarray] = None,
+    spike_start_idx: Optional[int] = None,
+    stim_onsets_s: Optional[np.ndarray] = None,
 ) -> Tuple[int, int]:
-    """Return ``(crest_idx, dec_end)`` handling spikes that fired on the rising phase of a broad PSP."""
+    """Return ``(crest_idx, dec_end)`` handling spikes that fired on the rising phase of a single broad PSP."""
     if clamped_hi - post_start < 4:
         return post_start, clamped_hi
     first_end = _find_clean_decay_limit(y_full, post_start, clamped_hi, fs, noise_rms)
     fs_eff = max(1000.0, float(fs))
     y_off = float(np.median(y_full[post_start : min(first_end + 1, post_start + 6)]))
-    early_win = max(4, int(round(0.025 * fs_eff)))
-    crest_win = max(6, int(round(0.048 * fs_eff)))
+    max_trough_delay = max(3, int(round(0.0045 * fs_eff)))
+    crest_win = max(6, int(round(0.025 * fs_eff)))
 
-    if (first_end - post_start) <= early_win and first_end + 3 <= clamped_hi and y_off > max(3.0 * noise_rms, 0.35):
-        y_trough = float(y_full[first_end])
-        retained_shoulder = y_trough >= max(0.58 * y_off, y_off - max(2.5, 5.0 * noise_rms))
-        if retained_shoulder:
-            hi_crest = min(clamped_hi, post_start + crest_win)
-            k_sm = max(1, min(15, int(round(0.0008 * fs_eff))))
-            seg_sm = _edge_padded_smooth(y_full[first_end : hi_crest + 1], k_sm)
-            if seg_sm.size >= 3:
-                rel_pk = int(np.argmax(seg_sm))
-                crest_idx = first_end + rel_pk
-                y_crest = float(seg_sm[rel_pk])
-                modest_crest = (y_crest - y_trough) <= max(5.0, 0.48 * max(y_off, 1.0))
-                if crest_idx > first_end and y_crest > y_trough + max(0.15, noise_rms) and modest_crest:
-                    dec_after = _find_clean_decay_limit(y_full, crest_idx, clamped_hi, fs, noise_rms)
-                    return int(crest_idx), int(max(crest_idx + 1, dec_after))
+    if (
+        (first_end - post_start) <= max_trough_delay
+        and first_end + 3 <= clamped_hi
+        and y_off > max(3.0 * noise_rms, 0.35)
+    ):
+        hi_crest = min(clamped_hi, post_start + crest_win)
+        k_sm = max(1, min(15, int(round(0.0008 * fs_eff))))
+        seg_post = _edge_padded_smooth(y_full[post_start : hi_crest + 1], k_sm)
+        if seg_post.size >= 4:
+            rel_pk = int(np.argmax(seg_post))
+            crest_idx = post_start + rel_pk
+            min_before_rel = int(np.argmin(seg_post[: rel_pk + 1]))
+            y_min_before = float(seg_post[min_before_rel])
+            drop_before = float(seg_post[0]) - y_min_before
+            y_crest = float(seg_post[rel_pk])
+            rerise = y_crest - y_min_before
+            intervening_stim = False
+            min_trough_for_new_stim = max(2, int(round(0.0020 * fs_eff)))
+            if (
+                time is not None
+                and stim_onsets_s is not None
+                and len(stim_onsets_s) > 0
+                and min_before_rel >= min_trough_for_new_stim
+            ):
+                t_post0 = float(time[max(0, min(len(time) - 1, post_start))])
+                t_trough = float(time[min(len(time) - 1, post_start + min_before_rel)])
+                t_cr = float(time[min(len(time) - 1, crest_idx)])
+                st_arr = np.asarray(stim_onsets_s, dtype=float).ravel()
+                intervening_stim = bool(
+                    np.any((st_arr >= t_post0 - 0.0005) & (st_arr <= t_trough + 0.0015) & (st_arr < t_cr - 0.0025))
+                )
+            valid_single_psp_crest = (
+                rel_pk >= 2
+                and crest_idx > first_end
+                and not intervening_stim
+                and min_before_rel <= max_trough_delay
+                and drop_before <= max(1.2, 4.0 * noise_rms)
+                and max(0.15, noise_rms) < rerise <= max(4.8, 0.48 * max(y_off, 1.0))
+            )
+            if valid_single_psp_crest:
+                dec_after = _find_clean_decay_limit(y_full, crest_idx, clamped_hi, fs, noise_rms)
+                return int(crest_idx), int(max(crest_idx + 1, dec_after))
     return int(post_start), int(first_end)
+
+
+def _taper_cut_shoulder_edge(seg: np.ndarray, at_end: bool, fs: float) -> np.ndarray:
+    """Suppress 1-2 sample residual high-dV/dt action-potential skirt horns adjacent to ``[s_i, e_i]``."""
+    if seg.size < 4:
+        return seg
+    out = seg.copy()
+    max_syn_step = 7.5 * (1000.0 / max(1000.0, float(fs)))
+    if at_end:
+        for idx in (-2, -1):
+            anchor = float(out[idx - 1])
+            if float(out[idx]) - anchor > max_syn_step:
+                out[idx] = anchor + 0.35 * max_syn_step
+    else:
+        for idx in (1, 0):
+            anchor = float(out[idx + 1])
+            if float(out[idx]) - anchor > max_syn_step:
+                out[idx] = anchor + 0.35 * max_syn_step
+    return out
 
 
 def _build_sharp_vertical_cut_waveform(
@@ -1532,10 +1701,23 @@ def _build_sharp_vertical_cut_waveform(
             dt_ms = (float(time[g_i]) - float(time[dec_end])) * 1000.0
             g_cut[loc_j] = float(y_pos_obs[dec_end]) * float(np.exp(-dt_ms / max(0.5, td_fit)))
 
+    pre_rel = np.flatnonzero(ext_idx < s_i)
+    if pre_rel.size >= 4:
+        p_end = int(pre_rel[-1]) + 1
+        g_cut[:p_end] = _taper_cut_shoulder_edge(g_cut[:p_end], at_end=True, fs=fs)
+        if pre_rel.size >= k_sm and k_sm > 1:
+            g_cut[:p_end] = _edge_padded_smooth(g_cut[:p_end], k_sm)
+
     post_rel = np.flatnonzero(ext_idx > e_i)
-    if post_rel.size >= k_sm and k_sm > 1:
+    if post_rel.size >= 4:
         p0 = int(post_rel[0])
-        g_cut[p0:] = _edge_padded_smooth(g_cut[p0:], k_sm)
+        g_cut[p0:] = _taper_cut_shoulder_edge(g_cut[p0:], at_end=False, fs=fs)
+        if post_rel.size >= k_sm and k_sm > 1:
+            g_cut[p0:] = _edge_padded_smooth(g_cut[p0:], k_sm)
+        dec_rel = min(len(g_cut) - 1, max(p0, dec_end - ext_s_i))
+        if dec_rel + 1 < len(g_cut):
+            dt_tail_ms = (t_ext[dec_rel + 1 :] - float(t_ext[dec_rel])) * 1000.0
+            g_cut[dec_rel + 1 :] = float(g_cut[dec_rel]) * np.exp(-dt_tail_ms / max(0.5, td_fit))
 
     base_ext = ref_curve[ext_idx] if ref_curve is not None else np.full(len(ext_idx), bl_val, dtype=float)
     fit_abs = (base_ext - g_cut) if is_neg else (base_ext + g_cut)
@@ -1546,10 +1728,13 @@ def _build_sharp_vertical_cut_waveform(
     bl_at_pk = float(ref_curve[pk_idx]) if ref_curve is not None else float(bl_val)
     pk_val = (bl_at_pk - amp_cut) if is_neg else (bl_at_pk + amp_cut)
 
-    auc_cut_ms = float(np.trapezoid(g_cut, t_ext) * 1000.0)
+    rem_cut_ms = float(g_cut[-1] * td_fit) if (len(g_cut) > 0 and ext_e_i == n_data - 1) else 0.0
+    auc_cut_ms = float(np.trapezoid(g_cut, t_ext) * 1000.0 + rem_cut_ms)
     signed_charge_s = (-auc_cut_ms if is_neg else auc_cut_ms) / 1000.0
     on_t = float(time[ext_s_i])
     t_pk_s = float(time[pk_idx])
+    tail_anchor_idx = min(n_data - 1, max(e_i + 1, dec_end))
+    tail_anchor_amp = float(g_cut[min(len(g_cut) - 1, max(0, tail_anchor_idx - ext_s_i))])
 
     return {
         "peak_idx": pk_idx,
@@ -1576,7 +1761,61 @@ def _build_sharp_vertical_cut_waveform(
         "_smooth_bridge_values": smooth_values,
         "_spike_ep": (s_i, e_i),
         "_crest_end_idx": int(crest_idx),
+        "_ext_idx": ext_idx,
+        "_g_ext": g_cut,
+        "_observed_end_idx": int(dec_end),
+        "_tail_anchor_idx": int(tail_anchor_idx),
+        "_tail_anchor_amp": tail_anchor_amp,
+        "_tail_td_ms": float(td_fit),
+        "_tail_rise_span_ms": 1.0,
     }
+
+
+def _fit_post_spike_decay_tau(
+    time: np.ndarray,
+    y_full: np.ndarray,
+    dec_anchor: int,
+    dec_end: int,
+    eff_off: float,
+    fallback_tau_d_ms: float,
+) -> Tuple[float, float]:
+    """Fit post-peak decay ``(amp_anchor, tau_d_ms)`` strictly to observed decaying samples ``[dec_anchor..dec_end]``."""
+    fb = float(np.clip(fallback_tau_d_ms, 4.0, 300.0))
+    if dec_end - dec_anchor < 4:
+        return eff_off, fb
+    t_post_ms = (time[dec_anchor : dec_end + 1] - float(time[dec_anchor])) * 1000.0
+    y_post = np.maximum(0.0, y_full[dec_anchor : dec_end + 1])
+    amp0 = max(1e-6, float(np.median(y_post[: min(3, len(y_post))])))
+    tau_init = _fast_weighted_decay_tau_ms(t_post_ms, y_post, max(amp0, eff_off))
+    if not np.isfinite(tau_init) or tau_init <= 0.5:
+        span_ms = max(2.0, float(t_post_ms[-1]))
+        y_end = max(0.0, float(np.mean(y_post[-min(3, len(y_post)) :])))
+        if 1e-6 < y_end < 0.94 * amp0:
+            tau_init = float(np.clip(-span_ms / np.log(y_end / amp0), 1.5, 250.0))
+        else:
+            tau_init = fb
+    if len(t_post_ms) < 6:
+        return amp0, float(np.clip(tau_init, 1.0, 300.0))
+
+    def _mono(tm: np.ndarray, a_p: float, td_p: float) -> np.ndarray:
+        return a_p * np.exp(-tm / td_p)
+
+    td_lo = max(0.8, 0.35 * tau_init)
+    td_hi = max(18.0, min(320.0, 2.4 * tau_init))
+    a_lo = max(1e-6, 0.65 * amp0)
+    a_hi = max(a_lo * 1.2, 1.35 * max(amp0, eff_off) + 0.3)
+    try:
+        popt, _ = curve_fit(
+            _mono,
+            t_post_ms,
+            y_post,
+            p0=[float(np.clip(amp0, a_lo, a_hi)), float(np.clip(tau_init, td_lo * 1.02, td_hi * 0.95))],
+            bounds=([a_lo, td_lo], [a_hi, td_hi]),
+            maxfev=600,
+        )
+        return float(popt[0]), float(popt[1])
+    except (RuntimeError, ValueError, TypeError):
+        return amp0, float(np.clip(tau_init, td_lo, td_hi))
 
 
 def reconstruct_spiked_synaptic_event(  # noqa: C901
@@ -1592,17 +1831,9 @@ def reconstruct_spiked_synaptic_event(  # noqa: C901
     noise_rms: float,
     fallback_tau_d_ms: float = 25.0,
     removal_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+    stim_onsets_s: Optional[np.ndarray] = None,
 ) -> Optional[Dict[str, Any]]:
-    """Extract a spiked synaptic event via spike-tail subtraction or sharp vertical cut.
-
-    - ``"Spike Tail Subtracted (Fit to Baseline)"`` / ``"Reconstruct Expected PSP (Fit to Baseline)"``:
-      Subtracts the fast action potential and post-spike repolarization dip, fits a smooth
-      bi-exponential synaptic curve across ``[on_idx .. s_i)`` and ``(e_i .. crest .. dec_end]``,
-      and extends it to baseline.
-    - ``"Sharp Vertical Cut"``: Excises ``[s_i .. e_i]`` with a sharp vertical drop directly to the
-      event's active baseline (zero interpolated bridge inside ``[s_i .. e_i]``) while preserving
-      and extending the observed pre-spike foot and post-spike synaptic shoulder/decay.
-    """
+    """Extract a spiked synaptic event via decoupled C1 spike-tail subtraction or sharp vertical cut."""
     n_data = len(data)
     fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
     is_neg = str(polarity).strip().lower() == "negative"
@@ -1615,27 +1846,36 @@ def reconstruct_spiked_synaptic_event(  # noqa: C901
         else ((bl_val - data) if is_neg else (data - bl_val))
     )
     clamped_hi = max(post_start, min(n_data - 1, hi_search))
-    crest_idx, dec_end = _locate_post_spike_crest_and_decay(y_full, post_start, clamped_hi, fs, noise_rms)
+    crest_idx, dec_end = _locate_post_spike_crest_and_decay(
+        y_full,
+        post_start,
+        clamped_hi,
+        fs,
+        noise_rms,
+        time=time,
+        spike_start_idx=s_i,
+        stim_onsets_s=stim_onsets_s,
+    )
     has_post_tail = (dec_end - post_start) >= 4
     y_off_raw = (
-        float(np.median(y_full[post_start : min(dec_end + 1, post_start + 6)])) if post_start <= dec_end else 0.0
+        float(np.median(y_full[post_start : min(dec_end + 1, post_start + 5)])) if post_start <= dec_end else 0.0
     )
     y_crest = float(y_full[crest_idx]) if crest_idx > post_start else y_off_raw
     y_off = max(y_off_raw, y_crest)
-    y_on = float(y_full[max(0, s_i - 1)]) if s_i > 0 else y_off
+    pre_idx_last = max(0, s_i - 1)
+    y_on = float(y_full[pre_idx_last]) if s_i > 0 else y_off
     min_gate = max(3.0 * noise_rms, 0.30)
     if (not has_post_tail and max(y_on, y_off) <= min_gate) or (
         has_post_tail and (not np.isfinite(y_off) or y_off <= min_gate)
     ):
         return None
     eff_off = y_off if (np.isfinite(y_off) and y_off > min_gate) else max(y_on, min_gate)
-    a_sh = max(eff_off, min(max(y_on, 0.0), eff_off * 1.75))
 
-    pre_anchor = max(lo_search, s_i - 1)
+    pre_anchor = max(lo_search, pre_idx_last)
     if pre_anchor > lo_search and y_on > 0.0:
         on_idx, on_t = _find_event_onset(y_full, time, pre_anchor, lo_search, max(y_on, eff_off))
     else:
-        on_idx = max(lo_search, s_i - max(2, int(round(0.002 * fs))))
+        on_idx = max(lo_search, s_i - max(2, int(round(0.0025 * fs))))
         on_t = float(time[on_idx])
 
     post_fit_start = post_start
@@ -1644,88 +1884,83 @@ def reconstruct_spiked_synaptic_event(  # noqa: C901
         if np.any(ahp_dip):
             post_fit_start = min(crest_idx, post_start + int(np.flatnonzero(ahp_dip)[-1]) + 1)
 
-    if has_post_tail:
-        dec_anchor = crest_idx if crest_idx > post_start else post_start
-        t_post_ms = (time[dec_anchor : dec_end + 1] - float(time[dec_anchor])) * 1000.0
-        y_post = np.maximum(0.0, y_full[dec_anchor : dec_end + 1])
-        tau_d_init = _fast_weighted_decay_tau_ms(t_post_ms, y_post, eff_off)
-        if not np.isfinite(tau_d_init) or tau_d_init <= 0.5:
-            tau_d_init = float(np.clip(max(5.0, float(t_post_ms[-1]) * 0.8), 3.0, 400.0))
-        post_idx = np.arange(post_fit_start, dec_end + 1, dtype=int)
+    dec_anchor = crest_idx if crest_idx > post_start else post_fit_start
+    amp_dec_anchor, td_fit = _fit_post_spike_decay_tau(time, y_full, dec_anchor, dec_end, eff_off, fallback_tau_d_ms)
+
+    if crest_idx > post_start:
+        pk_exp_idx = int(crest_idx)
+        pk_exp_t = float(time[pk_exp_idx])
+        amp_fit = float(np.clip(max(y_crest, amp_dec_anchor), 0.90 * y_crest, 1.12 * max(y_crest, eff_off)))
     else:
-        tau_d_init = float(np.clip(fallback_tau_d_ms, 5.0, 400.0))
-        post_idx = np.array([post_start], dtype=int) if post_start < n_data else np.array([], dtype=int)
-    pre_idx = np.arange(on_idx, max(on_idx + 1, s_i), dtype=int) if s_i > on_idx else np.array([], dtype=int)
-    fit_idx = (
-        np.concatenate((pre_idx, post_idx))
-        if (pre_idx.size > 0 and post_idx.size > 0)
-        else (pre_idx if pre_idx.size > 0 else post_idx)
-    )
-    if fit_idx.size == 0:
-        return None
-    t_fit_s = time[fit_idx]
-    y_fit = np.maximum(0.0, y_full[fit_idx])
+        t_pre_e = float(time[pre_idx_last])
+        t_post_s = float(time[post_fit_start])
+        y_p0 = max(0.0, float(amp_dec_anchor if has_post_tail else eff_off))
+        y_hi = max(max(0.0, y_on), y_p0, min_gate)
+        frac_pk = float(np.clip(0.50 + 0.32 * (y_p0 - max(0.0, y_on)) / max(y_hi, 1.0), 0.15, 0.85))
+        pk_exp_t = float(np.clip(t_pre_e + frac_pk * max(0.0, t_post_s - t_pre_e), float(time[0]), float(time[-1])))
+        pk_exp_idx = min(n_data - 1, max(on_idx + 1, int(np.searchsorted(time, pk_exp_t))))
+        dt_to_post_ms = max(0.0, (t_post_s - pk_exp_t) * 1000.0)
+        rise_est_ms = max(0.8, (pk_exp_t - on_t) * 1000.0)
+        u_at_post, _ = _eval_rounded_decay_unit(np.array([dt_to_post_ms]), td_fit, rise_est_ms)
+        proj_amp = (y_p0 / max(0.35, float(u_at_post[0]))) if has_post_tail else (y_hi * 1.06)
+        amp_fit = float(np.clip(max(proj_amp, y_hi * 1.02), y_hi, y_hi * 1.24 + 0.25))
 
-    t0_lo = max(float(time[0]), on_t - 0.003)
-    t0_hi = max(t0_lo + 1e-5, float(time[min(n_data - 1, s_i)]))
-    crest_span_ms = max(0.0, (float(time[crest_idx]) - on_t) * 1000.0) if crest_idx > post_start else 0.0
-    td_lo = max(0.8, 0.30 * tau_d_init, crest_span_ms * 0.55)
-    td_hi = max(30.0, 3.5 * tau_d_init, crest_span_ms * 3.0)
-    tr_cap = max(25.0, min(65.0, crest_span_ms * 1.15)) if crest_idx > post_start else 25.0
-    tr_hi = min(tr_cap, 0.72 * td_hi)
-    amp_lo = max(1e-6, 0.85 * a_sh)
-    amp_hi = max(amp_lo * 1.2, a_sh * 1.85, eff_off * 2.0 + 0.5)
+    t0_fit = float(min(on_t, pk_exp_t - 0.0006))
+    rise_span_ms = max(0.6, (pk_exp_t - t0_fit) * 1000.0)
+    pre_obs_idx = np.arange(on_idx, max(on_idx + 1, s_i), dtype=int) if s_i > on_idx else np.array([], dtype=int)
+    if crest_idx > post_fit_start:
+        rise_post_idx = np.arange(post_fit_start, crest_idx + 1, dtype=int)
+        rise_obs_idx = np.concatenate((pre_obs_idx, rise_post_idx)) if pre_obs_idx.size > 0 else rise_post_idx
+    else:
+        rise_obs_idx = pre_obs_idx
 
-    pk_ref_t = float(time[crest_idx]) if crest_idx > post_start else float(time[(s_i + e_i) // 2])
-    p0_tr = float(np.clip(((pk_ref_t - on_t) * 1000.0) * 0.48, 0.3, tr_hi * 0.75))
-    p0 = [
-        float(np.clip(on_t, t0_lo, t0_hi)),
-        p0_tr,
-        float(np.clip(max(tau_d_init, p0_tr * 1.35), td_lo * 1.02, td_hi * 0.92)),
-        float(np.clip(a_sh * 1.08, amp_lo, amp_hi)),
-    ]
+    if rise_obs_idx.size >= 3:
+        s_obs = (time[rise_obs_idx] - t0_fit) / max(1e-6, pk_exp_t - t0_fit)
+        y_foot_r = max(0.0, float(y_full[on_idx])) if on_idx < n_data else 0.0
+        y_norm_obs = (np.maximum(0.0, y_full[rise_obs_idx]) - y_foot_r) / max(1e-6, amp_fit - y_foot_r)
+        p_rise, q_rise = _fit_sigmoidal_crest_rise_exponents(s_obs, y_norm_obs, default_p=1.6, default_q=2.2)
+    else:
+        y_foot_r = 0.0
+        p_rise, q_rise = 1.6, 2.2
 
-    def _model(ts: np.ndarray, t0_p: float, tr_p: float, td_p: float, amp_p: float) -> np.ndarray:
-        u_m, _, _ = _biexp_unit_curve((ts - t0_p) * 1000.0, tr_p, td_p)
-        return amp_p * u_m
-
-    try:
-        popt, _ = curve_fit(
-            _model,
-            t_fit_s,
-            y_fit,
-            p0=p0,
-            bounds=([t0_lo, 0.12, td_lo, amp_lo], [t0_hi, tr_hi, td_hi, amp_hi]),
-            maxfev=1500,
-        )
-        t0_fit, tr_fit, td_fit, amp_fit = (float(popt[0]), float(popt[1]), float(popt[2]), float(popt[3]))
-    except (RuntimeError, ValueError, TypeError):
-        t0_fit, tr_fit, td_fit = float(on_t), p0_tr, float(max(tau_d_init, p0_tr * 1.25))
-        u_fb, _, _ = _biexp_unit_curve((t_fit_s - t0_fit) * 1000.0, tr_fit, td_fit)
-        denom = float(np.dot(u_fb, u_fb))
-        amp_ls = (float(np.dot(u_fb, y_fit)) / denom) if denom > 1e-12 else (a_sh * 1.1)
-        amp_fit = float(np.clip(amp_ls, amp_lo, amp_hi))
-
-    td_fit = max(tr_fit * 1.08 + 0.05, td_fit)
-    _, norm_m, t_pk_rel_ms = _biexp_unit_curve(np.array([1.0]), tr_fit, td_fit)
-    pk_exp_t = float(np.clip(t0_fit + t_pk_rel_ms / 1000.0, float(time[0]), float(time[-1])))
-    pk_exp_idx = min(n_data - 1, max(0, int(np.searchsorted(time, pk_exp_t))))
-
-    t_ext_end_s = min(float(time[-1]), t0_fit + 4.6 * (td_fit / 1000.0))
-    ext_s_i = max(0, int(np.searchsorted(time, t0_fit, side="left")))
-    ext_e_i = max(ext_s_i + 2, min(n_data - 1, int(np.searchsorted(time, t_ext_end_s, side="right"))))
+    t_ext_end_s = min(float(time[-1]), pk_exp_t + 4.6 * (td_fit / 1000.0))
+    ext_s_i = max(0, min(on_idx, int(np.searchsorted(time, t0_fit, side="left"))))
+    ext_e_i = max(dec_end, ext_s_i + 2, min(n_data - 1, int(np.searchsorted(time, t_ext_end_s, side="right"))))
     ext_idx = np.arange(ext_s_i, ext_e_i + 1, dtype=int)
     t_ext = time[ext_idx]
-    u_ext, norm_m, _ = _biexp_unit_curve((t_ext - t0_fit) * 1000.0, tr_fit, td_fit)
-    g_ext = amp_fit * u_ext
+
+    is_rise = t_ext < pk_exp_t
+    g_ext = np.empty(len(t_ext), dtype=float)
+    if np.any(is_rise):
+        s_ext_r = (t_ext[is_rise] - t0_fit) / max(1e-6, pk_exp_t - t0_fit)
+        g_ext[is_rise] = y_foot_r + max(0.0, amp_fit - y_foot_r) * _eval_sigmoidal_crest_rise(s_ext_r, p_rise, q_rise)
+    if np.any(~is_rise):
+        dt_ext_ms = (t_ext[~is_rise] - pk_exp_t) * 1000.0
+        u_dec, _ = _eval_rounded_decay_unit(dt_ext_ms, td_fit, rise_span_ms)
+        g_ext[~is_rise] = amp_fit * u_dec
+    g_ext = np.maximum(0.0, g_ext)
+
     base_ext = ref_curve[ext_idx] if ref_curve is not None else np.full(len(ext_idx), bl_val, dtype=float)
     fit_abs = (base_ext - g_ext) if is_neg else (base_ext + g_ext)
     smooth_times_list = t_ext.tolist()
     smooth_vals_list = fit_abs.tolist()
 
+    pk_rel_in_ext = int(np.argmax(g_ext))
+    t_r_seg, y_r_seg = t_ext[: pk_rel_in_ext + 1], g_ext[: pk_rel_in_ext + 1]
+    t_d_seg, y_d_seg = t_ext[pk_rel_in_ext:], g_ext[pk_rel_in_ext:]
+    t_r10 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.10 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
+    t_r50 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.50 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
+    t_r90 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.90 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
+    r_10_90 = (
+        max(0.1, (t_r90 - t_r10) * 1000.0)
+        if (np.isfinite(t_r10) and np.isfinite(t_r90) and t_r90 > t_r10)
+        else max(0.2, rise_span_ms * 0.58)
+    )
+    tr_fit = max(0.1, float(r_10_90 / np.log(9.0)))
+
     mode_low = str(removal_mode or "").strip().lower()
     if "cut" in mode_low or "vertical" in mode_low:
-        return _build_sharp_vertical_cut_waveform(
+        cut_out = _build_sharp_vertical_cut_waveform(
             time,
             y_full,
             is_neg,
@@ -1742,29 +1977,22 @@ def reconstruct_spiked_synaptic_event(  # noqa: C901
             smooth_times_list,
             smooth_vals_list,
         )
+        cut_out["_lo_search"] = int(lo_search)
+        cut_out["_hi_search"] = int(hi_search)
+        cut_out["_noise_rms"] = float(noise_rms)
+        cut_out["_fallback_tau_d_ms"] = float(fallback_tau_d_ms)
+        cut_out["_removal_mode"] = str(removal_mode)
+        return cut_out
 
     bl_at_pk = float(ref_curve[pk_exp_idx]) if ref_curve is not None else float(bl_val)
     pk_exp_val = (bl_at_pk - amp_fit) if is_neg else (bl_at_pk + amp_fit)
-
-    # Full analytical area under the expected PSP curve extended to baseline (<unit>*ms)
-    auc_expected_ms = float(amp_fit) * max(0.0, td_fit - tr_fit) / norm_m
+    rem_tail_ms = float(g_ext[-1] * td_fit) if (len(g_ext) > 0 and ext_e_i == n_data - 1) else 0.0
+    auc_expected_ms = float(np.trapezoid(g_ext, t_ext) * 1000.0 + rem_tail_ms)
     signed_charge_s = (-auc_expected_ms if is_neg else auc_expected_ms) / 1000.0
 
-    pk_rel_in_ext = int(np.argmax(g_ext))
-    t_r_seg, y_r_seg = t_ext[: pk_rel_in_ext + 1], g_ext[: pk_rel_in_ext + 1]
-    t_d_seg, y_d_seg = t_ext[pk_rel_in_ext:], g_ext[pk_rel_in_ext:]
-    t_r10 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.10 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
-    t_r50 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.50 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
-    t_r90 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.90 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
     t_d90 = _interp_downward_crossing(t_d_seg, y_d_seg, 0.90 * amp_fit) if len(t_d_seg) >= 2 else float("nan")
     t_d50 = _interp_downward_crossing(t_d_seg, y_d_seg, 0.50 * amp_fit) if len(t_d_seg) >= 2 else float("nan")
     t_d10 = _interp_downward_crossing(t_d_seg, y_d_seg, 0.10 * amp_fit) if len(t_d_seg) >= 2 else float("nan")
-
-    r_10_90 = (
-        max(0.0, (t_r90 - t_r10) * 1000.0)
-        if (np.isfinite(t_r10) and np.isfinite(t_r90))
-        else float(tr_fit * np.log(9.0))
-    )
     d_90_10 = (
         max(0.0, (t_d10 - t_d90) * 1000.0)
         if (np.isfinite(t_d90) and np.isfinite(t_d10) and t_d10 >= t_d90)
@@ -1785,7 +2013,7 @@ def reconstruct_spiked_synaptic_event(  # noqa: C901
         "fitted_amplitude": amp_fit,
         "onset_time_s": float(t0_fit),
         "end_time_s": float(t_ext[-1]),
-        "onset_to_peak_ms": max(0.0, float(t_pk_rel_ms)),
+        "onset_to_peak_ms": max(0.0, rise_span_ms),
         "rise_10_90_ms": r_10_90,
         "tau_rise_ms": tr_fit,
         "decay_90_10_ms": d_90_10,
@@ -1802,6 +2030,18 @@ def reconstruct_spiked_synaptic_event(  # noqa: C901
         "_spike_ep": (s_i, e_i),
         "_crest_end_idx": int(crest_idx),
         "_post_fit_start": int(post_fit_start),
+        "_ext_idx": ext_idx,
+        "_g_ext": g_ext,
+        "_observed_end_idx": int(dec_end),
+        "_tail_anchor_idx": int(pk_exp_idx),
+        "_tail_anchor_amp": float(amp_fit),
+        "_tail_td_ms": float(td_fit),
+        "_tail_rise_span_ms": float(rise_span_ms),
+        "_lo_search": int(lo_search),
+        "_hi_search": int(hi_search),
+        "_noise_rms": float(noise_rms),
+        "_fallback_tau_d_ms": float(fallback_tau_d_ms),
+        "_removal_mode": str(removal_mode),
     }
 
 
@@ -2060,8 +2300,9 @@ def _build_full_event_fit_curve(  # noqa: C901
     extend_to_baseline: bool = False,
     mono_params: Optional[Tuple[float, float]] = None,
     bi_params: Optional[Tuple[float, float, float, float]] = None,
+    y_rise_obs: Optional[np.ndarray] = None,
 ) -> Tuple[List[float], List[float], float, Optional[np.ndarray], Optional[np.ndarray], float]:
-    """Assemble C1-smooth rising + decaying fitted waveform curve (optionally extended to baseline)."""
+    """Assemble C1-smooth sigmoidal-foot rising + decaying fitted waveform curve."""
     nan = float("nan")
     if end_idx <= on_idx or amp <= 1e-12:
         return [], [], nan, None, None, 0.0
@@ -2129,36 +2370,34 @@ def _build_full_event_fit_curve(  # noqa: C901
         return [], [], nan, None, None, 0.0
 
     if np.isfinite(fit_amp_pos) and fit_amp_pos > 1e-12:
-        clamped_a = float(np.clip(fit_amp_pos, 0.75 * amp, 1.15 * amp))
+        clamped_a = float(np.clip(fit_amp_pos, 0.82 * amp, 1.12 * amp))
         scale_a = clamped_a / fit_amp_pos
         y_dec_pos = y_dec_pos * scale_a
         rem_tail_auc_ms *= scale_a
         fit_amp_pos = clamped_a
 
-    # C1-smooth Rise + rounded Crest [on_idx .. pk] so dV/dt == 0 at time[pk] (no pointy tent cusp)
+    # Fit C1-smooth rising phase [on_idx .. pk] directly to observed rising trajectory (zero pre-takeoff dome)
     if pk > on_idx and span > 1e-12:
         rise_idx = np.arange(on_idx, pk, dtype=int)
         t_pk_ms = max(1e-6, (float(time[pk]) - float(time[on_idx])) * 1000.0)
         t_r_ms = (time[rise_idx] - float(time[on_idx])) * 1000.0
-        tr_matched = _solve_matched_biexp_rise_tau(t_pk_ms, eff_td_ms)
-        if tr_matched is not None:
-            u_r, _, _ = _biexp_unit_curve(t_r_ms, tr_matched, eff_td_ms)
-            y_rise_pos = y_foot + (fit_amp_pos - y_foot) * u_r
-            if len(dt_ms) >= 2:
-                u_d, _, _ = _biexp_unit_curve(t_pk_ms + dt_ms, tr_matched, eff_td_ms)
-                w_d = np.exp(-dt_ms / max(0.35, min(2.5, 0.65 * tr_matched)))
-                y_dec_pos = w_d * (fit_amp_pos * u_d) + (1.0 - w_d) * y_dec_pos
+        s_phase = np.clip(t_r_ms / t_pk_ms, 0.0, 1.0)
+        if y_rise_obs is not None and len(y_rise_obs) == (pk - on_idx + 1) and len(y_rise_obs) >= 4:
+            s_full = np.clip(((time[on_idx : pk + 1] - float(time[on_idx])) * 1000.0) / t_pk_ms, 0.0, 1.0)
+            y_norm = (np.maximum(0.0, y_rise_obs) - y_foot) / max(1e-9, fit_amp_pos - y_foot)
+            p_best, q_best = _fit_sigmoidal_crest_rise_exponents(s_full, y_norm)
         else:
-            phase = np.clip(t_r_ms / t_pk_ms, 0.0, 1.0)
-            p_exp = (
-                float(np.clip(t_pk_ms / max(0.4, float(tau_r_ms)), 1.6, 3.6))
+            q_best = (
+                float(np.clip(t_pk_ms / max(0.4, float(tau_r_ms)), 1.6, 3.4))
                 if (np.isfinite(tau_r_ms) and tau_r_ms > 0.0)
                 else 2.2
             )
-            y_rise_pos = y_foot + (fit_amp_pos - y_foot) * (1.0 - (1.0 - phase) ** p_exp)
-            if len(dt_ms) >= 2:
-                w_d = np.exp(-dt_ms / max(0.35, min(1.8, 0.20 * eff_td_ms)))
-                y_dec_pos = w_d * fit_amp_pos + (1.0 - w_d) * y_dec_pos
+            p_best = 1.6
+        y_rise_pos = y_foot + max(0.0, fit_amp_pos - y_foot) * _eval_sigmoidal_crest_rise(s_phase, p_best, q_best)
+        if len(dt_ms) >= 2:
+            u_corner, _ = _eval_rounded_decay_unit(dt_ms, eff_td_ms, t_pk_ms)
+            w_d = np.exp(-dt_ms / max(0.30, min(1.6, 0.22 * t_pk_ms)))
+            y_dec_pos = w_d * (fit_amp_pos * u_corner) + (1.0 - w_d) * y_dec_pos
         full_idx = np.concatenate((rise_idx, dec_idx))
         y_pos_full = np.concatenate((y_rise_pos, y_dec_pos))
     else:
@@ -2177,6 +2416,337 @@ def _build_full_event_fit_curve(  # noqa: C901
     )
 
 
+def _fit_excess_tail_above_curve(
+    data: np.ndarray,
+    time: np.ndarray,
+    base_curve: np.ndarray,
+    start_idx: int,
+    end_idx: int,
+    is_neg: bool,
+) -> Optional[np.ndarray]:
+    """Fit post-spike exponential excess above *base_curve* on ``[start_idx, end_idx]`` and evaluate to trace end."""
+    n_data = len(data)
+    if end_idx - start_idx < 4 or start_idx < 0 or end_idx >= n_data:
+        return None
+    y_raw = (
+        (base_curve[start_idx : end_idx + 1] - data[start_idx : end_idx + 1])
+        if is_neg
+        else (data[start_idx : end_idx + 1] - base_curve[start_idx : end_idx + 1])
+    )
+    dt_s = float(time[start_idx + 1] - time[start_idx]) if end_idx > start_idx else 1e-4
+    fs_est = (1.0 / dt_s) if dt_s > 1e-9 else 10000.0
+    clean_rel = _find_clean_decay_limit(y_raw, 0, len(y_raw) - 1, fs_est, 0.25)
+    if clean_rel < 4:
+        return None
+    y_pos = y_raw[: clean_rel + 1]
+    t_rel_ms = (time[start_idx : start_idx + clean_rel + 1] - float(time[start_idx])) * 1000.0
+    amp0 = float(np.mean(y_pos[: min(3, len(y_pos))]))
+    if not np.isfinite(amp0) or amp0 <= 1e-6:
+        return None
+    tau_ms = _fast_weighted_decay_tau_ms(t_rel_ms, np.maximum(0.0, y_pos), amp0)
+    if not np.isfinite(tau_ms) or tau_ms <= 0.2:
+        span_ms = max(2.0, float(t_rel_ms[-1]))
+        end_y = max(0.0, float(np.mean(y_pos[-min(3, len(y_pos)) :])))
+        if end_y <= 1e-6:
+            return None
+        tau_ms = (
+            float(np.clip(-span_ms / np.log(end_y / amp0), 1.0, 2000.0))
+            if end_y < 0.95 * amp0
+            else float(np.clip(span_ms * 1.5, 5.0, 500.0))
+        )
+    dt_all = np.maximum(0.0, time[start_idx:] - float(time[start_idx]))
+    return amp0 * np.exp(-dt_all / max(1e-4, float(tau_ms) / 1000.0))
+
+
+def _pull_live_baseline_and_prior_fit_to_trough(
+    time: np.ndarray,
+    live_bl: np.ndarray,
+    v_rest: float,
+    is_neg: bool,
+    foot_idx: int,
+    h_obs: float,
+    h_pred: float,
+    prev_state: Optional[Dict[str, Any]],
+    fit_vals_list: List[List[float]],
+    int_y_list: List[List[float]],
+    ev_aucs_ms: List[float],
+    ev_charges_s: List[float],
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]],
+) -> None:
+    """Attenuate unobserved extrapolated decay tail so prior orange curve and next green baseline meet at trough."""
+    pull_start = int(prev_state["pk_idx"]) if prev_state is not None else max(0, foot_idx - 25)
+    if foot_idx <= pull_start or h_pred <= 1e-6:
+        return
+    dt_span = max(1e-4, float(time[foot_idx] - time[pull_start]))
+    ratio = max(0.015, min(1.0, float(h_obs) / float(h_pred)))
+    d_lam = -float(np.log(ratio)) / dt_span
+    atten = np.exp(-d_lam * np.maximum(0.0, time[pull_start:] - float(time[pull_start])))
+    live_bl[pull_start:] = v_rest + (live_bl[pull_start:] - v_rest) * atten
+
+    if prev_state is None:
+        return
+    ext_idx = prev_state["ext_idx"]
+    base_arr = prev_state["base_arr"]
+    fit_abs = prev_state["fit_abs"].copy()
+    mask_pull = ext_idx >= pull_start
+    if not np.any(mask_pull):
+        return
+    fit_abs[mask_pull] = live_bl[ext_idx[mask_pull]]
+    g_new = np.maximum(0.0, (base_arr - fit_abs) if is_neg else (fit_abs - base_arr))
+    fit_abs = (base_arr - g_new) if is_neg else (base_arr + g_new)
+    prev_state["fit_abs"] = fit_abs
+
+    t_seg = time[ext_idx]
+    td_rem = float(prev_state["td_ms"])
+    rem_ms = float(g_new[-1] * td_rem) if (len(g_new) > 0 and int(ext_idx[-1]) == len(time) - 1) else 0.0
+    new_auc = float(np.trapezoid(g_new, t_seg) * 1000.0 + rem_ms)
+    new_chg = (-new_auc if is_neg else new_auc) / 1000.0
+    new_list = fit_abs.tolist()
+
+    p_fit_pos = prev_state.get("fit_list_pos")
+    p_int_pos = prev_state.get("int_list_pos")
+    p_ev_k = int(prev_state["ev_k"])
+    if p_fit_pos is not None and 0 <= p_fit_pos < len(fit_vals_list):
+        fit_vals_list[p_fit_pos] = new_list
+    if p_int_pos is not None and 0 <= p_int_pos < len(int_y_list):
+        int_y_list[p_int_pos] = new_list
+    if 0 <= p_ev_k < len(ev_aucs_ms):
+        ev_aucs_ms[p_ev_k] = new_auc
+        ev_charges_s[p_ev_k] = new_chg
+    if reconstructed_map and p_ev_k in reconstructed_map:
+        reconstructed_map[p_ev_k]["fit_values"] = new_list
+        reconstructed_map[p_ev_k]["auc_ms"] = new_auc
+        reconstructed_map[p_ev_k]["charge_s"] = new_chg
+
+
+def _build_full_trace_post_peak_tail(
+    time: np.ndarray,
+    pk_idx: int,
+    ext_idx: np.ndarray,
+    g_ext: np.ndarray,
+    tail_td_ms: float,
+) -> np.ndarray:
+    """Extend an event's baseline-subtracted post-peak positive curve ``g >= 0`` from ``pk_idx`` to trace end."""
+    n_data = len(time)
+    out = np.zeros(max(0, n_data - pk_idx), dtype=float)
+    if out.size == 0 or ext_idx.size == 0:
+        return out
+    post_m = ext_idx >= pk_idx
+    if np.any(post_m):
+        rel = ext_idx[post_m] - pk_idx
+        valid = (rel >= 0) & (rel < out.size)
+        out[rel[valid]] = np.maximum(0.0, g_ext[post_m][valid])
+        last_abs = int(ext_idx[post_m][-1])
+        last_val = float(max(0.0, g_ext[post_m][-1]))
+    else:
+        last_abs = pk_idx
+        last_val = float(max(0.0, g_ext[-1]))
+    if last_abs + 1 < n_data and last_val > 1e-12:
+        dt_ms = (time[last_abs + 1 :] - float(time[last_abs])) * 1000.0
+        out[(last_abs + 1 - pk_idx) :] = last_val * np.exp(-dt_ms / max(0.4, float(tail_td_ms)))
+    return out
+
+
+class _LiveExtrapSynchronizer:
+    """Keep ``Extrapolated Decay`` baseline curves identical to prior events' fitted decay trajectories."""
+
+    def __init__(
+        self,
+        data: np.ndarray,
+        time: np.ndarray,
+        fs: float,
+        idx_arr: np.ndarray,
+        is_neg: bool,
+        excl_arr: Optional[np.ndarray],
+        clean_rms: float,
+        baseline_bundle: Optional[Dict[str, Any]],
+        reconstructed_map: Optional[Dict[int, Dict[str, Any]]],
+        stim_arr: np.ndarray,
+    ) -> None:
+        self.active = bool(
+            baseline_bundle is not None
+            and baseline_bundle.get("_is_extrapolated", False)
+            and len(data) >= 4
+            and idx_arr.size > 0
+            and baseline_bundle.get("baseline_curves") is not None
+        )
+        if not self.active:
+            return
+        assert baseline_bundle is not None
+        self.data = data
+        self.time = time
+        self.fs = fs
+        self.idx_arr = idx_arr
+        self.is_neg = is_neg
+        self.excl_arr = excl_arr
+        self.clean_rms = clean_rms
+        self.bundle = baseline_bundle
+        self.rec_map = reconstructed_map
+        self.stim_arr = stim_arr
+        self.v_rest = float(baseline_bundle["resting_baseline"])
+        self.live_bl = np.full(len(data), self.v_rest, dtype=float)
+        self.cont_bl = np.full(len(data), self.v_rest, dtype=float)
+        self.seg_cursor = 0
+        pre_guard_n = max(2, int(round(0.003 * fs)))
+        sp_eps = list(baseline_bundle.get("_spike_episodes") or [])
+        self.event_sp_ov, claimed = _build_event_spike_overlap_map(idx_arr, sp_eps, reconstructed_map, pre_guard_n)
+        self.unclaimed_spikes = sorted(
+            [(int(s_i), int(e_i)) for ep_i, (s_i, e_i) in enumerate(sp_eps) if ep_i not in claimed],
+            key=lambda item: item[1],
+        )
+        self.sp_cursor = 0
+        self.prev_state: Optional[Dict[str, Any]] = None
+
+    def _advance_unclaimed_spikes_before(self, limit_idx: int) -> None:
+        n_data = len(self.data)
+        while self.sp_cursor < len(self.unclaimed_spikes) and self.unclaimed_spikes[self.sp_cursor][1] < limit_idx:
+            _, u_e = self.unclaimed_spikes[self.sp_cursor]
+            self.sp_cursor += 1
+            end_seg = min(n_data, u_e + 1)
+            if end_seg > self.seg_cursor:
+                self.cont_bl[self.seg_cursor : end_seg] = self.live_bl[self.seg_cursor : end_seg]
+                self.seg_cursor = end_seg
+            nxt_sp = (
+                self.unclaimed_spikes[self.sp_cursor][0] if self.sp_cursor < len(self.unclaimed_spikes) else n_data - 1
+            )
+            hi_fit = min(n_data - 1, max(u_e + 1, min(limit_idx, nxt_sp)))
+            ex = _fit_excess_tail_above_curve(self.data, self.time, self.live_bl, u_e, hi_fit, self.is_neg)
+            if ex is not None:
+                self.live_bl[u_e:] = self.live_bl[u_e:] + (-ex if self.is_neg else ex)
+                self.prev_state = None
+
+    def prepare_event_baseline(
+        self,
+        k: int,
+        fit_vals_list: List[List[float]],
+        int_y_list: List[List[float]],
+        ev_aucs_ms: List[float],
+        ev_charges_s: List[float],
+    ) -> Tuple[int, np.ndarray, float]:
+        n_data = len(self.data)
+        pk = int(self.idx_arr[k])
+        anchor_k = max(0, self.event_sp_ov[k][0] - 1) if k in self.event_sp_ov else pk
+        self._advance_unclaimed_spikes_before(anchor_k)
+
+        lo_f = max(0, anchor_k - max(4, int(round(0.030 * self.fs))))
+        if k > 0:
+            prev_lim = (
+                (self.event_sp_ov[k - 1][1] + 1) if (k - 1) in self.event_sp_ov else (int(self.idx_arr[k - 1]) + 1)
+            )
+            lo_f = max(lo_f, min(anchor_k, prev_lim))
+        lo_f, _ = _clamp_bounds_against_mask(anchor_k, lo_f, anchor_k, self.excl_arr)
+        dev_seg = (
+            (self.v_rest - self.data[lo_f : anchor_k + 1])
+            if self.is_neg
+            else (self.data[lo_f : anchor_k + 1] - self.v_rest)
+        )
+        foot_k = (lo_f + int(np.argmin(dev_seg))) if dev_seg.size > 0 else anchor_k
+        h_obs = max(0.0, float((self.v_rest - self.data[foot_k]) if self.is_neg else (self.data[foot_k] - self.v_rest)))
+        h_pred = float((self.v_rest - self.live_bl[foot_k]) if self.is_neg else (self.live_bl[foot_k] - self.v_rest))
+        if h_pred > h_obs + max(0.15, 0.6 * self.clean_rms):
+            _pull_live_baseline_and_prior_fit_to_trough(
+                self.time,
+                self.live_bl,
+                self.v_rest,
+                self.is_neg,
+                foot_k,
+                h_obs,
+                h_pred,
+                self.prev_state,
+                fit_vals_list,
+                int_y_list,
+                ev_aucs_ms,
+                ev_charges_s,
+                self.rec_map,
+            )
+
+        ref_c = self.live_bl.copy()
+        if self.rec_map and k in self.rec_map and "_lo_search" in self.rec_map[k]:
+            rec_old = self.rec_map[k]
+            rec_new = reconstruct_spiked_synaptic_event(
+                self.data,
+                self.time,
+                self.fs,
+                rec_old["_spike_ep"],
+                "negative" if self.is_neg else "positive",
+                ref_c,
+                float(ref_c[pk]),
+                int(rec_old["_lo_search"]),
+                int(rec_old["_hi_search"]),
+                float(rec_old.get("_noise_rms", self.clean_rms)),
+                fallback_tau_d_ms=float(rec_old.get("_fallback_tau_d_ms", 25.0)),
+                removal_mode=str(rec_old.get("_removal_mode", "Spike Tail Subtracted (Fit to Baseline)")),
+                stim_onsets_s=self.stim_arr,
+            )
+            if rec_new is not None:
+                self.rec_map[k] = rec_new
+                pk = int(rec_new["peak_idx"])
+                self.idx_arr[k] = pk
+
+        self.bundle["baseline_curves"][k] = ref_c
+        self.bundle["local_baselines"][k] = float(ref_c[pk])
+        end_seg = min(n_data, pk + 1)
+        if end_seg > self.seg_cursor:
+            self.cont_bl[self.seg_cursor : end_seg] = ref_c[self.seg_cursor : end_seg]
+            self.seg_cursor = end_seg
+        return pk, ref_c, float(ref_c[pk])
+
+    def commit_event_tail(
+        self,
+        k: int,
+        pk_idx: int,
+        ref_c: np.ndarray,
+        ext_idx: Optional[np.ndarray],
+        g_ext: Optional[np.ndarray],
+        td_ms: float,
+        fit_list_pos: Optional[int],
+        int_list_pos: Optional[int],
+    ) -> None:
+        if ext_idx is None or g_ext is None or len(ext_idx) < 2:
+            self.prev_state = None
+            return
+        n_data = len(self.data)
+        td_eff = float(td_ms) if (np.isfinite(td_ms) and td_ms > 0.2) else 20.0
+        tail_start = int(pk_idx)
+        if self.rec_map and k in self.rec_map and self.rec_map[k].get("event_subtype") == "sharp_vertical_cut":
+            sp_ep = self.rec_map[k].get("_spike_ep", (0, pk_idx))
+            tail_start = min(n_data - 1, max(tail_start, int(sp_ep[1]) + 1))
+        g_tail = _build_full_trace_post_peak_tail(self.time, tail_start, ext_idx, g_ext, td_eff)
+        self.live_bl[tail_start:] = ref_c[tail_start:] + (-g_tail if self.is_neg else g_tail)
+        base_arr = ref_c[ext_idx]
+        fit_abs = (base_arr - g_ext) if self.is_neg else (base_arr + g_ext)
+        self.prev_state = {
+            "ev_k": k,
+            "pk_idx": tail_start,
+            "ext_idx": ext_idx,
+            "base_arr": base_arr,
+            "fit_abs": fit_abs,
+            "td_ms": td_eff,
+            "fit_list_pos": fit_list_pos,
+            "int_list_pos": int_list_pos,
+        }
+
+    def finalize(self) -> None:
+        n_data = len(self.data)
+        self._advance_unclaimed_spikes_before(n_data)
+        if self.seg_cursor < n_data:
+            self.cont_bl[self.seg_cursor :] = self.live_bl[self.seg_cursor :]
+        seg_bx, seg_by = _build_extrapolated_baseline_segments(
+            self.data,
+            self.time,
+            self.fs,
+            self.idx_arr,
+            self.v_rest,
+            self.is_neg,
+            self.bundle["baseline_curves"],
+            self.event_sp_ov,
+            self.excl_arr,
+        )
+        self.bundle["continuous_baseline"] = self.cont_bl
+        self.bundle["_baseline_curve_x"] = seg_bx
+        self.bundle["_baseline_curve_y"] = seg_by
+
+
 def characterize_detected_events(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
@@ -2193,6 +2763,7 @@ def characterize_detected_events(  # noqa: C901
     exclusion_mask: Optional[np.ndarray] = None,
     extend_to_baseline: bool = False,
     reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
+    baseline_bundle: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Compute complete per-event kinetics, AUCs, and Matplotlib Orange overlay segments.
 
@@ -2282,15 +2853,30 @@ def characterize_detected_events(  # noqa: C901
         if np.isfinite(float(r.get("tau_decay_ms", nan))) and float(r.get("tau_decay_ms", 0.0)) > 0.0
     ]
 
+    sync_engine = _LiveExtrapSynchronizer(
+        data, time, fs, idx_arr, is_neg, excl_arr, clean_rms, baseline_bundle, reconstructed_map, stim_arr
+    )
+
     for k in range(n_ev):
-        pk = int(idx_arr[k])
+        if sync_engine.active:
+            pk, sync_ref, sync_bl = sync_engine.prepare_event_baseline(
+                k, fit_vals_list, int_y_list, ev_aucs_ms, ev_charges_s
+            )
+            bl_arr[k] = sync_bl
+            if baseline_curves is not None and k < len(baseline_curves):
+                baseline_curves[k] = sync_ref
+        else:
+            pk = int(idx_arr[k])
         pk_t = float(time[pk])
         if reconstructed_map and k in reconstructed_map:
             rec = reconstructed_map[k]
             st_s, st_to_pk = _resolve_event_stim_onset(k, float(rec["peak_time_s"]), stim_arr, paired_stim)
+            fit_pos_k = len(fit_vals_list)
             fit_times_list.append(rec["fit_times"])
             fit_vals_list.append(rec["fit_values"])
+            int_pos_k: Optional[int] = None
             if len(rec["fit_times"]) >= 2:
+                int_pos_k = len(int_y_list)
                 win_starts_s.append(float(rec["fit_times"][0]))
                 win_ends_s.append(float(rec["fit_times"][-1]))
                 int_x_list.append(rec["fit_times"])
@@ -2316,6 +2902,17 @@ def characterize_detected_events(  # noqa: C901
             ev_aucs_ms.append(float(rec["auc_ms"]))
             ev_charges_s.append(float(rec["charge_s"]))
             ev_types.append(str(rec.get("event_subtype", "spike_tail_subtracted")))
+            if sync_engine.active and baseline_curves is not None:
+                sync_engine.commit_event_tail(
+                    k,
+                    int(rec["peak_idx"]),
+                    baseline_curves[k],
+                    rec.get("_ext_idx"),
+                    rec.get("_g_ext"),
+                    float(rec["tau_decay_ms"]),
+                    fit_pos_k,
+                    int_pos_k,
+                )
             continue
 
         pk_raw = float(data[pk])
@@ -2438,8 +3035,11 @@ def characterize_detected_events(  # noqa: C901
             extend_to_baseline=extend_to_baseline,
             mono_params=mono_p,
             bi_params=bi_p,
+            y_rise_obs=y_rise,
         )
+        sub_fit_pos: Optional[int] = None
         if ft_seg:
+            sub_fit_pos = len(fit_vals_list)
             fit_times_list.append(ft_seg)
             fit_vals_list.append(fv_seg)
 
@@ -2454,6 +3054,7 @@ def characterize_detected_events(  # noqa: C901
             float((t_d50 - t_r50) * 1000.0) if (np.isfinite(t_r50) and np.isfinite(t_d50) and t_d50 >= t_r50) else nan
         )
 
+        sub_int_pos: Optional[int] = None
         if extend_to_baseline and fit_idx_arr is not None and fit_ypos_arr is not None and len(fit_idx_arr) >= 2:
             t_ext_arr = time[fit_idx_arr]
             ref_ext_arr = (
@@ -2462,6 +3063,7 @@ def characterize_detected_events(  # noqa: C901
             auc_pos_ms = float(np.trapezoid(fit_ypos_arr, t_ext_arr) * 1000.0 + rem_tail_ms)
             signed_charge_s = (-auc_pos_ms if is_neg else auc_pos_ms) / 1000.0
             end_t = float(t_ext_arr[-1])
+            sub_int_pos = len(int_y_list)
             win_starts_s.append(float(time[min(on_idx, end_idx)]))
             win_ends_s.append(float(time[max(on_idx, end_idx)]))
             int_x_list.append(ft_seg)
@@ -2504,6 +3106,13 @@ def characterize_detected_events(  # noqa: C901
         ev_aucs_ms.append(auc_pos_ms)
         ev_charges_s.append(signed_charge_s)
         ev_types.append("subthreshold")
+        if sync_engine.active and ref_curve is not None:
+            sync_engine.commit_event_tail(
+                k, pk, ref_curve, fit_idx_arr, fit_ypos_arr, tau_curve, sub_fit_pos, sub_int_pos
+            )
+
+    if sync_engine.active:
+        sync_engine.finalize()
 
     m_rise, sd_rise = _finite_mean_sd(ev_rise_ms)
     m_trise, sd_trise = _finite_mean_sd(ev_tau_rise_ms)
@@ -3299,6 +3908,7 @@ def _merge_reconstructed_spiked_events(
             hi_s,
             noise_rms,
             removal_mode=removal_mode,
+            stim_onsets_s=stim_onsets_s,
         )
         if rec is not None:
             crest_end = max(e_i, int(rec.get("_crest_end_idx", e_i)), int(rec["peak_idx"]))
@@ -3498,7 +4108,6 @@ _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
         "choices": [
             "Spike Tail Subtracted (Fit to Baseline)",
             "Sharp Vertical Cut",
-            "Reconstruct Expected PSP (Fit to Baseline)",
             "Exclude Spiked Windows (Subthreshold Only)",
         ],
         "default": "Spike Tail Subtracted (Fit to Baseline)",
@@ -3719,6 +4328,7 @@ def run_event_detection_threshold_wrapper(
         exclusion_mask=combined_mask,
         extend_to_baseline=extend_bl,
         reconstructed_map=rec_map,
+        baseline_bundle=bl_bundle,
     )
     blanked_ov = build_blanked_spike_overlays(
         work_data,
@@ -3995,7 +4605,19 @@ def detect_events_template(  # noqa: C901
                 else:
                     local_peak = int(np.argmax(_refine_search[win_start:win_end]))
                     corrected_indices[i] = win_start + local_peak
-            peak_indices = np.unique(corrected_indices)
+            uniq_corr = np.unique(corrected_indices)
+            if len(uniq_corr) > 1 and min_dist_samples > 1:
+                dedup_pks: List[int] = [int(uniq_corr[0])]
+                for nxt_p in uniq_corr[1:].tolist():
+                    p_cur = int(nxt_p)
+                    if p_cur - dedup_pks[-1] < min_dist_samples:
+                        if float(_refine_search[p_cur]) > float(_refine_search[dedup_pks[-1]]):
+                            dedup_pks[-1] = p_cur
+                    else:
+                        dedup_pks.append(p_cur)
+                peak_indices = np.asarray(dedup_pks, dtype=int)
+            else:
+                peak_indices = uniq_corr
 
         if artifact_mask is not None and len(peak_indices) > 0:
             n_mask = len(artifact_mask)
@@ -4020,8 +4642,11 @@ def detect_events_template(  # noqa: C901
                         p_i, max(0, p_i - rise_look), min(len(oriented_raw) - 1, p_i + k_r), artifact_mask
                     )
                     seg_r = oriented_raw[lo_r : p_i + 1]
-                    not_rising_into_mask = (hi_r <= p_i) or (
-                        float(oriented_raw[p_i]) >= float(oriented_raw[hi_r]) - 0.5 * q_rms
+                    near_right_mask = bool(np.any(artifact_mask[p_i : min(len(artifact_mask), p_i + k_r + 2)]))
+                    not_rising_into_mask = (
+                        (not near_right_mask)
+                        or (hi_r <= p_i)
+                        or (float(oriented_raw[p_i]) >= float(oriented_raw[hi_r]) - 0.5 * q_rms)
                     )
                     if (
                         seg_r.size >= 2
@@ -4310,6 +4935,7 @@ def run_event_detection_template_wrapper(
         exclusion_mask=combined_mask,
         extend_to_baseline=extend_bl,
         reconstructed_map=rec_map,
+        baseline_bundle=bl_bundle,
     )
     blanked_ov = build_blanked_spike_overlays(
         work_data,

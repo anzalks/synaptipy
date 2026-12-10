@@ -1343,12 +1343,15 @@ and `characterize_detected_events`):
   deviation wavelet onsets (`_estimate_ensemble_spike_shoulder_n`) locate AP takeoff
   $s_i$ and the post-repolarization transition $e_i$ back onto the underlying PSP
   shoulder without letting spikes bias `Individual` or `Extrapolated Decay` baselines.
-- **Dual extraction modes:** `Spike Tail Subtracted (Fit to Baseline)` fits a
-  $C^1$-matched bi-exponential rise-and-decay curve across unmasked pre-spike foot
-  and post-spike shoulder samples down to the active baseline, whereas
-  `Sharp Vertical Cut` (`_build_sharp_vertical_cut_waveform`) drops vertically to
+- **Dual extraction modes and curve-synchronized extrapolated baselines:** `Spike Tail Subtracted (Fit to Baseline)` fits a
+  $C^1$-continuous sigmoidal-foot rising phase $(1 - (1 - s)^q)^p$ coupled at a rounded crest to an
+  independently estimated post-peak exponential decay $\tau_d$ across unmasked pre-spike foot
+  and post-spike shoulder samples, whereas
+  `Sharp Vertical Cut` (`_build_sharp_vertical_cut_waveform`) tapers residual action-potential skirts and drops vertically to
   the active baseline across $[s_i, e_i]$ so zero area is bridged across the excised
-  action potential. Both waveforms and separated spike records export via
+  action potential. In `Extrapolated Decay` mode (`_LiveExtrapSynchronizer`), each event's fitted post-peak decay trajectory
+  propagates forward as the subsequent event's reference baseline curve (clamped to observed inter-event troughs), preventing
+  overlapping double-counted AUC regions across high-frequency trains. Both waveforms and separated spike records export via
   `<stem>_events.csv`, `<stem>_spikes.csv`, `<stem>_cleaned_trace.csv`, and NWB
   `{channel}_{analysis}_spikes` `DynamicTable` containers.
 

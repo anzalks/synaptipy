@@ -658,7 +658,7 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
 
     def _populate_opacity_combo(self, combo: QtWidgets.QComboBox):
         """Populate an opacity combo box with opacity options."""
-        opacities = [15, 20, 25, 30, 40, 50, 60, 70, 80, 85, 90, 95, 100]
+        opacities = [15, 20, 25, 30, 40, 50, 60, 65, 70, 80, 85, 90, 95, 100]
 
         for opacity in opacities:
             combo.addItem(f"{opacity}%", opacity)
@@ -683,8 +683,8 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
 
             # Scatter points preferences
             sp = self.current_preferences.get("scatter_points", {})
-            self._set_combo_value(self.scatter_color_combo, sp.get("color", "#e41a1c"))
-            self._set_combo_value(self.scatter_opacity_combo, sp.get("opacity", 100))
+            self._set_combo_value(self.scatter_color_combo, sp.get("color", "#000000"))
+            self._set_combo_value(self.scatter_opacity_combo, sp.get("opacity", 65))
             self._set_combo_value(self.scatter_size_combo, sp.get("size", 8))
             self._set_combo_value(self.scatter_symbol_combo, sp.get("symbol", "o"))
 

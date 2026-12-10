@@ -47,6 +47,7 @@ from synaptipy.core.analysis.synaptic_events import (
     SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     _edge_padded_smooth,
     _fit_tail_component_to_rest,
+    _locate_post_spike_crest_and_decay,
     _unmasked_pre_stim_mean,
     build_blanked_spike_overlays,
     build_spike_exclusion_mask,
@@ -909,7 +910,6 @@ _SHARED_EVOKED_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
         "choices": [
             "Spike Tail Subtracted (Fit to Baseline)",
             "Sharp Vertical Cut",
-            "Reconstruct Expected PSP (Fit to Baseline)",
             "Exclude Spiked Windows (Subthreshold Only)",
         ],
         "default": "Spike Tail Subtracted (Fit to Baseline)",
@@ -1177,7 +1177,7 @@ def _find_unmasked_pulse_peaks(  # noqa: C901
         else:
             s_ext = s_run
 
-        cand_j, _ = signal.find_peaks(s_ext, prominence=0.5 * amp_floor, distance=min_dist)
+        cand_j, _ = signal.find_peaks(s_ext, prominence=0.70 * amp_floor, distance=min_dist)
         for j_pos in cand_j.tolist():
             j = int(j_pos)
             if j >= len(s_run):
@@ -1185,9 +1185,14 @@ def _find_unmasked_pulse_peaks(  # noqa: C901
             abs_cand = idx_start + t0 + j
             after_recent_sp = bool(np.any(full_spike_mask[max(0, abs_cand - recent_sp_win) : abs_cand]))
             actual_rise = float(s_run[j] - prefix_min[j])
-            req_rise = max(amp_floor * 1.15, 0.22 * max(0.0, float(s_iso[0]))) if after_recent_sp else amp_floor
+            req_rise = (
+                max(amp_floor * 1.35, 0.24 * max(0.0, float(s_iso[0])), 4.5 * noise_rms)
+                if after_recent_sp
+                else amp_floor
+            )
+            req_iso = (amp_floor * 1.30) if after_recent_sp else amp_floor
             iso_trough = min(float(np.min(s_iso[: j + 1])), 0.0)
-            if actual_rise < req_rise or float(s_iso[j] - iso_trough) < amp_floor:
+            if actual_rise < req_rise or float(s_iso[j] - iso_trough) < req_iso:
                 continue
             lo = max(t0, t0 + j - k_smooth)
             hi = min(t1, t0 + j + k_smooth + 1)
@@ -1196,6 +1201,47 @@ def _find_unmasked_pulse_peaks(  # noqa: C901
                 found_abs.append(abs_pk)
 
     return found_abs, (has_spike and len(found_abs) == 0)
+
+
+def _compute_excluded_spike_crest_spans(
+    data: np.ndarray,
+    time: np.ndarray,
+    fs: float,
+    eff_pol: str,
+    v_rest: float,
+    noise_rms: float,
+    spike_eps: List[Tuple[int, int]],
+    full_stim_onsets: Optional[np.ndarray],
+) -> List[Tuple[int, int]]:
+    """Return ``(s_i - pre_abs, crest_idx + post_abs)`` spans of spike-continuation crests to exclude."""
+    if not spike_eps or len(data) < 8:
+        return []
+    is_neg = eff_pol == "negative"
+    y_rest = (v_rest - data) if is_neg else (data - v_rest)
+    fs_eff = max(1000.0, float(fs))
+    n_data = len(data)
+    max_look = max(10, int(round(0.060 * fs_eff)))
+    pre_abs = max(2, int(round(0.004 * fs_eff)))
+    post_abs = max(3, int(round(0.005 * fs_eff)))
+    spans: List[Tuple[int, int]] = []
+    for idx_ep, (s_i, e_i) in enumerate(spike_eps):
+        post_s = min(n_data - 1, int(e_i) + 1)
+        hi_s = min(n_data - 1, int(e_i) + max_look)
+        if idx_ep + 1 < len(spike_eps):
+            hi_s = min(hi_s, max(post_s, int(spike_eps[idx_ep + 1][0]) - 1))
+        crest_idx, _ = _locate_post_spike_crest_and_decay(
+            y_rest,
+            post_s,
+            hi_s,
+            fs,
+            noise_rms,
+            time=time,
+            spike_start_idx=int(s_i),
+            stim_onsets_s=full_stim_onsets,
+        )
+        if crest_idx > post_s:
+            spans.append((max(0, int(s_i) - pre_abs), min(n_data - 1, int(crest_idx) + post_abs)))
+    return spans
 
 
 def _resolve_spiked_pulse_reconstructions(  # noqa: C901
@@ -1213,8 +1259,39 @@ def _resolve_spiked_pulse_reconstructions(  # noqa: C901
     cand_onsets: List[float],
     cand_sp_eps: List[Optional[Tuple[int, int]]],
     removal_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+    first_stim_s: Optional[float] = None,
+    full_stim_onsets: Optional[np.ndarray] = None,
 ) -> Tuple[List[int], np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]]]:
     """Extract spiked underlying PSPs (tail-subtracted or sharp-cut) and absorb continuation crests."""
+    if not any(ep is not None for ep in cand_sp_eps):
+        excl_crests = _compute_excluded_spike_crest_spans(
+            data,
+            time,
+            fs,
+            eff_pol,
+            estimate_trial_resting_baseline(
+                data,
+                time,
+                fs,
+                first_stim_s=first_stim_s,
+                pre_stim_ms=max(5.0, abs(pre_stim_ms)),
+                exclusion_mask=excl,
+                polarity=eff_pol,
+            ),
+            noise_rms,
+            spike_eps,
+            full_stim_onsets,
+        )
+        if excl_crests:
+            filt = [
+                (pos, pk, on)
+                for pos, pk, on in zip(cand_positions, cand_pks, cand_onsets)
+                if not any(lo_c <= int(pk) <= hi_c for lo_c, hi_c in excl_crests)
+            ]
+            cand_positions = [f[0] for f in filt]
+            cand_pks = [f[1] for f in filt]
+            cand_onsets = [f[2] for f in filt]
+
     pk_try = np.asarray(cand_pks, dtype=int)
     on_try = np.asarray(cand_onsets, dtype=float)
     bl_try = compute_baseline_curves_for_events(
@@ -1229,6 +1306,7 @@ def _resolve_spiked_pulse_reconstructions(  # noqa: C901
         pre_stim_ms=pre_stim_ms,
         spike_episodes=spike_eps,
         exclusion_mask=excl,
+        first_stim_s=first_stim_s,
     )
     if not any(ep is not None for ep in cand_sp_eps):
         return cand_positions, pk_try, on_try, bl_try, {}
@@ -1278,6 +1356,7 @@ def _resolve_spiked_pulse_reconstructions(  # noqa: C901
             noise_rms,
             fallback_tau_d_ms=fb_tau,
             removal_mode=removal_mode,
+            stim_onsets_s=full_stim_onsets,
         )
         if rec is not None:
             rec_by_cand[k] = (rec, lo_s, hi_s)
@@ -1317,6 +1396,7 @@ def _resolve_spiked_pulse_reconstructions(  # noqa: C901
         spike_episodes=spike_eps,
         exclusion_mask=excl,
         reconstructed_map=rec_map,
+        first_stim_s=first_stim_s,
     )
     fb_tau_f = float(np.median(rec_taus)) if rec_taus else 25.0
     for idx_k, (_, _, _, rec_pack) in enumerate(kept_entries):
@@ -1342,6 +1422,7 @@ def _resolve_spiked_pulse_reconstructions(  # noqa: C901
             noise_rms,
             fallback_tau_d_ms=fb_tau_f,
             removal_mode=removal_mode,
+            stim_onsets_s=full_stim_onsets,
         )
         if rec_refit is not None:
             rec_map[idx_k] = rec_refit
@@ -1508,6 +1589,8 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
         cand_onsets,
         cand_sp_eps,
         removal_mode=spiked_event_mode,
+        first_stim_s=first_st,
+        full_stim_onsets=stim_onsets,
     )
     ev_char = characterize_detected_events(
         data=data,
@@ -1523,6 +1606,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
         exclusion_mask=excl,
         extend_to_baseline=bool(extend_to_baseline or ignore_spikes),
         reconstructed_map=rec_map,
+        baseline_bundle=bl_bundle,
     )
     blanked_ov = build_blanked_spike_overlays(
         data,
@@ -2573,9 +2657,7 @@ def run_ppr_wrapper(
             min(len(work_data) - 1, max(0, int(np.searchsorted(time, pt)))) for pt in peak_times
         ]
         prior_refs = result.get("_prior_ref_curves")
-        v_rest_out = (
-            float(prior_refs[0][0]) if (prior_refs and len(prior_refs[0]) > 0) else float(np.median(work_data))
-        )
+        v_rest_out = float(prior_refs[0][0]) if (prior_refs and len(prior_refs[0]) > 0) else float(np.median(work_data))
         ppr_char = characterize_detected_events(
             data=work_data,
             time=time,

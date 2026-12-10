@@ -37,8 +37,8 @@ from scipy.stats import median_abs_deviation
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.analysis.synaptic_events import (
-    SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     _OPTIONAL_EVENT_TTL_CHANNEL,
+    SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     _merge_reconstructed_spiked_events,
     _reject_post_mask_tail_peaks,
     build_blanked_spike_overlays,
@@ -402,6 +402,7 @@ def calculate_synaptic_charge(  # noqa: C901
         exclusion_mask=(spike_mask if ignore_spikes else None),
         extend_to_baseline=eff_extend,
         reconstructed_map=rec_map,
+        baseline_bundle=bl_bundle if use_curve_bl else None,
     )
     blanked_ov = build_blanked_spike_overlays(
         data,
@@ -685,7 +686,6 @@ def calculate_synaptic_charge(  # noqa: C901
             "choices": [
                 "Spike Tail Subtracted (Fit to Baseline)",
                 "Sharp Vertical Cut",
-                "Reconstruct Expected PSP (Fit to Baseline)",
                 "Exclude Spiked Windows (Subthreshold Only)",
             ],
             "default": "Spike Tail Subtracted (Fit to Baseline)",

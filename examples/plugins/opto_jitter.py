@@ -312,6 +312,7 @@ def _build_main_plot_overlays(
     pol = "negative" if net_deflection < 0.0 else "positive"
     pk_arr = np.asarray(peak_indices, dtype=int)
     on_arr = np.asarray(matched_onsets, dtype=float)
+    first_canon = float(canonical_onsets[0]) if len(canonical_onsets) > 0 else None
     bl_bundle = compute_baseline_curves_for_events(
         data=mean_trace,
         time=t_vec,
@@ -324,6 +325,7 @@ def _build_main_plot_overlays(
         pre_stim_ms=abs(baseline_window_ms),
         spike_episodes=sp_eps,
         exclusion_mask=(sp_mask if ignore_spikes else None),
+        first_stim_s=first_canon,
     )
     char = characterize_detected_events(
         data=mean_trace,
@@ -338,6 +340,7 @@ def _build_main_plot_overlays(
         max_decay_ms=max(50.0, search_end * 1000.0),
         exclusion_mask=(sp_mask if ignore_spikes else None),
         extend_to_baseline=extend_to_baseline,
+        baseline_bundle=bl_bundle,
     )
     blanked_ov = build_blanked_spike_overlays(mean_trace, t_vec, None)
 
@@ -799,7 +802,6 @@ def _condition_opto_jitter_traces(
             "choices": [
                 "Spike Tail Subtracted (Fit to Baseline)",
                 "Sharp Vertical Cut",
-                "Reconstruct Expected PSP (Fit to Baseline)",
                 "Exclude Spiked Windows (Subthreshold Only)",
             ],
             "default": "Spike Tail Subtracted (Fit to Baseline)",
