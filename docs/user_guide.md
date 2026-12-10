@@ -770,6 +770,38 @@ Because both interactive and batch paths execute the same registered DSP
 primitives and analysis wrappers with identical parameters, the headless batch
 output matches the GUI result.
 
+#### Parallel File and Sweep Execution (`max_workers`, `parallelize_sweeps`, `max_ram_allocation_gb`, `random_seed`)
+
+By default (`max_workers=1`), `BatchAnalysisEngine` runs sequentially. For larger
+workloads, the Python API and `synaptipy-batch` CLI expose optional multi-core
+execution across both recordings and individual sweeps:
+
+- **Recording-level parallelism (`max_workers > 1` or `"auto"`):** Distributes
+  distinct files across spawned worker processes while bounding concurrency to
+  stay within `max_ram_allocation_gb`.
+- **Sweep-level parallelism (`parallelize_sweeps=True`):** When analysing a
+  single multi-sweep recording (or fewer recordings than available CPU cores, or
+  in-memory `Recording` objects), per-trial tasks (`scope="all_trials"` or
+  `"selected_trials"` with `expects_list=False`) are partitioned into
+  memory-bounded sweep chunks across a reusable worker pool and reassembled in
+  exact `trial_index` order before series-resistance drift checks run.
+- **Serial-versus-parallel determinism (`random_seed`):** All 16 built-in
+  analyses are deterministic. For custom `@AnalysisRegistry` plugins that draw
+  random samples (for example, bootstrap or permutation routines), passing
+  `random_seed=<int>` derives a collision-free seed per `(file_index, trial_index)`
+  via `numpy.random.SeedSequence`, ensuring identical numerical outputs across
+  sequential, file-parallel, and sweep-parallel runs.
+
+```python
+engine = BatchAnalysisEngine(
+    max_workers=4,
+    max_ram_allocation_gb=4.0,
+    parallelize_sweeps=True,
+    random_seed=2026,
+)
+single_file_df = engine.run_batch([Path("long_train_100_sweeps.abf")], pipeline)
+```
+
 ### Preferences
 
 Open **Edit > Preferences** to configure application settings across two tabs:

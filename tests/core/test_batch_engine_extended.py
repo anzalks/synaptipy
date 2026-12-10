@@ -393,8 +393,13 @@ class TestParallelDeterminism:
         engine = BatchAnalysisEngine(max_workers=4, max_ram_allocation_gb=0.5)
         assert engine._effective_worker_count(virtual_paths) == 1
 
-    def test_random_seed_propagates_deterministically_per_file_index(self):
-        """Per-file seed derivation must produce identical stochastic draws regardless of worker order."""
+    def test_random_seed_propagates_deterministically_per_file_and_trial_index(self):
+        """Per-(file_index, trial_index) SeedSequence must match across serial and sweep-chunk workers."""
+        from synaptipy.core.analysis.batch_engine import (
+            _compute_sweep_parallel_plan,
+            _worker_process_sweep_chunk,
+        )
+
         reg_name = "_test_seeded_stochastic_metric"
 
         @AnalysisRegistry.register(reg_name)
@@ -402,17 +407,169 @@ class TestParallelDeterminism:
             return {"metrics": {"jitter_draw": float(np.random.uniform(0.0, 1.0))}}
 
         try:
-            rec0, _ = _make_recording()
-            rec1, _ = _make_recording()
-            pipeline = [{"analysis": reg_name, "scope": "first_trial", "params": {}}]
+            rec0, ch0 = _make_recording(n_trials=4)
+            rec1, ch1 = _make_recording(n_trials=4)
+            pipeline = [{"analysis": reg_name, "scope": "all_trials", "params": {}}]
 
             df_a = BatchAnalysisEngine(max_workers=1, random_seed=12345).run_batch([rec0, rec1], pipeline)
             df_b = BatchAnalysisEngine(max_workers=1, random_seed=12345).run_batch([rec0, rec1], pipeline)
             np.testing.assert_allclose(df_a["jitter_draw"].to_numpy(), df_b["jitter_draw"].to_numpy(), rtol=0, atol=0)
-            assert df_a["jitter_draw"].iloc[0] != df_a["jitter_draw"].iloc[1]
+            # Distinct across both trial_index and file_index
+            assert len(set(df_a["jitter_draw"].tolist())) == 8
+
+            # Simulate out-of-order sweep-chunk worker execution for file_idx=1, trials [3, 1]
+            t_vec = ch1.get_relative_time_vector(0)
+            d_vec = ch1.get_data(0)
+            chunk_out = _worker_process_sweep_chunk(
+                {
+                    "analysis_name": reg_name,
+                    "sampling_rate": 10000.0,
+                    "base_params": {},
+                    "sec_param_name": "",
+                    "ens_by_len": {},
+                    "export_ctx": {
+                        "file_name": "test_recording.abf",
+                        "file_path": "test_recording.abf",
+                        "channel_name": "Channel1",
+                        "analysis_name": reg_name,
+                        "scope": "all_trials",
+                        "sampling_rate": 10000.0,
+                        "trial_count_for_row": 4,
+                        "selected_trial_indices": None,
+                        "average_qc_metadata": {},
+                        "secondary_label": None,
+                    },
+                    "base_seed": 12345,
+                    "file_idx": 1,
+                    "items": [
+                        (3, 3, d_vec, t_vec, None, None),
+                        (1, 1, d_vec, t_vec, None, None),
+                    ],
+                }
+            )
+            file1_rows = df_a.iloc[4:].reset_index(drop=True)
+            assert chunk_out[0][1]["jitter_draw"] == file1_rows.loc[3, "jitter_draw"]
+            assert chunk_out[1][1]["jitter_draw"] == file1_rows.loc[1, "jitter_draw"]
+
+            # Verify RAM-bounded sweep chunk planner caps workers and chunk sizes safely
+            w_oom, c_oom = _compute_sweep_parallel_plan(
+                total_items=20, item_est_bytes=600 * 1024**2, requested_workers=4, max_ram_gb=0.5
+            )
+            assert w_oom == 1
+            assert c_oom == 1
+            w_cap, c_cap = _compute_sweep_parallel_plan(
+                total_items=20, item_est_bytes=100 * 1024**2, requested_workers=4, max_ram_gb=1.0
+            )
+            assert w_cap == 4
+            assert c_cap == 2
         finally:
             AnalysisRegistry._registry.pop(reg_name, None)
             AnalysisRegistry._metadata.pop(reg_name, None)
+
+    def test_single_file_sweep_parallel_matches_sequential_exactly(self):
+        """Single-file multi-sweep run with parallelize_sweeps=True must match sequential bit-for-bit."""
+        repo_root = Path(__file__).resolve().parents[2]
+        sample_abf = repo_root / "examples" / "data" / "2023_04_11_0021.abf"
+        assert sample_abf.is_file()
+
+        pipeline = [
+            {
+                "analysis": "lowpass_filter",
+                "scope": "all_trials",
+                "params": {"cutoff": 5000.0, "order": 4, "filter_type": "bessel"},
+            },
+            {
+                "analysis": "spike_detection",
+                "scope": "all_trials",
+                "params": {"threshold": -20.0, "dvdt_threshold": 20.0},
+            },
+            {
+                "analysis": "rmp_analysis",
+                "scope": "selected_trials",
+                "params": {"trial_indices": "0,5,17,19", "baseline_start": 0.0, "baseline_end": 0.05},
+            },
+            {
+                "analysis": "excitability_analysis",
+                "scope": "channel_set",
+                "params": {"threshold": -20.0, "start_current": -40.0, "step_current": 20.0},
+            },
+        ]
+
+        df_seq = BatchAnalysisEngine(max_workers=1, random_seed=2026).run_batch([sample_abf], pipeline)
+        df_swp = BatchAnalysisEngine(
+            max_workers=2, max_ram_allocation_gb=2.0, random_seed=2026, parallelize_sweeps=True
+        ).run_batch([sample_abf], pipeline)
+
+        assert list(df_seq.columns) == list(df_swp.columns)
+        assert len(df_seq) == len(df_swp) == 25  # 20 all_trials + 4 selected_trials + 1 channel_set
+
+        timing_cols = {"batch_timestamp", "compute_time_s", "io_time_s"}
+        compare_cols = [c for c in df_seq.columns if c not in timing_cols and not c.startswith("_")]
+        pd.testing.assert_frame_equal(
+            df_seq[compare_cols].reset_index(drop=True),
+            df_swp[compare_cols].reset_index(drop=True),
+            check_exact=False,
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+    def test_cli_parallelize_sweeps_and_provenance(self, tmp_path):
+        """synaptipy-batch CLI must expose --parallelize-sweeps, --max-ram-gb, and --random-seed."""
+        import json
+
+        from synaptipy.application.cli.main import main as cli_main
+
+        repo_root = Path(__file__).resolve().parents[2]
+        sample_abf = repo_root / "examples" / "data" / "2023_04_11_0021.abf"
+        pipe_json = tmp_path / "pipeline.json"
+        pipe_json.write_text(
+            json.dumps(
+                [
+                    {
+                        "analysis": "rmp_analysis",
+                        "scope": "selected_trials",
+                        "params": {"trial_indices": "0,17", "baseline_start": 0.0, "baseline_end": 0.05},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out_seq = tmp_path / "seq.csv"
+        out_par = tmp_path / "par.csv"
+
+        rc_seq = cli_main(
+            ["run", str(sample_abf), "--pipeline", str(pipe_json), "--output", str(out_seq), "--max-workers", "1"]
+        )
+        rc_par = cli_main(
+            [
+                "run",
+                str(sample_abf),
+                "--pipeline",
+                str(pipe_json),
+                "--output",
+                str(out_par),
+                "--max-workers",
+                "2",
+                "--parallelize-sweeps",
+                "--max-ram-gb",
+                "2.0",
+                "--random-seed",
+                "77",
+            ]
+        )
+        assert rc_seq == 0
+        assert rc_par == 0
+
+        df_seq = pd.read_csv(out_seq)
+        df_par = pd.read_csv(out_par)
+        timing_cols = {"batch_timestamp", "compute_time_s", "io_time_s"}
+        cmp_cols = [c for c in df_seq.columns if c not in timing_cols]
+        pd.testing.assert_frame_equal(df_seq[cmp_cols], df_par[cmp_cols], check_exact=False, rtol=1e-12, atol=1e-12)
+
+        prov = json.loads((tmp_path / "par_provenance.json").read_text(encoding="utf-8"))
+        assert prov["parallelize_sweeps"] is True
+        assert prov["max_ram_gb"] == 2.0
+        assert prov["random_seed"] == 77
 
     def test_parallel_vs_sequential_batch_exact_dataframe_determinism(self, tmp_path):
         """Spawned ProcessPoolExecutor (max_workers=2) must match max_workers=1 row-for-row."""

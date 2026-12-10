@@ -35,6 +35,9 @@ def _write_provenance(output_path: Path, args: argparse.Namespace, pipeline: lis
         "pipeline": pipeline,
         "channel_filter": args.channel,
         "max_workers": args.max_workers,
+        "parallelize_sweeps": bool(getattr(args, "parallelize_sweeps", False)),
+        "max_ram_gb": getattr(args, "max_ram_gb", None),
+        "random_seed": getattr(args, "random_seed", None),
         "cross_file_average": args.cross_file_average,
     }
     path = output_path.with_name(output_path.stem + "_provenance.json")
@@ -55,7 +58,12 @@ def _run_batch(args: argparse.Namespace) -> int:
             print(f"Input file not found: {path}", file=sys.stderr)
         return 2
 
-    engine = BatchAnalysisEngine(max_workers=args.max_workers)
+    engine = BatchAnalysisEngine(
+        max_workers=args.max_workers,
+        max_ram_allocation_gb=getattr(args, "max_ram_gb", None),
+        random_seed=getattr(args, "random_seed", None),
+        parallelize_sweeps=bool(getattr(args, "parallelize_sweeps", False)),
+    )
     df = engine.run_batch(
         files,
         pipeline,
@@ -103,7 +111,26 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--pipeline", required=True, type=Path, help="JSON file containing a pipeline list.")
     run_parser.add_argument("--output", required=True, type=Path, help="Destination CSV path.")
     run_parser.add_argument("--channel", action="append", help="Channel name or ID to include. Repeatable.")
-    run_parser.add_argument("--max-workers", type=int, default=1, help="File-level worker processes.")
+    run_parser.add_argument(
+        "--max-workers", type=int, default=1, help="Number of worker processes (-1 for all CPU cores)."
+    )
+    run_parser.add_argument(
+        "--parallelize-sweeps",
+        action="store_true",
+        help="Parallelize per-trial analyses across sweeps when file count is smaller than --max-workers.",
+    )
+    run_parser.add_argument(
+        "--max-ram-gb",
+        type=float,
+        default=None,
+        help="Optional memory budget in GB capping concurrent workers and sweep chunk sizes.",
+    )
+    run_parser.add_argument(
+        "--random-seed",
+        type=int,
+        default=None,
+        help="Optional integer base seed propagated per (recording, sweep) for stochastic custom plugins.",
+    )
     run_parser.add_argument(
         "--cross-file-average", action="store_true", help="Pool trials across files before analysis."
     )

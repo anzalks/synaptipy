@@ -1479,7 +1479,14 @@ from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
 # Import the analysis package to register all built-in analyses and preprocessors
 import synaptipy.core.analysis  # noqa: F401
 
-engine = BatchAnalysisEngine(max_workers=1)
+# Enable optional multi-core execution across files and individual sweeps,
+# bounded by a 4 GB RAM cap and seeded per (file, sweep) for custom plugins:
+engine = BatchAnalysisEngine(
+    max_workers=4,
+    max_ram_allocation_gb=4.0,
+    parallelize_sweeps=True,
+    random_seed=2026,
+)
 files = sorted(Path("data/").glob("*.abf"))
 
 pipeline = [

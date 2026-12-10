@@ -205,6 +205,87 @@ def _inject_channel_units_param(
         pass
 
 
+_WORKER_PLUGINS_LOADED = False
+
+
+def _seed_trial_rng(base_seed: Optional[int], file_idx: int, trial_idx: int = 0) -> None:
+    """Deterministically seed Python and NumPy RNGs for *(file_idx, trial_idx)*."""
+    if base_seed is None:
+        return
+    import random as _py_random
+
+    seq = np.random.SeedSequence([int(base_seed) & 0xFFFFFFFF, max(0, int(file_idx)), max(0, int(trial_idx))])
+    u32_seed = int(seq.generate_state(1, dtype=np.uint32)[0])
+    _py_random.seed(u32_seed)
+    np.random.seed(u32_seed)
+
+
+def _compute_sweep_parallel_plan(
+    total_items: int,
+    item_est_bytes: int,
+    requested_workers: int,
+    max_ram_gb: Optional[float],
+) -> Tuple[int, int]:
+    """Return *(worker_count, chunk_size)* respecting item count and RAM budget."""
+    if total_items <= 1 or requested_workers <= 1:
+        return 1, max(1, total_items)
+
+    workers = min(int(requested_workers), int(total_items))
+    if max_ram_gb is not None and item_est_bytes > 0:
+        budget_bytes = int(float(max_ram_gb) * (1024**3))
+        workers = min(workers, max(1, budget_bytes // max(1, item_est_bytes)))
+        max_chunk_items = max(1, budget_bytes // max(1, workers * item_est_bytes))
+    else:
+        max_chunk_items = total_items
+
+    balanced_chunk = max(1, (total_items + workers - 1) // workers)
+    chunk_size = max(1, min(balanced_chunk, max_chunk_items))
+    return workers, chunk_size
+
+
+def _ensure_worker_registry_loaded() -> None:
+    """Import built-in analyses and optional user plugins once per spawned worker."""
+    global _WORKER_PLUGINS_LOADED
+    if _WORKER_PLUGINS_LOADED:
+        return
+    import synaptipy.core.analysis  # noqa: F401,F811
+    from synaptipy.application.plugin_manager import PluginManager
+
+    for failure in PluginManager.load_plugins():
+        log.warning("Worker did not load plugin %s: %s", failure.path.name, failure.reason)
+    _WORKER_PLUGINS_LOADED = True
+
+
+def _format_sweep_export_row(
+    analysis_result: Any,
+    export_ctx: Dict[str, Any],
+    trial_idx: Optional[int],
+    proto_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Build a standardised export row dictionary for a single sweep or segment."""
+    res = analysis_result.export_row(
+        file_name=export_ctx["file_name"],
+        file_path=export_ctx["file_path"],
+        channel=export_ctx["channel_name"],
+        analysis=export_ctx["analysis_name"],
+        scope=export_ctx["scope"],
+        sampling_rate=export_ctx["sampling_rate"],
+        trial_count=export_ctx["trial_count_for_row"],
+    )
+    sel_indices = export_ctx.get("selected_trial_indices")
+    if sel_indices is not None:
+        res["selected_trial_indices"] = ",".join(str(index) for index in sel_indices)
+        res["selected_trial_count"] = len(sel_indices)
+    res.update(export_ctx.get("average_qc_metadata") or {})
+    if export_ctx.get("secondary_label"):
+        res["secondary_channel"] = export_ctx["secondary_label"]
+    if trial_idx is not None:
+        res["trial_index"] = trial_idx
+    if proto_meta:
+        res.update(proto_meta)
+    return res
+
+
 class BatchAnalysisEngine:
     """
     Engine for running analysis across multiple files/recordings using a flexible pipeline.
@@ -249,6 +330,7 @@ class BatchAnalysisEngine:
         max_workers: Union[int, str] = 1,
         max_ram_allocation_gb: Optional[float] = None,
         random_seed: Optional[int] = None,
+        parallelize_sweeps: bool = False,
     ):
         """
         Initialize the batch analysis engine.
@@ -262,15 +344,22 @@ class BatchAnalysisEngine:
                          ``"auto"`` to automatically choose between sequential execution
                          (for small/lightweight file sets) and multi-core execution.
             max_ram_allocation_gb: Optional total memory budget used to cap
-                concurrent file workers conservatively.
+                concurrent file or sweep-chunk workers conservatively.
             random_seed: Optional base integer seed propagated deterministically per
-                input file index ``(random_seed + file_idx) % 2**32`` across both
-                sequential and spawned multi-worker runs.
+                ``(file_index, trial_index)`` via :class:`numpy.random.SeedSequence`
+                across sequential, file-parallel, and sweep-parallel runs.
+            parallelize_sweeps: When ``True`` and ``max_workers > 1``, distribute
+                per-trial analyses (``scope="all_trials"`` or ``"selected_trials"``
+                with ``expects_list=False``) across worker processes in memory-bounded
+                sweep chunks whenever file count alone does not saturate ``max_workers``.
         """
         self.neo_adapter = neo_adapter if neo_adapter else NeoAdapter()
         self._cancelled = False
         self._auto_workers = False
         self.random_seed: Optional[int] = int(random_seed) if random_seed is not None else None
+        self.parallelize_sweeps: bool = bool(parallelize_sweeps)
+        self._sweep_executor: Optional[ProcessPoolExecutor] = None
+        self._active_parallelize_sweeps: bool = False
         cpu_count = multiprocessing.cpu_count()
         if isinstance(max_workers, str) and max_workers.strip().lower() == "auto":
             self._auto_workers = True
@@ -308,6 +397,10 @@ class BatchAnalysisEngine:
         if "max_ram_allocation_gb" in settings:
             self.max_ram_allocation_gb = max(0.5, float(settings["max_ram_allocation_gb"]))
             log.info("BatchAnalysisEngine: RAM budget updated to %.2f GB.", self.max_ram_allocation_gb)
+
+        if "parallelize_sweeps" in settings:
+            self.parallelize_sweeps = bool(settings["parallelize_sweeps"])
+            log.info("BatchAnalysisEngine: parallelize_sweeps updated to %s.", self.parallelize_sweeps)
 
     def _effective_worker_count(self, files: List[Union[Path, "Recording"]]) -> int:
         """Return a worker count that respects file count, workload size, and RAM budget."""
@@ -661,14 +754,14 @@ class BatchAnalysisEngine:
 
         with ProcessPoolExecutor(**pool_kwargs) as executor:
             for orig_idx, file_path in path_tasks:
-                file_seed = ((int(self.random_seed) + orig_idx) % (2**32)) if self.random_seed is not None else None
                 future = executor.submit(
                     _worker_process_file,
                     str(file_path),
                     pipeline_config,
                     channel_filter,
                     rs_tolerance,
-                    file_seed,
+                    self.random_seed,
+                    orig_idx,
                 )
                 future_to_idx[future] = orig_idx
 
@@ -710,7 +803,12 @@ class BatchAnalysisEngine:
                 progress_callback(completed_count, total_files, f"Processing {file_name}...")
             try:
                 df_inline = self._run_batch_sequential(
-                    [recording], pipeline_config, None, channel_filter, rs_tolerance=rs_tolerance
+                    [recording],
+                    pipeline_config,
+                    None,
+                    channel_filter,
+                    rs_tolerance=rs_tolerance,
+                    base_file_index=orig_idx,
                 )
                 all_rows[orig_idx] = df_inline.to_dict("records") if not df_inline.empty else []
             except Exception as exc:  # noqa: BLE001
@@ -738,14 +836,19 @@ class BatchAnalysisEngine:
         channel_filter: Optional[List[str]] = None,
         rs_tolerance: float = 0.20,
         cross_file_average: bool = False,
+        parallelize_sweeps: Optional[bool] = None,
     ) -> pd.DataFrame:
         """
         Run analysis on a list of files/recordings using a flexible pipeline configuration.
 
         When :attr:`max_workers` > 1 **and** *files* contains at least two items, the
         file-level loop is distributed across worker processes via
-        :class:`~concurrent.futures.ProcessPoolExecutor`.  The GUI thread is never
-        blocked in either mode - callers should wrap this in a
+        :class:`~concurrent.futures.ProcessPoolExecutor`.  When *parallelize_sweeps*
+        (or :attr:`parallelize_sweeps`) is ``True`` and *files* has fewer items than
+        :attr:`max_workers` (including single-recording multi-sweep runs or in-memory
+        :class:`~synaptipy.core.data_model.Recording` objects), per-trial analyses are
+        distributed across a shared worker pool in memory-bounded sweep chunks.
+        The GUI thread is never blocked in either mode - callers should wrap this in a
         :class:`~synaptipy.application.gui.analysis_worker.BatchWorker` QThread.
 
         Args:
@@ -757,6 +860,9 @@ class BatchAnalysisEngine:
                 to the first valid Rs measurement before a sweep is flagged with
                 ``rs_qc_warning``.  Default 0.20 (20 %).  Set to ``float('inf')``
                 to disable the check.
+            cross_file_average: When ``True``, compute protocol-aware cross-file
+                averages before executing analysis tasks.
+            parallelize_sweeps: Optional per-call override for :attr:`parallelize_sweeps`.
 
         Returns:
             pandas DataFrame containing aggregated results with metadata.
@@ -774,8 +880,20 @@ class BatchAnalysisEngine:
             log.info("BatchAnalysisEngine: cross-file average mode enabled (%d files).", total_files)
             return self._run_cross_file_average(files, pipeline_config, progress_callback, channel_filter)
 
-        # Route to parallel executor when CPU and RAM limits allow it.
+        use_sweep_parallel = self.parallelize_sweeps if parallelize_sweeps is None else bool(parallelize_sweeps)
+        all_paths = bool(files) and all(isinstance(item, (str, Path)) for item in files)
         effective_workers = self._effective_worker_count(files)
+
+        if use_sweep_parallel and self.max_workers > 1 and (not all_paths or total_files < self.max_workers):
+            return self._run_with_sweep_pool(
+                files,
+                pipeline_config,
+                progress_callback,
+                channel_filter,
+                rs_tolerance=rs_tolerance,
+            )
+
+        # Route to file-level parallel executor when CPU and RAM limits allow it.
         if effective_workers > 1 and total_files > 1:
             log.info(
                 "BatchAnalysisEngine: starting parallel batch (%d workers, %d files).", effective_workers, total_files
@@ -790,6 +908,37 @@ class BatchAnalysisEngine:
             )
 
         return self._run_batch_sequential(files, pipeline_config, progress_callback, channel_filter, rs_tolerance)
+
+    def _run_with_sweep_pool(
+        self,
+        files: List[Union[Path, "Recording"]],
+        pipeline_config: List[Dict[str, Any]],
+        progress_callback: Optional[Callable[[int, int, str], None]],
+        channel_filter: Optional[List[str]],
+        rs_tolerance: float = 0.20,
+    ) -> pd.DataFrame:
+        """Execute sequential file traversal backed by a reusable sweep-chunk worker pool."""
+        ctx = multiprocessing.get_context("spawn")
+        executor = ProcessPoolExecutor(max_workers=self.max_workers, mp_context=ctx)
+        self._sweep_executor = executor
+        self._active_parallelize_sweeps = True
+        try:
+            log.info(
+                "BatchAnalysisEngine: starting sweep-parallel batch (up to %d workers, %d recording(s)).",
+                self.max_workers,
+                len(files),
+            )
+            return self._run_batch_sequential(
+                files,
+                pipeline_config,
+                progress_callback,
+                channel_filter,
+                rs_tolerance=rs_tolerance,
+            )
+        finally:
+            self._active_parallelize_sweeps = False
+            self._sweep_executor = None
+            executor.shutdown(wait=True, cancel_futures=self._cancelled)
 
     def _run_cross_file_average(  # noqa: C901
         self,
@@ -1124,8 +1273,9 @@ class BatchAnalysisEngine:
         progress_callback: Optional[Callable[[int, int, str], None]],
         channel_filter: Optional[List[str]],
         rs_tolerance: float = 0.20,
+        base_file_index: int = 0,
     ) -> pd.DataFrame:
-        """Sequential (single-process) batch processing - the original implementation."""
+        """Sequential (single-process) file traversal, optionally fanning sweeps across a pool."""
         results_list = []
         total_files = len(files)
 
@@ -1134,6 +1284,7 @@ class BatchAnalysisEngine:
         read_whitelist = _build_read_whitelist(channel_filter, pipeline_config)
 
         for i, item in enumerate(files):
+            orig_file_idx = base_file_index + i
             # Check for cancellation
             if self._cancelled:
                 log.debug("Batch analysis cancelled by user.")
@@ -1141,12 +1292,7 @@ class BatchAnalysisEngine:
                     progress_callback(i, total_files, "Cancelled")
                 break
 
-            if self.random_seed is not None:
-                import random as _py_random
-
-                file_seed = (int(self.random_seed) + i) % (2**32)
-                _py_random.seed(file_seed)
-                np.random.seed(file_seed)
+            _seed_trial_rng(self.random_seed, orig_file_idx, 0)
 
             file_name = "Unknown"
             file_path_str = "InMemory"
@@ -1260,6 +1406,7 @@ class BatchAnalysisEngine:
                                 channel_name=channel_name,
                                 file_path=file_path,
                                 context=pipeline_context,
+                                file_idx=orig_file_idx,
                             )
 
                             # Update context if the task modified it (e.g. preprocessing)
@@ -1413,6 +1560,7 @@ class BatchAnalysisEngine:
         file_path: Path,
         context: Dict[str, Any],
         recording: Optional[Recording] = None,
+        file_idx: int = 0,
     ) -> Tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
         """
         Process a single analysis task on a channel, supporting preprocessing.
@@ -2012,6 +2160,7 @@ class BatchAnalysisEngine:
                     return mat
 
                 def run_single(d, t, trial_idx=None, protocol: Optional[ResolvedProtocol] = None):
+                    _seed_trial_rng(self.random_seed, file_idx, 0 if trial_idx is None else int(trial_idx))
                     # Remove trial_index / trial_indices from params if present
                     p = params.copy()
                     p.pop("trial_index", None)
@@ -2028,30 +2177,28 @@ class BatchAnalysisEngine:
                             p["_ensemble_traces"] = ens_m
 
                     analysis_result = AnalysisRegistry.execute(analysis_name, d, t, sampling_rate, **p)
-                    res = analysis_result.export_row(
-                        file_name=file_path.name,
-                        file_path=str(file_path),
-                        channel=channel_name,
-                        analysis=analysis_name,
-                        scope=scope,
-                        sampling_rate=sampling_rate,
-                        trial_count=(
+                    export_ctx = {
+                        "file_name": file_path.name,
+                        "file_path": str(file_path),
+                        "channel_name": channel_name,
+                        "analysis_name": analysis_name,
+                        "scope": scope,
+                        "sampling_rate": sampling_rate,
+                        "trial_count_for_row": (
                             len(selected_trial_indices)
                             if scope == "selected_trials_average" and selected_trial_indices is not None
                             else total_trials
                         ),
-                    )
-                    if selected_trial_indices is not None:
-                        res["selected_trial_indices"] = ",".join(str(index) for index in selected_trial_indices)
-                        res["selected_trial_count"] = len(selected_trial_indices)
-                    res.update(average_qc_metadata)
-                    if secondary_channel is not None:
-                        res["secondary_channel"] = getattr(secondary_channel, "name", None) or secondary_param_name
-                    if trial_idx is not None:
-                        res["trial_index"] = trial_idx
-                    if protocol is not None:
-                        res.update(protocol.as_result_metadata())
-                    return res
+                        "selected_trial_indices": selected_trial_indices,
+                        "average_qc_metadata": average_qc_metadata,
+                        "secondary_label": (
+                            (getattr(secondary_channel, "name", None) or secondary_param_name)
+                            if secondary_channel is not None
+                            else None
+                        ),
+                    }
+                    proto_meta = protocol.as_result_metadata() if protocol is not None else None
+                    return _format_sweep_export_row(analysis_result, export_ctx, trial_idx, proto_meta)
 
                 def run_segmented(d, t, trial_idx: int) -> List[Dict[str, Any]]:
                     """Run a single-trace analysis once per compatible segment."""
@@ -2101,6 +2248,7 @@ class BatchAnalysisEngine:
 
                     if scope == "channel_set" or (scope in ("all_trials", "selected_trials") and expects_list):
                         # Pass full list (channel_set always, all_trials/selected_trials when expects_list=True)
+                        _seed_trial_rng(self.random_seed, file_idx, 0)
                         list_params = params.copy()
                         list_params.pop("trial_indices", None)
                         list_params.pop("trial_index", None)
@@ -2155,10 +2303,45 @@ class BatchAnalysisEngine:
                         else:
                             indices_list = list(range(total_trials))
 
-                        for i, (d, t) in enumerate(zip(data, time)):
-                            # Ensure we output correct trial index
-                            real_idx = indices_list[i] if i < len(indices_list) else i
-                            results.extend(run_segmented(d, t, real_idx))
+                        par_rows = self._try_execute_trials_sweep_parallel(
+                            data=data,
+                            time=time,
+                            indices_list=indices_list,
+                            analysis_func=analysis_func,
+                            analysis_name=analysis_name,
+                            params=params,
+                            channel_units=channel_units,
+                            sampling_rate=sampling_rate,
+                            secondary_channel=secondary_channel,
+                            secondary_param_name=secondary_param_name,
+                            secondary_trace_fn=secondary_trace,
+                            ensemble_fn=_channel_ensemble_for_len,
+                            protocols_fn=protocols_for_trial,
+                            export_ctx={
+                                "file_name": file_path.name,
+                                "file_path": str(file_path),
+                                "channel_name": channel_name,
+                                "analysis_name": analysis_name,
+                                "scope": scope,
+                                "sampling_rate": sampling_rate,
+                                "trial_count_for_row": total_trials,
+                                "selected_trial_indices": selected_trial_indices,
+                                "average_qc_metadata": average_qc_metadata,
+                                "secondary_label": (
+                                    (getattr(secondary_channel, "name", None) or secondary_param_name)
+                                    if secondary_channel is not None
+                                    else None
+                                ),
+                            },
+                            file_idx=file_idx,
+                        )
+                        if par_rows is not None:
+                            results.extend(par_rows)
+                        else:
+                            for i, (d, t) in enumerate(zip(data, time)):
+                                # Ensure we output correct trial index
+                                real_idx = indices_list[i] if i < len(indices_list) else i
+                                results.extend(run_segmented(d, t, real_idx))
 
                 elif scope == "specific_trial":
                     idx = int(params.get("trial_index", 0))
@@ -2190,10 +2373,231 @@ class BatchAnalysisEngine:
                     }
                 ], None
 
+    def _try_execute_trials_sweep_parallel(
+        self,
+        *,
+        data: List[Any],
+        time: List[Any],
+        indices_list: List[int],
+        analysis_func: Callable,
+        analysis_name: str,
+        params: Dict[str, Any],
+        channel_units: str,
+        sampling_rate: float,
+        secondary_channel: Any,
+        secondary_param_name: str,
+        secondary_trace_fn: Callable[[Optional[int]], Any],
+        ensemble_fn: Callable[[int], Optional[np.ndarray]],
+        protocols_fn: Callable[[int, Any], List[ResolvedProtocol]],
+        export_ctx: Dict[str, Any],
+        file_idx: int,
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Distribute per-sweep segments across :attr:`_sweep_executor` when enabled and RAM-safe."""
+        if not self._active_parallelize_sweeps or self._sweep_executor is None or len(data) <= 1:
+            return None
+
+        base_params = params.copy()
+        base_params.pop("trial_index", None)
+        base_params.pop("trial_indices", None)
+        _inject_channel_units_param(analysis_func, analysis_name, base_params, channel_units)
+
+        work_items, prebuilt_rows, max_item_bytes, ens_by_len = _build_sweep_work_items(
+            data=data,
+            time=time,
+            indices_list=indices_list,
+            base_params=base_params,
+            secondary_channel=secondary_channel,
+            secondary_trace_fn=secondary_trace_fn,
+            ensemble_fn=ensemble_fn,
+            protocols_fn=protocols_fn,
+            export_ctx=export_ctx,
+        )
+
+        workers, chunk_size = _compute_sweep_parallel_plan(
+            len(work_items),
+            max_item_bytes * self._RAM_ESTIMATE_MULTIPLIER,
+            self.max_workers,
+            self.max_ram_allocation_gb,
+        )
+        if workers <= 1:
+            return None
+
+        futures = []
+        for start in range(0, len(work_items), chunk_size):
+            chunk = work_items[start : start + chunk_size]
+            chunk_lens = {len(item[2]) for item in chunk if isinstance(item[2], np.ndarray)}
+            chunk_ens = {ln: ens_by_len[ln] for ln in chunk_lens if ln in ens_by_len}
+            payload = {
+                "analysis_name": analysis_name,
+                "sampling_rate": sampling_rate,
+                "base_params": base_params,
+                "sec_param_name": secondary_param_name if secondary_channel is not None else "",
+                "ens_by_len": chunk_ens,
+                "export_ctx": export_ctx,
+                "base_seed": self.random_seed,
+                "file_idx": file_idx,
+                "items": chunk,
+            }
+            futures.append(self._sweep_executor.submit(_worker_process_sweep_chunk, payload))
+
+        ordered_pairs: List[Tuple[int, Dict[str, Any]]] = list(prebuilt_rows)
+        for fut in futures:
+            ordered_pairs.extend(fut.result())
+        ordered_pairs.sort(key=lambda pair: pair[0])
+        return [row for _, row in ordered_pairs]
+
+
+def _slice_trial_segments_for_sweep_pool(
+    d: Any,
+    t: Any,
+    real_idx: int,
+    protocols_fn: Callable[[int, Any], List[ResolvedProtocol]],
+    export_ctx: Dict[str, Any],
+) -> Tuple[List[Tuple[Any, Any, Optional[Dict[str, Any]]]], List[Dict[str, Any]]]:
+    """Resolve optional protocol segments for one trial into executable slices and error rows."""
+    contexts = protocols_fn(real_idx, t)
+    if not contexts:
+        return [(d, t, None)], []
+
+    valid_slices: List[Tuple[Any, Any, Optional[Dict[str, Any]]]] = []
+    err_rows: List[Dict[str, Any]] = []
+    for protocol in contexts:
+        meta = protocol.as_result_metadata()
+        if protocol.status == "incompatible":
+            err_rows.append(
+                {
+                    "file_name": export_ctx["file_name"],
+                    "file_path": export_ctx["file_path"],
+                    "channel": export_ctx["channel_name"],
+                    "analysis": export_ctx["analysis_name"],
+                    "scope": export_ctx["scope"],
+                    "trial_index": real_idx,
+                    "error": "Protocol segment is incompatible with this analysis.",
+                    **meta,
+                }
+            )
+            continue
+        seg_d, seg_t = slice_segment(d, t, protocol)
+        if len(seg_d) == 0:
+            err_rows.append(
+                {
+                    "file_name": export_ctx["file_name"],
+                    "file_path": export_ctx["file_path"],
+                    "channel": export_ctx["channel_name"],
+                    "analysis": export_ctx["analysis_name"],
+                    "scope": export_ctx["scope"],
+                    "trial_index": real_idx,
+                    "error": "Protocol segment contains no samples.",
+                    **meta,
+                }
+            )
+            continue
+        valid_slices.append((seg_d, seg_t, meta))
+    return valid_slices, err_rows
+
+
+def _estimate_sweep_item_bytes(
+    seg_d: Any,
+    seg_t: Any,
+    sec_tr: Any,
+    ens_mat: Optional[np.ndarray],
+) -> int:
+    """Estimate raw NumPy byte size of one sweep work unit."""
+    total = int(getattr(seg_d, "nbytes", 0)) + int(getattr(seg_t, "nbytes", 0))
+    if sec_tr is not None:
+        total += int(getattr(sec_tr, "nbytes", 0))
+    if ens_mat is not None:
+        total += int(getattr(ens_mat, "nbytes", 0))
+    return max(total, 1024)
+
+
+def _build_sweep_work_items(
+    *,
+    data: List[Any],
+    time: List[Any],
+    indices_list: List[int],
+    base_params: Dict[str, Any],
+    secondary_channel: Any,
+    secondary_trace_fn: Callable[[Optional[int]], Any],
+    ensemble_fn: Callable[[int], Optional[np.ndarray]],
+    protocols_fn: Callable[[int, Any], List[ResolvedProtocol]],
+    export_ctx: Dict[str, Any],
+) -> Tuple[
+    List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]]]],
+    List[Tuple[int, Dict[str, Any]]],
+    int,
+    Dict[int, np.ndarray],
+]:
+    """Package per-trial slices into pickle-safe worker tuples with deterministic row order IDs."""
+    need_ens = bool(base_params.get("reject_artifacts", False) and "_ensemble_traces" not in base_params)
+    work_items: List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]]]] = []
+    prebuilt_rows: List[Tuple[int, Dict[str, Any]]] = []
+    ens_by_len: Dict[int, np.ndarray] = {}
+    max_item_bytes = 0
+    order_idx = 0
+
+    for i, (d, t) in enumerate(zip(data, time)):
+        real_idx = indices_list[i] if i < len(indices_list) else i
+        sec_tr = None
+        if secondary_channel is not None:
+            sec_tr = secondary_trace_fn(real_idx)
+            if sec_tr is None:
+                raise ValueError("The selected secondary channel has no matching trial.")
+
+        valid_slices, err_rows = _slice_trial_segments_for_sweep_pool(d, t, real_idx, protocols_fn, export_ctx)
+        for err_row in err_rows:
+            prebuilt_rows.append((order_idx, err_row))
+            order_idx += 1
+
+        for seg_d, seg_t, proto_meta in valid_slices:
+            ens_mat = None
+            if need_ens and isinstance(seg_d, np.ndarray):
+                ens_mat = ensemble_fn(len(seg_d))
+                if ens_mat is not None:
+                    ens_by_len[len(seg_d)] = ens_mat
+            max_item_bytes = max(max_item_bytes, _estimate_sweep_item_bytes(seg_d, seg_t, sec_tr, ens_mat))
+            work_items.append((order_idx, real_idx, seg_d, seg_t, sec_tr, proto_meta))
+            order_idx += 1
+
+    return work_items, prebuilt_rows, max_item_bytes, ens_by_len
+
 
 # ---------------------------------------------------------------------------
-# Module-level worker function for ProcessPoolExecutor
+# Module-level worker functions for ProcessPoolExecutor
 # ---------------------------------------------------------------------------
+
+
+def _worker_process_sweep_chunk(
+    chunk_payload: Dict[str, Any],
+) -> List[Tuple[int, Dict[str, Any]]]:
+    """Execute a memory-bounded chunk of sweeps inside a spawned worker process."""
+    import gc as _gc
+
+    _ensure_worker_registry_loaded()
+    analysis_name = chunk_payload["analysis_name"]
+    sampling_rate = chunk_payload["sampling_rate"]
+    base_params = chunk_payload["base_params"]
+    sec_param_name = chunk_payload["sec_param_name"]
+    ens_by_len = chunk_payload["ens_by_len"]
+    export_ctx = chunk_payload["export_ctx"]
+    base_seed = chunk_payload["base_seed"]
+    file_idx = int(chunk_payload["file_idx"])
+
+    out: List[Tuple[int, Dict[str, Any]]] = []
+    try:
+        for order_idx, trial_idx, seg_d, seg_t, sec_tr, proto_meta in chunk_payload["items"]:
+            _seed_trial_rng(base_seed, file_idx, int(trial_idx))
+            p = dict(base_params)
+            if sec_param_name and sec_tr is not None:
+                p[sec_param_name] = sec_tr
+            if isinstance(seg_d, np.ndarray) and len(seg_d) in ens_by_len and "_ensemble_traces" not in p:
+                p["_ensemble_traces"] = ens_by_len[len(seg_d)]
+            analysis_result = AnalysisRegistry.execute(analysis_name, seg_d, seg_t, sampling_rate, **p)
+            row = _format_sweep_export_row(analysis_result, export_ctx, trial_idx, proto_meta)
+            out.append((order_idx, row))
+        return out
+    finally:
+        _gc.collect()
 
 
 def _worker_process_file(
@@ -2202,6 +2606,7 @@ def _worker_process_file(
     channel_filter: Optional[List[str]],
     rs_tolerance: float = 0.20,
     random_seed: Optional[int] = None,
+    file_idx: int = 0,
 ) -> List[Dict[str, Any]]:
     """Process a single file in an isolated worker process.
 
@@ -2217,6 +2622,9 @@ def _worker_process_file(
         file_path_str: Absolute path to the recording file (str, pickle-safe).
         pipeline_config: Serialised pipeline task list.
         channel_filter: Optional channel whitelist.
+        rs_tolerance: Maximum fractional increase in series resistance before warning.
+        random_seed: Optional base integer seed propagated per ``(file_idx, trial_idx)``.
+        file_idx: 0-based index of this file in the parent batch input list.
 
     Returns:
         List of result-row dicts ready for ``pd.DataFrame()``.
@@ -2224,23 +2632,17 @@ def _worker_process_file(
     import gc as _gc  # avoid shadowing module-level gc import
     from pathlib import Path as _Path
 
-    # Trigger all @AnalysisRegistry.register decorators in this new process
     import synaptipy.core.analysis  # noqa: F401,F811
     from synaptipy.application.plugin_manager import PluginManager
 
-    # Spawned workers start with a fresh interpreter.  Load optional plugins
-    # here as well so a pipeline behaves identically with one or many workers.
     for failure in PluginManager.load_plugins():
         log.warning("Worker did not load plugin %s: %s", failure.path.name, failure.reason)
 
-    if random_seed is not None:
-        import random as _py_random
-
-        seed_u32 = int(random_seed) % (2**32)
-        _py_random.seed(seed_u32)
-        np.random.seed(seed_u32)
-
-    engine = BatchAnalysisEngine(max_workers=1)
+    engine = (
+        BatchAnalysisEngine(max_workers=1)
+        if random_seed is None
+        else BatchAnalysisEngine(max_workers=1, random_seed=random_seed)
+    )
     try:
         df = engine._run_batch_sequential(
             [_Path(file_path_str)],
@@ -2248,6 +2650,7 @@ def _worker_process_file(
             None,  # progress_callback not serialisable across processes
             channel_filter,
             rs_tolerance=rs_tolerance,
+            base_file_index=file_idx,
         )
         return df.to_dict("records") if not df.empty else []
     finally:

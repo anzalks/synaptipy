@@ -283,7 +283,12 @@ sag_ratio = result.metrics.get("sag_ratio")
 from pathlib import Path
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
 
-engine = BatchAnalysisEngine(max_workers=4)
+engine = BatchAnalysisEngine(
+    max_workers=4,
+    max_ram_allocation_gb=4.0,
+    parallelize_sweeps=True,
+    random_seed=2026,
+)
 
 pipeline = [
     {

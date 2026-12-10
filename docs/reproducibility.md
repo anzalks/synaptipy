@@ -54,7 +54,10 @@ synaptipy-batch run data/*.abf \
     --pipeline pipeline.json \
     --output results/summary.csv \
     --channel Vm_prime \
-    --max-workers 1
+    --max-workers 4 \
+    --parallelize-sweeps \
+    --max-ram-gb 4.0 \
+    --random-seed 2026
 ```
 
 Every `synaptipy-batch run` invocation writes a companion
@@ -62,7 +65,8 @@ Every `synaptipy-batch run` invocation writes a companion
 `results/summary_provenance.json`). The provenance record captures
 `generated_at_utc`, `synaptipy_version`, `command`, `input_files`,
 `pipeline_file`, the full resolved `pipeline` task list, `channel_filter`,
-`max_workers`, and `cross_file_average` so any exported table can be audited
+`max_workers`, `parallelize_sweeps`, `max_ram_gb`, `random_seed`, and
+`cross_file_average` so any exported table can be audited
 and re-run verbatim.
 
 ## Paper Reproduction
@@ -96,13 +100,15 @@ stochastic elements are used in:
 - Event detection (deterministic matched filter)
 - Signal processing (IIR/FIR filters)
 
-The only source of non-determinism is floating-point ordering in
-parallel operations (disabled by default when `max_workers=1`). All `curve_fit`
-initial parameter estimates are derived deterministically from the input data
-(for example, the initial membrane tau estimate is computed via ordinary
-least-squares linear regression on `log(|V - V_ss|)` versus time as
+All `curve_fit` initial parameter estimates are derived deterministically from
+the input data (for example, the initial membrane tau estimate is computed via
+ordinary least-squares linear regression on `log(|V - V_ss|)` versus time as
 `-1.0 / slope`, clipped to `tau_bounds`, with a deterministic `10 ms` fallback
-when the log-linear fit is degenerate).
+when the log-linear fit is degenerate). For custom `@AnalysisRegistry` plugins
+that invoke Python `random` or `numpy.random` sampling, `BatchAnalysisEngine`
+and `synaptipy-batch --random-seed` derive a deterministic seed per
+`(file_index, trial_index)` via `numpy.random.SeedSequence`, producing identical
+outputs across sequential, file-parallel, and sweep-parallel runs.
 
 ## Verification
 
