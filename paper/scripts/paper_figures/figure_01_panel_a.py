@@ -404,7 +404,6 @@ def _draw_left_column(ax, t_abf: np.ndarray, v_spk_abf: np.ndarray, fs: float) -
         ha="center",
         va="center",
     )
-    ax.plot([x0 + 1.3, x0 + w - 1.3], [57.8, 57.8], color=HAIRLINE, linewidth=0.6)
 
     mw, mh, mg, mx0 = 6.3, 12.0, 0.55, 1.9
     for idx_m, (mt, mc) in enumerate((("Patch", SLATE), ("Probe", OCHRE), ("Time-Series", SAGE))):
@@ -892,7 +891,6 @@ def _draw_center_column(ax, t_ap: np.ndarray, v_ap: np.ndarray, dv_ap: np.ndarra
         ha="center",
         va="center",
     )
-    ax.plot([x0 + 1.4, x0 + w - 1.4], [57.8, 57.8], color=HAIRLINE, linewidth=0.6)
 
     _draw_dsp_strip(ax, fs)
 
@@ -974,7 +972,6 @@ def _draw_gui_mode_box(
     ax.text(
         x0 + w / 2.0, 59.8, "Interactive GUI Mode", fontsize=6.1 * fs, fontweight="bold", color=SLATE, ha="center", va="center"
     )
-    ax.plot([x0 + 1.4, x0 + w - 1.4], [57.8, 57.8], color=HAIRLINE, linewidth=0.6)
 
     wx, wy, ww, wh, tab_h = 66.4, 39.2, 31.4, 17.2, 2.2
     _card(ax, wx, wy, ww, wh - tab_h + 0.3, fc="white", ec=CHARCOAL, lw=0.65, r=0.45, zorder=2.3)
@@ -1176,7 +1173,6 @@ def _draw_right_column(ax, t_abf: np.ndarray, v_spk: np.ndarray, v_hyp: np.ndarr
         ha="center",
         va="center",
     )
-    ax.plot([x0 + 1.4, x0 + w - 1.4], [21.7, 21.7], color=HAIRLINE, linewidth=0.6)
 
     for k, off in enumerate((1.1, 0.55, 0.0)):
         _card(

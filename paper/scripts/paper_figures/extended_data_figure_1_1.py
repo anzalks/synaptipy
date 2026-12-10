@@ -413,11 +413,9 @@ def draw_panel_a_anatomy(ax) -> None:
     _soft_card(ax, 0.2, 0.6, 49.3, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
     _soft_card(ax, 50.8, 0.6, 49.0, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
 
-    ax.text(1.6, 33.9, "Declarative plugin anatomy", fontsize=7.1, fontweight="bold", color=INK, va="center")
-    ax.plot([1.6, 48.3], [32.3, 32.3], color=HAIRLINE, linewidth=0.6)
+    ax.text(1.6, 33.5, "Declarative plugin anatomy", fontsize=7.1, fontweight="bold", color=INK, va="center")
 
-    ax.text(52.2, 33.9, "Automatic schema-to-widget synthesis", fontsize=7.1, fontweight="bold", color=INK, va="center")
-    ax.plot([52.2, 98.4], [32.3, 32.3], color=HAIRLINE, linewidth=0.6)
+    ax.text(52.2, 33.5, "Automatic schema-to-widget synthesis", fontsize=7.1, fontweight="bold", color=INK, va="center")
 
     # --- Left half: Illustrated script editor card + semantic tints + callout badges ---
     sx, sy, sw, sh = 16.0, 1.6, 32.7, 29.8
@@ -966,14 +964,13 @@ def draw_panel_b_lifecycle(ax) -> None:
 
     ax.text(
         1.6,
-        36.9,
+        36.4,
         "Single-source interactive tuning and headless batch execution",
         fontsize=7.1,
         fontweight="bold",
         color=INK,
         va="center",
     )
-    ax.plot([1.6, 98.4], [35.3, 35.3], color=HAIRLINE, linewidth=0.6)
 
     _draw_gui_wireframe(ax)
     _draw_batch_and_outputs(ax)
