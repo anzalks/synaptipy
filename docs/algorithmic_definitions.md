@@ -1346,16 +1346,28 @@ and `characterize_detected_events`):
   `estimate_trial_resting_baseline_with_window` anchors `Per-Trial (Recording Start)` strictly at the quietest unmasked
   recording-start window and falls back to that floor in `Extrapolated Decay` whenever a spontaneous spike precedes the
   first stimulus; the exact baseline calculation window(s) (`_baseline_calc_windows`) and sampled trace segment(s) are
-  overlaid directly on the plot in green (`#2ca02c`). In threshold event detection (`_recover_pre_and_post_spike_events`),
-  pre-spike events truncated on the right by AP takeoff and post-spike events evaluated relative to the decaying
-  post-spike exponential shoulder are recovered whenever their local rise meets the configured threshold.
+  overlaid directly on the plot in green (`#2ca02c`).
+- **Two-stage peak discovery, sequential curve peeling, and dual peak reporting:**
+  To prevent events close to an action potential or close to a preceding synaptic event from being masked by raw
+  saddle dips or rolling-median suppression, detection proceeds in two stages (`_discover_segment_candidates` and
+  `_evaluate_peeled_candidate`). First, every unmasked segment is scanned for both low-prominence local maxima and
+  non-reversing concave-downward inflection domes (prominent positive peaks in smoothed $dV/dt$ followed by steepening
+  downward slopes, which cannot occur on passive multi-exponential decay by Bernstein's theorem). Second, candidates are
+  traversed chronologically while maintaining a live subtracted envelope $B_k(t)$ combining each preceding spike's
+  intrinsic bare-spike fall-off (`_estimate_intrinsic_spike_adp_cap` and 35th-percentile intrinsic spike decay $\tau$)
+  and each preceding accepted event's fitted decay curve. During characterization (`_LiveExtrapSynchronizer`,
+  `_relocalize_peeled_peak`), peaks and takeoff feet are localized on $R_k(t) = s_{\text{pol}}(V_{\text{raw}}(t) - B_k(t))$,
+  and every event reports both its observed summated peak on the raw trace (`event_raw_summated_peaks`, GUI column
+  `Summated Peak`) and its isolated amplitude projected onto $V_{\text{rest}}$ (`event_peeled_rest_peaks`, GUI column
+  `Peeled Peak (Rest)`).
 - **Rounded-crest decay fitting (`<= +0.1%` peak cap), purple spike fall-off AUCs, and sharp-cut override:**
   Subthreshold and reconstructed post-peak decays are fitted with the $C^1$-continuous rounded-crest kernel
   $A(\tau_d e^{-t/\tau_d} - \tau_c e^{-t/\tau_c})/(\tau_d - \tau_c)$ under a strict peak-amplitude ceiling
-  $A \le 1.001\,\text{amp}$ (`_fit_rounded_crest_decay`), coupled to a sigmoidal-foot rising phase $(1 - (1 - s)^q)^p$.
-  Every masked spike renders its smooth post-shoulder exponential fall-off curve and fitted purple AUC (`#9467bd`,
-  `build_blanked_spike_overlays`, `separated_spike_aucs`), which is excluded underneath overlaid orange synaptic event
-  curves in `Extrapolated Decay` and `Spike Tail Subtracted (Fit to Baseline)`. In `Sharp Vertical Cut`
+  $A \le 1.001\,\text{amp}$ (`_fit_rounded_crest_decay`, with upper-$\tau_d$ regularization on interrupted decay
+  segments and zero-crossing truncation in `_fit_post_spike_decay_tau`), coupled to a sigmoidal-foot rising phase
+  $(1 - (1 - s)^q)^p$. Every masked spike renders its smooth post-shoulder exponential fall-off curve and fitted purple
+  AUC (`#9467bd`, `build_blanked_spike_overlays`, `separated_spike_aucs`), which is excluded underneath overlaid orange
+  synaptic event curves in `Extrapolated Decay` and `Spike Tail Subtracted (Fit to Baseline)`. In `Sharp Vertical Cut`
   (`_build_sharp_vertical_cut_waveform` and `_truncate_prior_sharp_cut_at_foot`), everything to the left of the vertical
   cut is ignored (`0` event area), and to the right of the cut the synaptic event's rise-and-fall AUC overrides the full
   area down to the floor baseline without horizontal tail splitting. Both waveforms and separated spike records export

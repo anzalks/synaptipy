@@ -1637,3 +1637,219 @@ def test_pre_stim_spontaneous_spike_baseline_window_peak_cap_and_purple_spike_fa
     finally:
         tab.cleanup()
         tab.close()
+
+
+def _make_trial_2_sequential_peeling_inflected_and_burst_trace(fs: float = 20000.0):
+    """Synthesize IN1 - Trial 2 screenshot trace with bare vs compound spikes, inflected shoulders, and bursts:
+    - Bare spontaneous spike 1 at 0.068 s (9.5 mV ADP, tau = 27 ms) + bare spike 2 at 0.105 s discharging to rest.
+    - Pure bare spikes at 0.298 s, 0.525 s, 0.618 s, 1.310 s (zero post-spike EPSPs).
+    - 0.830 s spike + inflected post-spike EPSP peaking at 0.848 s (monotonically falling in raw V(t),
+      clear +6.2 mV concave-downward dome on V(t) - B_spike(t)).
+    - Clean subthreshold EPSPs at 1.248 s and 1.690 s.
+    - 1.390 s spike -> immediate post-spike peak 1.404 s (trough_rel == 0) -> 1.425 s burst EPSP -> 1.482 s EPSP.
+    - 1.808 s spike -> immediate post-spike peak 1.816 s (trough_rel == 0) -> 1.833 s burst EPSP.
+    - 1.968 s end-of-sweep spike -> 1.981 s post-spike EPSP near 2.000 s recording boundary.
+    """
+    rng = np.random.default_rng(7722)
+    t = np.arange(int(2.0 * fs), dtype=float) / fs
+    v_rest = -59.9
+    v = np.full_like(t, v_rest) + rng.normal(0.0, 0.03, size=len(t))
+
+    def _add_rounded_epsp(onset_s: float, peak_s: float, amp_mv: float, tau_d_s: float) -> None:
+        rise_dur = max(1e-4, peak_s - onset_s)
+        m_r = (t >= onset_s) & (t < peak_s)
+        if np.any(m_r):
+            s = (t[m_r] - onset_s) / rise_dur
+            v[m_r] += amp_mv * ((1.0 - (1.0 - s) ** 2.0) ** 2.3)
+        m_d = t >= peak_s
+        if np.any(m_d):
+            dt = t[m_d] - peak_s
+            tc = min(0.20 * tau_d_s, 0.0024)
+            v[m_d] += amp_mv * (tau_d_s * np.exp(-dt / tau_d_s) - tc * np.exp(-dt / tc)) / max(1e-6, tau_d_s - tc)
+
+    def _add_bare_spike(sp_t: float, adp_mv: float = 9.8, tau_adp_s: float = 0.027, reset_prior: bool = False) -> None:
+        if reset_prior:
+            # Realistic K+ repolarization conductance reset so Spike 2 decays from adp_mv to v_rest cleanly
+            m_after = t >= sp_t
+            v[m_after] = v_rest + (v[m_after] - v_rest) * np.exp(-(t[m_after] - sp_t) / 0.006)
+        dt = t - sp_t
+        pre_m = (dt >= -0.0010) & (dt < 0.0)
+        if np.any(pre_m):
+            v[pre_m] += adp_mv * ((dt[pre_m] + 0.0010) / 0.0010) ** 2.0
+        ap_m = (dt >= 0.0) & (dt < 0.0022)
+        if np.any(ap_m):
+            v[ap_m] += adp_mv + (69.0 - adp_mv) * np.sin(np.pi * (dt[ap_m] / 0.0022)) ** 1.3
+        tail_m = dt >= 0.0022
+        if np.any(tail_m):
+            v[tail_m] += adp_mv * np.exp(-(dt[tail_m] - 0.0022) / tau_adp_s)
+
+    # Spike 1 (0.068 s) & Spike 2 (0.105 s) with realistic K+ reset
+    _add_bare_spike(0.0680, adp_mv=9.6, tau_adp_s=0.027)
+    _add_bare_spike(0.1045, adp_mv=10.2, tau_adp_s=0.026, reset_prior=True)
+
+    # Pure bare spikes (must yield ZERO false post-spike events)
+    for sp_pure in (0.298, 0.525, 0.618, 1.310):
+        _add_bare_spike(sp_pure, adp_mv=10.0, tau_adp_s=0.027)
+
+    # 0.830 s spike + inflected post-spike EPSP (0.833 -> 0.848 s, +5.8 mV dome on falling spike tail)
+    _add_bare_spike(0.8295, adp_mv=13.5, tau_adp_s=0.027)
+    _add_rounded_epsp(0.833, 0.848, 5.8, 0.023)
+
+    # Clean subthreshold EPSPs
+    _add_rounded_epsp(1.236, 1.248, 14.5, 0.025)
+    _add_rounded_epsp(1.678, 1.690, 14.6, 0.025)
+
+    # 1.390 s compound spike -> immediate 1.404 s peak -> 1.425 s burst EPSP -> 1.482 s EPSP
+    _add_rounded_epsp(1.383, 1.404, 8.2, 0.022)
+    _add_bare_spike(1.3895, adp_mv=9.8, tau_adp_s=0.026)
+    _add_rounded_epsp(1.413, 1.425, 6.4, 0.023)
+    _add_rounded_epsp(1.470, 1.482, 9.6, 0.025)
+
+    # 1.808 s compound spike -> immediate 1.816 s peak -> 1.833 s burst EPSP
+    _add_rounded_epsp(1.802, 1.816, 7.8, 0.021)
+    _add_bare_spike(1.8075, adp_mv=9.8, tau_adp_s=0.026)
+    _add_rounded_epsp(1.822, 1.833, 6.2, 0.023)
+
+    # 1.968 s end-of-sweep spike -> 1.981 s post-spike EPSP near 2.000 s boundary
+    _add_bare_spike(1.9675, adp_mv=10.0, tau_adp_s=0.026)
+    _add_rounded_epsp(1.971, 1.981, 6.4, 0.022)
+
+    return t, v, fs, v_rest
+
+
+def test_sequential_peeling_recovers_inflected_and_immediate_post_spike_events_and_dual_peaks(qtbot):
+    """Field-standard sequential baseline subtraction (peeling) regression test:
+    1. Recovers inflected post-spike shoulder EPSPs (0.848 s, monotonic in raw V(t)), immediate
+       trough_rel==0 post-spike peaks (1.404 s, 1.816 s), multi-peak post-spike bursts (1.425 s,
+       1.482 s, 1.833 s), and end-of-sweep post-spike peaks (1.981 s) EVEN at Event Threshold = 5.0 mV,
+       with zero false positives on pure spikes (0.068, 0.105, 0.298, 0.525, 0.618, 1.310 s).
+    2. Sequentially re-localizes peaks on V_raw(t) - B_k(t) and reports both Summated Peak ('where it
+       is now') and Peeled Peak at Rest ('where it would have been') in metrics and GUI table.
+    3. Regularizes interrupted decay tails (1.425 s never flares out to 1.65 s above the raw trace)
+       and keeps Spike 2 (0.105 s) hugging the raw trace in both Exclude Spiked Windows and Spike Tail
+       Subtracted modes.
+    """
+    t, v, fs, v_rest = _make_trial_2_sequential_peeling_inflected_and_burst_trace()
+    # Verify 0.835-0.855 s truly is an inflection shoulder (no raw upward rise >= 1.5 mV, purely concave dome)
+    seg_084 = v[(t >= 0.833) & (t <= 0.855)]
+    assert float(np.max(seg_084) - seg_084[0]) < 0.8
+
+    common_kw = dict(
+        use_ttl=False,
+        stim_start_s=0.1000,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        response_window_ms=20.0,
+        amplitude_window_ms=100.0,
+        event_detection_type="Events (Threshold)",
+        event_threshold=5.0,
+        event_direction="positive",
+        event_refractory_s=0.0020,
+        baseline_mode="Extrapolated Decay",
+        baseline_window_ms=5.0,
+        extend_to_baseline=True,
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+        spike_pad_mode="Auto (Derivative Knee)",
+    )
+
+    res_ex = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        **common_kw,
+    ).as_dict()
+    m_ex = res_ex["metrics"]
+    pks = np.asarray(m_ex["peak_times"], dtype=float)
+
+    # All 9 genuine subthreshold/post-spike events must be recovered even at threshold = 5.0 mV!
+    for exp_t in (0.848, 1.248, 1.404, 1.425, 1.482, 1.690, 1.816, 1.833, 1.981):
+        assert np.any(np.abs(pks - exp_t) < 0.007), f"Missed sequentially-peeled event {exp_t}s in {pks}"
+    # Zero false detections on pure bare spikes
+    for pure_sp in (0.105, 0.298, 0.525, 0.618, 1.310):
+        assert not np.any((pks > pure_sp + 0.002) & (pks < pure_sp + 0.065)), f"False peak after pure spike {pure_sp}s"
+
+    # Dual peak reporting: Summated Peak ('where it is now') vs Peeled Peak at Rest ('where it would have been')
+    raw_sum_pks = np.asarray(m_ex["event_raw_summated_peaks"], dtype=float)
+    peeled_rest_pks = np.asarray(m_ex["event_peeled_rest_peaks"], dtype=float)
+    assert len(raw_sum_pks) == len(pks) and len(peeled_rest_pks) == len(pks)
+    idx_0848 = int(np.argmin(np.abs(pks - 0.848)))
+    # On a depolarized falling spike tail, summated membrane voltage is higher than resting-projected peeled peak
+    assert float(raw_sum_pks[idx_0848]) > float(peeled_rest_pks[idx_0848]) + 3.0
+
+    # Interrupted 1.425 s decay must NOT flare out above the raw trace at 1.62-1.67 s
+    idx_1425 = int(np.argmin(np.abs(pks - 1.425)))
+    ft_1425 = np.asarray(m_ex["_event_fit_times"][idx_1425], dtype=float)
+    fv_1425 = np.asarray(m_ex["_event_fit_values"][idx_1425], dtype=float)
+    val_at_164 = float(np.interp(1.640, ft_1425, fv_1425, left=v_rest, right=v_rest))
+    raw_at_164 = float(v[int(1.640 * fs)])
+    assert val_at_164 <= raw_at_164 + 0.6
+
+    # Spike Tail Subtracted: Spike 2 (0.105 s) curve must hug raw trace at 0.14-0.20 s (never float +3 mV above!)
+    m_tail = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        spiked_event_mode="Spike Tail Subtracted (Fit to Baseline)",
+        **common_kw,
+    ).as_dict()["metrics"]
+    tail_pks = np.asarray(m_tail["peak_times"], dtype=float)
+    idx_0105 = int(np.argmin(np.abs(tail_pks - 0.107)))
+    ft_0105 = np.asarray(m_tail["_event_fit_times"][idx_0105], dtype=float)
+    fv_0105 = np.asarray(m_tail["_event_fit_values"][idx_0105], dtype=float)
+    fit_016 = float(np.interp(0.160, ft_0105, fv_0105))
+    raw_016 = float(v[int(0.160 * fs)])
+    assert abs(fit_016 - raw_016) < 1.0
+
+    # GUI Per-Event table exposes Summated Peak & Peeled Peak (Rest) columns, and clamp-mode default is 2.0 mV in CC
+    ev_meta = AnalysisRegistry.get_metadata("optogenetic_sync")
+    thr_spec = next(p for p in ev_meta["ui_params"] if p["name"] == "event_threshold")
+    assert thr_spec["default_by_clamp_mode"] == {"voltage_clamp": 5.0, "current_clamp": 2.0}
+
+    tab = MetadataDrivenAnalysisTab("optogenetic_sync", NeoAdapter())
+    qtbot.addWidget(tab)
+    try:
+        tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
+        tab._display_analysis_results(res_ex)
+        headers = [
+            tab.event_details_table.horizontalHeaderItem(c).text() for c in range(tab.event_details_table.columnCount())
+        ]
+        assert "Summated Peak" in headers
+        assert "Peeled Peak (Rest)" in headers
+    finally:
+        tab.cleanup()
+        tab.close()
+
+    # Pure event-on-event close pair (no spike): 2nd EPSP (6.2 mV) rides 12 ms after 1st EPSP (14.5 mV)
+    # so raw saddle rise is < 2.2 mV (< 5.0 mV threshold), yet two-stage peak discovery + sequential
+    # curve subtraction recovers BOTH peaks cleanly!
+    v_pair = np.full_like(t, v_rest)
+    for on_p, pk_p, amp_p, td_p in ((0.500, 0.512, 14.5, 0.025), (0.515, 0.524, 6.2, 0.022)):
+        rd = pk_p - on_p
+        mr = (t >= on_p) & (t < pk_p)
+        v_pair[mr] += amp_p * ((1.0 - (1.0 - (t[mr] - on_p) / rd) ** 2.0) ** 2.3)
+        md = t >= pk_p
+        dt_d = t[md] - pk_p
+        tc_p = min(0.20 * td_p, 0.0024)
+        v_pair[md] += amp_p * (td_p * np.exp(-dt_d / td_p) - tc_p * np.exp(-dt_d / tc_p)) / (td_p - tc_p)
+    # Confirm raw saddle rise of the 2nd peak is < 3.0 mV (well below threshold = 5.0 mV)
+    saddle_min = float(np.min(v_pair[(t >= 0.512) & (t <= 0.524)]))
+    second_raw_pk = float(np.max(v_pair[(t >= 0.519) & (t <= 0.530)]))
+    assert (second_raw_pk - saddle_min) < 3.0
+    pair_res = AnalysisRegistry.execute(
+        "event_detection_threshold",
+        v_pair,
+        t,
+        fs,
+        direction="positive",
+        threshold=5.0,
+        refractory_period=0.002,
+        baseline_mode="Extrapolated Decay",
+    ).as_dict()["metrics"]
+    pair_times = np.asarray(pair_res["event_times"], dtype=float)
+    assert len(pair_times) == 2, f"Expected both close summating events, got {pair_times}"
+    assert np.any(np.abs(pair_times - 0.512) < 0.003)
+    assert np.any(np.abs(pair_times - 0.524) < 0.003)

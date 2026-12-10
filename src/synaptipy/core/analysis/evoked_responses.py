@@ -46,6 +46,8 @@ from synaptipy.core.analysis.single_spike import detect_spikes_threshold
 from synaptipy.core.analysis.synaptic_events import (
     SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     _edge_padded_smooth,
+    _estimate_intrinsic_spike_adp_cap,
+    _estimate_spike_falloff_taus_ms,
     _fit_tail_component_to_rest,
     _locate_post_spike_crest_and_decay,
     _unmasked_pre_stim_mean,
@@ -984,6 +986,7 @@ _SHARED_EVOKED_DETECTION_MODE_UI_PARAMS: List[Dict[str, Any]] = [
         "label": "Event Threshold (pA/mV):",
         "type": "float",
         "default": 5.0,
+        "default_by_clamp_mode": {"voltage_clamp": 5.0, "current_clamp": 2.0},
         "min": 0.0,
         "max": 1e9,
         "decimals": 3,
@@ -1199,7 +1202,7 @@ def _find_unmasked_pulse_peaks(  # noqa: C901
     return found_abs, (has_spike and len(found_abs) == 0)
 
 
-def _compute_excluded_spike_crest_spans(
+def _compute_uncovered_excluded_crest_spans(
     data: np.ndarray,
     time: np.ndarray,
     fs: float,
@@ -1209,16 +1212,20 @@ def _compute_excluded_spike_crest_spans(
     spike_eps: List[Tuple[int, int]],
     full_stim_onsets: Optional[np.ndarray],
 ) -> List[Tuple[int, int]]:
-    """Return ``(s_i - pre_abs, crest_idx + post_abs)`` spans of spike-continuation crests to exclude."""
+    """Exclude single-PSP continuation crests only when covered by the spike's purple fall-off envelope."""
     if not spike_eps or len(data) < 8:
         return []
     is_neg = eff_pol == "negative"
-    y_rest = (v_rest - data) if is_neg else (data - v_rest)
+    s_pol = -1.0 if is_neg else 1.0
+    y_rest = s_pol * (data - v_rest)
+    adp_cap = _estimate_intrinsic_spike_adp_cap(data, spike_eps, v_rest, s_pol, noise_rms)
+    sp_taus_ms, _ = _estimate_spike_falloff_taus_ms(data, time, fs, spike_eps, v_rest, is_neg, noise_rms)
     fs_eff = max(1000.0, float(fs))
     n_data = len(data)
     max_look = max(10, int(round(0.060 * fs_eff)))
     pre_abs = max(2, int(round(0.004 * fs_eff)))
     post_abs = max(3, int(round(0.005 * fs_eff)))
+    protrude_gate = max(4.5 * noise_rms, 1.5)
     spans: List[Tuple[int, int]] = []
     for idx_ep, (s_i, e_i) in enumerate(spike_eps):
         post_s = min(n_data - 1, int(e_i) + 1)
@@ -1235,8 +1242,15 @@ def _compute_excluded_spike_crest_spans(
             spike_start_idx=int(s_i),
             stim_onsets_s=full_stim_onsets,
         )
-        if crest_idx > post_s:
-            spans.append((max(0, int(s_i) - pre_abs), min(n_data - 1, int(crest_idx) + post_abs)))
+        if crest_idx <= post_s:
+            continue
+        if np.isfinite(adp_cap):
+            y_sh = min(max(0.0, float(y_rest[post_s])), adp_cap)
+            dt_ms = max(0.0, (float(time[crest_idx]) - float(time[post_s])) * 1000.0)
+            purple_at_crest = y_sh * float(np.exp(-dt_ms / max(1.0, sp_taus_ms[idx_ep])))
+            if float(y_rest[crest_idx]) - purple_at_crest >= protrude_gate:
+                continue
+        spans.append((max(0, int(s_i) - pre_abs), min(n_data - 1, int(crest_idx) + post_abs)))
     return spans
 
 
@@ -1260,33 +1274,27 @@ def _resolve_spiked_pulse_reconstructions(  # noqa: C901
 ) -> Tuple[List[int], np.ndarray, np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]]]:
     """Extract spiked underlying PSPs (tail-subtracted or sharp-cut) and absorb continuation crests."""
     if not any(ep is not None for ep in cand_sp_eps):
-        excl_crests = _compute_excluded_spike_crest_spans(
+        v_r = estimate_trial_resting_baseline(
             data,
             time,
             fs,
-            eff_pol,
-            estimate_trial_resting_baseline(
-                data,
-                time,
-                fs,
-                first_stim_s=first_stim_s,
-                pre_stim_ms=max(5.0, abs(pre_stim_ms)),
-                exclusion_mask=excl,
-                polarity=eff_pol,
-            ),
-            noise_rms,
-            spike_eps,
-            full_stim_onsets,
+            first_stim_s=first_stim_s,
+            pre_stim_ms=max(5.0, abs(pre_stim_ms)),
+            exclusion_mask=excl,
+            polarity=eff_pol,
         )
-        if excl_crests:
-            filt = [
-                (pos, pk, on)
-                for pos, pk, on in zip(cand_positions, cand_pks, cand_onsets)
-                if not any(lo_c <= int(pk) <= hi_c for lo_c, hi_c in excl_crests)
-            ]
-            cand_positions = [f[0] for f in filt]
-            cand_pks = [f[1] for f in filt]
-            cand_onsets = [f[2] for f in filt]
+        excl_crests = _compute_uncovered_excluded_crest_spans(
+            data, time, fs, eff_pol, v_r, noise_rms, spike_eps, full_stim_onsets
+        )
+        filt = [
+            (pos, pk, on)
+            for pos, pk, on in zip(cand_positions, cand_pks, cand_onsets)
+            if (excl is None or not bool(excl[int(pk)]))
+            and not any(lo_c <= int(pk) <= hi_c for lo_c, hi_c in excl_crests)
+        ]
+        cand_positions = [f[0] for f in filt]
+        cand_pks = [f[1] for f in filt]
+        cand_onsets = [f[2] for f in filt]
 
     pk_try = np.asarray(cand_pks, dtype=int)
     on_try = np.asarray(cand_onsets, dtype=float)
@@ -1483,6 +1491,20 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
     use_pertrial = "per-trial" in mode_low or "recording start" in mode_low
     sp_low = str(spiked_event_mode or "").strip().lower()
     do_reconstruct = ignore_spikes and ("exclude" not in sp_low and "subthreshold only" not in sp_low)
+    peeled_win_aux: Optional[np.ndarray] = None
+    if candidate_peak_indices is None and ignore_spikes:
+        aux_thr = max(amp_floor * 1.85, 6.0 * noise_rms, min(1.8, 0.16 * trace_span))
+        aux_res = detect_events_threshold(
+            data,
+            time,
+            threshold=aux_thr,
+            polarity=eff_pol,
+            refractory_period=0.0045,
+            artifact_mask=spike_mask,
+        )
+        if aux_res.is_valid and aux_res.event_indices is not None and len(aux_res.event_indices) > 0:
+            peeled_win_aux = np.asarray(aux_res.event_indices, dtype=int)
+    min_merge_dist = max(2, int(round(0.005 * max(1000.0, fs))))
 
     active_t0, active_amp, active_tau = 0.0, 0.0, 0.050
     ep_cursor = 0
@@ -1537,6 +1559,19 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
             prev_peak_idx=prev_pk,
             candidate_peak_indices=candidate_peak_indices,
         )
+        if peeled_win_aux is not None:
+            aux_in = peeled_win_aux[
+                (peeled_win_aux >= idx_start) & (peeled_win_aux < idx_end) & (~spike_mask[peeled_win_aux])
+            ]
+            if aux_in.size > 0:
+                merged_w = list(win_pks)
+                for ap_i in aux_in.tolist():
+                    if (
+                        not merged_w
+                        or int(np.min(np.abs(np.asarray(merged_w, dtype=int) - int(ap_i)))) >= min_merge_dist
+                    ):
+                        merged_w.append(int(ap_i))
+                win_pks = sorted(merged_w)
         win_has_spike = bool(ignore_spikes and np.any(spike_mask[idx_on:idx_end]))
         if was_spiked or win_has_spike:
             n_spiked_pulses += 1
@@ -1922,6 +1957,7 @@ def _apply_evoked_artifact_conditioning(
             "type": "float",
             "label": "Event Threshold (pA/mV)",
             "default": 5.0,
+            "default_by_clamp_mode": {"voltage_clamp": 5.0, "current_clamp": 2.0},
             "min": 0.0,
             "max": 1e9,
             "decimals": 4,
