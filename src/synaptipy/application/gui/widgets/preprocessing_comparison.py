@@ -58,7 +58,8 @@ class PreprocessingComparisonDialog(QtWidgets.QDialog):
         self.raw_plot.getPlotItem().getAxis("left").enableAutoSIPrefix(False)
         self.raw_plot.setLabel("left", "Amplitude")
         self.raw_plot.setLabel("bottom", "Time", units="s")
-        self.raw_plot.plot(self.raw_time, self.raw_data, pen=get_single_trial_pen())
+        raw_curve = self.raw_plot.plot(self.raw_time, self.raw_data, pen=get_single_trial_pen(force_opaque=True))
+        raw_curve._synaptipy_solo_trial = True
         plot_layout.addWidget(self.raw_plot)
 
         # Right plot: Processed data

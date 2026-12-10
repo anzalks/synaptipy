@@ -360,19 +360,25 @@ class ParameterWidgetGenerator:
             elif isinstance(w, (QtWidgets.QLineEdit, FileBrowseWidget)):
                 live_context[wname] = w.text()
 
+        def _match_single_rule(single_rule: Dict[str, Any]) -> Optional[bool]:
+            c_key = single_rule.get("context") or single_rule.get("param")
+            if not c_key or c_key not in live_context:
+                return None
+            exp = single_rule.get("value")
+            cur = live_context[c_key]
+            if isinstance(exp, (list, tuple, set)) and not isinstance(cur, (list, tuple, set)):
+                return cur in exp
+            return cur == exp
+
         for name, info in self.visibility_map.items():
             rule = info["rule"]
             widget = info["widget"]
 
-            # Support both "context" key (fixed context var) and "param" key
-            # (another param widget's live value); "context" takes precedence.
-            context_key = rule.get("context") or rule.get("param")
-            expected_value = rule.get("value")
-
-            if context_key and context_key in live_context:
-                is_visible = live_context[context_key] == expected_value
-            else:
+            rules_list = rule if isinstance(rule, (list, tuple)) else [rule]
+            outcomes = [_match_single_rule(r) for r in rules_list if isinstance(r, dict)]
+            if not outcomes or any(o is None for o in outcomes):
                 continue  # rule cannot be evaluated — leave as-is
+            is_visible = all(bool(o) for o in outcomes)
 
             try:
                 # Use FormLayout to hide the row (Label + Widget)

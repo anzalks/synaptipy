@@ -193,9 +193,14 @@ def _inject_channel_units_param(
         return
     try:
         sig = inspect.signature(analysis_func)
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        if has_var_kw or "channel_units" in sig.parameters:
+        if "channel_units" in sig.parameters:
             params_dict["channel_units"] = units_str
+            return
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if has_var_kw:
+            meta = AnalysisRegistry.get_metadata(str(analysis_name)) or {}
+            if meta.get("ui_params") or meta.get("supported_channel_units"):
+                params_dict["channel_units"] = units_str
     except (TypeError, ValueError):
         pass
 
@@ -440,6 +445,7 @@ class BatchAnalysisEngine:
             "event_baselines",
             "event_amplitudes",
             "event_local_amplitudes",
+            "event_fitted_amplitudes",
             "event_onset_times_s",
             "event_end_times_s",
             "event_stim_onsets_s",
@@ -454,11 +460,20 @@ class BatchAnalysisEngine:
             "event_fwhm_ms",
             "event_aucs",
             "event_charges",
+            "event_types",
             "event_iei",
             "spike_times",
             "spike_voltages",
             "spike_amplitudes",
             "spike_counts",
+            "separated_spike_times",
+            "separated_spike_peaks",
+            "separated_spike_thresholds",
+            "separated_spike_amplitudes",
+            "separated_spike_half_widths_ms",
+            "separated_spike_cut_starts_s",
+            "separated_spike_shoulder_ends_s",
+            "separated_spike_stim_to_peak_ms",
             "frequencies",
             "current_steps",
             "adaptation_ratios",
@@ -491,6 +506,8 @@ class BatchAnalysisEngine:
             Cleaned result dict (modified in-place for efficiency).
         """
         raw_arrays: Dict[str, Any] = result.get("_raw_arrays", {})  # may already exist
+        result.pop("_cleaned_trace_bundle", None)
+        result.pop("_artifact_cleaned_trace", None)
         keys_to_add: Dict[str, Any] = {}
 
         for key, value in list(result.items()):
@@ -860,6 +877,7 @@ class BatchAnalysisEngine:
                 manual_timing_active = _is_manual_stimulus_timing_active(task_meta, params)
                 if (
                     isinstance(secondary_meta, dict)
+                    and not bool(secondary_meta.get("optional"))
                     and secondary_key not in params
                     and not secondary_selector
                     and not manual_timing_active
@@ -1508,7 +1526,7 @@ class BatchAnalysisEngine:
                                 "error": f"Secondary channel '{secondary_selector}' was not found in this recording.",
                             }
                         ], None
-                elif not manual_timing_active:
+                elif not manual_timing_active and not bool(secondary_config.get("optional")):
                     return [
                         {
                             "file_name": file_path.name,
@@ -1970,6 +1988,24 @@ class BatchAnalysisEngine:
                         raise ValueError("The selected secondary channel does not contain every requested trial.")
                     return traces
 
+                _cached_ens: Dict[int, Optional[np.ndarray]] = {}
+
+                def _channel_ensemble_for_len(n_len: int) -> Optional[np.ndarray]:
+                    if n_len in _cached_ens:
+                        return _cached_ens[n_len]
+                    if total_trials < 2:
+                        _cached_ens[n_len] = None
+                        return None
+                    idxs = (selected_trial_indices or list(range(total_trials)))[:32]
+                    rows = []
+                    for i_tr in idxs:
+                        tr_d = channel.get_data(i_tr)
+                        if tr_d is not None and len(tr_d) == n_len:
+                            rows.append(np.asarray(tr_d, dtype=np.float64))
+                    mat = np.vstack(rows) if len(rows) >= 2 else None
+                    _cached_ens[n_len] = mat
+                    return mat
+
                 def run_single(d, t, trial_idx=None, protocol: Optional[ResolvedProtocol] = None):
                     # Remove trial_index / trial_indices from params if present
                     p = params.copy()
@@ -1981,6 +2017,10 @@ class BatchAnalysisEngine:
                         if trace is None:
                             raise ValueError("The selected secondary channel has no matching trial.")
                         p[secondary_param_name] = trace
+                    if p.get("reject_artifacts", False) and "_ensemble_traces" not in p and isinstance(d, np.ndarray):
+                        ens_m = _channel_ensemble_for_len(len(d))
+                        if ens_m is not None:
+                            p["_ensemble_traces"] = ens_m
 
                     analysis_result = AnalysisRegistry.execute(analysis_name, d, t, sampling_rate, **p)
                     res = analysis_result.export_row(

@@ -36,7 +36,7 @@ See [Container Mapping](#container-mapping) and
 | Simultaneous recording group | `SimultaneousRecordingsTable` | One row per `(electrode, trial)` pair |
 | Sequential recording group | `SequentialRecordingsTable` | Groups trials by `stimulus_type` (`current_clamp`, `voltage_clamp`, or `unknown`) |
 | Embedded scalar metrics | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `scalar_metrics` table with columns `channel`, `analysis`, `metric`, `value` |
-| Discrete event arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (`time_s`, optional `amplitude`) from `_raw_arrays` |
+| Discrete event arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (`time_s`, `entity_type`, amplitude, kinetics, AUC) and `{channel}_{analysis}_spikes` tables (separated spike timestamps, peaks, takeoffs, shoulder boundaries, durations) from `_raw_arrays` |
 | Preprocessing audit trail | `/processing/preprocessing` (`ProcessingModule` -> `DynamicTable`) | `preprocessing_steps` table (`timestamp`, `operation`, `parameters`) |
 
 ---
@@ -207,8 +207,14 @@ NWBFile
         metric     : string - scalar metric key
         value      : float64 - finite numeric metric value
       {channel}_{analysis}[_{n}] (DynamicTable - when _raw_arrays["event_times"] exists)
-        time_s     : float64 - discrete event or spike timestamp (s)
-        amplitude  : float64 - event amplitude in channel units (optional)
+        time_s       : float64 - synaptic event peak timestamp (s)
+        entity_type  : string  - extraction identity (subthreshold, spike_tail_subtracted, sharp_vertical_cut)
+        amplitude    : float64 - baseline-subtracted event amplitude in channel units (optional)
+      {channel}_{analysis}_spikes[_{n}] (DynamicTable - when _raw_arrays["separated_spike_times"] exists)
+        time_s       : float64 - separated action potential peak timestamp (s)
+        entity_type  : string  - "spike"
+        peak_value   : float64 - raw signal peak at spike crest
+        takeoff_time_s, shoulder_end_s, duration_ms, takeoff_value, shoulder_value : float64
     preprocessing (ProcessingModule - populated when recording.metadata["processing_history"] exists)
       preprocessing_steps (DynamicTable)
         timestamp  : string - ISO 8601 timestamp when the step was applied
@@ -260,7 +266,7 @@ are passed via `analysis_results`.
 | 11 | Excitability | Spike Train Dynamics | `train_dynamics` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`mean_isi_s`, `cv`, `cv2`, `lv`, `adaptation_index`, `spike_broadening_index`) |
 | 12 | Synaptic Events | Event (Amplitude) | `event_detection_threshold` | `CurrentClampSeries` / `VoltageClampSeries` | `scalar_metrics` `DynamicTable` + `{chan}_event_detection_threshold` event `DynamicTable` (`time_s`, `amplitude`) |
 | 13 | Synaptic Events | Event (Template) | `event_detection_deconvolution` | `CurrentClampSeries` / `VoltageClampSeries` | `scalar_metrics` `DynamicTable` + `{chan}_event_detection_deconvolution` event `DynamicTable` (`time_s`, `amplitude`) |
-| 14 | Evoked Responses | Evoked Sync | `optogenetic_sync` | `CurrentClampSeries` / `VoltageClampSeries` + stimulus series | `scalar_metrics` `DynamicTable` + `{chan}_optogenetic_sync` event `DynamicTable` (`time_s`) |
+| 14 | Evoked Responses | Evoked | `optogenetic_sync` | `CurrentClampSeries` / `VoltageClampSeries` + stimulus series | `scalar_metrics` `DynamicTable` + `{chan}_optogenetic_sync` event `DynamicTable` (`time_s`) |
 | 15 | Evoked Responses | Paired-Pulse Ratio | `paired_pulse_ratio` | `CurrentClampSeries` / `VoltageClampSeries` | `scalar_metrics` `DynamicTable` (`amplitude_raw_pN`, `amplitude_corrected_pN`, `ratio_pN`, `decay_tau_ms_pN`) |
 | 16 | Evoked Responses | Stimulus Train (STP) | `stimulus_train_stp` | `CurrentClampSeries` / `VoltageClampSeries` | `scalar_metrics` `DynamicTable` (`r1_amplitude`, `steady_state_ratio`, `R2/R1` ... `Rn/R1`) |
 

@@ -130,7 +130,7 @@ src/synaptipy/                           # Main package
 │       ├── single_spike.py              # Pillar 2: Spike detection and phase plane
 │       ├── firing_dynamics.py           # Pillar 3: Excitability, burst, train dynamics
 │       ├── synaptic_events.py           # Pillar 4: Threshold and deconvolution events
-│       └── evoked_responses.py          # Pillar 5: Evoked Sync, PPR, Stimulus Train (STP)
+│       └── evoked_responses.py          # Pillar 5: Evoked, PPR, Stimulus Train (STP)
 ├── infrastructure/                      # File I/O and external format adapters
 │   ├── file_readers/                    # Neo and rescue file readers
 │   │   ├── neo_adapter.py               # Header-first NeoAdapter
@@ -201,7 +201,7 @@ added as separate core top-level tabs.
 | 2 - Single Spike Kinetics | `single_spike.py` | `single_spike` | Spike Detection, Phase Plane |
 | 3 - Firing Dynamics | `firing_dynamics.py` | `firing_dynamics` | Excitability, Burst Analysis, Spike Train Dynamics |
 | 4 - Synaptic Events | `synaptic_events.py` | `synaptic_events` | Amplitude (Threshold), Template (Deconvolution) |
-| 5 - Evoked Responses | `evoked_responses.py` | `evoked_responses` | Evoked Sync, Paired-Pulse Ratio, Stimulus Train (STP) |
+| 5 - Evoked Responses | `evoked_responses.py` | `evoked_responses` | Evoked, Paired-Pulse Ratio, Stimulus Train (STP) |
 
 Specialized or domain-specific analyses are implemented as standalone plugins
 in `examples/plugins/` (or `~/.synaptipy/plugins/`), which appear after the

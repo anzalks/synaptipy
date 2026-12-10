@@ -38,7 +38,7 @@ display-only "Plot Selected Trials" value), and **Mark Current Trial** requires
    - [4.11 Spike Train Dynamics](#411-spike-train-dynamics)
    - [4.12 Event Detection: Amplitude](#412-event-detection-amplitude)
    - [4.13 Event Detection: Template](#413-event-detection-template)
-   - [4.14 Evoked Sync](#414-evoked-sync)
+   - [4.14 Evoked](#414-evoked)
    - [4.15 Paired-Pulse Ratio (PPR)](#415-paired-pulse-ratio-ppr)
    - [4.16 Stimulus Train (STP)](#416-stimulus-train-stp)
 5. [Batch Processing](#5-batch-processing)
@@ -237,9 +237,8 @@ that can be applied before any analysis:
 
 | Method | Description |
 |--------|-------------|
-| **Hold** | Replace the artifact window with the last pre-artifact sample value (sample-and-hold) |
-| **Zero** | Set all samples in the artifact window to zero |
-| **Linear** | Linearly interpolate between the last pre-artifact and first post-artifact sample |
+| **Hold / Zero / Linear** | Replace or linearly interpolate a fixed `[onset_time, onset_time + duration_ms]` window |
+| **AnalysePPR (`analyseppr` / `analyseppr_pass2`)** | `10x` cubic-spline upsampling, Symlet-4 (`sym4`) 5-level wavelet onset detection on cross-episode variance, IRLS Tukey bisquare bi-exponential slow-tail fit, per-sweep least-squares fast-core rescaling, and optional Pass-2 pre-onset residual subtraction |
 
 Configure via the `SignalProcessingPipeline` API:
 
@@ -612,7 +611,7 @@ evoked-response studies.
 | **Spike Analysis** (`single_spike`) | [4.7 Spike Detection](#47-spike-detection), [4.8 Phase Plane](#48-phase-plane-analysis) |
 | **Excitability** (`firing_dynamics`) | [4.9 Excitability (F-I Curve)](#49-excitability-f-i-curve), [4.10 Burst Analysis](#410-burst-analysis), [4.11 Spike Train Dynamics](#411-spike-train-dynamics) |
 | **Synaptic Events** (`synaptic_events`) | [4.12 Event Detection: Amplitude](#412-event-detection-amplitude), [4.13 Event Detection: Template](#413-event-detection-template) |
-| **Evoked Responses** (`evoked_responses`) | [4.14 Evoked Sync](#414-evoked-sync), [4.15 Paired-Pulse Ratio](#415-paired-pulse-ratio-ppr), [4.16 Stimulus Train (STP)](#416-stimulus-train-stp) |
+| **Evoked Responses** (`evoked_responses`) | [4.14 Evoked](#414-evoked), [4.15 Paired-Pulse Ratio](#415-paired-pulse-ratio-ppr), [4.16 Stimulus Train (STP)](#416-stimulus-train-stp) |
 
 ![Intrinsic Properties tab](screenshots/analyser_intrinsic_properties.png)
 
@@ -750,7 +749,7 @@ step offset) using bounded non-linear least squares.
 #### Visualization
 
 Red exponential fit curve (`_fit_time`, `_fit_values`) overlaid on the trace,
-plus a cyan `trace_overlay` highlighting the 5 ms pre-stimulus baseline window.
+plus a green dashed baseline `trace_overlay` highlighting the 5 ms pre-stimulus baseline window.
 
 ---
 
@@ -1089,8 +1088,9 @@ adaptive prominence thresholding and quiescent baseline noise estimation. A
 | Rolling Baseline (ms) | `rolling_baseline_window_ms` | float (ms) | Rolling median baseline window (default `100.0`) |
 | Quiescent Noise Floor | `use_quiescent_noise_floor` | bool | Estimate noise from quietest detrended window (default `True`) |
 | Quiescent Window (ms) | `quiescent_window_ms` | float (ms) | Sliding window width for quiescent RMS (default `20.0`, visible when enabled) |
-| Compute Kinetics | `compute_kinetics` | bool | Fit mono-/bi-exponential decays per event (default `False`) |
-| Reject Slope Artifacts | `reject_artifacts` | bool | Mask steep stimulus/capacitive slope transients (default `False`; exposes `artifact_slope_threshold` and `artifact_padding_ms` when enabled) |
+| Compute Kinetics | `compute_kinetics` | bool | Fit rise/decay kinetics and AUC per event (default `True`) |
+| Ignore Spikes | `ignore_spikes` | bool | Separate suprathreshold spikes (`#9467bd` purple markers/spans) from synaptic events via `Spike Tail Subtracted (Fit to Baseline)`, `Sharp Vertical Cut`, or subthreshold-only filtering |
+| Reject Stimulus Artifacts | `reject_artifacts` | bool | Subtract or mask stimulus artefacts (`AnalysePPR (Wavelet + Bi-Exp Subtraction)` default, `AnalysePPR + Pass-2 Residual`, or `Slope Threshold Masking`) |
 
 #### Methods
 
@@ -1135,7 +1135,8 @@ dendritic cable filtering.
 | Rolling Baseline (ms) | `rolling_baseline_window_ms` | float (ms) | Rolling median baseline window (default `100.0`) |
 | Min Event Distance (ms) | `min_event_distance_ms` | float (ms) | Minimum event separation (`0.0` defaults to `tau_decay`) |
 | Kernel Multipliers | `kernel_multipliers` | string | Comma-separated scaling factors for `tau_decay` (default `"1.0, 2.0, 3.0"`) |
-| Reject Slope Artifacts | `reject_artifacts` | bool | Mask steep stimulus/capacitive slope transients (default `False`; exposes `artifact_slope_threshold` and `artifact_padding_ms` when enabled) |
+| Ignore Spikes | `ignore_spikes` | bool | Separate suprathreshold spikes from synaptic events (`Spike Tail Subtracted (Fit to Baseline)` or `Sharp Vertical Cut`) |
+| Reject Stimulus Artifacts | `reject_artifacts` | bool | Subtract or mask stimulus artefacts via `AnalysePPR` wavelet + bi-exponential template subtraction or slope masking (default `False`) |
 
 #### Methods
 
@@ -1156,25 +1157,31 @@ Interactive scatter markers; draggable SD threshold line; artifact overlay.
 
 ---
 
-### 4.14 Evoked Sync
+### 4.14 Evoked
 
-![Evoked Synchronization interface](screenshots/analyser_evoked_responses_evoked_sync.png)
+![Evoked interface](screenshots/analyser_evoked_responses_evoked_sync.png)
 
-**Registry name**: `optogenetic_sync` | **Tab label**: *Evoked Sync*
-**Requires secondary TTL channel** (dropdown to select the optical or electrical trigger channel).
+**Registry name**: `optogenetic_sync` | **Tab label**: *Evoked*
+**Stimulus timing**: Recorded secondary TTL channel (`use_ttl=True`) or manual **First Stim Onset (s)** + **Stim Frequency (Hz)** + **Number of Pulses** (`use_ttl=False`).
 
 #### Parameters
 
 | Parameter | Key | Type | Description |
 |-----------|-----|------|-------------|
+| Detect Stim from TTL | `use_ttl` | bool | Read triggers from TTL channel (`True`) or manual timing (`False`) |
 | TTL Threshold (V) | `ttl_threshold` | float (V) | Binarisation threshold for TTL channel (default `2.5`) |
+| First Stim Onset (s) | `stim_start_s` | float (s) | First pulse onset when `use_ttl=False` (default `0.1`) |
+| Stim Frequency (Hz) | `stim_frequency_hz` | float (Hz) | Pulse train frequency when `use_ttl=False` (default `10.0`) |
+| Number of Pulses | `n_pulses` | int | Pulse count when `use_ttl=False` (default `1`) |
 | Response Window (ms) | `response_window_ms` | float (ms) | Post-stimulus event search window (default `20.0`) |
 | Event Type | `event_detection_type` | choice | `Spikes` / `Events (Threshold)` / `Events (Template)` |
 | Peak Polarity | `response_polarity` | choice | `max` (CC default), `min` (VC default), or `abs` |
 | Amplitude Window (ms) | `amplitude_window_ms` | float (ms) | Post-stimulus peak-amplitude window (default `100.0`) |
-| Baseline Window (ms) | `baseline_window_ms` | float (ms) | Pre-stimulus baseline window (default `5.0`) |
+| Baseline Mode | `baseline_mode` | choice | `Extrapolated Decay`, `Per-Trial (Recording Start)`, or `Individual (Pre-Pulse)` |
+| Pre-Stim Baseline (ms) | `baseline_window_ms` | float (ms) | Pre-stimulus baseline duration before onset (default `5.0`, negative offsets accepted) |
+| Ignore Spikes | `ignore_spikes` | bool | Separate suprathreshold spikes (`spike_cutoff`, `spike_pad_mode`) from PSPs/PSCs via `Spike Tail Subtracted (Fit to Baseline)`, `Sharp Vertical Cut`, or subthreshold-only filtering |
 | Artifact Blanking (ms) | `artifact_blanking_ms` | float (ms) | Post-stimulus blanking window excluded from peak search (default `1.0`) |
-| Reject Slope Artifacts | `reject_artifacts` | bool | Mask high-slope stimulus artifacts before event detection (default `False`) |
+| Reject Stimulus Artifacts | `reject_artifacts` | bool | Subtract electrical stimulus artefacts via `AnalysePPR (Wavelet + Bi-Exp Subtraction)`, `AnalysePPR + Pass-2 Residual`, or `Slope Threshold Masking` (default `False`) |
 
 Mode-specific detection parameters (`spike_threshold`; `event_threshold`,
 `event_direction`, `event_refractory_s`; or `template_kernel_shape`,
@@ -1200,9 +1207,10 @@ on `Event Type`.
 
 #### Visualization
 
-Dashed vertical trigger lines at all TTL stimulus onsets; cyan `trace_overlay`
-curve highlights across every post-stimulus response window; detected event
-markers and red diamond response-peak markers on the trace.
+Dashed vertical trigger lines at all stimulus onsets; Matplotlib Orange (`#ff7f0e`)
+`trace_overlay`, fitted rise/decay curves, and translucent AUC shading; green dashed
+(`#2ca02c`) baseline curves; semi-transparent black (`#000000`, alpha 165) response-peak
+markers; and purple (`#9467bd`) shaded spans and triangle markers for separated spikes.
 
 ---
 
@@ -1247,10 +1255,10 @@ pulses' fitted decays at the current pulse's peak timestamp.
 
 #### Visualization
 
-Dashed vertical trigger lines at all $N$ stimulus onsets; dark green baseline
-`trace_overlay`; cyan response-window `trace_overlay` highlights across all $N$
-pulses; amber exponential decay `event_fit_overlay` per pulse; red diamond
-markers at each peak position.
+Dashed vertical trigger lines at all $N$ stimulus onsets; green dashed (`#2ca02c`)
+baseline trajectory; Matplotlib Orange (`#ff7f0e`) response-window `trace_overlay`,
+exponential `event_fit_overlay`, and translucent AUC fill across all $N$ pulses; and
+semi-transparent black (`#000000`, alpha 165) diamond markers at each peak position.
 
 ---
 
@@ -1294,10 +1302,11 @@ steady-state plasticity and biphasic/facilitation/depression classification.
 
 #### Visualization
 
-Dashed vertical trigger lines at each stimulus onset; cyan response-window
-`trace_overlay` highlights across all pulses; diamond scatter markers at each
-peak; popup `STP Profile` scatter plot of normalised amplitude ($R_n / R_1$) vs.
-pulse number.
+Dashed vertical trigger lines at each stimulus onset; Matplotlib Orange (`#ff7f0e`)
+response-window `trace_overlay`, fitted event curves, and AUC shading across all pulses;
+green dashed (`#2ca02c`) baseline curve; semi-transparent black (`#000000`, alpha 165)
+diamond scatter markers at each peak; popup `STP Profile` scatter plot of normalised
+amplitude ($R_n / R_1$) vs. pulse number.
 
 ![STP popup](screenshots/analyser_evoked_responses_stimulus_train_stp_popup.png)
 

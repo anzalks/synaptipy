@@ -1258,14 +1258,99 @@ $$
 Subtracts the scalar median over `pre_event_window_s = (t_start, t_end)` after
 Steps A and B.
 
-### Step D - Pre-Filter Artifact Interpolation
+### Step D - Pre-Filter Artifact Blanking and `AnalysePPR` Wavelet + Bi-Exponential Template Subtraction
 
-For each stimulus artifact descriptor `{"onset_time": t0, "duration_ms": d}` in
-`artifact_interp_steps`, `signal_processor.blank_artifact(..., method="linear")`
-linearly interpolates across $[t_0, t_0 + d/1000)$. Executing linear artifact
-interpolation **after** baseline zeroing (Step C) and **before** digital
-filtering (Step E) removes sharp stimulus discontinuities prior to convolution,
-preventing Gibbs ringing in IIR filters.
+**Modules:** `core/processing_pipeline.py`, `core/artifact_subtraction.py`, `core/analysis/synaptic_events.py`
+
+For each stimulus artifact descriptor in `artifact_interp_steps`, Step D supports
+either linear/hold blanking (`signal_processor.blank_artifact`, linearly
+interpolating $[t_0, t_0 + d/1000)$ prior to Step E digital filtering to prevent
+Gibbs ringing) or full template subtraction via
+`subtract_stimulus_artifacts_analyseppr` (`method="analyseppr"` or
+`"analyseppr_pass2"`, also exposed interactively under **Reject Stimulus Artifacts**
+across all Synaptic Events and Evoked Responses sub-tabs):
+
+1. **Cubic spline upsampling (`interpolate_to_spline`):** Sweeps and time vectors
+   are resampled by factor $U$ (default $U = 10$) using not-a-knot cubic splines
+   (`scipy.interpolate.CubicSpline(..., bc_type="not-a-knot")`), and stimulus peak
+   indices $p_k$ are aligned within $\pm 10 U$ samples on the ensemble median
+   reference trace.
+2. **Ensemble median fast core and cross-episode variance:** Stimulus-aligned
+   episodes $\mathbf{X} \in \mathbb{R}^{L \times M}$ (spanning $5 U$ samples before
+   each peak through the minimum inter-stimulus interval $L = \Delta p_{\min} + 1$)
+   yield the polarity-oriented ensemble median $\mathbf{m}$ (with slow capacitive
+   tail oriented $\le 0$). After masking the initial fast spike $[1 : i_{\text{init}}]$
+   and refining the fast-core boundary $i_{\text{min}}$ from the top-3 prominence
+   local minima (`prominence_local_minima`, advancing to $0.9\,m(i_{\text{min}})$),
+   cross-episode sample standard deviation is baseline-zeroed at its 10th
+   percentile:
+   $$
+   \sigma_{\text{ev}}(j) = \sqrt{\frac{1}{M_j - 1} \sum_{k} \bigl(X_{j,k} - \bar{X}_j\bigr)^2} - P_{10}\!\bigl(\sigma_{\text{ev}}\bigr)
+   $$
+3. **Orthogonal Symlet-4 (`sym4`) 5-level DWT onset (`find_onset_with_wavelet`):**
+   $\sigma_{\text{ev}}$ is decomposed through a 5-level discrete wavelet transform
+   using the 8-tap orthogonal Daubechies least-asymmetric `sym4` quadrature mirror
+   filter bank with half-point symmetric boundary extension (`sym4_wavedec`),
+   reconstructed to scale $s \in \{3, 4\}$ approximation coefficients
+   (`sym4_appcoef`), smoothed with a shrinking-edge sliding median of width $3 U$
+   (`matlab_movmedian`), and minimum-subtracted to $\tilde{\mathbf{c}}$. Postsynaptic
+   event onset $i_{\text{onset}}$ is located at the first coefficient index $\ge \lfloor i_{\text{min}}/5 \rfloor + 1$
+   exceeding $3\,\operatorname{std}(\tilde{\mathbf{c}}, \text{ddof}=1)$ (falling back
+   to the $20\%$ baseline-to-peak rise crossing when low-SNR responses remain below
+   $3\,\text{SD}$).
+4. **Leverage-adjusted IRLS Tukey bisquare bounded bi-exponential solver (`fit_exp2_tukey_bisquare`):**
+   Samples inside the fast core $[1 : i_{\text{min}}]$, biological response window
+   $[i_{\text{onset}} : L - 50 U]$, and trailing boundary $[L - 100 : L]$ are
+   excluded so only the pure pre-onset capacitive shoulder and late post-response
+   tail are fitted to:
+   $$
+   f(t; a, b, c, d) = a e^{b t} + c e^{d t}, \qquad a \le 0,\; b \le 0,\; c \le 0,\; d \le 0
+   $$
+   At each Iteratively Reweighted Least Squares (IRLS) step, Trust-Region Reflective
+   nonlinear least squares (`scipy.optimize.least_squares(..., method="trf")` with
+   exact analytic $N \times 4$ Jacobian $\mathbf{J} = \mathbf{Q}\mathbf{R}$) updates
+   parameters using leverage-adjusted residuals
+   $r_{\text{adj}, i} = r_i / \sqrt{1 - h_i}$ ($h_i = \sum_q Q_{iq}^2$), MAD scale
+   $\hat{s} = \operatorname{median}(|r_{\text{adj}}|_{(5):}) / 0.6745$, and Tukey
+   bisquare weights ($c_{\text{bi}} = 4.685$):
+   $$
+   w_i = \begin{cases}
+   \bigl(1 - u_i^2\bigr)^2 & |u_i| < 1 \\
+   0 & |u_i| \ge 1
+   \end{cases}, \qquad u_i = \frac{r_{\text{adj}, i}}{4.685\,\hat{s}}
+   $$
+5. **Fast-core stitching, least-squares access-resistance rescaling, and Pass-2 residual:**
+   The template preserves $\mathbf{m}_{1:i_{\text{min}}-1}$ over the fast core and
+   stitches $f(t)$ for $t \ge i_{\text{min}}$ (evaluating $f(t)$ out to $5 L$ on the
+   final pulse of each sweep). Each episode's fast-core projection
+   $$
+   \alpha_k = \frac{\mathbf{m}_{1:i_{\text{min}}}^\top \mathbf{X}_{1:i_{\text{min}},\, k}}{\mathbf{m}_{1:i_{\text{min}}}^\top \mathbf{m}_{1:i_{\text{min}}}}
+   $$
+   is block-median smoothed across pulses within each sweep to track access-resistance
+   drift. When Pass-2 correction is active, the median residual
+   $\mathbf{r}_{\text{pass1}} = \operatorname{nanmedian}(\mathbf{X} - \alpha \hat{\mathbf{m}})$
+   is zeroed for $j \ge i_{\text{onset}}$ (preserving the biological response) and
+   subtracted before cubic-spline downsampling back to the native time grid.
+
+### Step D.2 - Variance-Guided Spike and Synaptic Event Separation
+
+When suprathreshold action potentials ride on postsynaptic potentials (`ignore_spikes=True`),
+spikes and synaptic events retain separate identities (`extract_separated_spikes_summary`
+and `characterize_detected_events`):
+
+- **Takeoff and shoulder boundaries:** Full-trace `sym4` level-3 wavelet approximation
+  envelopes (`compute_trace_variance_profiles`) and cross-spike ensemble standard
+  deviation wavelet onsets (`_estimate_ensemble_spike_shoulder_n`) locate AP takeoff
+  $s_i$ and the post-repolarization transition $e_i$ back onto the underlying PSP
+  shoulder without letting spikes bias `Individual` or `Extrapolated Decay` baselines.
+- **Dual extraction modes:** `Spike Tail Subtracted (Fit to Baseline)` fits a
+  $C^1$-matched bi-exponential rise-and-decay curve across unmasked pre-spike foot
+  and post-spike shoulder samples down to the active baseline, whereas
+  `Sharp Vertical Cut` (`_build_sharp_vertical_cut_waveform`) drops vertically to
+  the active baseline across $[s_i, e_i]$ so zero area is bridged across the excised
+  action potential. Both waveforms and separated spike records export via
+  `<stem>_events.csv`, `<stem>_spikes.csv`, `<stem>_cleaned_trace.csv`, and NWB
+  `{channel}_{analysis}_spikes` `DynamicTable` containers.
 
 ### Step E - Signal Filtering
 
@@ -1286,7 +1371,7 @@ corresponding to a module-level aggregator entry in `AnalysisRegistry`:
 | 2 | `single_spike` | Spike Analysis | Spike Detection, Phase Plane |
 | 3 | `firing_dynamics` | Excitability | Excitability, Burst Analysis, Spike Train Dynamics |
 | 4 | `synaptic_events` | Synaptic Events | Event (Amplitude), Event (Template) |
-| 5 | `evoked_responses` | Evoked Responses | Evoked Sync, Paired-Pulse Ratio, Stimulus Train (STP) |
+| 5 | `evoked_responses` | Evoked Responses | Evoked, Paired-Pulse Ratio, Stimulus Train (STP) |
 
 Leaf registrations (e.g. `spike_detection`, `phase_plane_analysis`) are covered
 by their parent module tab via `MetadataDrivenAnalysisTab.get_covered_analysis_names()`

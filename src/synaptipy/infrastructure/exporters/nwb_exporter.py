@@ -377,6 +377,58 @@ class NWBExporter:
         warning = "WARNING: No stimulus waveform captured during acquisition; command waveform is unavailable."
         return None, warning
 
+    @staticmethod
+    def _add_separated_spike_table_to_pm(
+        pm: Any,
+        raw: Dict[str, Any],
+        chan_label: str,
+        analysis_label: str,
+        table_counts: Dict[str, int],
+    ) -> None:
+        """Write an independent ``{chan}_{analysis}_spikes`` DynamicTable when separated spikes exist."""
+        sp_times_raw = raw.get("separated_spike_times")
+        if sp_times_raw is None:
+            return
+        sp_times = np.asarray(sp_times_raw, dtype=np.float64)
+        if sp_times.ndim != 1 or len(sp_times) == 0:
+            return
+
+        base_sp_name = f"{chan_label}_{analysis_label}_spikes"
+        sfx = table_counts.get(base_sp_name, 0)
+        table_counts[base_sp_name] = sfx + 1
+        sp_tbl_name = f"{base_sp_name}_{sfx}" if sfx else base_sp_name
+        n_sp = len(sp_times)
+
+        sp_dt = DynamicTable(
+            name=sp_tbl_name,
+            description=f"Separated suprathreshold spikes for channel={chan_label}, analysis={analysis_label}.",
+        )
+        sp_dt.add_column(name="time_s", description="Action potential peak time in seconds relative to sweep onset.")
+        sp_specs = (
+            ("peak_value", raw.get("separated_spike_peaks"), "Raw signal value at spike peak."),
+            ("threshold_value", raw.get("separated_spike_thresholds"), "Spike takeoff threshold in channel units."),
+            ("amplitude", raw.get("separated_spike_amplitudes"), "Spike peak minus takeoff threshold amplitude."),
+            ("half_width_ms", raw.get("separated_spike_half_widths_ms"), "Spike full-width at half-maximum (ms)."),
+            ("cut_start_s", raw.get("separated_spike_cut_starts_s"), "Start of excised spike window (s)."),
+            ("shoulder_end_s", raw.get("separated_spike_shoulder_ends_s"), "Spike-to-event shoulder timestamp (s)."),
+            ("stim_to_peak_ms", raw.get("separated_spike_stim_to_peak_ms"), "Stimulus-to-spike-peak latency (ms)."),
+        )
+        valid_sp_cols: List[Tuple[str, np.ndarray]] = []
+        for col_n, raw_col, col_desc in sp_specs:
+            if raw_col is None:
+                continue
+            c_arr = np.asarray(raw_col, dtype=np.float64)
+            if c_arr.ndim == 1 and len(c_arr) == n_sp:
+                sp_dt.add_column(name=col_n, description=col_desc)
+                valid_sp_cols.append((col_n, c_arr))
+        for r_i in range(n_sp):
+            r_kw = {"time_s": float(sp_times[r_i])}
+            for col_n, c_arr in valid_sp_cols:
+                r_kw[col_n] = float(c_arr[r_i])
+            sp_dt.add_row(**r_kw)
+        pm.add(sp_dt)
+        log.debug("NWB ProcessingModule: added separated spike table '%s' (%d rows)", sp_tbl_name, n_sp)
+
     def export(  # noqa: C901
         self,
         recording: Recording,
@@ -790,6 +842,13 @@ class NWBExporter:
                         raw = row.get("_raw_arrays") if isinstance(row, dict) else None
                         if not isinstance(raw, dict):
                             continue
+                        chan_label = row.get("channel_name") or row.get("channel") or "ch"
+                        analysis_label = (
+                            row.get("analysis") or row.get("analysis_type") or row.get("analysis_name") or "events"
+                        )
+                        NWBExporter._add_separated_spike_table_to_pm(
+                            pm, raw, str(chan_label), str(analysis_label), _table_counts
+                        )
                         event_times = (
                             raw.get("peak_times")
                             if "event_aucs" in raw and "peak_times" in raw
@@ -804,11 +863,6 @@ class NWBExporter:
                             event_amplitudes = raw.get("spike_amplitudes")
                         if event_times is None:
                             continue
-                        # Derive a unique table name from channel/analysis metadata
-                        chan_label = row.get("channel_name") or row.get("channel") or "ch"
-                        analysis_label = (
-                            row.get("analysis") or row.get("analysis_type") or row.get("analysis_name") or "events"
-                        )
                         base_name = f"{chan_label}_{analysis_label}"
                         suffix = _table_counts.get(base_name, 0)
                         _table_counts[base_name] = suffix + 1
@@ -821,8 +875,29 @@ class NWBExporter:
                             description=(f"Discrete events for channel={chan_label}, " f"analysis={analysis_label}."),
                         )
                         dt.add_column(name="time_s", description="Event peak time in seconds relative to sweep onset.")
+                        raw_ev_types = raw.get("event_types")
+                        ev_type_list: Optional[List[str]] = None
+                        if isinstance(raw_ev_types, (list, tuple, np.ndarray)) and len(raw_ev_types) == n_ev_rows:
+                            ev_type_list = [
+                                str(x)
+                                for x in (
+                                    raw_ev_types.tolist() if isinstance(raw_ev_types, np.ndarray) else raw_ev_types
+                                )
+                            ]
+                            dt.add_column(
+                                name="entity_type",
+                                description=(
+                                    "Synaptic event extraction identity "
+                                    "(subthreshold, spike_tail_subtracted, sharp_vertical_cut)."
+                                ),
+                            )
                         extra_nwb_specs = (
                             ("amplitude", event_amplitudes, "Baseline-subtracted event amplitude in channel units."),
+                            (
+                                "fitted_amplitude",
+                                raw.get("event_fitted_amplitudes"),
+                                "Fitted rise-and-decay curve peak amplitude in channel units.",
+                            ),
                             ("peak_value", raw.get("event_peaks"), "Raw signal value at event peak."),
                             (
                                 "local_baseline",
@@ -835,6 +910,8 @@ class NWBExporter:
                             ("tau_rise_ms", raw.get("event_tau_rise_ms"), "Exponential rise time constant (ms)."),
                             ("decay_time_90_10_ms", raw.get("event_decay_times_ms"), "90-10% decay time (ms)."),
                             ("tau_decay_ms", raw.get("event_tau_decay_ms"), "Exponential decay time constant (ms)."),
+                            ("tau_fast_ms", raw.get("event_tau_fast_ms"), "Fast bi-exponential decay constant (ms)."),
+                            ("tau_slow_ms", raw.get("event_tau_slow_ms"), "Slow bi-exponential decay constant (ms)."),
                             ("fwhm_ms", raw.get("event_fwhm_ms"), "Full-width at half-maximum (ms)."),
                             ("auc", raw.get("event_aucs"), "Event area under the curve (<unit>*ms)."),
                             ("charge", raw.get("event_charges"), "Signed event integral (<unit>*s)."),
@@ -848,7 +925,9 @@ class NWBExporter:
                                 dt.add_column(name=col_n, description=col_desc)
                                 valid_extra_cols.append((col_n, c_arr))
                         for r_idx in range(n_ev_rows):
-                            row_kw = {"time_s": float(times_arr[r_idx])}
+                            row_kw: Dict[str, Any] = {"time_s": float(times_arr[r_idx])}
+                            if ev_type_list is not None:
+                                row_kw["entity_type"] = ev_type_list[r_idx]
                             for col_n, c_arr in valid_extra_cols:
                                 row_kw[col_n] = float(c_arr[r_idx])
                             dt.add_row(**row_kw)

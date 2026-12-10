@@ -85,6 +85,8 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         self._create_hv_lines_tab()
         self._create_trace_overlay_tab()
         self._create_event_fit_overlay_tab()
+        self._create_baseline_overlay_tab()
+        self._create_blanked_spike_tab()
 
         # --- Performance Option ---
         performance_group = QtWidgets.QGroupBox("Performance")
@@ -512,8 +514,8 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         ol = QtWidgets.QHBoxLayout(opacity_group)
         self.event_fit_overlay_opacity_slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self.event_fit_overlay_opacity_slider.setRange(0, 100)
-        self.event_fit_overlay_opacity_slider.setValue(80)
-        self.event_fit_overlay_opacity_label = QtWidgets.QLabel("80%")
+        self.event_fit_overlay_opacity_slider.setValue(95)
+        self.event_fit_overlay_opacity_label = QtWidgets.QLabel("95%")
         self.event_fit_overlay_opacity_slider.valueChanged.connect(
             lambda v: self.event_fit_overlay_opacity_label.setText(f"{v}%")
         )
@@ -526,6 +528,85 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         layout.addStretch()
         self.tab_widget.addTab(tab, "Event Fit Overlay")
 
+    def _create_baseline_overlay_tab(self):
+        """Create tab for baseline / extrapolated baseline curve overlay styling."""
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+
+        color_group = QtWidgets.QGroupBox("Color")
+        cl = QtWidgets.QHBoxLayout(color_group)
+        self.baseline_overlay_color_combo = QtWidgets.QComboBox()
+        self._populate_color_combo(self.baseline_overlay_color_combo)
+        cl.addWidget(QtWidgets.QLabel("Baseline Color:"))
+        cl.addWidget(self.baseline_overlay_color_combo)
+        cl.addStretch()
+        layout.addWidget(color_group)
+
+        width_group = QtWidgets.QGroupBox("Line Width")
+        wl = QtWidgets.QHBoxLayout(width_group)
+        self.baseline_overlay_width_combo = QtWidgets.QComboBox()
+        self._populate_width_combo(self.baseline_overlay_width_combo)
+        wl.addWidget(QtWidgets.QLabel("Width (pts):"))
+        wl.addWidget(self.baseline_overlay_width_combo)
+        wl.addStretch()
+        layout.addWidget(width_group)
+
+        opacity_group = QtWidgets.QGroupBox("Opacity")
+        ol = QtWidgets.QHBoxLayout(opacity_group)
+        self.baseline_overlay_opacity_combo = QtWidgets.QComboBox()
+        self._populate_opacity_combo(self.baseline_overlay_opacity_combo)
+        ol.addWidget(QtWidgets.QLabel("Opacity:"))
+        ol.addWidget(self.baseline_overlay_opacity_combo)
+        ol.addStretch()
+        layout.addWidget(opacity_group)
+
+        style_group = QtWidgets.QGroupBox("Line Style")
+        stl = QtWidgets.QHBoxLayout(style_group)
+        self.baseline_overlay_style_combo = QtWidgets.QComboBox()
+        self._populate_line_style_combo(self.baseline_overlay_style_combo)
+        stl.addWidget(QtWidgets.QLabel("Line Style:"))
+        stl.addWidget(self.baseline_overlay_style_combo)
+        stl.addStretch()
+        layout.addWidget(style_group)
+
+        layout.addStretch()
+        self.tab_widget.addTab(tab, "Baseline Overlay")
+
+    def _create_blanked_spike_tab(self):
+        """Create customization tab for blanked spike regions and excluded suprathreshold spike area."""
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+
+        color_group = QtWidgets.QGroupBox("Blanked Spike Shade Color")
+        cl = QtWidgets.QHBoxLayout(color_group)
+        self.blanked_spike_color_combo = QtWidgets.QComboBox()
+        self._populate_color_combo(self.blanked_spike_color_combo)
+        cl.addWidget(QtWidgets.QLabel("Color:"))
+        cl.addWidget(self.blanked_spike_color_combo)
+        cl.addStretch()
+        layout.addWidget(color_group)
+
+        opacity_group = QtWidgets.QGroupBox("Blanked Area Opacity")
+        ol = QtWidgets.QHBoxLayout(opacity_group)
+        self.blanked_spike_opacity_combo = QtWidgets.QComboBox()
+        self._populate_opacity_combo(self.blanked_spike_opacity_combo)
+        ol.addWidget(QtWidgets.QLabel("Opacity:"))
+        ol.addWidget(self.blanked_spike_opacity_combo)
+        ol.addStretch()
+        layout.addWidget(opacity_group)
+
+        style_group = QtWidgets.QGroupBox("Outline Style")
+        stl = QtWidgets.QHBoxLayout(style_group)
+        self.blanked_spike_style_combo = QtWidgets.QComboBox()
+        self._populate_line_style_combo(self.blanked_spike_style_combo)
+        stl.addWidget(QtWidgets.QLabel("Line Style:"))
+        stl.addWidget(self.blanked_spike_style_combo)
+        stl.addStretch()
+        layout.addWidget(style_group)
+
+        layout.addStretch()
+        self.tab_widget.addTab(tab, "Blanked Spikes")
+
     def _populate_line_style_combo(self, combo: QtWidgets.QComboBox):
         """Populate a line-style combo box."""
         for name, val in [("Solid", "solid"), ("Dash", "dash"), ("Dot", "dot"), ("Dash-Dot", "dashdot")]:
@@ -537,6 +618,8 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         colors = [
             ("Matplotlib Blue", "#377eb8"),  # Original matplotlib blue
             ("Matplotlib Orange", "#ff7f0e"),  # Standard matplotlib tab:orange
+            ("Matplotlib Green", "#2ca02c"),  # Standard matplotlib tab:green
+            ("Matplotlib Purple", "#9467bd"),  # Standard matplotlib tab:purple
             ("Black", "black"),
             ("White", "white"),
             ("Red (High Contrast)", "#e41a1c"),
@@ -575,7 +658,7 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
 
     def _populate_opacity_combo(self, combo: QtWidgets.QComboBox):
         """Populate an opacity combo box with opacity options."""
-        opacities = [20, 30, 40, 50, 60, 70, 80, 90, 100]
+        opacities = [15, 20, 25, 30, 40, 50, 60, 70, 80, 85, 90, 95, 100]
 
         for opacity in opacities:
             combo.addItem(f"{opacity}%", opacity)
@@ -614,7 +697,7 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
             # AUC fill preferences
             auc = self.current_preferences.get("auc_fill", {})
             self._set_combo_value(self.auc_color_combo, auc.get("color", "#ff7f0e"))
-            self._set_combo_value(self.auc_opacity_combo, auc.get("opacity", 40))
+            self._set_combo_value(self.auc_opacity_combo, auc.get("opacity", 25))
 
             # H/V lines preferences
             hvl = self.current_preferences.get("hv_lines", {})
@@ -626,14 +709,27 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
             # Trace overlay preferences
             tov = self.current_preferences.get("trace_overlay", {})
             self._set_combo_value(self.trace_overlay_color_combo, tov.get("color", "#ff7f0e"))
-            self._set_combo_value(self.trace_overlay_width_combo, tov.get("width", 3))
-            self.trace_overlay_opacity_slider.setValue(int(tov.get("opacity", 85)))
+            self._set_combo_value(self.trace_overlay_width_combo, tov.get("width", 2.5))
+            self.trace_overlay_opacity_slider.setValue(int(tov.get("opacity", 60)))
 
             # Event fit overlay preferences
             efo = self.current_preferences.get("event_fit_overlay", {})
-            self._set_combo_value(self.event_fit_overlay_color_combo, efo.get("color", "#ff9900"))
-            self._set_combo_value(self.event_fit_overlay_width_combo, efo.get("width", 2))
-            self.event_fit_overlay_opacity_slider.setValue(int(efo.get("opacity", 80)))
+            self._set_combo_value(self.event_fit_overlay_color_combo, efo.get("color", "#ff7f0e"))
+            self._set_combo_value(self.event_fit_overlay_width_combo, efo.get("width", 2.5))
+            self.event_fit_overlay_opacity_slider.setValue(int(efo.get("opacity", 95)))
+
+            # Baseline overlay preferences
+            blo = self.current_preferences.get("baseline_overlay", {})
+            self._set_combo_value(self.baseline_overlay_color_combo, blo.get("color", "#2ca02c"))
+            self._set_combo_value(self.baseline_overlay_width_combo, blo.get("width", 2))
+            self._set_combo_value(self.baseline_overlay_opacity_combo, blo.get("opacity", 85))
+            self._set_combo_value(self.baseline_overlay_style_combo, blo.get("line_style", "dash"))
+
+            # Blanked spike preferences
+            bsp = self.current_preferences.get("blanked_spike", {})
+            self._set_combo_value(self.blanked_spike_color_combo, bsp.get("color", "#9467bd"))
+            self._set_combo_value(self.blanked_spike_opacity_combo, bsp.get("opacity", 28))
+            self._set_combo_value(self.blanked_spike_style_combo, bsp.get("line_style", "dot"))
 
             log.debug("Current preferences loaded into UI")
         except Exception as e:
@@ -741,6 +837,33 @@ class PlotCustomizationDialog(QtWidgets.QDialog):
         )
         self.event_fit_overlay_opacity_slider.valueChanged.connect(
             lambda v: self._update_advanced("event_fit_overlay", "opacity", v)
+        )
+        # Baseline overlay controls
+        self.baseline_overlay_color_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced("baseline_overlay", "color", self.baseline_overlay_color_combo.currentData())
+        )
+        self.baseline_overlay_width_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced("baseline_overlay", "width", self.baseline_overlay_width_combo.currentData())
+        )
+        self.baseline_overlay_opacity_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced(
+                "baseline_overlay", "opacity", self.baseline_overlay_opacity_combo.currentData()
+            )
+        )
+        self.baseline_overlay_style_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced(
+                "baseline_overlay", "line_style", self.baseline_overlay_style_combo.currentData()
+            )
+        )
+        # Blanked spike controls
+        self.blanked_spike_color_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced("blanked_spike", "color", self.blanked_spike_color_combo.currentData())
+        )
+        self.blanked_spike_opacity_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced("blanked_spike", "opacity", self.blanked_spike_opacity_combo.currentData())
+        )
+        self.blanked_spike_style_combo.currentIndexChanged.connect(
+            lambda: self._update_advanced("blanked_spike", "line_style", self.blanked_spike_style_combo.currentData())
         )
 
     def _update_advanced(self, group: str, key: str, value: Any):

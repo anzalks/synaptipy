@@ -46,7 +46,19 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
-from synaptipy.core.analysis.synaptic_events import characterize_detected_events
+from synaptipy.core.analysis.synaptic_events import (
+    SHARED_ARTIFACT_REJECTION_UI_PARAMS,
+    _OPTIONAL_EVENT_TTL_CHANNEL,
+    _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
+    _merge_reconstructed_spiked_events,
+    build_blanked_spike_overlays,
+    build_spike_exclusion_mask,
+    characterize_detected_events,
+    compute_baseline_curves_for_events,
+    interpolate_masked_transients,
+    prepare_artifact_corrected_trace_and_masks,
+    resolve_optional_event_stim_onsets,
+)
 
 log = logging.getLogger(__name__)
 _loaded_miniml_core_path: Optional[str] = None
@@ -351,6 +363,15 @@ def run_miniml_detection(  # noqa: C901
     convolve_win: int = 0,
     gradient_convolve_win: int = 0,
     channel_units: str = "pA",
+    baseline_mode: str = "Individual (Pre-Event)",
+    baseline_window_ms: float = 5.0,
+    extend_to_baseline: bool = True,
+    ignore_spikes: bool = False,
+    spike_cutoff: float = -20.0,
+    spike_pad_ms: float = 8.0,
+    spiked_event_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+    spike_pad_mode: str = "Auto (Derivative Knee)",
+    stim_onsets: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """Run miniML inference on a single trial and return baseline-subtracted event metrics."""
     validation_err = _validate_miniml_inputs(data, time, sampling_rate, model_path)
@@ -368,9 +389,23 @@ def run_miniml_detection(  # noqa: C901
     _save_miniml_paths(resolved_core, active_model)
     log.info("miniML: libraries imported from '%s'", resolved_core)
 
+    spike_mask, n_spikes, spike_eps = (
+        build_spike_exclusion_mask(
+            data,
+            sampling_rate,
+            spike_cutoff=spike_cutoff,
+            polarity=direction,
+            post_spike_ms=spike_pad_ms,
+            spike_pad_mode=spike_pad_mode,
+        )
+        if ignore_spikes
+        else (np.zeros(len(data), dtype=bool), 0, [])
+    )
+    infer_data = interpolate_masked_transients(data, spike_mask) if (ignore_spikes and n_spikes > 0) else data
+
     try:
         sampling_interval = 1.0 / sampling_rate  # seconds per sample
-        trace = _build_minitrace(MiniTrace, data, sampling_interval, y_unit=str(channel_units or ""))
+        trace = _build_minitrace(MiniTrace, infer_data, sampling_interval, y_unit=str(channel_units or ""))
         log.info(
             "miniML: trace - %.3f s at %.0f Hz (%d samples)",
             float(time[-1] - time[0]),
@@ -416,8 +451,10 @@ def run_miniml_detection(  # noqa: C901
     raw_locs = getattr(detector, "event_locations", None)
     ev_locs = np.asarray(raw_locs if raw_locs is not None else [], dtype=np.int64)
     valid_mask = (ev_locs >= 0) & (ev_locs < len(data))
+    if ignore_spikes and n_spikes > 0 and len(ev_locs) > 0:
+        valid_mask = valid_mask & (~spike_mask[np.clip(ev_locs, 0, len(data) - 1)])
     ev_times, ev_peaks, ev_amps = _extract_event_positions_and_amplitudes(
-        detector, data, time, ev_locs, valid_mask, direction, window_size, sampling_interval
+        detector, infer_data, time, ev_locs, valid_mask, direction, window_size, sampling_interval
     )
     mean_rise_ms, mean_halfdecay_ms = _extract_optional_kinetics_ms(detector)
 
@@ -451,13 +488,73 @@ def run_miniml_detection(  # noqa: C901
         if len(ev_times) > 0
         else np.array([], dtype=int)
     )
+    if ignore_spikes and n_spikes > 0 and len(pk_idx_arr) > 0:
+        keep_pk = ~spike_mask[pk_idx_arr]
+        pk_idx_arr = pk_idx_arr[keep_pk]
+        ev_times = [t_v for t_v, k_b in zip(ev_times, keep_pk) if k_b]
+        ev_peaks = [float(data[p_i]) for p_i in pk_idx_arr]
+        ev_amps = [a_v for a_v, k_b in zip(ev_amps, keep_pk) if k_b]
+
+    sp_low = str(spiked_event_mode or "").strip().lower()
+    do_reconstruct = ignore_spikes and ("exclude" not in sp_low and "subthreshold only" not in sp_low)
+    if do_reconstruct and spike_eps:
+        pk_idx_arr, bl_bundle, rec_map = _merge_reconstructed_spiked_events(
+            data,
+            time,
+            sampling_rate,
+            pk_idx_arr,
+            spike_eps,
+            direction,
+            baseline_mode,
+            stim_onsets,
+            spike_mask,
+            pre_stim_ms=baseline_window_ms,
+            removal_mode=spiked_event_mode,
+        )
+    else:
+        rec_map = {}
+        bl_bundle = compute_baseline_curves_for_events(
+            data=data,
+            time=time,
+            sampling_rate=sampling_rate,
+            peak_indices=pk_idx_arr,
+            polarity=direction,
+            baseline_mode=baseline_mode,
+            stim_onsets_s=stim_onsets,
+            pre_stim_ms=baseline_window_ms,
+            spike_episodes=spike_eps,
+            exclusion_mask=(spike_mask if ignore_spikes else None),
+        )
     char = characterize_detected_events(
         data=data,
         time=time,
         sampling_rate=sampling_rate,
         peak_indices=pk_idx_arr,
         polarity=direction,
+        local_baselines=bl_bundle["local_baselines"],
+        baseline_curves=bl_bundle["baseline_curves"],
+        stim_onsets_s=stim_onsets,
+        exclusion_mask=(spike_mask if ignore_spikes else None),
+        extend_to_baseline=bool(extend_to_baseline or ignore_spikes),
+        reconstructed_map=rec_map,
     )
+    blanked_ov = build_blanked_spike_overlays(
+        data,
+        time,
+        spike_eps if ignore_spikes else None,
+        rec_map,
+        sampling_rate=sampling_rate,
+        polarity=direction,
+        spike_cutoff=spike_cutoff,
+        stim_onsets_s=stim_onsets,
+        baseline_bundle=bl_bundle,
+        removal_mode=spiked_event_mode,
+    )
+    if do_reconstruct and rec_map:
+        ev_times = list(char["arrays"]["event_times"])
+        ev_peaks = list(char["arrays"]["event_peaks"])
+        ev_amps = list(char["arrays"]["event_local_amplitudes"])
+        freq = float(len(ev_times)) / duration if duration > 0 else 0.0
     cs = char["summary"]
     eff_rise_ms = (
         mean_rise_ms
@@ -467,6 +564,8 @@ def run_miniml_detection(  # noqa: C901
 
     metrics: Dict[str, Any] = {
         "Event_Count": len(ev_times),
+        "Spikes_Ignored_Count": n_spikes if ignore_spikes else 0,
+        "Resting_Baseline": round(float(bl_bundle["resting_baseline"]), 4),
         "Frequency_Hz": round(freq, 2),
         "Model_Used": model_label,
         f"Mean_Amplitude_{amp_suffix}": mean_amp,
@@ -488,6 +587,7 @@ def run_miniml_detection(  # noqa: C901
         "Mean_Score": mean_score,
         "Min_Score": min_score,
         **char["arrays"],
+        **blanked_ov,
         "event_amplitudes": list(ev_amps),
     }
     warnings_list: List[str] = []
@@ -501,10 +601,13 @@ def run_miniml_detection(  # noqa: C901
         "module_used": "miniml_events",
         "metrics": metrics,
         "warnings": warnings_list,
+        "_stim_onsets": (stim_onsets.tolist() if stim_onsets is not None and len(stim_onsets) > 0 else None),
         "_event_times": ev_times,
         "_event_peaks": ev_peaks,
         "_event_scores": ev_scores,
         "_event_amplitudes": ev_amps,
+        "_baseline_curve_x": bl_bundle["_baseline_curve_x"],
+        "_baseline_curve_y": bl_bundle["_baseline_curve_y"],
         "_event_window_starts_s": char["overlays"]["_event_window_starts_s"],
         "_event_window_ends_s": char["overlays"]["_event_window_ends_s"],
         "_event_int_x": char["overlays"]["_event_int_x"],
@@ -512,6 +615,7 @@ def run_miniml_detection(  # noqa: C901
         "_event_int_base": char["overlays"]["_event_int_base"],
         "_event_fit_times": char["overlays"]["_event_fit_times"],
         "_event_fit_values": char["overlays"]["_event_fit_values"],
+        **blanked_ov,
     }
 
 
@@ -523,6 +627,7 @@ _DEFAULT_CORE_PATH, _DEFAULT_MODEL_PATH = _load_saved_miniml_paths()
     label="miniML Events",
     expects_list=False,
     supported_channel_units=("pA", "nA", "uA", "A", "mV", "V", "uV"),
+    requires_secondary_channel=_OPTIONAL_EVENT_TTL_CHANNEL,
     run_button=True,
     ui_params=[
         {
@@ -566,6 +671,7 @@ _DEFAULT_CORE_PATH, _DEFAULT_MODEL_PATH = _load_saved_miniml_paths()
             "default_by_clamp_mode": {"voltage_clamp": "negative", "current_clamp": "positive"},
             "tooltip": "negative = inward currents/IPSPs; positive = depolarizing EPSPs/outward currents.",
         },
+        *_SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
         {
             "name": "batch_size",
             "label": "Batch Size:",
@@ -612,13 +718,21 @@ _DEFAULT_CORE_PATH, _DEFAULT_MODEL_PATH = _load_saved_miniml_paths()
             "max": 1000,
             "tooltip": "Gradient smoothing window in samples (0 = automatic miniML rate-adaptive filter).",
         },
+        *SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     ],
     plots=[
+        {"type": "vlines", "data": "_stim_onsets"},
+        {"type": "blanked_spike_overlay"},
         {
             "type": "fill_between",
             "x": "_event_int_x",
             "y1": "_event_int_y",
             "y2": "_event_int_base",
+        },
+        {
+            "type": "baseline_curve_overlay",
+            "times_key": "_baseline_curve_x",
+            "values_key": "_baseline_curve_y",
         },
         {
             "type": "trace_overlay",
@@ -634,10 +748,11 @@ _DEFAULT_CORE_PATH, _DEFAULT_MODEL_PATH = _load_saved_miniml_paths()
             "type": "markers",
             "x": "_event_times",
             "y": "_event_peaks",
-            "color": "r",
+            "role": "primary",
             "symbol": "o",
             "tooltip": "miniML Detected Events",
         },
+        {"type": "artifact_overlay"},
     ],
 )
 def run_miniml_events_wrapper(
@@ -661,8 +776,13 @@ def run_miniml_events_wrapper(
             f"miniML Events needs {' and '.join(missing_parts)} configured on the left before running."
         )
 
-    return run_miniml_detection(
-        data=data,
+    stim_arr, stim_warnings = resolve_optional_event_stim_onsets(time, kwargs)
+    direction = str(kwargs.get("direction", "negative"))
+    work_data, _, art_mask, _, _, art_diag = prepare_artifact_corrected_trace_and_masks(
+        data, time, sampling_rate, direction, kwargs, stim_onsets_s=stim_arr
+    )
+    out = run_miniml_detection(
+        data=work_data,
         time=time,
         sampling_rate=sampling_rate,
         threshold=kwargs.get("threshold", 0.5),
@@ -675,4 +795,20 @@ def run_miniml_events_wrapper(
         convolve_win=int(kwargs.get("convolve_win", 0)),
         gradient_convolve_win=int(kwargs.get("gradient_convolve_win", 0)),
         channel_units=str(kwargs.get("channel_units", "pA") or "pA"),
+        baseline_mode=str(kwargs.get("baseline_mode", "Individual (Pre-Event)")),
+        baseline_window_ms=float(kwargs.get("baseline_window_ms", 5.0)),
+        extend_to_baseline=bool(kwargs.get("extend_to_baseline", True)),
+        ignore_spikes=bool(kwargs.get("ignore_spikes", False)),
+        spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
+        spike_pad_ms=float(kwargs.get("spike_pad_ms", 8.0)),
+        spiked_event_mode=str(kwargs.get("spiked_event_mode", "Reconstruct Expected PSP (Fit to Baseline)")),
+        spike_pad_mode=str(kwargs.get("spike_pad_mode", "Auto (Derivative Knee)")),
+        stim_onsets=stim_arr,
     )
+    if art_mask is not None or art_diag:
+        target_m = out["metrics"] if isinstance(out.get("metrics"), dict) else out
+        target_m["artifact_mask"] = art_mask
+        target_m.update(art_diag)
+    if stim_warnings:
+        out["warnings"] = list(out.get("warnings", [])) + stim_warnings
+    return out

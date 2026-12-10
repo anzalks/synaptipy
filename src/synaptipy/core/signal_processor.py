@@ -1007,3 +1007,11 @@ def validate_recording_conditions(
         log.warning(msg)
 
     return warnings
+
+
+from synaptipy.core.artifact_subtraction import (  # noqa: E402,F401
+    find_onset_with_wavelet,
+    fit_exp2_tukey_bisquare,
+    interpolate_to_spline,
+    subtract_stimulus_artifacts_analyseppr,
+)

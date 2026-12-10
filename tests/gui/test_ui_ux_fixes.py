@@ -169,12 +169,13 @@ class _FakeStyle:
 
 
 def test_apply_theme_dark_uses_fusion(qapp):
-    """apply_theme(DARK) must call app.setStyle('Fusion')."""
+    """apply_theme(DARK) must call app.setStyle with the platform style ('Fusion' in offscreen, 'macOS' on Cocoa)."""
     from synaptipy.shared import theme_manager
     from synaptipy.shared.theme_manager import ThemeMode, apply_theme
 
     # Reset module-level cached style name so the test is isolated.
     theme_manager._initial_style_name = None
+    expected_style, _ = theme_manager.select_platform_style(dark=True)
 
     with (
         patch.object(qapp, "setStyle") as mock_set_style,
@@ -183,15 +184,16 @@ def test_apply_theme_dark_uses_fusion(qapp):
     ):
         apply_theme(ThemeMode.DARK)
 
-    mock_set_style.assert_called_once_with("Fusion")
+    mock_set_style.assert_called_once_with(expected_style)
 
 
 def test_apply_theme_light_uses_fusion(qapp):
-    """apply_theme(LIGHT) must call app.setStyle('Fusion')."""
+    """apply_theme(LIGHT) must call app.setStyle with the platform style ('Fusion' in offscreen, 'macOS' on Cocoa)."""
     from synaptipy.shared import theme_manager
     from synaptipy.shared.theme_manager import ThemeMode, apply_theme
 
     theme_manager._initial_style_name = None
+    expected_style, _ = theme_manager.select_platform_style(dark=False)
 
     with (
         patch.object(qapp, "setStyle") as mock_set_style,
@@ -200,7 +202,7 @@ def test_apply_theme_light_uses_fusion(qapp):
     ):
         apply_theme(ThemeMode.LIGHT)
 
-    mock_set_style.assert_called_once_with("Fusion")
+    mock_set_style.assert_called_once_with(expected_style)
 
 
 def test_apply_theme_system_uses_detected_dark_palette(qapp):

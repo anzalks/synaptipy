@@ -404,7 +404,7 @@ class TestGoldenMasterPrimaryPipelinesSynthetic:
 
         assert metrics["event_count"] == 10
         assert pytest.approx(metrics["mean_local_amplitude"], rel=1e-3) == 4.742394087490832
-        assert np.isnan(metrics["tau_mono_ms"])
+        assert pytest.approx(metrics["tau_mono_ms"], rel=1e-3) == 3.9788918575712935
         assert pytest.approx(metrics["mean_event_charge"], rel=1e-3) == -0.02025645611362655
 
     def test_evoked_opto_latency_jitter_and_integrated_charge(self):

@@ -176,8 +176,8 @@ class PlotCustomizationManager:
                 "line_style": "dash",  # 'solid', 'dash', 'dot', 'dashdot'
             },
             "auc_fill": {
-                "color": "#ff7f0e",  # Matplotlib orange
-                "opacity": 40,  # Semi-transparent area fill
+                "color": "#ff7f0e",  # Matplotlib orange (shared color with event_fit_overlay, translucent fill)
+                "opacity": 25,  # 25% translucent area fill so trace, baseline, and crisp fit curve remain clear
             },
             "hv_lines": {
                 "color": "#ff0000",  # Red
@@ -188,13 +188,25 @@ class PlotCustomizationManager:
             # --- Visual validation overlays (Phase 10) ---
             "trace_overlay": {
                 "color": "#ff7f0e",  # Matplotlib orange - highlights analyzed regions on the raw trace
-                "width": 3,
-                "opacity": 85,  # Crisp matplotlib orange highlight over the raw trace
+                "width": 2.5,
+                "opacity": 60,
             },
             "event_fit_overlay": {
-                "color": "#ff9900",  # Amber - fitted curves hugging detected events
+                "color": "#ff7f0e",  # Same Matplotlib orange as auc_fill, high opacity for crisp fitted curve
+                "width": 2.5,
+                "opacity": 95,
+            },
+            "baseline_overlay": {
+                "color": "#2ca02c",  # Distinct Matplotlib green for baseline / extrapolated baseline curves
                 "width": 2,
-                "opacity": 80,
+                "opacity": 85,
+                "line_style": "dash",
+            },
+            "blanked_spike": {
+                "color": "#9467bd",  # Distinct Matplotlib purple for blanked spike waveforms and excluded spike areas
+                "width": 2.4,
+                "opacity": 45,
+                "line_style": "solid",
             },
         }
 
@@ -234,6 +246,14 @@ class PlotCustomizationManager:
                         and str(value).strip().lower() == "#00cfff"
                     ):
                         log.debug("Migrating legacy cyan trace_overlay preference (#00cfff) to Matplotlib orange")
+                        value = "#ff7f0e"
+                        self._settings.setValue(key, value)
+                    elif (
+                        plot_type == "event_fit_overlay"
+                        and property_name == "color"
+                        and str(value).strip().lower() in ("#ff9900", "#00cfff")
+                    ):
+                        log.debug("Migrating legacy event_fit_overlay color to Matplotlib orange (#ff7f0e)")
                         value = "#ff7f0e"
                         self._settings.setValue(key, value)
 
@@ -309,38 +329,25 @@ class PlotCustomizationManager:
         self._cache_pen("average", pen)
         return pen
 
-    def get_single_trial_pen(self, trial_index: int = 0) -> pg.mkPen:
-        """Get pen for single trial plots."""
-        # Use trial index to cycle through colors if not specifically requested
-
-        # Check cache first for this specific index
-        cache_key = f"single_trial_{trial_index}"
+    def get_single_trial_pen(self, trial_index: int = 0, force_opaque: bool = False) -> pg.mkPen:
+        """Get pen for single trial plots (100% opaque when *force_opaque* is True for solo-trial views)."""
+        effective_opaque = bool(force_opaque or _force_opaque_trials)
+        cache_key = f"single_trial_{trial_index}_opaque" if effective_opaque else f"single_trial_{trial_index}"
         cached_pen = self._get_cached_pen(cache_key)
         if cached_pen:
             return cached_pen
 
-        # Create new pen with proper opacity handling
-        # Use the customized single trial color as default
         color_str = self.defaults["single_trial"]["color"]
-
         width = self._safe_width(self.defaults["single_trial"]["width"])
-        opacity = self._safe_opacity(self.defaults["single_trial"]["opacity"])
-
-        # Convert opacity to alpha: opacity 100% = fully opaque (alpha 1.0), opacity 0% = invisible (alpha 0.0)
+        opacity = 100 if effective_opaque else self._safe_opacity(self.defaults["single_trial"]["opacity"])
         alpha = opacity / 100.0
-
-        # PERFORMANCE: Override alpha if force opaque mode is enabled
-        # global _force_opaque_trials
-        if _force_opaque_trials:
-            log.debug("[get_single_trial_pen] Performance mode ON: Forcing alpha to 1.0")
-            alpha = 1.0
 
         color = self._make_qcolor(color_str, round(alpha * 100), fallback="#377eb8")
 
         pen = pg.mkPen(color=color, width=width)
         log.debug(
             f"Created single trial pen: color={color}, width={width}, alpha={color.alpha()} "
-            f"(opacity: {opacity}%, alpha: {alpha:.3f}, force_opaque: {_force_opaque_trials})"
+            f"(opacity: {opacity}%, alpha: {alpha:.3f}, force_opaque: {effective_opaque})"
         )
         self._cache_pen(cache_key, pen)
         return pen
@@ -591,6 +598,10 @@ class PlotCustomizationManager:
 
             trace_overlay_pen = get_trace_overlay_pen()
             fit_overlay_pen = get_event_fit_overlay_pen()
+            baseline_overlay_pen = get_baseline_overlay_pen()
+            blanked_spike_brush = get_blanked_spike_brush()
+            blanked_spike_pen = get_blanked_spike_pen()
+            solo_trial_pen = self.get_single_trial_pen(force_opaque=True)
             hv_pen = self.get_hv_line_pen()
             sel_brush = self.get_selection_window_brush()
             sel_pen = self.get_selection_window_pen()
@@ -602,6 +613,20 @@ class PlotCustomizationManager:
             for item in plot_item.items:
                 role = getattr(item, "_synaptipy_role", None)
                 if role == "skip_pen_update" or role in ("bracket", "artifact_overlay", "cursor_connector"):
+                    continue
+                if role == "baseline_overlay":
+                    item.setPen(baseline_overlay_pen)
+                    continue
+                if role == "blanked_spike_fill" and isinstance(item, pg.FillBetweenItem):
+                    item.setBrush(blanked_spike_brush)
+                    continue
+                if role == "blanked_spike_outline":
+                    item.setPen(blanked_spike_pen)
+                    continue
+                if role == "blanked_spike_region" and isinstance(item, pg.LinearRegionItem):
+                    item.setBrush(get_blanked_spike_region_brush())
+                    for line in getattr(item, "lines", []):
+                        line.setPen(blanked_spike_pen)
                     continue
                 if role == "trace_overlay":
                     item.setPen(trace_overlay_pen)
@@ -635,6 +660,8 @@ class PlotCustomizationManager:
                     if "average" in item_name or "avg" in item_name:
                         item.setPen(average_pen)
                         log.debug(f"Updated average pen for item: {item_name}")
+                    elif getattr(item, "_synaptipy_solo_trial", False):
+                        item.setPen(solo_trial_pen)
                     else:
                         item.setPen(single_trial_pen)
                         log.debug(f"Updated single trial pen for item: {item_name}")
@@ -741,7 +768,7 @@ class PlotCustomizationManager:
         """Return brush for AUC / synaptic-charge area fills (FillBetweenItem)."""
         prefs = self.defaults.get("auc_fill", {})
         color_str = prefs.get("color", "#ff7f0e")
-        opacity = self._safe_opacity(prefs.get("opacity", 40))
+        opacity = self._safe_opacity(prefs.get("opacity", 25))
         fill_color = self._make_qcolor(color_str, opacity, fallback="#ff7f0e")
         return pg.mkBrush(color=fill_color)
 
@@ -775,9 +802,9 @@ def get_average_pen() -> pg.mkPen:
     return get_plot_customization_manager().get_average_pen()
 
 
-def get_single_trial_pen(trial_index: int = 0) -> pg.mkPen:
-    """Get pen for single trial plots."""
-    return get_plot_customization_manager().get_single_trial_pen(trial_index)
+def get_single_trial_pen(trial_index: int = 0, force_opaque: bool = False) -> pg.mkPen:
+    """Get pen for single trial plots (100% opaque when *force_opaque* is True)."""
+    return get_plot_customization_manager().get_single_trial_pen(trial_index, force_opaque=force_opaque)
 
 
 def get_grid_pen() -> pg.mkPen:
@@ -856,18 +883,61 @@ def get_trace_overlay_pen():
     prefs = mgr.defaults.get("trace_overlay", {})
     import pyqtgraph as pg
 
-    color = mgr._make_qcolor(prefs.get("color", "#ff7f0e"), prefs.get("opacity", 85), fallback="#ff7f0e")
-    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 3), default=3.0))
+    color = mgr._make_qcolor(prefs.get("color", "#ff7f0e"), prefs.get("opacity", 60), fallback="#ff7f0e")
+    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 2.5), default=2.5))
 
 
 def get_event_fit_overlay_pen():
-    """Get the pen for event bi-exponential fit curve overlays."""
+    """Get the pen for event bi-exponential fit curve overlays (shares color family with AUC fill)."""
     mgr = get_plot_customization_manager()
     prefs = mgr.defaults.get("event_fit_overlay", {})
     import pyqtgraph as pg
 
-    color = mgr._make_qcolor(prefs.get("color", "#ff9900"), prefs.get("opacity", 80), fallback="#ff9900")
-    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 2), default=2.0))
+    color = mgr._make_qcolor(prefs.get("color", "#ff7f0e"), prefs.get("opacity", 95), fallback="#ff7f0e")
+    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 2.5), default=2.5))
+
+
+def get_baseline_overlay_pen():
+    """Get the distinct pen for baseline / extrapolated baseline curve overlays."""
+    mgr = get_plot_customization_manager()
+    prefs = mgr.defaults.get("baseline_overlay", {})
+    import pyqtgraph as pg
+
+    color = mgr._make_qcolor(prefs.get("color", "#2ca02c"), prefs.get("opacity", 85), fallback="#2ca02c")
+    qt_style = mgr._line_style_to_qt(str(prefs.get("line_style", "dash")))
+    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 2.0), default=2.0), style=qt_style)
+
+
+def get_blanked_spike_brush():
+    """Get translucent brush for blanked suprathreshold spike area shading."""
+    mgr = get_plot_customization_manager()
+    prefs = mgr.defaults.get("blanked_spike", {})
+    import pyqtgraph as pg
+
+    color = mgr._make_qcolor(prefs.get("color", "#9467bd"), prefs.get("opacity", 28), fallback="#9467bd")
+    return pg.mkBrush(color=color)
+
+
+def get_blanked_spike_region_brush():
+    """Get subtle vertical region tint brush marking blanked spike time intervals."""
+    mgr = get_plot_customization_manager()
+    prefs = mgr.defaults.get("blanked_spike", {})
+    import pyqtgraph as pg
+
+    base_op = max(6, min(25, int(round(mgr._safe_opacity(prefs.get("opacity", 28)) * 0.35))))
+    color = mgr._make_qcolor(prefs.get("color", "#9467bd"), base_op, fallback="#9467bd")
+    return pg.mkBrush(color=color)
+
+
+def get_blanked_spike_pen():
+    """Get dotted/dashed outline pen for blanked spike segments and window edges."""
+    mgr = get_plot_customization_manager()
+    prefs = mgr.defaults.get("blanked_spike", {})
+    import pyqtgraph as pg
+
+    color = mgr._make_qcolor(prefs.get("color", "#9467bd"), 70, fallback="#9467bd")
+    qt_style = mgr._line_style_to_qt(str(prefs.get("line_style", "dot")))
+    return pg.mkPen(color=color, width=mgr._safe_width(prefs.get("width", 1.8), default=1.8), style=qt_style)
 
 
 def get_overlay_fit_pen():

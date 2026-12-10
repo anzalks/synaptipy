@@ -293,7 +293,7 @@ def _prism_get_value(row: Dict[str, Any], metric: str) -> Optional[float]:
 
 def _resolve_tidy_unit(metric: str, units_chan: str) -> str:
     """Resolve physical unit for *metric*, respecting channel clamp units on generic amplitude keys."""
-    if metric in ("event_amplitude", "mean_amplitude", "mean_local_amplitude", "amplitude"):
+    if metric in ("event_amplitude", "mean_amplitude", "mean_local_amplitude", "mean_fitted_amplitude", "amplitude"):
         if units_chan:
             return units_chan
     if metric in _TIDY_UNIT_MAP:
@@ -384,6 +384,7 @@ def _tidy_row_to_long(
 
 
 _OPTIONAL_EVENT_CSV_COLUMNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("Fitted_Amplitude", ("event_fitted_amplitudes",)),
     ("Peak_Value", ("event_peaks", "spike_voltages")),
     ("Local_Baseline", ("event_baselines",)),
     ("Onset_Time_s", ("event_onset_times_s",)),
@@ -401,6 +402,25 @@ _OPTIONAL_EVENT_CSV_COLUMNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("AUC", ("event_aucs",)),
     ("Charge", ("event_charges",)),
 )
+
+
+_SEPARATED_SPIKE_CSV_COLUMNS: Tuple[Tuple[str, str], ...] = (
+    ("Peak_Value", "separated_spike_peaks"),
+    ("Threshold_Value", "separated_spike_thresholds"),
+    ("Amplitude", "separated_spike_amplitudes"),
+    ("Half_Width_ms", "separated_spike_half_widths_ms"),
+    ("Cut_Start_s", "separated_spike_cut_starts_s"),
+    ("Shoulder_End_s", "separated_spike_shoulder_ends_s"),
+    ("Stim_To_Peak_ms", "separated_spike_stim_to_peak_ms"),
+)
+
+
+def _coerce_1d_str_list(val: Any, expected_len: int) -> Optional[List[str]]:
+    """Coerce *val* to a 1-D list of strings when its length matches *expected_len*."""
+    if not isinstance(val, (list, tuple, np.ndarray)) or len(val) != expected_len:
+        return None
+    out = [str(x) for x in (val.tolist() if isinstance(val, np.ndarray) else val)]
+    return out if any(bool(s) for s in out) else None
 
 
 def _extract_event_array_source(row: Dict[str, Any]) -> Dict[str, Any]:
@@ -817,24 +837,138 @@ class CSVExporter:
             log.error("export_tidy failed: %s", exc, exc_info=True)
             return False
 
+    @staticmethod
+    def _collect_separated_spike_rows_from_result(
+        row: Dict[str, Any], active_opt: List[str]
+    ) -> List[Dict[str, Any]]:
+        """Extract per-spike rows from one analysis result dictionary."""
+        src = _extract_event_array_source(row)
+        sp_times = _coerce_1d_float_array(src.get("separated_spike_times"))
+        if sp_times is None or len(sp_times) == 0:
+            return []
+
+        file_val = row.get("file_name") or row.get("source_file_name") or row.get("file") or ""
+        chan_val = row.get("channel_name") or row.get("channel") or row.get("channel_id") or ""
+        trial_val = row.get("trial_index", row.get("trial_index_used", ""))
+        n_sp = len(sp_times)
+
+        opt_cols: Dict[str, np.ndarray] = {}
+        for col_n, src_k in _SEPARATED_SPIKE_CSV_COLUMNS:
+            cand = _coerce_1d_float_array(src.get(src_k))
+            if cand is not None and len(cand) == n_sp and np.any(np.isfinite(cand)):
+                opt_cols[col_n] = cand
+                if col_n not in active_opt:
+                    active_opt.append(col_n)
+
+        out_rows: List[Dict[str, Any]] = []
+        for sp_i in range(n_sp):
+            sp_dict: Dict[str, Any] = {
+                "File": file_val,
+                "Channel": chan_val,
+                "Trial": trial_val,
+                "Spike_Index": sp_i,
+                "Entity_Type": "spike",
+                "Time_s": float(sp_times[sp_i]),
+            }
+            for col_n, col_arr in opt_cols.items():
+                sp_dict[col_n] = float(col_arr[sp_i])
+            out_rows.append(sp_dict)
+        return out_rows
+
+    def export_separated_spikes(
+        self,
+        results: List[Dict[str, Any]],
+        output_path: Path,
+    ) -> bool:
+        """Write ``<stem>_spikes.csv`` with independent Spike identities when separated spikes exist."""
+        import csv as _csv
+
+        spikes_path = output_path.with_name(output_path.stem + "_spikes.csv")
+        base_fields = ["File", "Channel", "Trial", "Spike_Index", "Entity_Type", "Time_s"]
+        active_opt: List[str] = []
+        spike_rows: List[Dict[str, Any]] = []
+
+        for row in results:
+            if isinstance(row, dict):
+                spike_rows.extend(self._collect_separated_spike_rows_from_result(row, active_opt))
+
+        if not spike_rows:
+            return False
+
+        ordered_opt = [c for c, _ in _SEPARATED_SPIKE_CSV_COLUMNS if c in active_opt]
+        fieldnames = base_fields + ordered_opt
+        try:
+            spikes_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(spikes_path, "w", newline="", encoding="utf-8") as fh:
+                writer = _csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(spike_rows)
+            log.info("export_separated_spikes: wrote %d spike rows to %s", len(spike_rows), spikes_path)
+            return True
+        except Exception as exc:
+            log.error("export_separated_spikes failed: %s", exc, exc_info=True)
+            return False
+
+    def export_cleaned_event_trace(
+        self,
+        result_or_metrics: Dict[str, Any],
+        output_path: Path,
+    ) -> bool:
+        """Write ``<stem>_cleaned_trace.csv`` containing spike-tail-subtracted and sharp-vertical-cut traces."""
+        if not isinstance(result_or_metrics, dict):
+            return False
+        bundle = result_or_metrics.get("_cleaned_trace_bundle")
+        if bundle is None and isinstance(result_or_metrics.get("metrics"), dict):
+            bundle = result_or_metrics["metrics"].get("_cleaned_trace_bundle")
+        if bundle is None and isinstance(result_or_metrics.get("plot_payload"), dict):
+            bundle = result_or_metrics["plot_payload"].get("_cleaned_trace_bundle")
+        if not isinstance(bundle, dict) or len(bundle.get("time_s", ())) == 0:
+            return False
+
+        out_p = Path(output_path)
+        trace_path = (
+            out_p if out_p.stem.endswith("_cleaned_trace") else out_p.with_name(out_p.stem + "_cleaned_trace.csv")
+        )
+        try:
+            t_s = np.asarray(bundle["time_s"], dtype=float)
+            raw_v = np.asarray(bundle["raw_trace"], dtype=float)
+            bl_v = np.asarray(bundle["baseline_trace"], dtype=float)
+            tail_sub_v = np.asarray(bundle["spike_tail_subtracted_trace"], dtype=float)
+            sharp_cut_v = np.asarray(bundle["sharp_vertical_cut_trace"], dtype=float)
+            aligned_v = np.asarray(bundle["extracted_events_baseline_aligned"], dtype=float)
+            sp_mask = np.asarray(bundle["spike_mask"], dtype=float)
+            mat = np.column_stack((t_s, raw_v, bl_v, tail_sub_v, sharp_cut_v, aligned_v, sp_mask))
+            header = (
+                "Time_s,Raw_Trace,Baseline_Trace,Spike_Tail_Subtracted_Trace,"
+                "Sharp_Vertical_Cut_Trace,Extracted_Events_Baseline_Aligned,Spike_Mask"
+            )
+            trace_path.parent.mkdir(parents=True, exist_ok=True)
+            np.savetxt(
+                trace_path,
+                mat,
+                delimiter=",",
+                header=header,
+                comments="",
+                fmt=["%.10g", "%.8g", "%.8g", "%.8g", "%.8g", "%.8g", "%d"],
+            )
+            log.info("export_cleaned_event_trace: wrote %d samples to %s", len(t_s), trace_path)
+            return True
+        except Exception as exc:
+            log.error("export_cleaned_event_trace failed: %s", exc, exc_info=True)
+            return False
+
     def export_events(  # noqa: C901
         self,
         results: List[Dict[str, Any]],
         output_path: Path,
     ) -> bool:
-        """Write a relational long-format per-event CSV from ``_raw_arrays`` or event list columns.
-
-        Generates ``<stem>_events.csv`` with one row per detected synaptic event,
-        evoked pulse, or action potential, including ``Time_s``, ``Amplitude``, and
-        all available kinetic/AUC columns (``Peak_Value``, ``Local_Baseline``,
-        ``Stim_To_Peak_ms``, ``Onset_To_Peak_ms``, ``Rise_Time_10_90_ms``,
-        ``Tau_Rise_ms``, ``Decay_Time_90_10_ms``, ``Tau_Decay_ms``, ``FWHM_ms``,
-        ``AUC``, ``Charge``).
-        """
+        """Write relational per-event (``<stem>_events.csv``) and separated per-spike (``<stem>_spikes.csv``) CSVs."""
         import csv as _csv
 
-        events_path = output_path.with_name(output_path.stem + "_events.csv")
+        wrote_spikes = self.export_separated_spikes(results, Path(output_path))
+        events_path = Path(output_path).with_name(Path(output_path).stem + "_events.csv")
         base_fields = ["File", "Channel", "Trial", "Event_Index", "Time_s", "Amplitude"]
+        has_entity_types = False
         active_optional: List[str] = []
 
         event_rows: List[Dict[str, Any]] = []
@@ -878,6 +1012,9 @@ class CSVExporter:
             t_vec = times_arr if times_arr is not None else np.array([], dtype=float)
             a_vec = amps_arr if amps_arr is not None else np.full(len(t_vec), np.nan)
             n_events = max(len(t_vec), len(a_vec))
+            type_list = _coerce_1d_str_list(src.get("event_types"), n_events)
+            if type_list is not None:
+                has_entity_types = True
 
             opt_arrays: Dict[str, np.ndarray] = {}
             for col_name, cand_keys in _OPTIONAL_EVENT_CSV_COLUMNS:
@@ -900,16 +1037,19 @@ class CSVExporter:
                     "Time_s": t_val,
                     "Amplitude": a_val,
                 }
+                if type_list is not None:
+                    evt_dict["Entity_Type"] = type_list[evt_idx]
                 for col_name, col_arr in opt_arrays.items():
                     evt_dict[col_name] = float(col_arr[evt_idx])
                 event_rows.append(evt_dict)
 
         if not event_rows:
             log.info("export_events: no event arrays found in results; events file not written.")
-            return False
+            return wrote_spikes
 
         ordered_opt = [c for c, _ in _OPTIONAL_EVENT_CSV_COLUMNS if c in active_optional]
-        fieldnames = base_fields + ordered_opt
+        type_cols = ["Entity_Type"] if has_entity_types else []
+        fieldnames = base_fields + type_cols + ordered_opt
         try:
             events_path.parent.mkdir(parents=True, exist_ok=True)
             with open(events_path, "w", newline="", encoding="utf-8") as fh:

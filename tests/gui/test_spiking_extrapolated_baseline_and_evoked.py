@@ -1,0 +1,1146 @@
+# tests/gui/test_spiking_extrapolated_baseline_and_evoked.py
+# -*- coding: utf-8 -*-
+"""
+Regression tests for:
+1. 'Evoked' display rename (replacing 'Evoked Sync') and manual onset + frequency timing
+   across Evoked, Paired-Pulse Ratio, Stimulus Train (STP), and Opto Latency Jitter.
+2. Negative pre-stimulus baseline spinbox acceptance (-5 ms == +5 ms pre-stim window).
+3. 10 Hz / 2 s spiking + summating EPSP trace (modeled on IN1 - Trial 27):
+   - Ignore Spikes excluding suprathreshold action potentials and monotonic post-spike decay slopes
+   - 3-mode baselines: Extrapolated Decay (anchored at recording start and extrapolated across spikes),
+     Per-Trial (Recording Start), and Individual (Pre-Pulse / Pre-Event)
+   - Full rise+decay fitted curves and fitted amplitude extraction across tabs and plugins.
+4. Distinct baseline curve color (#2ca02c green dashed) vs. shared fitted-curve / AUC color
+   (#ff7f0e Matplotlib Orange at 95% vs. 25% opacity) + Fitted_Amplitude table/CSV export.
+"""
+
+import csv
+import importlib.util
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import numpy as np
+import pyqtgraph as pg
+import pytest
+
+import synaptipy.core.analysis  # noqa: F401
+from synaptipy.application.gui.analysis_tabs.metadata_driven import MetadataDrivenAnalysisTab
+from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
+from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+from synaptipy.infrastructure.file_readers import NeoAdapter
+from synaptipy.shared.plot_customization import (
+    get_auc_brush,
+    get_baseline_overlay_pen,
+    get_blanked_spike_brush,
+    get_event_fit_overlay_pen,
+    get_plot_customization_manager,
+    get_single_trial_pen,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load_plugin(rel_path: str, mod_name: str):
+    path = REPO_ROOT / rel_path
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec is not None and spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _make_10hz_2s_spiking_summating_trace(fs: float = 20000.0):
+    """Synthesize a 2.0 s current-clamp trace with 10 Hz stimulation starting at t = 0.0 s.
+
+    Mirrors IN1 - Trial 27:
+    - Quiet resting membrane potential V_rest = -63.0 mV during 0.00-0.055 s
+    - Suprathreshold spikes (+8 mV peak) with slow 70 ms post-spike depolarizing decay tails
+      triggered near 0.10, 0.30, 0.61, 0.82, 1.24, 1.31, and 1.83 s
+    - Pure falling post-spike decay intervals with NO EPSP at pulses 0.2, 0.4, 0.7, 1.0, 1.5, 1.9 s
+    - Genuine subthreshold EPSPs (+13 mV, tau_rise=2 ms, tau_decay=25 ms) at:
+        0.058 s (pulse 0.0 s, from V_rest),
+        0.515 s (pulse 0.5 s, near V_rest),
+        0.945 s (pulse 0.9 s, riding on post-spike decay tail of 0.82 s spike),
+        1.435 s (pulse 1.4 s, riding on post-spike decay tail of 1.31 s spike),
+        1.680 s (pulse 1.6 s, near V_rest).
+    """
+    rng = np.random.default_rng(123)
+    t = np.arange(int(2.0 * fs), dtype=float) / fs
+    v_rest = -63.0
+    v = np.full_like(t, v_rest) + rng.normal(0.0, 0.08, size=len(t))
+
+    spike_times_s = (0.105, 0.302, 0.615, 0.822, 1.242, 1.312, 1.832)
+    for sp_t in spike_times_s:
+        dt = t - sp_t
+        # Fast 1.2 ms action potential spike reaching ~ +8 mV
+        ap_mask = (dt >= 0.0) & (dt < 0.0025)
+        ap_phase = dt[ap_mask] / 0.0025
+        v[ap_mask] += 71.0 * np.sin(np.pi * ap_phase) ** 1.4
+        # Slow post-spike ADP/depolarized decay tail (+17 mV decaying with tau = 70 ms)
+        tail_mask = dt >= 0.0020
+        v[tail_mask] += 17.0 * np.exp(-(dt[tail_mask] - 0.0020) / 0.070)
+
+    epsp_specs = (
+        (0.058, 13.5),
+        (0.515, 13.0),
+        (0.945, 13.0),
+        (1.435, 12.5),
+        (1.680, 13.0),
+    )
+    tau_r = 0.0020
+    tau_d = 0.0250
+    for onset_s, amp_mv in epsp_specs:
+        dt = np.maximum(0.0, t - onset_s)
+        shape = np.exp(-dt / tau_d) - np.exp(-dt / tau_r)
+        shape[t < onset_s] = 0.0
+        shape /= float(np.max(shape))
+        v += amp_mv * shape
+
+    return t, v, fs, v_rest, epsp_specs
+
+
+def test_evoked_method_label_and_manual_frequency_modes(qtbot):
+    """Evoked Responses must display 'Evoked' (not 'Evoked Sync') and support frequency input without TTL."""
+    tab = MetadataDrivenAnalysisTab("evoked_responses", neo_adapter=MagicMock())
+    qtbot.addWidget(tab)
+
+    labels = [tab.method_combobox.itemText(i) for i in range(tab.method_combobox.count())]
+    assert "Evoked" in labels
+    assert "Evoked Sync" not in labels
+
+    # PPR manual frequency mode: Onset + Frequency (Hz)
+    fs = 20000.0
+    t = np.arange(int(0.6 * fs), dtype=float) / fs
+    v = np.full_like(t, -65.0)
+    for k in range(4):
+        st = 0.10 + k * 0.05  # 20 Hz
+        dt = np.maximum(0.0, t - (st + 0.002))
+        shape = np.exp(-dt / 0.012) - np.exp(-dt / 0.0015)
+        shape[t < st + 0.002] = 0.0
+        shape /= float(np.max(shape))
+        v += (10.0 - 1.5 * k) * shape
+
+    ppr_res = AnalysisRegistry.execute(
+        "paired_pulse_ratio",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        manual_timing_mode="Onset + Frequency (Hz)",
+        stim1_onset_s=0.10,
+        stim_frequency_hz=20.0,
+        n_pulses=4,
+        polarity="positive",
+        response_window_ms=40.0,
+    ).as_dict()
+    pm = ppr_res["metrics"]
+    assert pm["ppr_error"] is None
+    assert pm["_stim_onsets"] == pytest.approx([0.10, 0.15, 0.20, 0.25], abs=1e-6)
+    assert np.isfinite(pm["ratio_p2"]) and np.isfinite(pm["fitted_amplitude_p1"])
+
+    # Opto Latency Jitter plugin without TTL using stim_frequency_hz
+    _load_plugin("examples/plugins/opto_jitter.py", "opto_jitter_manual_freq_test")
+    v_sp = v.copy()
+    v_sp[int(0.104 * fs)] = 15.0
+    v_sp[int(0.155 * fs)] = 15.0
+    oj_res = AnalysisRegistry.execute(
+        "opto_jitter",
+        [v_sp, v_sp],
+        [t, t],
+        fs,
+        use_ttl=False,
+        stim_start_s=0.10,
+        stim_frequency_hz=20.0,
+        n_pulses=2,
+        ap_threshold=-10.0,
+    ).as_dict()
+    assert oj_res["metrics"]["Success Count"] == 4
+    assert oj_res["metrics"]["Response Probability (%)"] == pytest.approx(100.0)
+
+
+def test_negative_pre_stim_baseline_spinbox_and_equivalence(qtbot):
+    """Pre-Stim Baseline spinboxes must accept negative values (e.g. -5.0 ms) as time before stimulus."""
+    tab = MetadataDrivenAnalysisTab("optogenetic_sync", neo_adapter=MagicMock())
+    qtbot.addWidget(tab)
+    bl_widget = tab.param_generator.widgets["baseline_window_ms"]
+    assert bl_widget.minimum() < 0.0
+    bl_widget.setValue(-5.0)
+    assert bl_widget.value() == pytest.approx(-5.0)
+
+    fs = 20000.0
+    t = np.arange(int(0.5 * fs), dtype=float) / fs
+    v = np.full_like(t, -64.0)
+    dt = np.maximum(0.0, t - 0.103)
+    shape = np.exp(-dt / 0.015) - np.exp(-dt / 0.0015)
+    shape[t < 0.103] = 0.0
+    v += 9.0 * (shape / float(np.max(shape)))
+
+    res_pos = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.10,
+        stim_frequency_hz=10.0,
+        n_pulses=1,
+        polarity="positive",
+        baseline_mode="Individual (Pre-Pulse)",
+        baseline_window_ms=5.0,
+    ).as_dict()["metrics"]
+    res_neg = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.10,
+        stim_frequency_hz=10.0,
+        n_pulses=1,
+        polarity="positive",
+        baseline_mode="Individual (Pre-Pulse)",
+        baseline_window_ms=-5.0,
+    ).as_dict()["metrics"]
+    assert res_neg["r1_amplitude"] == pytest.approx(res_pos["r1_amplitude"], rel=1e-9)
+    assert res_neg["event_baselines"] == pytest.approx(res_pos["event_baselines"], rel=1e-9)
+
+
+def test_10hz_2s_spiking_trace_ignore_spikes_and_3_baseline_modes(qapp):
+    """10 Hz / 2 s spiking trace (stim at t=0): ignore spikes, reject falling tails, compare 3 baseline modes."""
+    t, v, fs, v_rest_true, epsp_specs = _make_10hz_2s_spiking_summating_trace()
+
+    # 1A. Subthreshold-only spike exclusion mode: keeps ONLY the 5 purely non-spiking EPSPs
+    stp_extrap = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_pad_mode="Auto (Derivative Knee)",
+        spike_cutoff=-20.0,
+    ).as_dict()
+    sm = stp_extrap["metrics"]
+
+    # Anchor resting baseline from quiet recording start (0.00-0.055 s) despite stim_start_s=0.0!
+    assert sm["resting_baseline"] == pytest.approx(v_rest_true, abs=0.6)
+    assert sm["spikes_ignored_count"] >= 5
+
+    # No detected peaks may sit on suprathreshold spikes or stuck at monotonic decay boundaries (0.2, 0.4, 0.7, 1.5, 1.9)
+    detected_times = np.asarray(sm["event_times"], dtype=float)
+    detected_peaks = np.asarray(sm["event_peaks"], dtype=float)
+    assert np.all(detected_peaks < -20.0)
+    for empty_pulse_s in (0.2, 0.4, 0.7, 1.0, 1.5, 1.9):
+        assert not np.any(
+            np.abs(detected_times - (empty_pulse_s + 0.001)) < 0.003
+        ), f"False peak marker placed on monotonic post-spike decay slope at {empty_pulse_s}s: {detected_times}"
+
+    # All 5 genuine subthreshold EPSPs must be recovered with full kinetics & fitted amplitudes
+    assert len(detected_times) == len(epsp_specs)
+    for exp_onset, _ in epsp_specs:
+        assert np.any((detected_times > exp_onset) & (detected_times < exp_onset + 0.020))
+
+    for arr_key in (
+        "event_local_amplitudes",
+        "event_fitted_amplitudes",
+        "event_tau_rise_ms",
+        "event_tau_decay_ms",
+        "event_aucs",
+        "event_stim_to_peak_ms",
+    ):
+        vals = np.asarray(sm[arr_key], dtype=float)
+        assert len(vals) == 5
+        assert np.all(np.isfinite(vals)) and np.all(vals > 0.0), f"Invalid {arr_key}: {vals}"
+
+    # EPSP #3 (onset 0.945 s) rides on the decaying tail of the 0.822 s spike:
+    # Extrapolated baseline at peak must sit above V_rest, yielding accurate ~13 mV EPSP amplitude
+    idx_epsp3 = int(np.argmin(np.abs(detected_times - 0.952)))
+    assert sm["event_baselines"][idx_epsp3] > v_rest_true + 1.0
+    assert sm["event_local_amplitudes"][idx_epsp3] == pytest.approx(13.0, abs=2.5)
+
+    # Compare against Per-Trial (Recording Start) baseline mode on the exact same trace
+    stp_pertrial = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=95.0,
+        baseline_mode="Per-Trial (Recording Start)",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert np.allclose(stp_pertrial["event_baselines"], stp_pertrial["resting_baseline"], atol=1e-6)
+    # Because EPSP #3 rides on a depolarized post-spike tail, Per-Trial amplitude from V_rest is larger than Extrapolated
+    assert stp_pertrial["event_local_amplitudes"][idx_epsp3] > sm["event_local_amplitudes"][idx_epsp3] + 1.0
+
+    # 1B. Reconstruct Expected PSP (Fit to Baseline) + Auto (Derivative Knee) (default mode!):
+    # Reconstructs the 7 spiked underlying EPSPs across their masked spikes + 5 subthreshold EPSPs = 12 expected EPSPs,
+    # extends every fitted curve down to baseline, and computes expected single-EPSP AUCs!
+    stp_reconstruct = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Reconstruct Expected PSP (Fit to Baseline)",
+        spike_pad_mode="Auto (Derivative Knee)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    rec_times = np.asarray(stp_reconstruct["event_times"], dtype=float)
+    rec_peaks = np.asarray(stp_reconstruct["event_peaks"], dtype=float)
+    rec_aucs = np.asarray(stp_reconstruct["event_aucs"], dtype=float)
+    assert len(rec_times) == 12  # 5 subthreshold + 7 reconstructed spiked EPSPs; all 8 empty failure windows rejected!
+    assert np.all(rec_peaks < -25.0)  # Reconstructed expected EPSP crests sit at ~-45 mV, never +8 mV spikes!
+    assert np.all(np.isfinite(rec_aucs)) and np.all(rec_aucs > 200.0)  # Full extended single-EPSP area to baseline
+
+    # Evoked (optogenetic_sync) without TTL at 10 Hz for 2 s with both Reconstruct (default) and Subthreshold-Only
+    ev_rec = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        event_detection_type="Events (Threshold)",
+        event_direction="positive",
+        event_threshold=4.0,
+        response_polarity="max",
+        response_window_ms=80.0,
+        amplitude_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert ev_rec["resting_baseline"] == pytest.approx(v_rest_true, abs=0.6)
+    assert len(ev_rec["event_fitted_amplitudes"]) == 12
+    assert np.all(np.asarray(ev_rec["event_peaks"]) < -25.0)
+
+    ev_sub = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        event_detection_type="Events (Threshold)",
+        event_direction="positive",
+        event_threshold=4.0,
+        response_polarity="max",
+        response_window_ms=80.0,
+        amplitude_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert len(ev_sub["event_fitted_amplitudes"]) == 5
+
+    # Event (Amplitude), Event (Template), and Synaptic Charge plugin with Ignore Spikes on the spiking trace
+    ev_amp_sub = AnalysisRegistry.execute(
+        "event_detection_threshold",
+        v,
+        t,
+        fs,
+        direction="positive",
+        threshold=5.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert ev_amp_sub["event_count"] == 5
+    assert np.all(np.asarray(ev_amp_sub["event_peaks"]) < -20.0)
+    assert len(ev_amp_sub["event_fitted_amplitudes"]) == 5
+
+    ev_amp_rec = AnalysisRegistry.execute(
+        "event_detection_threshold",
+        v,
+        t,
+        fs,
+        direction="positive",
+        threshold=5.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Reconstruct Expected PSP (Fit to Baseline)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert ev_amp_rec["event_count"] == 12
+    assert np.all(np.asarray(ev_amp_rec["event_peaks"]) < -25.0)
+
+    ev_tpl = AnalysisRegistry.execute(
+        "event_detection_deconvolution",
+        v,
+        t,
+        fs,
+        direction="positive",
+        threshold_sd=4.0,
+        tau_rise_ms=2.0,
+        tau_decay_ms=25.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert ev_tpl["event_count"] == 5
+    assert np.all(np.asarray(ev_tpl["event_peaks"]) < -20.0)
+
+    _load_plugin("examples/plugins/synaptic_charge.py", "sc_spiking_trace_test")
+    sc_res = AnalysisRegistry.execute(
+        "synaptic_charge",
+        v,
+        t,
+        fs,
+        window_start=0.0,
+        window_end=1.95,
+        detection_method="Positive Peak",
+        channel_units="mV",
+        detect_all_events=True,
+        baseline_method="Extrapolated Decay",
+        ignore_spikes=True,
+        spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert sc_res["Event_Count"] == 5
+    assert sc_res["Spikes_Ignored_Count"] >= 5
+
+
+def test_color_transparency_contract_and_fitted_values_in_gui_and_exports(qapp, tmp_path):
+    """Baseline and fit curves must use different colors; fit curve and AUC share #ff7f0e with different alphas."""
+    mgr = get_plot_customization_manager()
+    mgr.reset_to_defaults()
+
+    bl_pen = get_baseline_overlay_pen()
+    fit_pen = get_event_fit_overlay_pen()
+    auc_brush = get_auc_brush()
+
+    bl_rgb = (bl_pen.color().red(), bl_pen.color().green(), bl_pen.color().blue())
+    fit_rgb = (fit_pen.color().red(), fit_pen.color().green(), fit_pen.color().blue())
+    auc_rgb = (auc_brush.color().red(), auc_brush.color().green(), auc_brush.color().blue())
+
+    # 1. Baseline curve and fitted curve must have DIFFERENT colors (#2ca02c green vs #ff7f0e orange)
+    assert bl_rgb != fit_rgb
+    assert bl_rgb == (44, 160, 44)
+
+    # 2. Fitted curve and AUC fill must share the EXACT SAME RGB color (#ff7f0e) with DIFFERENT transparencies
+    assert fit_rgb == auc_rgb == (255, 127, 14)
+    assert fit_pen.color().alpha() > auc_brush.color().alpha()
+    assert fit_pen.color().alpha() >= 220  # ~95% opacity
+    assert 30 <= auc_brush.color().alpha() <= 100  # ~25% opacity
+
+    # 3. Verify plotted items, Per-Event Breakdown 'Fitted Amp' column, and exported Fitted_Amplitude in _events.csv
+    t, v, fs, _, _ = _make_10hz_2s_spiking_summating_trace()
+    res = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+    ).as_dict()
+
+    tab = MetadataDrivenAnalysisTab("stimulus_train_stp", NeoAdapter())
+    try:
+        tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
+        tab._display_analysis_results(res)
+        tab._plot_analysis_visualizations(res)
+
+        bl_items = [it for it in tab._dynamic_plot_items if getattr(it, "_synaptipy_role", None) == "baseline_overlay"]
+        fit_items = [
+            it for it in tab._dynamic_plot_items if getattr(it, "_synaptipy_role", None) == "event_fit_overlay"
+        ]
+        auc_fills = [
+            it
+            for it in tab._dynamic_plot_items
+            if isinstance(it, pg.FillBetweenItem) and getattr(it, "_synaptipy_role", None) == "auc_fill"
+        ]
+        blanked_fills = [
+            it
+            for it in tab._dynamic_plot_items
+            if isinstance(it, pg.FillBetweenItem) and getattr(it, "_synaptipy_role", None) == "blanked_spike_fill"
+        ]
+        blanked_regions = [
+            it for it in tab._dynamic_plot_items if getattr(it, "_synaptipy_role", None) == "blanked_spike_region"
+        ]
+        trace_overlays = [
+            it for it in tab._dynamic_plot_items if getattr(it, "_synaptipy_role", None) == "trace_overlay"
+        ]
+
+        assert len(bl_items) >= 1
+        assert len(fit_items) == 12
+        assert len(auc_fills) == 12
+        assert len(blanked_fills) == 7
+        assert len(blanked_regions) == 7
+
+        # Baseline curves must never draw vertical jumps up into event peaks
+        for bl_curve in bl_items:
+            _, by_vals = bl_curve.getData()
+            if len(by_vals) >= 2:
+                assert float(np.max(np.abs(np.diff(by_vals)))) < 2.0
+
+        blanked_brush = get_blanked_spike_brush()
+        blanked_rgb = (blanked_brush.color().red(), blanked_brush.color().green(), blanked_brush.color().blue())
+        assert blanked_rgb == (148, 103, 189)
+        assert blanked_rgb != bl_rgb
+        assert blanked_rgb != fit_rgb
+
+        # Orange trace_overlay curves must mask out blanked spike windows so spikes are strictly purple
+        for tr_item in trace_overlays:
+            _, y_vals = tr_item.getData()
+            finite_y = y_vals[np.isfinite(y_vals)]
+            if finite_y.size > 0:
+                assert float(np.max(finite_y)) < -18.0
+
+        headers = [
+            tab.event_details_table.horizontalHeaderItem(c).text() for c in range(tab.event_details_table.columnCount())
+        ]
+        assert "Fitted Amp" in headers
+        assert "Baseline" in headers
+        assert "Tau Rise (ms)" in headers
+        assert "Tau Decay (ms)" in headers
+        assert "AUC" in headers
+    finally:
+        tab.cleanup()
+        tab.close()
+
+    batch_row = BatchAnalysisEngine._sanitise_result_for_export(
+        {"file_name": "trial27.abf", "channel_name": "IN1", "trial_index": 27, **dict(res["metrics"])}
+    )
+    out_csv = tmp_path / "trial27.csv"
+    assert CSVExporter().export_events([batch_row], out_csv)
+    with open(tmp_path / "trial27_events.csv", "r", encoding="utf-8") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 12
+    assert "Fitted_Amplitude" in rows[0]
+    assert "Local_Baseline" in rows[0]
+    assert all(np.isfinite(float(r["Fitted_Amplitude"])) and float(r["Fitted_Amplitude"]) > 0 for r in rows)
+
+    from synaptipy.application.plugin_manager import PluginManager
+
+    failures = PluginManager.load_plugins()
+    assert failures == [], f"Bundled plugin load failures: {failures}"
+
+
+def test_cross_mode_event_and_evoked_parity(qapp):
+    """All event and evoked modes must share stimulus timing, detection modes, polarity, and blanked overlays."""
+    t, v, fs, _, _ = _make_10hz_2s_spiking_summating_trace()
+
+    # 1. Synaptic Events (Amplitude & Template) with manual 10 Hz / 20-pulse stimulus timing
+    for ev_mode, extra in (
+        ("event_detection_threshold", {"threshold": 5.0}),
+        ("event_detection_deconvolution", {"threshold_sd": 4.0, "tau_rise_ms": 2.0, "tau_decay_ms": 25.0}),
+    ):
+        m = AnalysisRegistry.execute(
+            ev_mode,
+            v,
+            t,
+            fs,
+            direction="positive",
+            stim_timing_mode="Manual (Onset + Frequency)",
+            stim_start_s=0.0,
+            stim_frequency_hz=10.0,
+            n_pulses=20,
+            baseline_mode="Extrapolated Decay",
+            baseline_window_ms=-5.0,
+            ignore_spikes=True,
+            spike_cutoff=-20.0,
+            **extra,
+        ).as_dict()["metrics"]
+        assert m["event_count"] == 12
+        assert len(m["_stim_onsets"]) == 20
+        assert len(m["_blanked_spike_x"]) == 7
+        assert m["blanked_spike_auc"] > 0.0
+        assert all(np.isfinite(lat) and lat >= 0.0 for lat in m["event_stim_to_peak_ms"])
+
+    # 2. Evoked: polarity must follow event_direction even if response_polarity was left at 'min',
+    #    and Spikes + Ignore Spikes must populate consistent optical_latency_ms and response_probability.
+    ev_no_mixup = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        event_detection_type="Events (Threshold)",
+        event_direction="positive",
+        response_polarity="min",  # Deliberately opposite; must be ignored in Events (Threshold) mode
+        event_threshold=4.0,
+        amplitude_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert len(ev_no_mixup["event_fitted_amplitudes"]) == 12
+    assert len(ev_no_mixup["_blanked_spike_x"]) == 7
+
+    ev_spikes_ignored = AnalysisRegistry.execute(
+        "optogenetic_sync",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.0,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        event_detection_type="Spikes",
+        response_polarity="max",
+        amplitude_window_ms=95.0,
+        baseline_mode="Extrapolated Decay",
+        ignore_spikes=True,
+        spike_cutoff=-20.0,
+    ).as_dict()["metrics"]
+    assert ev_spikes_ignored["Success Count"] == 12
+    assert ev_spikes_ignored["Failure Count"] == 8
+    assert ev_spikes_ignored["response_probability"] == pytest.approx(0.60)
+    assert np.isfinite(ev_spikes_ignored["optical_latency_ms"])
+
+    # 3. Paired-Pulse Ratio & Stimulus Train (STP) using Events (Threshold) and Events (Template) modes
+    for det_mode in ("Window Peak", "Events (Threshold)", "Events (Template)"):
+        stp_m = AnalysisRegistry.execute(
+            "stimulus_train_stp",
+            v,
+            t,
+            fs,
+            use_ttl=False,
+            stim_start_s=0.0,
+            stim_frequency_hz=10.0,
+            n_pulses=20,
+            polarity="positive",
+            detection_mode=det_mode,
+            event_threshold=4.0,
+            template_tau_rise_ms=2.0,
+            template_tau_decay_ms=25.0,
+            template_threshold_sd=4.0,
+            baseline_mode="Extrapolated Decay",
+            ignore_spikes=True,
+            spike_cutoff=-20.0,
+        ).as_dict()["metrics"]
+        assert stp_m["valid_pulse_count"] == 12, f"STP failed in {det_mode}: {stp_m['valid_pulse_count']}"
+        assert len(stp_m["_blanked_spike_x"]) == 7
+
+
+def test_single_trial_view_enforces_100_percent_opacity_in_explorer_and_analyser(qapp):
+    """Single-trial views must always render at 100% opacity while multi-trial overlays keep custom alpha."""
+    from PySide6 import QtWidgets
+
+    from synaptipy.application.gui.explorer.explorer_tab import ExplorerTab
+    from synaptipy.core.data_model import Channel, Recording
+    from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+
+    mgr = get_plot_customization_manager()
+    mgr.reset_to_defaults()
+    mgr.update_preference("single_trial", "opacity", 35)
+    try:
+        assert get_single_trial_pen(force_opaque=False).color().alpha() < 120
+        assert get_single_trial_pen(force_opaque=True).color().alpha() == 255
+
+        fs = 10000.0
+        t = np.arange(500, dtype=float) / fs
+        sw0 = -65.0 + np.sin(2.0 * np.pi * 10.0 * t)
+        sw1 = -64.0 + np.cos(2.0 * np.pi * 10.0 * t)
+        ch = Channel(id="0", name="IN1", units="mV", sampling_rate=fs, data_trials=[sw0, sw1])
+        ch.t_start = 0.0
+        rec = Recording(source_file=Path("opacity_check.abf"))
+        rec.channels = {"0": ch}
+
+        # 1. ExplorerTab: OVERLAY_AVG uses 35% background opacity; CYCLE_SINGLE forces 100% opacity (alpha == 255)
+        explorer = ExplorerTab(NeoAdapter(), NWBExporter(), QtWidgets.QStatusBar())
+        try:
+            explorer.show()
+            explorer._display_recording(rec)
+
+            explorer.current_plot_mode = ExplorerTab.PlotMode.OVERLAY_AVG
+            explorer._update_plot()
+            overlay_trials = [
+                it
+                for it in explorer.plot_canvas.channel_plot_data_items.get("0", [])
+                if it.isVisible() and it.opts.get("name") != "Average"
+            ]
+            assert len(overlay_trials) == 2
+            assert all(it.opts["pen"].color().alpha() < 120 for it in overlay_trials)
+
+            explorer.current_plot_mode = ExplorerTab.PlotMode.CYCLE_SINGLE
+            explorer.current_trial_index = 0
+            explorer._update_plot()
+            solo_items = [it for it in explorer.plot_canvas.channel_plot_data_items.get("0", []) if it.isVisible()]
+            assert len(solo_items) == 1
+            assert solo_items[0].opts["pen"].color().alpha() == 255
+
+            # Live pen refresh must preserve 100% opacity in single-trial view
+            explorer.update_plot_pens()
+            assert solo_items[0].opts["pen"].color().alpha() == 255
+        finally:
+            explorer.close()
+
+        # 2. Analyser (MetadataDrivenAnalysisTab): 'average' uses 35% context trials; 'Trial 1' forces 100% opacity
+        tab = MetadataDrivenAnalysisTab("rmp_analysis", NeoAdapter())
+        try:
+            tab.show()
+            tab._selected_item_recording = rec
+            tab.signal_channel_combobox.clear()
+            tab.signal_channel_combobox.addItem("IN1 (mV)", userData="0")
+            tab.signal_channel_combobox.setEnabled(True)
+            tab.data_source_combobox.clear()
+            tab.data_source_combobox.addItem("Average", userData="average")
+            tab.data_source_combobox.addItem("Trial 1", userData=0)
+            tab.data_source_combobox.setEnabled(True)
+
+            tab.data_source_combobox.setCurrentIndex(0)
+            tab._plot_selected_data()
+            ctx_curves = [
+                it for it in tab.plot_widget.listDataItems() if getattr(it, "curve_type", None) == "trial_trace"
+            ]
+            assert len(ctx_curves) == 2
+            assert all(it.opts["pen"].color().alpha() < 120 for it in ctx_curves)
+
+            tab.data_source_combobox.setCurrentIndex(1)
+            tab._plot_selected_data()
+            solo_an_curves = [
+                it for it in tab.plot_widget.listDataItems() if getattr(it, "_synaptipy_solo_trial", False)
+            ]
+            assert len(solo_an_curves) == 1
+            assert solo_an_curves[0].opts["pen"].color().alpha() == 255
+
+            tab._update_plot_pens_only()
+            assert solo_an_curves[0].opts["pen"].color().alpha() == 255
+        finally:
+            tab.cleanup()
+            tab.close()
+    finally:
+        mgr.reset_to_defaults()
+
+
+def test_trial_13_multi_event_burst_within_stim_window_and_clean_fitted_auc(qapp):
+    """Modeled directly on IN1 - Trial 13:
+    - Multiple summating EPSPs inside the same 100 ms stim window (0.215 s + 0.253 s)
+    - EPSP whose rising foot starts at 0.292 s before the 0.300 s grid line and peaks at 0.303 s
+    - Both a spiked EPSP (0.462 s) and a subthreshold EPSP (0.496 s) inside [0.40, 0.50 s]
+    - Isolated EPSPs (1.010 s, 1.250 s) where baseline must stay flat at V_rest without vertical jumps
+    - Spiked EPSPs (1.430 s, 1.520 s, 1.770 s) + summating EPSP (1.815 s)
+    - End-of-trace spiked EPSP (1.958 s) + subthreshold EPSP (1.976 s) near 2.000 s.
+    All modes (Evoked & STP with Window Peak / Threshold / Template, plus Amplitude & Template events)
+    must detect all 14 events equally and shade 100% fitted-curve AUCs over clean extrapolated baselines.
+    """
+    rng = np.random.default_rng(1313)
+    fs = 20000.0
+    t = np.arange(int(2.0 * fs), dtype=float) / fs
+    v_rest = -57.4
+    v = np.full_like(t, v_rest) + rng.normal(0.0, 0.05, size=len(t))
+
+    tau_r = 0.0022
+    tau_d = 0.0280
+    norm_pk = float(
+        np.exp(-((tau_r * tau_d / (tau_d - tau_r)) * np.log(tau_d / tau_r)) / tau_d)
+        - np.exp(-((tau_r * tau_d / (tau_d - tau_r)) * np.log(tau_d / tau_r)) / tau_r)
+    )
+
+    def _add_epsp(onset_s: float, amp_mv: float) -> None:
+        dt = np.maximum(0.0, t - onset_s)
+        shape = np.where(t > onset_s, (np.exp(-dt / tau_d) - np.exp(-dt / tau_r)) / norm_pk, 0.0)
+        v[:] += amp_mv * shape
+
+    def _add_spiked_epsp(onset_s: float, amp_mv: float, spike_delay_s: float = 0.0045) -> None:
+        _add_epsp(onset_s, amp_mv)
+        sp_t = onset_s + spike_delay_s
+        dt = t - sp_t
+        ap_m = (dt >= 0.0) & (dt < 0.0022)
+        v[ap_m] += 58.0 * np.sin(np.pi * (dt[ap_m] / 0.0022)) ** 1.3
+
+    # 6 spiked EPSPs + 8 subthreshold EPSPs = 14 total synaptic events
+    _add_spiked_epsp(0.170, 15.0)
+    _add_epsp(0.208, 10.5)  # 1st EPSP in [0.20, 0.30]
+    _add_epsp(0.246, 13.5)  # 2nd EPSP in [0.20, 0.30]
+    _add_epsp(0.293, 11.0)  # Starts rising before 0.300 s grid line, peaks ~0.301 s!
+    _add_spiked_epsp(0.457, 15.5)  # Spike in [0.40, 0.50]
+    _add_epsp(0.488, 12.0)  # 2nd EPSP in [0.40, 0.50] right after spike!
+    _add_epsp(1.003, 11.5)  # Isolated
+    _add_epsp(1.243, 13.0)  # Isolated
+    _add_spiked_epsp(1.425, 14.5)
+    _add_spiked_epsp(1.515, 14.0)
+    _add_spiked_epsp(1.765, 15.0)
+    _add_epsp(1.808, 12.5)  # Summating on 1.765 s tail
+    _add_spiked_epsp(1.953, 14.5)  # Near recording end
+    _add_epsp(1.970, 12.0)  # 2nd event in [1.90, 2.00] near 2.0 s boundary
+
+    for analysis_name, mode_kwargs in (
+        (
+            "optogenetic_sync",
+            {
+                "event_detection_type": "Events (Threshold)",
+                "event_direction": "positive",
+                "event_threshold": 2.0,
+                "amplitude_window_ms": 100.0,
+            },
+        ),
+        (
+            "optogenetic_sync",
+            {"event_detection_type": "Window Peak", "response_polarity": "max", "amplitude_window_ms": 100.0},
+        ),
+        (
+            "optogenetic_sync",
+            {
+                "event_detection_type": "Events (Template)",
+                "template_direction": "positive",
+                "template_tau_rise_ms": 2.2,
+                "template_tau_decay_ms": 28.0,
+                "template_threshold_sd": 3.5,
+                "amplitude_window_ms": 100.0,
+            },
+        ),
+        ("stimulus_train_stp", {"polarity": "positive", "detection_mode": "Window Peak", "response_window_ms": 100.0}),
+        (
+            "stimulus_train_stp",
+            {
+                "polarity": "positive",
+                "detection_mode": "Events (Threshold)",
+                "event_threshold": 2.0,
+                "response_window_ms": 100.0,
+            },
+        ),
+        (
+            "stimulus_train_stp",
+            {
+                "polarity": "positive",
+                "detection_mode": "Events (Template)",
+                "template_tau_rise_ms": 2.2,
+                "template_tau_decay_ms": 28.0,
+                "template_threshold_sd": 3.5,
+                "response_window_ms": 100.0,
+            },
+        ),
+    ):
+        m = AnalysisRegistry.execute(
+            analysis_name,
+            v,
+            t,
+            fs,
+            use_ttl=False,
+            stim_start_s=0.1,
+            stim_frequency_hz=10.0,
+            n_pulses=20,
+            baseline_mode="Extrapolated Decay",
+            extend_to_baseline=True,
+            ignore_spikes=True,
+            spike_cutoff=-20.0,
+            **mode_kwargs,
+        ).as_dict()["metrics"]
+
+        n_found = len(m["event_fitted_amplitudes"])
+        assert n_found == 14, f"{analysis_name} ({mode_kwargs}): expected 14 events, got {n_found}"
+        assert len(m["_blanked_spike_x"]) == 6
+        assert len(m["_event_fit_values"]) == 14
+        assert len(m["_event_int_y"]) == 14
+        # Every single event AUC must shade the fitted curve (never raw-trace slivers)
+        for k in range(14):
+            assert m["_event_int_y"][k] == m["_event_fit_values"][k]
+            assert m["event_aucs"][k] > 50.0
+        # Extrapolated baseline curves must be smooth without vertical jumps into peaks
+        for bx_seg, by_seg in zip(m["_baseline_curve_x"], m["_baseline_curve_y"]):
+            by_arr = np.asarray(by_seg, dtype=float)
+            if len(by_arr) >= 2:
+                assert float(np.max(np.abs(np.diff(by_arr)))) < 2.0
+
+    # Synaptic Events (Amplitude & Template) must also detect and reconstruct all 14 events identically
+    for ev_name, ev_kw in (
+        ("event_detection_threshold", {"threshold": 2.0}),
+        ("event_detection_deconvolution", {"threshold_sd": 3.5, "tau_rise_ms": 2.2, "tau_decay_ms": 28.0}),
+    ):
+        em = AnalysisRegistry.execute(
+            ev_name,
+            v,
+            t,
+            fs,
+            direction="positive",
+            stim_timing_mode="Manual (Onset + Frequency)",
+            stim_start_s=0.1,
+            stim_frequency_hz=10.0,
+            n_pulses=20,
+            baseline_mode="Extrapolated Decay",
+            extend_to_baseline=True,
+            ignore_spikes=True,
+            spike_cutoff=-20.0,
+            **ev_kw,
+        ).as_dict()["metrics"]
+        assert em["event_count"] == 14, f"{ev_name}: expected 14 events, got {em['event_count']}"
+        assert len(em["_blanked_spike_x"]) == 6
+        for k in range(14):
+            assert em["_event_int_y"][k] == em["_event_fit_values"][k]
+
+
+def _make_trial_22_spiking_crest_and_delayed_epsps_trace(fs: float = 20000.0):
+    """Synthesize IN1 - Trial 22 (0.09 s, 10 Hz, 20 pulses, Individual & Extrapolated baselines):
+    1. 1.235 s onset -> 1.248 s subthreshold EPSP (13.0 mV from -60.8 mV)
+    2. 1.298 s onset -> 1.309 s spiked EPSP (13.5 mV, spike at 1.306 s to +7 mV)
+    3. 1.375 s onset -> broad compound EPSP firing a spike at 1.388 s (INSIDE [1.385, 1.390 s) pre-stim!)
+       followed by a smooth post-spike continuation crest at ~1.421 s (-42.9 mV) decaying to 1.460 s
+    4. 1.460 s onset -> 1.480 s subthreshold EPSP (10.2 mV on summated tail)
+    5. 1.538 s onset -> 1.558 s delayed subthreshold EPSP (11.2 mV after prior decay past 1.490 s grid line)
+    6. 1.665 s onset -> 1.693 s early-rising subthreshold EPSP crossing right across the 1.690 s grid line!
+    """
+    rng = np.random.default_rng(2222)
+    t = np.arange(int(2.0 * fs), dtype=float) / fs
+    v_rest = -60.8
+    v = np.full_like(t, v_rest) + rng.normal(0.0, 0.04, size=len(t))
+
+    def _add_biexp(onset_s: float, amp_mv: float, tau_r_s: float, tau_d_s: float) -> None:
+        t_pk = (tau_r_s * tau_d_s / (tau_d_s - tau_r_s)) * float(np.log(tau_d_s / tau_r_s))
+        norm = float(np.exp(-t_pk / tau_d_s) - np.exp(-t_pk / tau_r_s))
+        dt = np.maximum(0.0, t - onset_s)
+        v[:] += np.where(t > onset_s, amp_mv * (np.exp(-dt / tau_d_s) - np.exp(-dt / tau_r_s)) / norm, 0.0)
+
+    def _add_ap(sp_t: float) -> None:
+        dt = t - sp_t
+        ap_m = (dt >= 0.0) & (dt < 0.0020)
+        v[ap_m] += 53.0 * np.sin(np.pi * (dt[ap_m] / 0.0020)) ** 1.3
+
+    _add_biexp(1.235, 13.0, 0.0040, 0.0680)
+    _add_biexp(1.298, 9.6, 0.0038, 0.0360)
+    _add_ap(1.306)
+    # Broad EPSP starting at 1.375 s with early rising-phase spike at 1.388 s and smooth crest around ~1.418 s
+    _add_biexp(1.375, 15.8, 0.0240, 0.0680)
+    _add_ap(1.388)
+    _add_biexp(1.462, 9.2, 0.0065, 0.0360)
+    _add_biexp(1.538, 11.8, 0.0065, 0.0520)
+    _add_biexp(1.665, 13.4, 0.0095, 0.0480)
+    return t, v, fs
+
+
+def test_trial_22_individual_baseline_spike_on_rising_crest_zero_false_detections_and_misfits(qtbot):
+    """Modeled on IN1 - Trial 22: zero -29 mV spike-poisoned baselines, zero double-counted crests, full fits."""
+    t, v, fs = _make_trial_22_spiking_crest_and_delayed_epsps_trace()
+
+    # GUI visibility check: AP Threshold (spike_threshold) hides when Ignore Spikes is enabled
+    tab = MetadataDrivenAnalysisTab("optogenetic_sync", neo_adapter=MagicMock())
+    qtbot.addWidget(tab)
+    tab.show()
+    ig_w = tab.param_generator.widgets["ignore_spikes"]
+    ig_w.setChecked(True)
+    tab._update_parameter_visibility()
+    assert not tab.param_generator.widgets["spike_threshold"].isVisible()
+
+    for baseline_mode in ("Individual (Pre-Pulse)", "Extrapolated Decay"):
+        for det_type in ("Spikes", "Window Peak", "Events (Threshold)"):
+            m = AnalysisRegistry.execute(
+                "optogenetic_sync",
+                v,
+                t,
+                fs,
+                use_ttl=False,
+                stim_start_s=0.09,
+                stim_frequency_hz=10.0,
+                n_pulses=20,
+                response_window_ms=100.0,
+                amplitude_window_ms=100.0,
+                event_detection_type=det_type,
+                event_direction="positive",
+                event_threshold=2.5,
+                response_polarity="max",
+                baseline_mode=baseline_mode,
+                baseline_window_ms=5.0,
+                extend_to_baseline=True,
+                ignore_spikes=True,
+                spike_cutoff=-20.0,
+            ).as_dict()["metrics"]
+
+            pk_times = np.asarray(m["peak_times"], dtype=float)
+            baselines = np.asarray(m["event_baselines"], dtype=float)
+            amps = np.asarray(m["event_local_amplitudes"], dtype=float)
+
+            # Exactly 6 genuine synaptic events (no false duplicate at 1.42 s post-spike crest, no noise ripples)
+            assert len(pk_times) == 6, f"{baseline_mode}/{det_type} got {len(pk_times)} peaks: {pk_times}"
+
+            # Zero spike-poisoned -29 mV baselines; every baseline sits cleanly below -48 mV
+            assert float(np.max(baselines)) < -48.0, f"Spike-poisoned baseline in {baseline_mode}: {baselines}"
+            assert np.all(amps > 5.5), f"Chopped EPSP amplitude in {baseline_mode}/{det_type}: {amps}"
+
+            # Delayed event (~1.555 s) and early-rising event (~1.690 s) must be measured from their true takeoff feet
+            idx_155 = int(np.argmin(np.abs(pk_times - 1.555)))
+            idx_169 = int(np.argmin(np.abs(pk_times - 1.690)))
+            assert baselines[idx_155] < -54.0 and amps[idx_155] > 9.0
+            assert baselines[idx_169] < -56.5 and amps[idx_169] > 11.0
+            # Event rising from 1.665 s across the 1.690 s manual grid line must NOT be chopped vertically at 1.690 s
+            assert float(m["_event_fit_times"][idx_169][0]) < 1.678
+
+
+def test_separate_spike_and_event_identities_tail_subtraction_vertical_cut_and_exports(qapp, tmp_path):
+    """Spikes and Synaptic Events keep separate visual/saved identities; both Tail-Subtracted and Sharp-Cut work."""
+    from datetime import datetime, timezone
+
+    from pynwb import NWBHDF5IO
+
+    from synaptipy.core.data_model import Channel, Recording
+    from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+
+    t, v, fs = _make_trial_22_spiking_crest_and_delayed_epsps_trace()
+
+    res_tail = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.09,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=100.0,
+        baseline_mode="Individual (Pre-Pulse)",
+        ignore_spikes=True,
+        spiked_event_mode="Spike Tail Subtracted (Fit to Baseline)",
+        spike_cutoff=-20.0,
+    ).as_dict()
+    m_tail = res_tail["metrics"]
+
+    res_cut = AnalysisRegistry.execute(
+        "stimulus_train_stp",
+        v,
+        t,
+        fs,
+        use_ttl=False,
+        stim_start_s=0.09,
+        stim_frequency_hz=10.0,
+        n_pulses=20,
+        polarity="positive",
+        response_window_ms=100.0,
+        baseline_mode="Individual (Pre-Pulse)",
+        ignore_spikes=True,
+        spiked_event_mode="Sharp Vertical Cut",
+        spike_cutoff=-20.0,
+    ).as_dict()
+    m_cut = res_cut["metrics"]
+
+    # 1. Separate Spike identities in metrics
+    assert m_tail["separated_spike_count"] == 2
+    assert len(m_tail["separated_spike_times"]) == 2
+    assert np.all(np.asarray(m_tail["separated_spike_peaks"]) > 0.0)
+    assert np.all(np.asarray(m_tail["separated_spike_thresholds"]) < -35.0)
+    assert "spike_tail_subtracted" in m_tail["event_types"]
+    assert "sharp_vertical_cut" in m_cut["event_types"]
+
+    # 2. Sharp Vertical Cut drops strictly to baseline inside [cut_start, shoulder_end] (smaller AUC than bridged fit)
+    sp0_c0 = float(m_cut["separated_spike_cut_starts_s"][0])
+    sp0_c1 = float(m_cut["separated_spike_shoulder_ends_s"][0])
+    cut_ev_idx = m_cut["event_types"].index("sharp_vertical_cut")
+    ft_cut = np.asarray(m_cut["_event_fit_times"][cut_ev_idx], dtype=float)
+    fv_cut = np.asarray(m_cut["_event_fit_values"][cut_ev_idx], dtype=float)
+    bv_cut = np.asarray(m_cut["_event_int_base"][cut_ev_idx], dtype=float)
+    inside_sp = (ft_cut > sp0_c0 + 1e-4) & (ft_cut < sp0_c1 - 1e-4)
+    assert np.any(inside_sp)
+    assert np.allclose(fv_cut[inside_sp], bv_cut[inside_sp], atol=1e-6)
+    assert float(m_cut["event_aucs"][cut_ev_idx]) < float(m_tail["event_aucs"][cut_ev_idx])
+
+    # 3. GUI Canvas markers, Type column with separate Synaptic & Spike rows, and direct Save Separated button
+    tab = MetadataDrivenAnalysisTab("stimulus_train_stp", NeoAdapter())
+    try:
+        tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
+        tab._last_analysis_result = res_tail
+        tab._display_analysis_results(res_tail)
+        tab._plot_analysis_visualizations(res_tail)
+
+        sp_markers = [
+            it for it in tab._dynamic_plot_items if getattr(it, "_synaptipy_role", None) == "separated_spike_markers"
+        ]
+        ev_markers = [it for it in tab._dynamic_plot_items if getattr(it, "_synaptipy_role", None) == "scatter_markers"]
+        assert len(sp_markers) == 1
+        assert len(ev_markers) == 1
+        sx_pts, _ = sp_markers[0].getData()
+        ex_pts, _ = ev_markers[0].getData()
+        assert len(sx_pts) == 2
+        assert len(ex_pts) == 6
+
+        headers = [
+            tab.event_details_table.horizontalHeaderItem(c).text() for c in range(tab.event_details_table.columnCount())
+        ]
+        assert headers[:2] == ["#", "Type"]
+        row_types = [tab.event_details_table.item(r, 1).text() for r in range(tab.event_details_table.rowCount())]
+        assert row_types.count("Spike") == 2
+        assert row_types.count("Synaptic (Tail-Sub)") == 2
+        assert row_types.count("Synaptic Event") == 4
+        assert not tab.save_separated_events_btn.isHidden()
+
+        saved_status = tab.save_separated_events_to_path(tmp_path / "trial22_sep.csv")
+        assert saved_status == {"events_or_spikes": True, "cleaned_trace": True}
+    finally:
+        tab.cleanup()
+        tab.close()
+
+    # 4. Verify separate _events.csv, _spikes.csv, and _cleaned_trace.csv files
+    with open(tmp_path / "trial22_sep_events.csv", "r", encoding="utf-8") as fh:
+        ev_rows = list(csv.DictReader(fh))
+    with open(tmp_path / "trial22_sep_spikes.csv", "r", encoding="utf-8") as fh:
+        sp_rows = list(csv.DictReader(fh))
+    assert len(ev_rows) == 6
+    assert len(sp_rows) == 2
+    assert {r["Entity_Type"] for r in ev_rows} == {"subthreshold", "spike_tail_subtracted"}
+    assert all(r["Entity_Type"] == "spike" and float(r["Peak_Value"]) > 0.0 for r in sp_rows)
+
+    cleaned_mat = np.genfromtxt(tmp_path / "trial22_sep_cleaned_trace.csv", delimiter=",", names=True)
+    assert cleaned_mat.shape[0] == len(t)
+    sp_mask_col = cleaned_mat["Spike_Mask"] == 1
+    assert np.any(sp_mask_col)
+    assert float(np.max(cleaned_mat["Spike_Tail_Subtracted_Trace"])) < -20.0
+    assert np.allclose(cleaned_mat["Sharp_Vertical_Cut_Trace"][sp_mask_col], cleaned_mat["Baseline_Trace"][sp_mask_col])
+
+    # 5. Verify NWB ProcessingModule exports separate {chan}_{analysis} and {chan}_{analysis}_spikes DynamicTables
+    ch = Channel(id="0", name="IN1", units="mV", sampling_rate=fs, data_trials=[v])
+    ch.t_start = 0.0
+    rec = Recording(source_file=Path("trial22.abf"))
+    rec.channels = {"0": ch}
+    batch_row = BatchAnalysisEngine._sanitise_result_for_export(
+        {"file_name": "trial22.abf", "channel_name": "IN1", "analysis": "stimulus_train_stp", **dict(m_tail)}
+    )
+    nwb_path = tmp_path / "trial22_separated.nwb"
+    NWBExporter().export(
+        rec,
+        nwb_path,
+        {
+            "session_description": "Trial 22 spike/event separation",
+            "identifier": "trial22-sep",
+            "species": "Mus musculus",
+            "device_name": "Amplifier",
+        },
+        analysis_results=[batch_row],
+        subject_id="sub-01",
+        session_start_time=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        device_description="MultiClamp 700B",
+    )
+    with NWBHDF5IO(str(nwb_path), "r") as io:
+        nwb_in = io.read()
+        pm = nwb_in.processing["analysis"]
+        assert "IN1_stimulus_train_stp" in pm.data_interfaces
+        assert "IN1_stimulus_train_stp_spikes" in pm.data_interfaces
+        assert len(pm.data_interfaces["IN1_stimulus_train_stp"]) == 6
+        assert len(pm.data_interfaces["IN1_stimulus_train_stp_spikes"]) == 2

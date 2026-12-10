@@ -1252,11 +1252,12 @@ class ExplorerTab(QtWidgets.QWidget):
                 if hasattr(item, "setClipToView"):
                     item.setClipToView(True)
 
-            # Get Pens
+            # Get Pens (100% opaque when viewing a single trial alone; configured transparency when overlaying trials)
             from synaptipy.shared.plot_customization import get_average_pen, get_single_trial_pen
 
             avg_pen = get_average_pen()
-            current_trial_pen = get_single_trial_pen()
+            solo_trial_pen = get_single_trial_pen(force_opaque=True)
+            overlay_trial_pen = get_single_trial_pen(force_opaque=False)
 
             # Iterate and plot
             for cid, channel in self.current_recording.channels.items():
@@ -1269,10 +1270,10 @@ class ExplorerTab(QtWidgets.QWidget):
                 existing_items = self.plot_canvas.channel_plot_data_items[cid]
                 item_index = 0
 
-                def _emit_line(t, data, pen, name=None, z_value=None):
+                def _emit_line(t, data, pen, name=None, z_value=None, solo_trial: bool = False):
                     nonlocal item_index
                     target_z = z_value if z_value is not None else 0
-                    style_sig = (pen, name, target_z, bool(ds_enabled), int(ds_factor) if ds_enabled else 1)
+                    style_sig = (pen, name, target_z, solo_trial, bool(ds_enabled), int(ds_factor) if ds_enabled else 1)
                     if item_index < len(existing_items):
                         line = existing_items[item_index]
                         prev_sig = getattr(line, "_synaptipy_style_sig", None)
@@ -1295,11 +1296,12 @@ class ExplorerTab(QtWidgets.QWidget):
                         _apply_item_opts(line, ds_enabled)
                         line._synaptipy_style_sig = style_sig
                         existing_items.append(line)
+                    line._synaptipy_solo_trial = solo_trial
                     line._synaptipy_raw_xy = (t, data)
                     item_index += 1
 
                 if self.current_plot_mode == self.PlotMode.CYCLE_SINGLE:
-                    # Plot Single Trial
+                    # Plot Single Trial (always 100% opacity so a lone trace is never washed out)
                     if 0 <= self.current_trial_index < self.max_trials_current_recording:
                         try:
                             data = channel.get_data(self.current_trial_index)
@@ -1318,8 +1320,9 @@ class ExplorerTab(QtWidgets.QWidget):
                                 _emit_line(
                                     t,
                                     data,
-                                    current_trial_pen,
+                                    solo_trial_pen,
                                     name=f"Trial {self.current_trial_index + 1}",
+                                    solo_trial=True,
                                 )
                         except Exception as e:
                             log.error(f"Error plotting trial {self.current_trial_index} for {cid}: {e}")
@@ -1348,7 +1351,7 @@ class ExplorerTab(QtWidgets.QWidget):
                                     log.error(f"Error processing trial {trial_idx}: {e}")
 
                             if data is not None and t is not None:
-                                _emit_line(t, data, current_trial_pen)
+                                _emit_line(t, data, overlay_trial_pen, solo_trial=False)
                         except Exception as e:
                             log.debug(f"Skipped trial plot for channel {cid}: {e}")
 
@@ -1541,9 +1544,10 @@ class ExplorerTab(QtWidgets.QWidget):
                 is_grid_enabled,
             )
 
-            # Get pens once (cached in customization manager)
+            # Get pens once (100% opaque when Explorer is in single-trial view)
             avg_pen = get_average_pen()
-            trial_pen = get_single_trial_pen()
+            is_single_view = self.current_plot_mode == self.PlotMode.CYCLE_SINGLE
+            trial_pen = get_single_trial_pen(force_opaque=is_single_view)
             grid_on = is_grid_enabled()
             grid_pen = get_grid_pen()
             grid_alpha = (

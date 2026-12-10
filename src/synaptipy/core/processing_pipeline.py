@@ -190,10 +190,32 @@ class SignalProcessingPipeline:
 
                 elif op_type == "artifact":
                     if time_vector is not None:
-                        onset = float(step.get("onset_time", 0.0))
-                        duration = float(step.get("duration_ms", 0.5))
-                        method = step.get("method", "hold")
-                        result = signal_processor.blank_artifact(result, time_vector, onset, duration, method=method)
+                        method = str(step.get("method", "hold"))
+                        if method.strip().lower().startswith("analyseppr"):
+                            onsets = step.get("stim_onsets_s")
+                            if onsets is None and "onset_time" in step:
+                                onsets = [float(step["onset_time"])]
+                            sub_out = signal_processor.subtract_stimulus_artifacts_analyseppr(
+                                result,
+                                time_vector,
+                                fs,
+                                stim_onsets_s=onsets,
+                                ensemble_traces=step.get("ensemble_traces"),
+                                upsampling=int(step.get("upsampling", 10)),
+                                artefact_polarity=step.get("artefact_polarity", "auto"),
+                                pass2_correction=bool(
+                                    step.get(
+                                        "pass2_correction", "pass2" in method.lower() or "pass-2" in method.lower()
+                                    )
+                                ),
+                            )
+                            result = sub_out["corrected_data"]
+                        else:
+                            onset = float(step.get("onset_time", 0.0))
+                            duration = float(step.get("duration_ms", 0.5))
+                            result = signal_processor.blank_artifact(
+                                result, time_vector, onset, duration, method=method
+                            )
                     else:
                         log.warning("Artifact blanking requested but no time vector provided. Skipping.")
 
@@ -313,6 +335,47 @@ def _apply_noise_floor_zeroing(result: np.ndarray, time: np.ndarray, pre_event_w
     return result
 
 
+def _apply_step_d_artifact_corrections(
+    result: np.ndarray,
+    time: np.ndarray,
+    fs: float,
+    artifact_interp_steps: List[Dict[str, Any]],
+) -> np.ndarray:
+    """Step D: apply AnalysePPR bi-exponential subtraction and/or linear/hold blanking steps."""
+    analyseppr_steps = [
+        art for art in artifact_interp_steps if str(art.get("method", "")).strip().lower().startswith("analyseppr")
+    ]
+    legacy_steps = [
+        art for art in artifact_interp_steps if not str(art.get("method", "")).strip().lower().startswith("analyseppr")
+    ]
+    if analyseppr_steps:
+        ap_onsets: List[float] = []
+        for art in analyseppr_steps:
+            if art.get("stim_onsets_s") is not None:
+                ap_onsets.extend(float(v) for v in art["stim_onsets_s"])
+            elif "onset_time" in art:
+                ap_onsets.append(float(art["onset_time"]))
+        first_ap = analyseppr_steps[0]
+        m_low = str(first_ap.get("method", "")).strip().lower()
+        sub_out = signal_processor.subtract_stimulus_artifacts_analyseppr(
+            result,
+            time,
+            fs,
+            stim_onsets_s=ap_onsets if ap_onsets else None,
+            ensemble_traces=first_ap.get("ensemble_traces"),
+            upsampling=int(first_ap.get("upsampling", 10)),
+            artefact_polarity=first_ap.get("artefact_polarity", "auto"),
+            pass2_correction=bool(first_ap.get("pass2_correction", "pass2" in m_low or "pass-2" in m_low)),
+        )
+        result = sub_out["corrected_data"]
+    for art in legacy_steps:
+        onset = float(art.get("onset_time", 0.0))
+        duration_ms = float(art.get("duration_ms", 0.5))
+        method = str(art.get("method", "linear"))
+        result = signal_processor.blank_artifact(result, time, onset, duration_ms, method=method)
+    return result
+
+
 def apply_trace_corrections(
     data: np.ndarray,
     time: np.ndarray,
@@ -418,11 +481,7 @@ def apply_trace_corrections(
     # flat waveform without the sharp transient edges of the artifact.
     # ------------------------------------------------------------------
     if artifact_interp_steps and time is not None:
-        for art in artifact_interp_steps:
-            onset = float(art.get("onset_time", 0.0))
-            duration_ms = float(art.get("duration_ms", 0.5))
-            method = str(art.get("method", "linear"))
-            result = signal_processor.blank_artifact(result, time, onset, duration_ms, method=method)
+        result = _apply_step_d_artifact_corrections(result, time, fs, artifact_interp_steps)
         log.debug(
             "apply_trace_corrections: Step D - %d artifact interpolation step(s) applied.",
             len(artifact_interp_steps),

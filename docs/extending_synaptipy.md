@@ -769,9 +769,9 @@ Draws a semi-transparent coloured segment directly over the plotted trace betwee
 ```python
 {
     "type": "trace_overlay",
-    "start_time": "_baseline_start_s",
-    "end_time": "_baseline_end_s",
-    "color": "#00cfff",
+    "start_time": "_window_starts_s",
+    "end_time": "_window_ends_s",
+    "color": "#ff7f0e",
     "width": 3,
     "opacity": 60,
 }
@@ -796,9 +796,9 @@ of 1-D arrays (one array per event).
     "type": "event_fit_overlay",
     "times_key": "_event_fit_times",
     "values_key": "_event_fit_values",
-    "color": "#ff9900",
+    "color": "#ff7f0e",
     "width": 2,
-    "opacity": 80,
+    "opacity": 85,
 }
 ```
 

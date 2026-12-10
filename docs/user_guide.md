@@ -236,8 +236,8 @@ screen. The default widths are 320 px (left), 800 px (centre), and 360 px
 ### Plot Options
 
 - **Plot Mode**:
-  - "Overlay All + Avg": Shows all trials with the average highlighted
-  - "Cycle Single Trial": Shows one trial at a time with navigation controls
+  - "Overlay All + Avg": Shows all trials with configurable background sweep transparency and the average highlighted
+  - "Cycle Single Trial": Shows one trial at a time at full `100%` opacity with navigation controls
 - **Performance**:
   - `_force_opaque_trials`: For datasets with >10 overlapping trials, enable "Force Opaque Single Trials" in **View > Plot Customization...** to improve rendering performance.
 - **Cross-File Trial Averaging**:
@@ -305,7 +305,7 @@ The five Analyser pillars are:
 | **Spike Analysis** | `single_spike` | Spike detection, Phase-plane analysis |
 | **Excitability** | `firing_dynamics` | F-I curve, Burst analysis, Spike Train Dynamics |
 | **Synaptic Events** | `synaptic_events` | Event detection (amplitude, template) |
-| **Evoked Responses** | `evoked_responses` | Evoked Sync, Paired-Pulse Ratio, Stimulus Train (STP) |
+| **Evoked Responses** | `evoked_responses` | Evoked, Paired-Pulse Ratio, Stimulus Train (STP) |
 
 All analysis sub-tabs share the following interface behaviours:
 
@@ -373,12 +373,11 @@ All analysis sub-tabs share the following interface behaviours:
 The **Evoked Responses** tab contains three analysis sub-tabs for stimulus-evoked
 measurements.
 
-#### Evoked Sync
+#### Evoked
 
-1. Load a recording that contains a TTL/digital stimulus channel alongside the
-   signal channel
-2. Switch to the *Evoked Sync* sub-tab (`optogenetic_sync`) in the Analyser
-3. Select the TTL channel from the channel selector and set the **TTL Threshold (V)**
+1. Load a recording with a TTL/digital stimulus channel, or disable **Detect Stim from TTL** (`use_ttl`) and supply **First Stim Onset (s)** (`stim_start_s`), **Stim Frequency (Hz)** (`stim_frequency_hz`), and **Number of Pulses** (`n_pulses`) when trigger states were not recorded
+2. Switch to the *Evoked* sub-tab (`optogenetic_sync`) in the Analyser
+3. When using TTL, select the TTL channel from the channel selector and set the **TTL Threshold (V)**
    (`ttl_threshold`) used to binarise the stimulus signal
 4. Choose **Event Type** (`event_detection_type`):
    - **Spikes** - threshold-crossing AP detection; set **AP Threshold (mV)** (`spike_threshold`)
@@ -395,9 +394,7 @@ measurements.
      maximum of the z-scored matched-filter traces to tolerate dendritic cable
      filtering.
    Only the parameters relevant to the selected detection mode are shown.
-5. Set **Response Window (ms)** to define how far after each TTL onset to search
-   for an event, and configure **Amplitude Window (ms)**, **Baseline Window (ms)**,
-   **Artifact Blanking (ms)**, and **Peak Polarity** (`max`, `min`, or `abs`)
+5. Set **Response Window (ms)**, **Amplitude Window (ms)**, **Baseline Mode** (`Extrapolated Decay`, `Per-Trial (Recording Start)`, or `Individual (Pre-Pulse)`), **Pre-Stim Baseline (ms)** (measured before stimulus onset; negative offsets such as `-5.0` are accepted), **Ignore Spikes** (`ignore_spikes`, choosing `Spike Tail Subtracted (Fit to Baseline)`, `Sharp Vertical Cut`, or `Exclude Spiked Windows (Subthreshold Only)`), **Artifact Blanking (ms)**, **Reject Stimulus Artifacts** (`reject_artifacts`, defaulting to `AnalysePPR (Wavelet + Bi-Exp Subtraction)` or `AnalysePPR + Pass-2 Residual`), and **Peak Polarity** (`max`, `min`, or `abs`)
 6. Results include `optical_latency_ms`, `response_probability`,
    `response_probability_pct`, `spike_jitter_ms`, `mean_response_amplitude`,
    `response_amplitude_sd`, `stimulus_count`, `Success Count`, `Failure Count`,
@@ -469,7 +466,7 @@ All parameters are auto-generated from registry metadata and include tooltips,
 valid ranges, and conditional visibility based on clamp mode.
 
 **Intrinsic Properties tab:**
-- **Tau (Time Constant)** (`tau_analysis`) - Mono- or bi-exponential fit (`tau_model`: `"mono"` or `"bi"`) to the membrane charging trajectory after step onset, with automatic sag-peak truncation, configurable `min_r_squared` quality gate (default `0.80`), 95% confidence bounds, and post-stimulus off-relaxation `tau_decay_after_stimulus_ms`. A **cyan trace overlay** highlights the 5 ms baseline window immediately before step onset.
+- **Tau (Time Constant)** (`tau_analysis`) - Mono- or bi-exponential fit (`tau_model`: `"mono"` or `"bi"`) to the membrane charging trajectory after step onset, with automatic sag-peak truncation, configurable `min_r_squared` quality gate (default `0.80`), 95% confidence bounds, and post-stimulus off-relaxation `tau_decay_after_stimulus_ms`. A **green dashed baseline overlay** (`#2ca02c`) highlights the 5 ms baseline window immediately before step onset.
 - **I-V Curve** (`iv_curve_analysis`) - Current-voltage relationship across multi-trial step protocols. Automatically excludes suprathreshold spiking sweeps ($\max V \ge -15\,\text{mV}$) from the subthreshold Ohmic regression when at least two subthreshold sweeps exist, computes `rectification_index`, and opens a popup I-V scatter plot.
 - **Capacitance** (`capacitance_analysis`) - Membrane capacitance from current-clamp or voltage-clamp step protocols. In current-clamp mode, series resistance ($R_s^{\text{CC}}$, `rs_cc_mohm`) is estimated from the fast voltage jump at step onset (`0.5 ms` default window, extrapolated to $t = 0$) and used in the corrected formula $C_m = \tau / (R_{\text{in}} - R_s)$. In voltage-clamp mode, $R_s$ (`series_resistance_mohm`) and $C_m$ (`capacitance_pf`, via mono-exponential transient decay fit $\tau_{\text{trans}} / R_s$ with charge-integral fallback) are extracted from the capacitive transient.
 
@@ -538,8 +535,11 @@ underlying data.
 
 | Overlay type | Where it appears | Default colour |
 |---|---|---|
-| **Trace overlay** | Pre-stimulus baseline region highlighted on Tau (cyan `#00cfff`) and PPR (dark green `#228B22`) | `#00cfff` (customisable) |
-| **Event fit overlay** | Bi-/mono-exponential decay fits on each pulse's tail in PPR | Amber (`#ff9900`) |
+| **Trace & event fit overlay** | Analysed response segments, fitted mono-/bi-exponential rise-and-decay curves, and translucent AUC shading across Synaptic Events, Evoked, PPR, STP, and plugins | Matplotlib Orange (`#ff7f0e`, customisable) |
+| **Baseline overlay** | Pre-stimulus baseline regions and continuous/per-event baseline trajectories (`Individual`, `Extrapolated Decay`, `Per-Trial`) | Green dashed (`#2ca02c`, customisable) |
+| **Event & spike markers** | Synaptic event peaks (`65%`-opaque black `#000000`) and separated suprathreshold spikes + blanked spike spans (`#9467bd` purple triangles and shaded regions) | `#000000` (alpha 165) / `#9467bd` |
+
+When **Ignore Spikes** separates spikes from underlying synaptic events, the per-event breakdown table displays a leading **Type** column (`Synaptic (...)` vs `Spike`) and exposes **Save Separated Events & Trace...** to export `<stem>_events.csv`, `<stem>_spikes.csv`, and `<stem>_cleaned_trace.csv`.
 
 **Customising overlay appearance:**
 

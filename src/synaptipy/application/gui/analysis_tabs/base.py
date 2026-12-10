@@ -857,7 +857,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         # Clear and re-plot
         self.plot_widget.clear()
         data_source = self._current_plot_data.get("data_source", "")
-        trial_pen = get_single_trial_pen()
+        trial_pen = get_single_trial_pen(force_opaque=False)
+        solo_trial_pen = get_single_trial_pen(force_opaque=True)
         avg_pen = get_average_pen()
 
         # For average, plot individual trials first (background)
@@ -890,8 +891,9 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             # Plot average on top
             self.plot_widget.plot(raw_time, processed_data, pen=avg_pen)
         else:
-            # Single trial - just plot it
-            self.plot_widget.plot(raw_time, processed_data, pen=trial_pen)
+            # Single trial - always plot at 100% opacity so lone trace is clearly visible
+            solo_curve = self.plot_widget.plot(raw_time, processed_data, pen=solo_trial_pen)
+            solo_curve._synaptipy_solo_trial = True
 
         # Restore labels
         self.plot_widget.setLabel("bottom", "Time", units="s")
@@ -943,6 +945,10 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             from synaptipy.shared.plot_customization import (
                 get_auc_brush,
                 get_average_pen,
+                get_baseline_overlay_pen,
+                get_blanked_spike_brush,
+                get_blanked_spike_pen,
+                get_blanked_spike_region_brush,
                 get_event_fit_overlay_pen,
                 get_grid_pen,
                 get_hv_line_pen,
@@ -957,27 +963,44 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                 is_grid_enabled,
             )
 
-            single_trial_pen = get_single_trial_pen()
+            single_trial_pen = get_single_trial_pen(force_opaque=False)
+            solo_trial_pen = get_single_trial_pen(force_opaque=True)
             average_pen = get_average_pen()
             grid_pen = get_grid_pen()
             hv_pen = get_hv_line_pen()
             overlay_pen = get_trace_overlay_pen()
             fit_pen = get_overlay_fit_pen()
             event_fit_pen = get_event_fit_overlay_pen()
+            baseline_pen = get_baseline_overlay_pen()
+            blanked_brush = get_blanked_spike_brush()
+            blanked_reg_brush = get_blanked_spike_region_brush()
+            blanked_pen = get_blanked_spike_pen()
             scatter_pen, scatter_brush = get_scatter_pen_and_brush()
             scatter_size = get_scatter_size()
             scatter_sym = get_scatter_symbol()
             win_brush = get_selection_window_brush()
             win_pen = get_selection_window_pen()
             auc_brush = get_auc_brush()
+            cur_ds = (self._current_plot_data or {}).get("data_source", "")
+            is_solo_ds = cur_ds not in ("average", "cross_file_average")
 
             items = self.plot_widget.items if hasattr(self.plot_widget, "items") else []
             for item in items:
                 role = getattr(item, "_synaptipy_role", None)
-                if role in ("cursor_connector", "annotation_leader"):
+                if role in ("cursor_connector", "annotation_leader", "skip_pen_update"):
                     continue
                 if role == "trace_overlay":
                     item.setPen(overlay_pen)
+                elif role == "baseline_overlay":
+                    item.setPen(baseline_pen)
+                elif role == "blanked_spike_fill" and isinstance(item, pg.FillBetweenItem):
+                    item.setBrush(blanked_brush)
+                elif role == "blanked_spike_outline":
+                    item.setPen(blanked_pen)
+                elif role == "blanked_spike_region" and isinstance(item, pg.LinearRegionItem):
+                    item.setBrush(blanked_reg_brush)
+                    for ln in getattr(item, "lines", []):
+                        ln.setPen(blanked_pen)
                 elif role == "overlay_fit":
                     item.setPen(fit_pen)
                 elif role == "event_fit_overlay":
@@ -1003,6 +1026,10 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                     item_name = str(raw_name or "").lower()
                     if "average" in item_name or "avg" in item_name:
                         item.setPen(average_pen)
+                    elif getattr(item, "_synaptipy_solo_trial", False) or (
+                        is_solo_ds and getattr(item, "curve_type", None) != "trial_trace"
+                    ):
+                        item.setPen(solo_trial_pen)
                     else:
                         item.setPen(single_trial_pen)
 
@@ -2345,8 +2372,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                 return
 
             # 3. Plot Context Traces
-            # Use customized single trial pen for context
-            trial_pen = get_single_trial_pen()
+            trial_pen = get_single_trial_pen(force_opaque=False)
+            solo_trial_pen = get_single_trial_pen(force_opaque=True)
             avg_pen = get_average_pen()
 
             ctx_indices = (
@@ -2418,10 +2445,15 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                     plot_package.main_time, plot_package.main_data, pen=avg_pen, name=plot_package.label
                 )
             else:
-                # Single trial selected - just plot it
-                self.plot_widget.plot(
-                    plot_package.main_time, plot_package.main_data, pen=trial_pen, name=plot_package.label
+                # Single trial selected - render at 100% opacity when no background context traces are overlaid
+                use_solo = not bool(plot_package.context_traces)
+                main_curve = self.plot_widget.plot(
+                    plot_package.main_time,
+                    plot_package.main_data,
+                    pen=(solo_trial_pen if use_solo else trial_pen),
+                    name=plot_package.label,
                 )
+                main_curve._synaptipy_solo_trial = use_solo
 
             self.plot_widget.setLabel("bottom", "Time", units="s")
             self.plot_widget.getAxis("bottom").enableAutoSIPrefix(False)

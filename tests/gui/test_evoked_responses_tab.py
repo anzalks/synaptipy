@@ -96,7 +96,7 @@ def _run(tab):
 
 @pytest.mark.parametrize(
     "method",
-    ["Evoked Sync", "Paired-Pulse Ratio", "Stimulus Train (STP)"],
+    ["Evoked", "Paired-Pulse Ratio", "Stimulus Train (STP)"],
 )
 def test_evoked_analyses_run_on_a_recording_with_no_protocol_map(evoked_tab, method):
     """A file without a hand-built Protocol Map must still be analysable.
@@ -144,7 +144,7 @@ def test_paired_pulse_uses_the_ttl_channel_selected_in_the_tab(evoked_tab):
 
 @pytest.mark.parametrize(
     "method",
-    ["Evoked Sync", "Paired-Pulse Ratio", "Stimulus Train (STP)"],
+    ["Evoked", "Paired-Pulse Ratio", "Stimulus Train (STP)"],
 )
 def test_no_selected_stimulus_channel_names_the_control_that_fixes_it(evoked_tab, method):
     """Leaving the TTL dropdown on "(None)" blocks, and says what to do about it.
@@ -212,7 +212,7 @@ def test_evoked_sync_reports_a_baseline_subtracted_response_amplitude(evoked_tab
     was never reported, so the tab could not answer "how big was the response".
     """
     _load(evoked_tab, _evoked_recording())
-    _select_method(evoked_tab, "Evoked Sync")
+    _select_method(evoked_tab, "Evoked")
     _select_ttl(evoked_tab, "1")
 
     metrics = _run(evoked_tab)["metrics"]
@@ -242,7 +242,7 @@ def test_response_polarity_defaults_follow_the_channel_clamp_mode(qtbot, units, 
     _select_method(tab, "Paired-Pulse Ratio")
     assert tab.param_generator.widgets["polarity"].currentText() == expected_polarity
 
-    _select_method(tab, "Evoked Sync")
+    _select_method(tab, "Evoked")
     assert tab.param_generator.widgets["response_polarity"].currentText() == expected_peak
     assert tab.param_generator.widgets["event_direction"].currentText() == expected_polarity
 
@@ -272,7 +272,7 @@ def test_switching_method_drops_the_previous_method_overlays(evoked_tab):
     evoked_tab._plot_analysis_visualizations(_run(evoked_tab))
     assert evoked_tab._dynamic_plot_items
 
-    _select_method(evoked_tab, "Evoked Sync")
+    _select_method(evoked_tab, "Evoked")
 
     assert not evoked_tab._dynamic_plot_items
     assert evoked_tab.analysis_message_label.isHidden()
@@ -281,7 +281,7 @@ def test_switching_method_drops_the_previous_method_overlays(evoked_tab):
 def test_switching_method_retargets_the_secondary_channel_parameter(evoked_tab):
     """Each sub-analysis names its own secondary input; the tab must follow."""
     _load(evoked_tab, _evoked_recording())
-    for method in ("Evoked Sync", "Paired-Pulse Ratio", "Stimulus Train (STP)"):
+    for method in ("Evoked", "Paired-Pulse Ratio", "Stimulus Train (STP)"):
         _select_method(evoked_tab, method)
         expected = evoked_tab.metadata["requires_secondary_channel"]["param_name"]
         assert evoked_tab._secondary_channel_param_name == expected
@@ -442,6 +442,7 @@ def _voltage_clamp_train_recording() -> Recording:
 @pytest.mark.parametrize(
     ("method", "settings"),
     [
+        ("Evoked", {"stim_start_s": 2.0, "stim_frequency_hz": 20.0, "n_pulses": 10}),
         ("Stimulus Train (STP)", {"stim_start_s": 2.0, "stim_frequency_hz": 20.0, "n_pulses": 10}),
         ("Paired-Pulse Ratio", {"stim1_onset_s": 2.0, "stim2_onset_s": 2.05, "n_pulses": 2}),
     ],
@@ -503,17 +504,13 @@ def test_manual_timing_warning_reaches_the_results_panel(evoked_tab):
     assert "not verified against a recorded TTL channel" in evoked_tab.analysis_message_label.text()
 
 
-def test_the_block_message_offers_the_manual_route_only_where_one_exists(evoked_tab):
-    """Evoked Sync can only read timing from a channel; the train analyses cannot lie about that."""
+def test_the_block_message_offers_the_manual_route_across_all_evoked_methods(evoked_tab):
+    """All three Evoked methods support manual stimulus timing when no TTL channel was recorded."""
     _load(evoked_tab, _voltage_clamp_train_recording())
 
-    _select_method(evoked_tab, "Stimulus Train (STP)")
-    with pytest.raises(AnalysisNotConfigured) as train_error:
-        _run(evoked_tab)
-    assert "untick 'Detect Stim from TTL'" in str(train_error.value)
-
-    _select_method(evoked_tab, "Evoked Sync")
-    with pytest.raises(AnalysisNotConfigured) as sync_error:
-        _run(evoked_tab)
-    assert "untick" not in str(sync_error.value)
-    assert "TTL / Stimulus Channel" in str(sync_error.value)
+    for method in ("Evoked", "Paired-Pulse Ratio", "Stimulus Train (STP)"):
+        _select_method(evoked_tab, method)
+        with pytest.raises(AnalysisNotConfigured) as err:
+            _run(evoked_tab)
+        assert "untick 'Detect Stim from TTL'" in str(err.value)
+        assert "TTL / Stimulus Channel" in str(err.value)

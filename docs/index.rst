@@ -18,7 +18,7 @@ over 30 acquisition formats including extracellular and multi-channel data.
 The software is implemented in Python using the Qt6 framework (PySide6). Signal visualization
 employs PyQtGraph's CPU-vectorized native raster engine. The application includes 16 built-in analysis
 routines organized into 5 core pillar tabs spanning intrinsic membrane properties, action potential
-characterization, firing dynamics, synaptic event detection, and evoked responses (Evoked Sync,
+characterization, firing dynamics, synaptic event detection, and evoked responses (Evoked,
 Paired-Pulse Ratio, Stimulus Train STP), alongside 7 registered signal-preprocessing stages for
 batch and CLI parity. A batch processing engine implements composable analysis pipelines. An extensible plugin
 interface permits integration of user-written analysis routines without modification to the

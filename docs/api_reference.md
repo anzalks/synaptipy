@@ -217,7 +217,7 @@ Two leaf routines: Amplitude-based threshold detection
 
 #### Module 5 - Evoked Responses
 
-Three leaf routines: Evoked Sync TTL-gated stimulus correlation, latency,
+Three leaf routines: Evoked TTL-gated or manually timed stimulus correlation, latency,
 response probability, and jitter (`optogenetic_sync`), N-pulse Paired-Pulse
 Ratio with iterative cumulative decay subtraction (`paired_pulse_ratio`), and
 Stimulus Train short-term plasticity analysis (`stimulus_train_stp`).
@@ -360,6 +360,15 @@ synaptipy-batch run recording1.abf recording2.abf \
    :show-inheritance:
 ```
 
+#### Stimulus-Artefact Template Subtraction (`AnalysePPR` Solvers)
+
+```{eval-rst}
+.. automodule:: synaptipy.core.artifact_subtraction
+   :members:
+   :undoc-members: False
+   :show-inheritance:
+```
+
 #### Processing Pipeline
 
 ```{eval-rst}
@@ -424,11 +433,18 @@ exporter.export_tidy(results, Path("tidy.csv"))
 
 When batch result rows include `_raw_arrays` (`event_times` and
 `event_amplitudes`), `export_events` writes a companion `<stem>_events.csv`
-table with one row per detected event (`File`, `Channel`, `Trial`,
-`Event_Index`, `Time_s`, `Amplitude`):
+table with one row per detected synaptic event (`File`, `Channel`, `Trial`,
+`Event_Index`, `Entity_Type`, `Time_s`, `Amplitude`, kinetics, and AUC). When
+`ignore_spikes=True` separates suprathreshold spikes from underlying synaptic
+events, `export_separated_spikes` writes `<stem>_spikes.csv` (`Spike_Index`,
+`Entity_Type="spike"`, `Time_s`, `Peak_Value`, `Takeoff_Time_s`,
+`Shoulder_End_s`, `Duration_ms`) and `export_cleaned_event_trace` writes
+`<stem>_cleaned_trace.csv` containing the raw trace, active baseline,
+`Cleaned_Tail_Subtracted`, and `Cleaned_Sharp_Vertical_Cut` waveforms:
 
 ```python
 exporter.export_events(results, Path("summary.csv"))
+exporter.export_separated_spikes(results, Path("summary.csv"))
 ```
 
 **Raw recording sweep CSVs**

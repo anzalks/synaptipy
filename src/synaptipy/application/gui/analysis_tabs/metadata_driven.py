@@ -18,6 +18,7 @@ from the AnalysisRegistry.  It also provides built-in support for:
 
 import inspect
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -283,6 +284,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self.event_details_table.setMaximumHeight(240)
         self.event_details_table.setVisible(False)
         self.results_layout.addRow(self.event_details_table)
+
+        self.save_separated_events_btn = QtWidgets.QPushButton("Save Separated Events & Trace...")
+        self.save_separated_events_btn.setToolTip(
+            "Export separate Synaptic Events (_events.csv), Spikes (_spikes.csv), and cleaned "
+            "spike-tail-subtracted + sharp-vertical-cut traces (_cleaned_trace.csv)."
+        )
+        self.save_separated_events_btn.clicked.connect(self._on_save_separated_events_clicked)
+        self.save_separated_events_btn.setVisible(False)
+        self.results_layout.addRow(self.save_separated_events_btn)
 
         control_layout.addWidget(results_group)
 
@@ -1475,8 +1485,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             ):
                 sec_label = str(sec_cfg.get("label", "secondary channel")).rstrip(":")
                 routes = [f"Select the {sec_label} above"]
-                # Offer the manual route only when this analysis actually has one;
-                # Evoked Sync, for instance, can only read timing from a channel.
+                # Offer the manual route only when this analysis actually has one.
                 manual_cfg = metadata.get("manual_stimulus_timing")
                 if isinstance(manual_cfg, dict):
                     toggle = self.param_generator.widgets.get(manual_cfg.get("param"))
@@ -1592,6 +1601,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 ):
                     params[sec_key] = params[sec_key][win_offset : win_offset + len(time)]
 
+                if params.get("reject_artifacts", False) and "_ensemble_traces" not in params:
+                    ens_mat = self._collect_channel_ensemble_traces(len(voltage), win_offset, fs)
+                    if ens_mat is not None:
+                        params["_ensemble_traces"] = ens_mat
+
                 # Call the function with single arrays
                 results = AnalysisRegistry.execute(self.analysis_name, voltage, time, fs, **params)
                 res_dict = results.as_dict()
@@ -1623,6 +1637,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                         m["artifact_mask"] = full_mask
                         if "_result_obj" in m and hasattr(m["_result_obj"], "artifact_mask"):
                             m["_result_obj"].artifact_mask = full_mask
+                    ac_raw = m.get("_artifact_cleaned_trace")
+                    if ac_raw is not None and full_len > len(ac_raw) and (win_offset + len(ac_raw)) <= full_len:
+                        full_clean = np.asarray(self._current_plot_data["data"], dtype=float).copy()
+                        full_clean[win_offset : win_offset + len(ac_raw)] = np.asarray(ac_raw, dtype=float)
+                        m["_artifact_cleaned_trace"] = full_clean
                 return res_dict
 
             return results.as_dict()
@@ -1632,6 +1651,43 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         except Exception as e:
             log.error(f"Analysis execution failed: {e}")
             raise
+
+    def _collect_channel_ensemble_traces(
+        self, target_len: int, win_offset: int, fs: float, max_sweeps: int = 32
+    ) -> Optional[np.ndarray]:
+        """Collect sibling trial sweeps of the active channel for multi-sweep AnalysePPR template estimation."""
+        if not self._selected_item_recording or not self.signal_channel_combobox or target_len <= 0:
+            return None
+        try:
+            chan_id = self.signal_channel_combobox.currentData()
+            channel = self._selected_item_recording.channels.get(chan_id)
+            if not channel:
+                return None
+            n_tr = getattr(channel, "num_trials", 0) or len(getattr(channel, "data_trials", []))
+            if n_tr < 2:
+                return None
+            indices = (
+                sorted(i for i in self._filtered_indices if 0 <= i < n_tr)
+                if getattr(self, "_filtered_indices", None)
+                else list(range(n_tr))
+            )[:max_sweeps]
+            rows: List[np.ndarray] = []
+            for idx in indices:
+                tr = channel.get_data(idx)
+                if tr is None:
+                    continue
+                if getattr(self, "_active_preprocessing_settings", None) and hasattr(self, "pipeline"):
+                    t_vec = channel.get_relative_time_vector(idx)
+                    proc = self.pipeline.process(tr, fs, t_vec)
+                    if proc is not None:
+                        tr = proc
+                if len(tr) == target_len:
+                    rows.append(np.asarray(tr, dtype=np.float64))
+                elif win_offset >= 0 and (win_offset + target_len) <= len(tr):
+                    rows.append(np.asarray(tr[win_offset : win_offset + target_len], dtype=np.float64))
+            return np.vstack(rows) if len(rows) >= 2 else None
+        except Exception:
+            return None
 
     def _has_selected_secondary_channel(self) -> bool:
         """True when the user has picked a real channel in the secondary dropdown.
@@ -1830,20 +1886,24 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 "_local_amplitudes",
             ),
         ),
+        ("Fitted Amp", ("event_fitted_amplitudes",)),
         ("Stim->Peak (ms)", ("event_stim_to_peak_ms",)),
         ("Onset->Peak (ms)", ("event_onset_to_peak_ms",)),
         ("Rise 10-90 (ms)", ("event_rise_times_ms",)),
         ("Tau Rise (ms)", ("event_tau_rise_ms",)),
         ("Decay 90-10 (ms)", ("event_decay_times_ms",)),
         ("Tau Decay (ms)", ("event_tau_decay_ms",)),
+        ("Tau Fast (ms)", ("event_tau_fast_ms",)),
+        ("Tau Slow (ms)", ("event_tau_slow_ms",)),
         ("FWHM (ms)", ("event_fwhm_ms",)),
         ("AUC", ("event_aucs", "event_charges")),
     )
 
     def _clear_per_event_details_table(self) -> None:
-        """Hide and reset the per-event breakdown table."""
+        """Hide and reset the per-event breakdown table and separated-export button."""
         lbl = getattr(self, "event_details_label", None)
         tbl = getattr(self, "event_details_table", None)
+        btn = getattr(self, "save_separated_events_btn", None)
         try:
             if tbl is not None:
                 tbl.setRowCount(0)
@@ -1851,6 +1911,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 tbl.setVisible(False)
             if lbl is not None:
                 lbl.setVisible(False)
+            if btn is not None:
+                btn.setVisible(False)
         except RuntimeError:
             pass
 
@@ -1901,32 +1963,154 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             return f"{val:.4g}"
         return f"{val:.3f}"
 
+    _EVENT_SUBTYPE_LABELS: Dict[str, str] = {
+        "subthreshold": "Synaptic Event",
+        "spike_tail_subtracted": "Synaptic (Tail-Sub)",
+        "sharp_vertical_cut": "Synaptic (Sharp-Cut)",
+    }
+
+    _SEPARATED_SPIKE_COLUMN_MAP: Dict[str, str] = {
+        "Peak Time (s)": "separated_spike_times",
+        "Peak": "separated_spike_peaks",
+        "Baseline": "separated_spike_thresholds",
+        "Amplitude": "separated_spike_amplitudes",
+        "Stim->Peak (ms)": "separated_spike_stim_to_peak_ms",
+        "FWHM (ms)": "separated_spike_half_widths_ms",
+    }
+
+    @classmethod
+    def _extract_separated_spike_rows(cls, metrics: Dict[str, Any], active_headers: List[str]) -> List[List[str]]:
+        """Format separated Spike rows aligned to *active_headers* so Spikes keep an independent table identity."""
+        raw_t = metrics.get("separated_spike_times")
+        if not isinstance(raw_t, (list, tuple, np.ndarray)) or len(raw_t) == 0:
+            return []
+        try:
+            t_arr = np.asarray(raw_t, dtype=float)
+        except (TypeError, ValueError):
+            return []
+        if t_arr.ndim != 1 or t_arr.size == 0:
+            return []
+
+        n_sp = int(t_arr.size)
+        sp_cols: Dict[str, np.ndarray] = {}
+        for col_h, key_n in cls._SEPARATED_SPIKE_COLUMN_MAP.items():
+            raw_v = metrics.get(key_n)
+            if isinstance(raw_v, (list, tuple, np.ndarray)) and len(raw_v) == n_sp:
+                try:
+                    sp_cols[col_h] = np.asarray(raw_v, dtype=float)
+                except (TypeError, ValueError):
+                    continue
+
+        rows_out: List[List[str]] = []
+        for j in range(n_sp):
+            cells = [f"S{j + 1}", "Spike"]
+            for h in active_headers:
+                arr = sp_cols.get(h)
+                if arr is not None:
+                    cells.append(cls._format_event_cell(float(arr[j]), is_time=(h == "Peak Time (s)")))
+                else:
+                    cells.append("N/A")
+            rows_out.append(cells)
+        return rows_out
+
     def _populate_per_event_details_table(self, display_source: Any) -> None:
-        """Populate the per-event kinetic breakdown table when discrete events/pulses are present."""
+        """Populate the per-event & separated-spike kinetic breakdown table."""
         tbl = getattr(self, "event_details_table", None)
         lbl = getattr(self, "event_details_label", None)
+        btn = getattr(self, "save_separated_events_btn", None)
         if tbl is None or lbl is None or not isinstance(display_source, dict):
             self._clear_per_event_details_table()
             return
 
         n_events, cols = self._extract_per_event_columns(display_source)
-        if n_events == 0 or len(cols) < 2:
+        col_headers = [h for h, _ in cols]
+        if not col_headers and isinstance(display_source.get("separated_spike_times"), (list, tuple, np.ndarray)):
+            col_headers = ["Peak Time (s)", "Peak", "Baseline", "Amplitude", "FWHM (ms)"]
+        spike_rows = self._extract_separated_spike_rows(display_source, col_headers)
+        if (n_events == 0 or len(cols) < 2) and not spike_rows:
             self._clear_per_event_details_table()
             return
 
-        headers = ["#"] + [h for h, _ in cols]
+        raw_types = display_source.get("event_types")
+        is_pure_spike_tab = "spike_times" in display_source and "event_aucs" not in display_source
+        headers = ["#", "Type"] + col_headers
         tbl.setColumnCount(len(headers))
         tbl.setHorizontalHeaderLabels(headers)
-        tbl.setRowCount(n_events)
+        tbl.setRowCount(n_events + len(spike_rows))
+
         for row_idx in range(n_events):
+            raw_t_lbl = (
+                str(raw_types[row_idx])
+                if (isinstance(raw_types, (list, tuple, np.ndarray)) and row_idx < len(raw_types))
+                else ("Spike" if is_pure_spike_tab else "subthreshold")
+            )
+            type_txt = self._EVENT_SUBTYPE_LABELS.get(raw_t_lbl, raw_t_lbl if is_pure_spike_tab else "Synaptic Event")
             tbl.setItem(row_idx, 0, QtWidgets.QTableWidgetItem(str(row_idx + 1)))
-            for col_offset, (header, arr) in enumerate(cols, start=1):
+            tbl.setItem(row_idx, 1, QtWidgets.QTableWidgetItem(type_txt))
+            for col_offset, (header, arr) in enumerate(cols, start=2):
                 txt = self._format_event_cell(float(arr[row_idx]), is_time=(header == "Peak Time (s)"))
                 tbl.setItem(row_idx, col_offset, QtWidgets.QTableWidgetItem(txt))
+
+        for sp_offset, sp_cells in enumerate(spike_rows):
+            r_i = n_events + sp_offset
+            for c_i, cell_txt in enumerate(sp_cells):
+                tbl.setItem(r_i, c_i, QtWidgets.QTableWidgetItem(cell_txt))
+
         tbl.resizeColumnsToContents()
-        lbl.setText(f"Per-Event Breakdown ({n_events} detected):")
+        if spike_rows:
+            lbl.setText(f"Per-Event & Spike Breakdown ({n_events} synaptic, {len(spike_rows)} spike):")
+        else:
+            lbl.setText(f"Per-Event Breakdown ({n_events} detected):")
         lbl.setVisible(True)
         tbl.setVisible(True)
+        if btn is not None:
+            has_trace_bundle = display_source.get("_cleaned_trace_bundle") is not None
+            btn.setVisible(bool(n_events > 0 or spike_rows or has_trace_bundle))
+
+    def save_separated_events_to_path(self, dest_path: Path) -> Dict[str, bool]:
+        """Export separate synaptic events, separated spikes, and cleaned event traces for the current run."""
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        raw_res = self._last_analysis_result
+        if not isinstance(raw_res, dict):
+            return {"events_or_spikes": False, "cleaned_trace": False}
+        metrics = raw_res.get("metrics") if isinstance(raw_res.get("metrics"), dict) else raw_res
+        rec = getattr(self, "_selected_item_recording", None)
+        src_file = getattr(rec, "source_file", None)
+        file_name = src_file.name if src_file is not None else "recording"
+        chan_name = self.signal_channel_combobox.currentText() if self.signal_channel_combobox else ""
+        src_data = self.data_source_combobox.currentData() if self.data_source_combobox else 0
+        row_payload: Dict[str, Any] = {
+            "file_name": file_name,
+            "channel_name": chan_name,
+            "trial_index": src_data if isinstance(src_data, int) else str(src_data or 0),
+            "metrics": metrics,
+        }
+        exporter = CSVExporter()
+        wrote_ev = exporter.export_events([row_payload], Path(dest_path))
+        wrote_tr = exporter.export_cleaned_event_trace(row_payload, Path(dest_path))
+        return {"events_or_spikes": wrote_ev, "cleaned_trace": wrote_tr}
+
+    def _on_save_separated_events_clicked(self) -> None:
+        """Prompt user for a CSV base filename and export separated events, spikes, and cleaned traces."""
+        rec = getattr(self, "_selected_item_recording", None)
+        src_file = getattr(rec, "source_file", None)
+        stem = src_file.stem if src_file is not None else "synaptipy_separated"
+        default_name = f"{stem}_separated.csv"
+        file_str, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Save Separated Synaptic Events, Spikes & Cleaned Traces",
+            default_name,
+            "CSV Files (*.csv)",
+        )
+        if not file_str:
+            return
+        status = self.save_separated_events_to_path(Path(file_str))
+        if self.status_label:
+            if status["events_or_spikes"] or status["cleaned_trace"]:
+                self.status_label.setText(f"Saved separated events/spikes/traces ({Path(file_str).stem}_*.csv)")
+            else:
+                self.status_label.setText("No separated event or trace data available to export.")
 
     @classmethod
     def _format_metric_label(cls, raw_key: str) -> str:
@@ -2117,6 +2301,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             # --- artifact overlay ---
             elif plot_type == "artifact_overlay":
                 self._viz_artifact_overlay(plot_cfg, result_item)
+                self._viz_artifact_cleaned_trace(results)
 
             # --- result-driven h-lines (e.g. baseline/response voltage) ---
             elif plot_type == "result_hlines":
@@ -2141,6 +2326,14 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             # --- event bi-exponential fit curve ---
             elif plot_type == "event_fit_overlay":
                 self._viz_event_fit_overlay(plot_cfg, result_item)
+
+            # --- baseline / extrapolated baseline curve ---
+            elif plot_type == "baseline_curve_overlay":
+                self._viz_baseline_curve_overlay(plot_cfg, results)
+
+            # --- blanked suprathreshold spikes & excluded spike area ---
+            elif plot_type == "blanked_spike_overlay":
+                self._viz_blanked_spike_overlay(plot_cfg, results)
 
             # --- shaded fill-between two curves ---
             # Pass full results so top-level private array keys (_int_x etc.) are found
@@ -2174,7 +2367,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                             self._dynamic_plot_items.append(scatter)
 
                 if plot_cfg.get("show_events") and self._current_plot_data:
-                    ev_times = self._val(result_item, "event_times")
+                    ev_times = self._val(result_item, plot_cfg.get("events_key", "event_times"))
                     if ev_times is not None and len(ev_times) > 0:
                         time_arr = self._current_plot_data["time"]
                         data_arr = self._current_plot_data["data"]
@@ -2187,14 +2380,16 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                             prev,
                             idx,
                         )
+                        s_pen, s_brush = get_scatter_pen_and_brush()
                         scatter = pg.ScatterPlotItem(
                             x=time_arr[idx],
                             y=data_arr[idx],
                             size=get_scatter_size(),
-                            pen=pg.mkPen("#222222", width=0.8),
-                            brush=pg.mkBrush(255, 165, 0, 210),
+                            pen=s_pen,
+                            brush=s_brush,
                             symbol="t",
                         )
+                        scatter._synaptipy_role = "scatter_markers"
                         scatter.setZValue(50)
                         self.plot_widget.addItem(scatter)
                         self._dynamic_plot_items.append(scatter)
@@ -2545,6 +2740,28 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         else:
             self._artifact_curve_item.setVisible(False)
 
+    def _viz_artifact_cleaned_trace(self, results):
+        """Overlay the AnalysePPR artefact-subtracted trace waveform so markers and fits sit on the cleaned signal."""
+        if not self.plot_widget or not self._current_plot_data:
+            return
+        clean_tr = self._val_with_metrics(results, "_artifact_cleaned_trace")
+        if clean_tr is None:
+            return
+        full_time = self._current_plot_data["time"]
+        clean_arr = np.asarray(clean_tr, dtype=float)
+        if len(clean_arr) != len(full_time):
+            return
+        curve = pg.PlotCurveItem(
+            x=full_time,
+            y=clean_arr,
+            pen=pg.mkPen(color=(31, 119, 180, 235), width=1.6),
+            connect="finite",
+        )
+        curve._synaptipy_role = "artifact_cleaned_trace"
+        curve.setZValue(45)
+        self.plot_widget.addItem(curve)
+        self._dynamic_plot_items.append(curve)
+
     def _viz_result_hlines(self, cfg, result):
         """Draw h-lines from named result keys (e.g. baseline_voltage_mv)."""
         keys = cfg.get("keys", [])
@@ -2774,6 +2991,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         for x_arr, y1_arr, y2_arr in segments:
             curve1 = pg.PlotCurveItem(x=x_arr, y=y1_arr, pen=pen_none)
             curve2 = pg.PlotCurveItem(x=x_arr, y=y2_arr, pen=pen_none)
+            curve1._synaptipy_role = "skip_pen_update"
+            curve2._synaptipy_role = "skip_pen_update"
             fill = pg.FillBetweenItem(curve1, curve2, brush=brush)
             fill.setZValue(25)
             if is_default_auc_role:
@@ -2804,12 +3023,25 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         except (TypeError, ValueError):
             return []
 
+    @staticmethod
+    def _mask_blanked_spans_in_segment(t_seg: np.ndarray, y_seg: np.ndarray, blanked_spans: Any) -> np.ndarray:
+        """Replace samples inside blanked spike windows with NaN so orange trace_overlay skips blanked spikes."""
+        if not blanked_spans:
+            return y_seg
+        out = np.asarray(y_seg, dtype=float).copy()
+        for pair in blanked_spans:
+            if isinstance(pair, (list, tuple, np.ndarray)) and len(pair) >= 2:
+                b0, b1 = float(pair[0]), float(pair[1])
+                if np.isfinite(b0) and np.isfinite(b1) and b1 >= b0:
+                    out[(t_seg >= b0) & (t_seg <= b1)] = np.nan
+        return out
+
     def _viz_trace_overlay(self, cfg, result):
         """Draw semi-transparent line segment(s) over the raw trace to highlight analyzed window(s).
 
         ``start_time`` and ``end_time`` may reference either scalar float values
         (single window) or equal-length sequences of floats (multi-pulse windows,
-        e.g. every stimulus response window in Evoked Sync, PPR, and STP).
+        e.g. every stimulus response window in Evoked, PPR, and STP).
         """
         if not self.plot_widget or not self._current_plot_data:
             return
@@ -2833,29 +3065,165 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if not pairs:
             return
 
-        from synaptipy.shared.plot_customization import get_trace_overlay_pen
+        from synaptipy.shared.plot_customization import get_baseline_overlay_pen, get_trace_overlay_pen
 
-        if cfg.get("role") == "baseline_overlay" and cfg.get("color"):
-            c_obj = pg.mkColor(cfg["color"])
-            c_obj.setAlpha(int(round(255.0 * float(cfg.get("opacity", 55)) / 100.0)))
-            pen = pg.mkPen(c_obj, width=float(cfg.get("width", 3)))
-            is_custom_role = False
-        else:
-            pen = get_trace_overlay_pen()
-            is_custom_role = True
+        is_baseline_role = cfg.get("role") == "baseline_overlay"
+        pen = get_baseline_overlay_pen() if is_baseline_role else get_trace_overlay_pen()
+        if not is_baseline_role:
+            has_fit = bool(
+                self._val_with_metrics(result, "_event_fit_times") or self._val_with_metrics(result, "_ppr_fit_times")
+            )
+            if has_fit:
+                soft_c = pen.color()
+                soft_c.setAlpha(min(soft_c.alpha(), 55))
+                pen = pg.mkPen(soft_c, width=max(1.2, pen.widthF() * 0.7))
+        blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
 
         time_arr = self._current_plot_data["time"]
-        data_arr = self._current_plot_data["data"]
+        clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
+        data_arr = (
+            np.asarray(clean_tr, dtype=float)
+            if (clean_tr is not None and len(clean_tr) == len(time_arr))
+            else self._current_plot_data["data"]
+        )
         for s_val, e_val in pairs:
             mask = (time_arr >= s_val) & (time_arr <= e_val)
             if not np.any(mask):
                 continue
-            curve = pg.PlotCurveItem(x=time_arr[mask], y=data_arr[mask], pen=pen)
-            if is_custom_role:
-                curve._synaptipy_role = "trace_overlay"
-            curve.setZValue(60)
+            t_seg = time_arr[mask]
+            y_seg = self._mask_blanked_spans_in_segment(t_seg, data_arr[mask], blanked_spans)
+            if np.all(np.isnan(y_seg)):
+                continue
+            curve = pg.PlotCurveItem(x=t_seg, y=y_seg, pen=pen, connect="finite")
+            curve._synaptipy_role = "baseline_overlay" if is_baseline_role else "trace_overlay"
+            curve.setZValue(58 if is_baseline_role else 60)
             self.plot_widget.addItem(curve)
             self._dynamic_plot_items.append(curve)
+
+    def _viz_baseline_curve_overlay(self, cfg, result):
+        """Overlay continuous or per-event baseline / extrapolated baseline curve(s) in a distinct color."""
+        if not self.plot_widget:
+            return
+
+        times_key = cfg.get("times_key", "_baseline_curve_x")
+        values_key = cfg.get("values_key", "_baseline_curve_y")
+        bx = self._val_with_metrics(result, times_key)
+        by = self._val_with_metrics(result, values_key)
+        if bx is None or by is None:
+            return
+
+        from synaptipy.shared.plot_customization import get_baseline_overlay_pen
+
+        pen = get_baseline_overlay_pen()
+        if self._is_multi_segment_fill(bx):
+            x_list = list(bx)
+            y_list = list(by) if isinstance(by, (list, tuple, np.ndarray)) else []
+        else:
+            x_list = [bx]
+            y_list = [by]
+
+        for t_seg, v_seg in zip(x_list, y_list):
+            try:
+                t_arr = np.asarray(t_seg, dtype=float)
+                v_arr = np.asarray(v_seg, dtype=float)
+            except (TypeError, ValueError):
+                continue
+            if t_arr.size < 2 or v_arr.size != t_arr.size:
+                continue
+            curve = pg.PlotCurveItem(x=t_arr, y=v_arr, pen=pen, connect="finite")
+            curve._synaptipy_role = "baseline_overlay"
+            curve.setZValue(58)
+            self.plot_widget.addItem(curve)
+            self._dynamic_plot_items.append(curve)
+
+    def _viz_blanked_spike_overlay(self, cfg, result):
+        """Shade blanked suprathreshold spike windows and excluded spike area in a distinct color."""
+        if not self.plot_widget:
+            return
+
+        x_list = self._val_with_metrics(result, cfg.get("x_key", "_blanked_spike_x"))
+        y_list = self._val_with_metrics(result, cfg.get("y_key", "_blanked_spike_y"))
+        base_list = self._val_with_metrics(result, cfg.get("base_key", "_blanked_spike_base"))
+        spans = self._val_with_metrics(result, cfg.get("spans_key", "_blanked_spike_spans"))
+        if not x_list and not spans:
+            return
+
+        from synaptipy.shared.plot_customization import (
+            get_blanked_spike_brush,
+            get_blanked_spike_pen,
+            get_blanked_spike_region_brush,
+        )
+
+        area_brush = get_blanked_spike_brush()
+        region_brush = get_blanked_spike_region_brush()
+        outline_pen = get_blanked_spike_pen()
+        no_pen = pg.mkPen(None)
+
+        for pair in spans or []:
+            if not isinstance(pair, (list, tuple, np.ndarray)) or len(pair) < 2:
+                continue
+            t0, t1 = float(pair[0]), float(pair[1])
+            if not (np.isfinite(t0) and np.isfinite(t1)) or t1 <= t0:
+                continue
+            if (t1 - t0) < 0.005:
+                mid = 0.5 * (t0 + t1)
+                t0, t1 = mid - 0.0025, mid + 0.0025
+            reg = pg.LinearRegionItem(values=[t0, t1], movable=False, brush=region_brush, pen=no_pen)
+            reg._synaptipy_role = "blanked_spike_region"
+            reg.setZValue(-8)
+            self.plot_widget.addItem(reg)
+            self._dynamic_plot_items.append(reg)
+
+        for tx_seg, ty_seg, tb_seg in zip(x_list or [], y_list or [], base_list or []):
+            try:
+                tx = np.asarray(tx_seg, dtype=float)
+                ty = np.asarray(ty_seg, dtype=float)
+                tb = np.asarray(tb_seg, dtype=float)
+            except (TypeError, ValueError):
+                continue
+            if tx.size < 2 or ty.size != tx.size or tb.size != tx.size:
+                continue
+            c_raw = pg.PlotCurveItem(x=tx, y=ty, pen=no_pen)
+            c_floor = pg.PlotCurveItem(x=tx, y=tb, pen=no_pen)
+            c_raw._synaptipy_role = "skip_pen_update"
+            c_floor._synaptipy_role = "skip_pen_update"
+            self.plot_widget.addItem(c_raw)
+            self.plot_widget.addItem(c_floor)
+            fill = pg.FillBetweenItem(c_raw, c_floor, brush=area_brush)
+            fill._synaptipy_role = "blanked_spike_fill"
+            fill.setZValue(14)
+            self.plot_widget.addItem(fill)
+            outline = pg.PlotCurveItem(x=tx, y=ty, pen=outline_pen, connect="finite")
+            outline._synaptipy_role = "blanked_spike_outline"
+            outline.setZValue(59)
+            self.plot_widget.addItem(outline)
+            self._dynamic_plot_items.extend([c_raw, c_floor, fill, outline])
+
+        sp_tx = self._val_with_metrics(result, "_separated_spike_times")
+        sp_ty = self._val_with_metrics(result, "_separated_spike_peaks")
+        if sp_tx is not None and sp_ty is not None and len(sp_tx) > 0 and len(sp_tx) == len(sp_ty):
+            try:
+                sx_arr = np.asarray(sp_tx, dtype=float)
+                sy_arr = np.asarray(sp_ty, dtype=float)
+                fin = np.isfinite(sx_arr) & np.isfinite(sy_arr)
+                if np.any(fin):
+                    sp_c = outline_pen.color()
+                    sp_brush = pg.mkBrush(sp_c.red(), sp_c.green(), sp_c.blue(), 220)
+                    sp_pen = pg.mkPen("#2d114d", width=1.1)
+                    sp_scatter = pg.ScatterPlotItem(
+                        x=sx_arr[fin],
+                        y=sy_arr[fin],
+                        size=10,
+                        symbol="t",
+                        pen=sp_pen,
+                        brush=sp_brush,
+                    )
+                    sp_scatter._synaptipy_role = "separated_spike_markers"
+                    sp_scatter.setZValue(78)
+                    self.plot_widget.addItem(sp_scatter)
+                    self._dynamic_plot_items.append(sp_scatter)
+            except (TypeError, ValueError):
+                pass
 
     def _viz_event_fit_overlay(self, cfg, result):
         """Overlay fitted event curves (e.g. bi-exponential EPSP fits) on the raw trace."""

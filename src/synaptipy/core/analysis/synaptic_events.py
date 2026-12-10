@@ -29,7 +29,7 @@ References
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy import signal
@@ -37,6 +37,14 @@ from scipy.optimize import curve_fit
 from scipy.stats import median_abs_deviation
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.artifact_subtraction import (
+    find_onset_with_wavelet,
+    interpolate_to_spline,
+    matlab_movmedian,
+    subtract_stimulus_artifacts_analyseppr,
+    sym4_appcoef,
+    sym4_wavedec,
+)
 from synaptipy.core.constants import NOISE_FLOOR_MIN_RMS
 from synaptipy.core.results import EventDetectionResult
 from synaptipy.core.signal_processor import find_artifact_windows
@@ -270,6 +278,7 @@ def fit_biexponential_decay(  # noqa: C901
         popt_m, _ = curve_fit(mono_exp, t_fit, y_fit, p0=p0_mono, bounds=bounds_mono, maxfev=2000)
         tau_mono_ms = float(popt_m[1])
         result["tau_mono_ms"] = tau_mono_ms
+        result["_mono_params"] = (float(popt_m[0]), tau_mono_ms)
         y_hat = mono_exp(t_fit, *popt_m)
         result["_fit_rel_time_s"] = np.arange(len(y_fit)) * dt
         result["_fit_values"] = (local_baseline - y_hat) if polarity == "negative" else (local_baseline + y_hat)
@@ -296,6 +305,7 @@ def fit_biexponential_decay(  # noqa: C901
             result["tau_fast_ms"] = float(tau_fast)
             result["tau_slow_ms"] = float(tau_slow)
             result["bi_exp_converged"] = True
+            result["_bi_params"] = (float(a_f), float(tau_f), float(a_s), float(tau_s))
             y_hat_bi = bi_exp(t_fit, *popt_b)
             result["_fit_values"] = (
                 (local_baseline - y_hat_bi) if polarity == "negative" else (local_baseline + y_hat_bi)
@@ -306,9 +316,53 @@ def fit_biexponential_decay(  # noqa: C901
     return result
 
 
-# ---------------------------------------------------------------------------
-# 1. Adaptive Threshold Detection
-# ---------------------------------------------------------------------------
+def _reject_post_mask_tail_peaks(
+    peaks: np.ndarray,
+    data: np.ndarray,
+    artifact_mask: Optional[np.ndarray],
+    is_negative: bool,
+    fs: float,
+    min_rise: float,
+) -> Tuple[np.ndarray, int]:
+    """Reject synthetic corner peaks and post-spike continuation crests around masked spike windows."""
+    if artifact_mask is None or len(peaks) == 0:
+        return peaks, 0
+    runs = _merge_boolean_runs(np.asarray(artifact_mask, dtype=bool), 1)
+    if not runs:
+        return peaks, 0
+    oriented = (-np.asarray(data, dtype=float)) if is_negative else np.asarray(data, dtype=float)
+    clean_vals = oriented[~np.asarray(artifact_mask, dtype=bool)]
+    rest_v = float(np.percentile(clean_vals if clean_vals.size > 0 else oriented, 15))
+    fs_eff = max(1000.0, fs)
+    pre_look = max(3, int(round(0.006 * fs_eff)))
+    crest_win = max(4, int(round(0.050 * fs_eff)))
+    lookback = max(4, int(round(0.180 * fs_eff)))
+    turn_gate = max(0.20 * float(min_rise), 0.35)
+    rise_gate = max(0.35 * float(min_rise), 0.25)
+    kept: List[int] = []
+    rejected = 0
+    start_arr = np.array([s for s, _ in runs], dtype=int)
+    end_arr = np.array([e for _, e in runs], dtype=int)
+    for pk in peaks.tolist():
+        pk_i = int(pk)
+        next_starts = start_arr[(start_arr > pk_i) & (start_arr <= pk_i + pre_look)]
+        if next_starts.size > 0:
+            first_s = int(next_starts[0])
+            seg_to_sp = oriented[pk_i:first_s]
+            if seg_to_sp.size <= 1 or float(oriented[pk_i] - np.min(seg_to_sp)) < turn_gate:
+                rejected += 1
+                continue
+        prev_ends = end_arr[(end_arr < pk_i) & (end_arr >= pk_i - lookback)]
+        if prev_ends.size > 0:
+            last_e = int(prev_ends[-1])
+            seg_after = oriented[last_e + 1 : pk_i + 1]
+            exit_v = float(oriented[min(len(oriented) - 1, last_e + 1)])
+            eff_gate = max(rise_gate, 0.22 * max(0.0, exit_v - rest_v)) if (pk_i - last_e) <= crest_win else rise_gate
+            if seg_after.size == 0 or float(oriented[pk_i] - np.min(seg_after)) < eff_gate:
+                rejected += 1
+                continue
+        kept.append(pk_i)
+    return np.asarray(kept, dtype=int), rejected
 
 
 def compute_local_pre_event_baseline(
@@ -358,8 +412,846 @@ def compute_local_pre_event_baseline(
 
 
 # ---------------------------------------------------------------------------
-# Comprehensive Per-Event Waveform Kinetics & Multi-Event Overlay Builder
+# Spike Exclusion, Recording-Start / Extrapolated Baselines & Kinetics Engine
 # ---------------------------------------------------------------------------
+
+
+def _merge_boolean_runs(mask: np.ndarray, min_gap_samples: int) -> List[Tuple[int, int]]:
+    """Return merged ``(start_idx, end_idx)`` inclusive runs of True samples in *mask*."""
+    idx = np.flatnonzero(mask)
+    if idx.size == 0:
+        return []
+    breaks = np.flatnonzero(np.diff(idx) > max(1, int(min_gap_samples)))
+    starts = np.concatenate(([idx[0]], idx[breaks + 1]))
+    ends = np.concatenate((idx[breaks], [idx[-1]]))
+    return [(int(s), int(e)) for s, e in zip(starts, ends)]
+
+
+def _rolling_std_1d(arr: np.ndarray, win_n: int) -> np.ndarray:
+    """Fast O(N) sliding-window standard deviation across 1-D *arr*."""
+    from scipy.ndimage import uniform_filter1d
+
+    x = np.asarray(arr, dtype=float)
+    if x.size < 3 or win_n <= 1:
+        return np.zeros_like(x)
+    w = max(3, int(win_n) | 1)
+    m1 = uniform_filter1d(x, size=w, mode="nearest")
+    m2 = uniform_filter1d(x * x, size=w, mode="nearest")
+    return np.sqrt(np.maximum(0.0, m2 - m1 * m1))
+
+
+def compute_trace_variance_profiles(oriented: np.ndarray, fs: float) -> Dict[str, Any]:
+    """Decompose full-trace variance into fast spike-detail and ``sym4`` synaptic-envelope bands.
+
+    Uses the orthogonal 8-tap Symlet-4 (``sym4``) 5-level discrete wavelet approximation
+    (``AnalysePPR/find_onset_with_wavelet.m``) smoothed with sliding medians to separate
+    the slow synaptic envelope from fast action potentials, baseline-zeroing each scale's
+    rolling standard deviation at its 10th percentile.
+    """
+    from scipy.ndimage import median_filter
+
+    x = np.asarray(oriented, dtype=float)
+    n = x.size
+    fs_eff = max(1000.0, float(fs))
+    if n < 16:
+        z = np.zeros(n, dtype=float)
+        return {"v_syn": x, "fast_var": z, "syn_var": z, "fast_thr": 1.0, "syn_thr": 0.1}
+
+    med_n = max(3, min(n // 2, int(round(0.0038 * fs_eff))) | 1)
+    despiked = median_filter(x, size=med_n, mode="nearest")
+    coeffs, lengths = sym4_wavedec(despiked, level=5)
+    app3 = sym4_appcoef(coeffs, lengths, scale=3)
+    v_syn = interpolate_to_spline(matlab_movmedian(app3, 3), n) if app3.size >= 4 else despiked
+
+    fast_raw = _rolling_std_1d(x - v_syn, max(3, int(round(0.0010 * fs_eff)) | 1))
+    fast_var = np.maximum(0.0, fast_raw - float(np.percentile(fast_raw, 10)))
+    q_fast = fast_var[fast_var <= float(np.percentile(fast_var, 75))]
+    fast_sd = float(np.std(q_fast, ddof=1)) if q_fast.size > 1 else 0.1
+    fast_thr = max(4.0 * fast_sd, 0.35)
+
+    syn_raw = _rolling_std_1d(v_syn, max(5, int(round(0.0040 * fs_eff)) | 1))
+    syn_var = np.maximum(0.0, syn_raw - float(np.percentile(syn_raw, 10)))
+    q_syn = syn_var[syn_var <= float(np.percentile(syn_var, 65))]
+    syn_sd = float(np.std(q_syn, ddof=1)) if q_syn.size > 1 else 0.05
+    syn_thr = max(3.0 * syn_sd, 0.05)
+
+    return {
+        "v_syn": v_syn,
+        "fast_var": fast_var,
+        "syn_var": syn_var,
+        "fast_thr": fast_thr,
+        "syn_thr": syn_thr,
+    }
+
+
+def _estimate_ensemble_spike_shoulder_n(oriented: np.ndarray, runs: List[Tuple[int, int]], fs: float) -> Optional[int]:
+    """Estimate post-peak spike-to-event shoulder offset via ``sym4`` wavelet onset on cross-spike SD."""
+    if len(runs) < 2 or len(oriented) < 16:
+        return None
+    fs_eff = max(1000.0, float(fs))
+    n = len(oriented)
+    win_n = max(16, int(round(0.015 * fs_eff)))
+    pre_ref_n = max(2, int(round(0.003 * fs_eff)))
+    aligned: List[np.ndarray] = []
+    c1_offsets: List[int] = []
+    for c0, c1 in runs:
+        pk_sp = c0 + int(np.argmax(oriented[c0 : min(n, c1 + 1)]))
+        if pk_sp + win_n >= n:
+            continue
+        ref_v = float(oriented[max(0, c0 - pre_ref_n)])
+        aligned.append(oriented[pk_sp : pk_sp + win_n] - ref_v)
+        c1_offsets.append(max(1, c1 - pk_sp))
+    if len(aligned) < 2:
+        return None
+    mat = np.vstack(aligned)
+    min_fast = min(win_n - 2, max(2, int(np.median(c1_offsets)) + max(1, int(round(0.0005 * fs_eff)))))
+    ens_std = np.nanstd(mat, axis=0, ddof=1)
+    ens_adj = np.maximum(0.0, ens_std - float(np.percentile(ens_std[min_fast:], 10)))
+    post_slice = ens_adj[min_fast:]
+    if post_slice.size < 4:
+        return min_fast
+    up = 10
+    post_up = interpolate_to_spline(post_slice, post_slice.size * up)
+    wav_onset_up = find_onset_with_wavelet(post_up, scale=3, minloc=0, smoothing_win=3 * up)
+    wav_rel_n = max(1, int(round(wav_onset_up / float(up))))
+    search_hi = max(3, min(post_slice.size, wav_rel_n + 1, int(round(0.005 * fs_eff))))
+    min_rel = int(np.argmin(post_slice[:search_hi]))
+    return int(np.clip(min_fast + min_rel, max(2, int(round(0.0012 * fs_eff))), int(round(0.008 * fs_eff))))
+
+
+def _find_auto_spike_bounds(
+    oriented: np.ndarray,
+    c0: int,
+    c1: int,
+    fs: float,
+    var_profiles: Optional[Dict[str, Any]] = None,
+    ensemble_shoulder_n: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Locate AP takeoff ``s_i`` and spike-to-event shoulder ``e_i`` via dV/dt and full-trace variance."""
+    n = len(oriented)
+    pk_sp = c0 + int(np.argmax(oriented[c0 : min(n, c1 + 1)]))
+    max_pre = max(2, int(round(0.004 * fs)))
+    max_post = max(4, int(round(0.015 * fs)))
+    fast_var = var_profiles["fast_var"] if var_profiles is not None else None
+    syn_var = var_profiles["syn_var"] if var_profiles is not None else None
+    fast_thr = float(var_profiles["fast_thr"]) if var_profiles is not None else np.inf
+
+    lo_pre = max(0, c0 - max_pre)
+    dv_pre = np.diff(oriented[lo_pre : pk_sp + 1]) * (fs / 1000.0)
+    max_up = max(float(np.max(dv_pre)) if dv_pre.size > 0 else 0.0, 1e-6)
+    up_thr = max(8.0, 0.07 * max_up) if max_up < 5000.0 else (0.07 * max_up)
+    s_i = lo_pre
+    for j in range(c0 - lo_pre, 0, -1):
+        idx_cand = lo_pre + j
+        var_ok = (
+            True
+            if (fast_var is None or syn_var is None)
+            else (float(fast_var[max(0, idx_cand - 1)]) <= max(fast_thr * 1.5, 1.8 * float(syn_var[idx_cand])))
+        )
+        if j - 1 < len(dv_pre) and float(dv_pre[j - 1]) <= up_thr and var_ok:
+            s_i = idx_cand
+            break
+
+    hi_post = min(n - 1, c1 + max_post)
+    dv_post = np.diff(oriented[pk_sp : hi_post + 1]) * (fs / 1000.0)
+    min_down = min(float(np.min(dv_post)) if dv_post.size > 0 else -1.0, -1e-6)
+    down_thr = max(2.5, 0.035 * abs(min_down))
+    rel_c1 = max(0, c1 - pk_sp)
+    i_repol = min(n - 1, c1 + max(2, int(round(0.0018 * fs))))
+    for m in range(rel_c1, len(dv_post)):
+        idx_m = min(n - 1, pk_sp + m + 1)
+        var_settled = (
+            True
+            if (fast_var is None or syn_var is None)
+            else (float(fast_var[idx_m]) <= max(fast_thr * 2.0, 2.2 * float(syn_var[idx_m])))
+        )
+        if float(dv_post[m]) >= -down_thr and var_settled:
+            i_repol = idx_m
+            break
+
+    if ensemble_shoulder_n is not None:
+        i_repol = max(i_repol, min(n - 1, pk_sp + min(ensemble_shoulder_n, max(2, int(round(0.0035 * fs))))))
+
+    look_n = max(3, int(round(0.0045 * fs)))
+    sh_seg = oriented[i_repol : min(n, i_repol + look_n)]
+    e_i = min(n - 1, i_repol + max(1, int(round(0.0003 * fs))))
+    if len(sh_seg) >= 4:
+        sm = np.convolve(sh_seg, np.ones(3) / 3.0, mode="same") if len(sh_seg) >= 5 else sh_seg
+        d_sm = np.diff(sm) * (fs / 1000.0)
+        if np.any((d_sm > 0.05) & (d_sm < 8.0)):
+            for r_j in range(1, len(sm) - 1):
+                if sm[r_j] >= sm[r_j - 1] and sm[r_j] >= sm[r_j + 1] and float(d_sm[r_j - 1]) < 8.0:
+                    e_i = min(n - 1, i_repol + r_j)
+                    break
+    return int(s_i), int(max(s_i + 1, e_i))
+
+
+def build_spike_exclusion_mask(
+    data: np.ndarray,
+    sampling_rate: float,
+    spike_cutoff: float = -20.0,
+    polarity: str = "positive",
+    pre_spike_ms: float = 2.5,
+    post_spike_ms: float = 8.0,
+    resting_baseline: Optional[float] = None,
+    spike_pad_mode: str = "Auto (Derivative Knee)",
+) -> Tuple[np.ndarray, int, List[Tuple[int, int]]]:
+    """Identify suprathreshold action potentials / escape spikes and build a padded exclusion mask.
+
+    When *spike_pad_mode* contains ``"auto"`` (default ``"Auto (Variance & Derivative Knee)"``),
+    each spike's takeoff and post-spike transition onto the synaptic shoulder are determined
+    from full-trace multi-scale variance and ``dV/dt`` knees.
+    """
+    n = len(data) if data is not None else 0
+    if n < 2:
+        return np.zeros(n, dtype=bool), 0, []
+    fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
+    is_neg = str(polarity).strip().lower() == "negative"
+    v_rest = (
+        float(resting_baseline)
+        if (resting_baseline is not None and np.isfinite(resting_baseline))
+        else float(np.percentile(data, 85 if is_neg else 15))
+    )
+    cutoff = float(spike_cutoff)
+    if abs(cutoff) <= 200.0:
+        core = (data >= cutoff) if (cutoff > v_rest + 2.0) else ((data - v_rest) >= max(35.0, abs(cutoff)))
+    else:
+        core = np.abs(data - v_rest) >= abs(cutoff)
+
+    runs = _merge_boolean_runs(core, max(2, int(round(0.0015 * fs))))
+    if not runs:
+        return np.zeros(n, dtype=bool), 0, []
+
+    use_auto = "manual" not in str(spike_pad_mode or "auto").strip().lower()
+    oriented = (-np.asarray(data, dtype=float)) if (abs(cutoff) > 200.0 and is_neg) else np.asarray(data, dtype=float)
+    var_prof = compute_trace_variance_profiles(oriented, fs) if use_auto else None
+    ens_sh_n = _estimate_ensemble_spike_shoulder_n(oriented, runs, fs) if use_auto else None
+    pre_n = max(1, int(round((max(0.0, float(pre_spike_ms)) / 1000.0) * fs)))
+    post_n = max(1, int(round((max(0.0, float(post_spike_ms)) / 1000.0) * fs)))
+    slope_thr = 3.0 * (1000.0 / fs)
+    mask = np.zeros(n, dtype=bool)
+
+    for c0, c1 in runs:
+        if use_auto:
+            s_i, e_i = _find_auto_spike_bounds(
+                oriented, c0, c1, fs, var_profiles=var_prof, ensemble_shoulder_n=ens_sh_n
+            )
+        else:
+            s_i = max(0, c0 - pre_n)
+            for j in range(c0, s_i, -1):
+                if abs(float(data[j] - data[j - 1])) < slope_thr and abs(float(data[j] - v_rest)) < 0.35 * abs(
+                    float(data[c0] - v_rest)
+                ):
+                    s_i = j
+                    break
+            e_i = min(n - 1, c1 + post_n)
+        mask[s_i : e_i + 1] = True
+    merged_eps = _merge_boolean_runs(mask, 1)
+    return mask, len(runs), merged_eps
+
+
+def extract_separated_spikes_summary(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    spike_episodes: Optional[List[Tuple[int, int]]],
+    polarity: str = "positive",
+    spike_cutoff: float = -20.0,
+    stim_onsets_s: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """Extract independent Spike identities (times, peaks, takeoff thresholds, amplitudes, half-widths, cut bounds)."""
+    nan = float("nan")
+    empty: Dict[str, Any] = {
+        "separated_spike_count": 0,
+        "_separated_spike_times": None,
+        "_separated_spike_peaks": None,
+    }
+    n = len(data) if data is not None else 0
+    if not spike_episodes or n < 3 or len(time) != n:
+        return empty
+
+    is_vc_neg = abs(float(spike_cutoff)) > 200.0 and str(polarity).strip().lower() == "negative"
+    oriented = (-np.asarray(data, dtype=float)) if is_vc_neg else np.asarray(data, dtype=float)
+    stim_arr = (
+        np.asarray(stim_onsets_s, dtype=float).ravel() if stim_onsets_s is not None else np.array([], dtype=float)
+    )
+
+    sp_times: List[float] = []
+    sp_peaks: List[float] = []
+    sp_thresh: List[float] = []
+    sp_amps: List[float] = []
+    sp_hws: List[float] = []
+    sp_cuts: List[float] = []
+    sp_shoulders: List[float] = []
+    sp_st2pk: List[float] = []
+
+    for s_raw, e_raw in spike_episodes:
+        s_i = max(0, min(n - 1, int(s_raw)))
+        e_i = max(s_i + 1, min(n - 1, int(e_raw)))
+        pk_i = s_i + int(np.argmax(oriented[s_i : e_i + 1]))
+        t_pk = float(time[pk_i])
+        v_pk = float(data[pk_i])
+        v_th = float(data[s_i])
+        amp_sp = (v_th - v_pk) if is_vc_neg else (v_pk - v_th)
+
+        y_up = oriented[s_i : pk_i + 1] - float(oriented[s_i])
+        y_dn = oriented[pk_i : e_i + 1] - float(oriented[s_i])
+        half_lvl = 0.5 * max(0.0, float(oriented[pk_i] - oriented[s_i]))
+        t_u50 = _interp_upward_crossing(time[s_i : pk_i + 1], y_up, half_lvl) if len(y_up) >= 2 else nan
+        t_d50 = _interp_downward_crossing(time[pk_i : e_i + 1], y_dn, half_lvl) if len(y_dn) >= 2 else nan
+        hw_ms = (
+            max(0.0, (t_d50 - t_u50) * 1000.0)
+            if (np.isfinite(t_u50) and np.isfinite(t_d50) and t_d50 >= t_u50)
+            else nan
+        )
+
+        _, st_lat = _resolve_event_stim_onset(len(sp_times), t_pk, stim_arr, False)
+        sp_times.append(t_pk)
+        sp_peaks.append(v_pk)
+        sp_thresh.append(v_th)
+        sp_amps.append(amp_sp)
+        sp_hws.append(hw_ms)
+        sp_cuts.append(float(time[s_i]))
+        sp_shoulders.append(float(time[e_i]))
+        sp_st2pk.append(st_lat)
+
+    m_pk, _ = _finite_mean_sd(sp_peaks)
+    m_th, _ = _finite_mean_sd(sp_thresh)
+    m_am, _ = _finite_mean_sd(sp_amps)
+    m_hw, _ = _finite_mean_sd(sp_hws)
+    return {
+        "separated_spike_count": len(sp_times),
+        "mean_spike_peak": m_pk,
+        "mean_spike_threshold": m_th,
+        "mean_spike_amplitude": m_am,
+        "mean_spike_half_width_ms": m_hw,
+        "separated_spike_times": sp_times,
+        "separated_spike_peaks": sp_peaks,
+        "separated_spike_thresholds": sp_thresh,
+        "separated_spike_amplitudes": sp_amps,
+        "separated_spike_half_widths_ms": sp_hws,
+        "separated_spike_cut_starts_s": sp_cuts,
+        "separated_spike_shoulder_ends_s": sp_shoulders,
+        "separated_spike_stim_to_peak_ms": sp_st2pk,
+        "_separated_spike_times": sp_times if sp_times else None,
+        "_separated_spike_peaks": sp_peaks if sp_peaks else None,
+    }
+
+
+def interpolate_masked_transients(data: np.ndarray, mask: Optional[np.ndarray]) -> np.ndarray:
+    """Linearly bridge masked spike/artifact segments so median/matched filters do not ring."""
+    if mask is None or data is None or len(data) < 2 or len(mask) != len(data) or not np.any(mask):
+        return data
+    out = np.asarray(data, dtype=float).copy()
+    n = len(out)
+    for s_i, e_i in _merge_boolean_runs(np.asarray(mask, dtype=bool), 1):
+        left_v = float(out[s_i - 1]) if s_i > 0 else (float(out[e_i + 1]) if e_i + 1 < n else float(out[s_i]))
+        right_v = float(out[e_i + 1]) if e_i + 1 < n else left_v
+        out[s_i : e_i + 1] = np.linspace(left_v, right_v, e_i - s_i + 1)
+    return out
+
+
+def estimate_trial_resting_baseline(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    first_stim_s: Optional[float] = None,
+    pre_stim_ms: float = 20.0,
+    exclusion_mask: Optional[np.ndarray] = None,
+    polarity: str = "positive",
+) -> float:
+    """Estimate the cell's per-trial resting baseline anchored at recording start or pre-Stim-1."""
+    if data is None or len(data) == 0:
+        return 0.0
+    fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
+    clean_mask = (
+        ~np.asarray(exclusion_mask, dtype=bool)
+        if (exclusion_mask is not None and len(exclusion_mask) == len(data))
+        else np.ones(len(data), dtype=bool)
+    )
+    win_s = max(0.002, abs(float(pre_stim_ms)) / 1000.0)
+    t0 = float(time[0]) if len(time) > 0 else 0.0
+
+    if first_stim_s is not None and np.isfinite(first_stim_s) and float(first_stim_s) > t0 + 1e-4:
+        b0 = max(t0, float(first_stim_s) - win_s)
+        m = (time >= b0) & (time < float(first_stim_s)) & clean_mask
+        if int(np.count_nonzero(m)) >= 2:
+            return float(np.mean(data[m]))
+
+    start_span_s = max(win_s, 0.050)
+    init_m = (
+        (time <= t0 + start_span_s) & clean_mask if len(time) == len(data) else clean_mask[: max(4, int(0.05 * fs))]
+    )
+    init_vals = data[init_m] if np.any(init_m) else data
+    chunk_n = max(4, min(len(init_vals), int(round(0.015 * fs))))
+    if len(init_vals) >= chunk_n * 2:
+        best_v, best_score = float(np.median(init_vals[:chunk_n])), np.inf
+        is_neg = str(polarity).strip().lower() == "negative"
+        for i in range(0, len(init_vals) - chunk_n + 1, max(1, chunk_n // 2)):
+            ch = init_vals[i : i + chunk_n]
+            med = float(np.median(ch))
+            score = float(np.var(ch)) + 0.05 * (-med if is_neg else med)
+            if score < best_score:
+                best_score, best_v = score, float(np.mean(ch))
+        return best_v
+    return float(np.percentile(init_vals, 80 if str(polarity).strip().lower() == "negative" else 20))
+
+
+def _fit_tail_component_to_rest(
+    data: np.ndarray,
+    time: np.ndarray,
+    start_idx: int,
+    end_idx: int,
+    v_rest: float,
+    polarity: str,
+) -> Optional[Tuple[float, float, float]]:
+    """Fit ``V(t) - v_rest = amp_signed * exp(-(t - t0) / tau_s)`` on ``[start_idx, end_idx]``."""
+    if end_idx - start_idx < 4 or start_idx < 0 or end_idx >= len(data):
+        return None
+    is_neg = str(polarity).strip().lower() == "negative"
+    y_raw = (v_rest - data[start_idx : end_idx + 1]) if is_neg else (data[start_idx : end_idx + 1] - v_rest)
+    dt_s = float(time[start_idx + 1] - time[start_idx]) if end_idx > start_idx else 1e-4
+    fs_est = (1.0 / dt_s) if dt_s > 1e-9 else 10000.0
+    clean_end_rel = _find_clean_decay_limit(y_raw, 0, len(y_raw) - 1, fs_est, 0.25)
+    if clean_end_rel < 4:
+        return None
+    t_seg = time[start_idx : start_idx + clean_end_rel + 1]
+    y_pos = y_raw[: clean_end_rel + 1]
+    t_rel_ms = (t_seg - float(t_seg[0])) * 1000.0
+    amp0 = float(np.mean(y_pos[: min(3, len(y_pos))]))
+    if not np.isfinite(amp0) or amp0 <= 1e-6:
+        return None
+    tau_ms = _fast_weighted_decay_tau_ms(t_rel_ms, np.maximum(0.0, y_pos), amp0)
+    if not np.isfinite(tau_ms) or tau_ms <= 0.2:
+        span_ms = max(2.0, float(t_rel_ms[-1]))
+        end_y = max(0.0, float(np.mean(y_pos[-min(3, len(y_pos)) :])))
+        if end_y <= 1e-6:
+            return None
+        if end_y < 0.95 * amp0:
+            tau_ms = float(np.clip(-span_ms / np.log(end_y / amp0), 1.0, 2000.0))
+        else:
+            tau_ms = float(np.clip(span_ms * 1.5, 5.0, 500.0))
+    signed_amp = -amp0 if is_neg else amp0
+    return float(t_seg[0]), float(signed_amp), float(tau_ms) / 1000.0
+
+
+def _downsample_xy_for_overlay(x: np.ndarray, y: np.ndarray, max_pts: int = 2500) -> Tuple[List[float], List[float]]:
+    """Downsample continuous baseline trajectory arrays cleanly for responsive GUI plotting."""
+    if len(x) <= max_pts:
+        return x.tolist(), y.tolist()
+    step = max(1, len(x) // max_pts)
+    idx = np.arange(0, len(x), step, dtype=int)
+    if idx[-1] != len(x) - 1:
+        idx = np.append(idx, len(x) - 1)
+    return x[idx].tolist(), y[idx].tolist()
+
+
+def _build_extrapolated_baseline_segments(
+    data: np.ndarray,
+    time: np.ndarray,
+    fs: float,
+    pks: np.ndarray,
+    v_rest: float,
+    is_neg: bool,
+    ev_curves: List[np.ndarray],
+    event_sp_overlap: Dict[int, Tuple[int, int]],
+    exclusion_mask: Optional[np.ndarray],
+) -> Tuple[List[List[float]], List[List[float]]]:
+    """Build clean non-jumping extrapolated baseline display curves (resting floor + summating decay tails)."""
+    n_data = len(time)
+    seg_bx: List[List[float]] = [[float(time[0]), float(time[-1])]]
+    seg_by: List[List[float]] = [[float(v_rest), float(v_rest)]]
+    max_pre_n = max(4, int(round(0.025 * max(1000.0, fs))))
+    max_post_n = max(10, int(round(0.400 * max(1000.0, fs))))
+    excl = (
+        np.asarray(exclusion_mask, dtype=bool)
+        if (exclusion_mask is not None and len(exclusion_mask) == n_data)
+        else None
+    )
+
+    for k, pk in enumerate(pks):
+        pk_i = int(pk)
+        ref_c = ev_curves[k]
+        res_mag = abs(float(ref_c[pk_i]) - v_rest)
+        if res_mag <= 0.12:
+            continue
+        anchor_i = max(0, event_sp_overlap[k][0] - 1) if k in event_sp_overlap else pk_i
+        lo_i = max(0, anchor_i - max_pre_n)
+        if k > 0:
+            prev_end = event_sp_overlap[k - 1][1] + 1 if (k - 1) in event_sp_overlap else (int(pks[k - 1]) + 1)
+            lo_i = max(lo_i, min(anchor_i, prev_end))
+        if excl is not None and lo_i < anchor_i:
+            hits = np.flatnonzero(excl[lo_i:anchor_i])
+            if hits.size > 0:
+                lo_i = min(anchor_i, lo_i + int(hits[-1]) + 1)
+        y_ev = (ref_c - data) if is_neg else (data - ref_c)
+        on_i, _ = _find_event_onset(y_ev, time, anchor_i, lo_i, max(float(y_ev[anchor_i]), 0.1))
+
+        hi_cap = min(n_data - 1, pk_i + max_post_n)
+        tail_dev = np.abs(ref_c[on_i : hi_cap + 1] - v_rest)
+        settled = np.flatnonzero(tail_dev <= max(0.02 * res_mag, 0.05))
+        hi_i = min(hi_cap, on_i + int(settled[0])) if settled.size > 0 else hi_cap
+        if hi_i > on_i:
+            tx, ty = _downsample_xy_for_overlay(time[on_i : hi_i + 1], ref_c[on_i : hi_i + 1], max_pts=350)
+            seg_bx.append(tx)
+            seg_by.append(ty)
+    return seg_bx, seg_by
+
+
+def _build_event_spike_overlap_map(
+    pks: np.ndarray,
+    sp_eps: List[Tuple[int, int]],
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]],
+    pre_guard_n: int,
+) -> Tuple[Dict[int, Tuple[int, int]], set]:
+    """Map event index ``k`` to its overlapping ``(s_i, e_i)`` spike episode."""
+    n_ev = len(pks)
+    event_sp_overlap: Dict[int, Tuple[int, int]] = {}
+    claimed_sp: set = set()
+    for k, rec in (reconstructed_map or {}).items():
+        sp_ep = rec.get("_spike_ep")
+        if isinstance(sp_ep, tuple) and len(sp_ep) == 2 and 0 <= int(k) < n_ev:
+            s_r, e_r = int(sp_ep[0]), int(sp_ep[1])
+            event_sp_overlap[int(k)] = (s_r, e_r)
+            for ep_idx, (s_i, e_i) in enumerate(sp_eps):
+                if int(s_i) == s_r and int(e_i) == e_r:
+                    claimed_sp.add(ep_idx)
+                    break
+    for k, pk in enumerate(pks):
+        if k in event_sp_overlap:
+            continue
+        pk_i = int(pk)
+        for ep_idx, (s_i, e_i) in enumerate(sp_eps):
+            if ep_idx not in claimed_sp and (s_i - pre_guard_n) <= pk_i <= (e_i + pre_guard_n):
+                event_sp_overlap[k] = (int(s_i), int(e_i))
+                claimed_sp.add(ep_idx)
+                break
+    return event_sp_overlap, claimed_sp
+
+
+def _unmasked_pre_stim_mean(
+    data: np.ndarray,
+    time: np.ndarray,
+    st_s: float,
+    bl_s: float,
+    excl: Optional[np.ndarray],
+    fs: float,
+    v_rest: float,
+) -> Tuple[float, float, bool]:
+    """Compute spike-safe pre-stimulus baseline mean over ``[st_s - bl_s, st_s)``."""
+    n_data = len(data)
+    i0 = max(0, int(np.searchsorted(time, max(float(time[0]), st_s - bl_s), side="left")))
+    i1 = max(i0 + 1, min(n_data, int(np.searchsorted(time, st_s, side="left"))))
+    seg = data[i0:i1]
+    if excl is None:
+        return (float(np.mean(seg)) if seg.size > 0 else v_rest), float(time[i0]), (seg.size > 0)
+
+    clean_m = ~excl[i0:i1]
+    if int(np.count_nonzero(clean_m)) >= 2:
+        return float(np.mean(seg[clean_m])), float(time[i0]), True
+
+    cur = i0
+    while cur > 0 and bool(excl[cur - 1]):
+        cur -= 1
+    w_n = max(2, int(round(bl_s * max(1000.0, fs))))
+    p0 = max(0, cur - w_n)
+    if cur > p0:
+        pre_clean = data[p0:cur][~excl[p0:cur]]
+        if pre_clean.size > 0:
+            return float(np.mean(pre_clean)), float(time[p0]), False
+    return v_rest, float(time[i0]), False
+
+
+def _locate_unmasked_event_foot(
+    data: np.ndarray,
+    oriented_sm: np.ndarray,
+    var_prof: Dict[str, Any],
+    anchor_i: int,
+    lo_i: int,
+    excl: Optional[np.ndarray],
+    fs: float,
+    noise_rms: float,
+) -> Tuple[float, int]:
+    """Locate the unmasked pre-event takeoff foot using variance onset and local trough."""
+    cl_lo, _ = _clamp_bounds_against_mask(anchor_i, lo_i, anchor_i, excl)
+    if anchor_i <= cl_lo:
+        return float(data[anchor_i]), anchor_i
+
+    pk_v = float(oriented_sm[anchor_i])
+    min_v = pk_v
+    min_i = anchor_i
+    syn_var = var_prof["syn_var"]
+    syn_thr = float(var_prof["syn_thr"])
+
+    for i in range(anchor_i - 1, cl_lo - 1, -1):
+        vi = float(oriented_sm[i])
+        span_now = max(0.5, pk_v - min_v)
+        rebound_gate = max(0.35, 3.0 * noise_rms, 0.16 * span_now)
+        if vi < min_v:
+            min_v = vi
+            min_i = i
+        elif (vi - min_v) > rebound_gate:
+            break
+        elif (
+            (pk_v - min_v) >= max(0.5, 3.0 * noise_rms)
+            and (vi - min_v) <= max(0.15, 1.2 * noise_rms)
+            and float(syn_var[i]) <= syn_thr
+        ):
+            min_i = i
+            min_v = min(min_v, vi)
+            break
+
+    foot_n = max(2, int(round(0.002 * max(1000.0, fs))))
+    cand_idx = np.arange(max(cl_lo, min_i - foot_n), min_i + 1, dtype=int)
+    if excl is not None and cand_idx.size > 0:
+        cand_idx = cand_idx[~excl[cand_idx]]
+    if cand_idx.size > 0:
+        near_m = (oriented_sm[cand_idx] - min_v) <= max(0.25, 2.0 * noise_rms)
+        use_idx = cand_idx[near_m] if np.any(near_m) else np.array([min_i], dtype=int)
+        return float(np.mean(data[use_idx])), int(min_i)
+    return float(data[min_i]), int(min_i)
+
+
+def _compute_clean_individual_baselines(
+    data: np.ndarray,
+    time: np.ndarray,
+    fs: float,
+    pks: np.ndarray,
+    polarity: str,
+    stim_arr: np.ndarray,
+    paired_stim: bool,
+    pre_stim_ms: float,
+    v_rest: float,
+    sp_eps: List[Tuple[int, int]],
+    excl: Optional[np.ndarray],
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]],
+) -> Tuple[np.ndarray, List[List[float]], List[List[float]], np.ndarray]:
+    """Compute spike-safe per-event individual baselines and continuous piecewise baseline trace."""
+    n_data = len(data)
+    n_ev = len(pks)
+    bl_s = max(1e-4, abs(float(pre_stim_ms)) / 1000.0)
+    full_bl_trace = np.full(n_data, v_rest, dtype=float)
+    if n_ev == 0:
+        return np.array([], dtype=float), [], [], full_bl_trace
+
+    if stim_arr.size == 0 and not sp_eps and excl is None and not reconstructed_map:
+        eff_pre_ms = 2.0 if abs(abs(float(pre_stim_ms)) - 5.0) <= 1e-6 else max(0.5, abs(float(pre_stim_ms)))
+        indiv_bl = compute_local_pre_event_baseline(
+            data, pks, fs, pre_event_window_ms=eff_pre_ms, polarity=polarity, baseline_method="local_extrema"
+        )
+        pad_s = min(0.005, bl_s)
+        seg_bx: List[List[float]] = []
+        seg_by: List[List[float]] = []
+        for k, pk in enumerate(pks):
+            tpk = float(time[pk])
+            seg_bx.append([max(float(time[0]), tpk - pad_s), min(float(time[-1]), tpk + pad_s)])
+            seg_by.append([float(indiv_bl[k]), float(indiv_bl[k])])
+        return indiv_bl, seg_bx, seg_by, full_bl_trace
+
+    is_neg = str(polarity).strip().lower() == "negative"
+    pre_guard_n = max(2, int(round(0.003 * max(1000.0, fs))))
+    event_sp_overlap, _ = _build_event_spike_overlap_map(pks, sp_eps, reconstructed_map, pre_guard_n)
+    clean_src = data[~excl] if (excl is not None and np.any(~excl)) else data
+    noise_rms, _ = find_quiescent_baseline_rms(clean_src, fs)
+
+    oriented = (-np.asarray(data, dtype=float)) if is_neg else np.asarray(data, dtype=float)
+    k_sm = max(1, min(15, int(round(0.0006 * max(1000.0, fs)))))
+    oriented_sm = _edge_padded_smooth(interpolate_masked_transients(oriented, excl), k_sm)
+    var_prof = compute_trace_variance_profiles(oriented_sm, fs)
+
+    indiv_bl = np.empty(n_ev, dtype=float)
+    seg_bx = []
+    seg_by = []
+    max_look_n = max(6, int(round(0.045 * max(1000.0, fs))))
+
+    for k, pk in enumerate(pks):
+        pk_i = int(pk)
+        anchor_i = max(0, event_sp_overlap[k][0] - 1) if k in event_sp_overlap else pk_i
+        lo_i = max(0, anchor_i - max_look_n)
+        if k > 0:
+            prev_lim = (event_sp_overlap[k - 1][1] + 1) if (k - 1) in event_sp_overlap else (int(pks[k - 1]) + 1)
+            lo_i = max(lo_i, min(anchor_i, prev_lim))
+
+        bl_foot, foot_i = _locate_unmasked_event_foot(data, oriented_sm, var_prof, anchor_i, lo_i, excl, fs, noise_rms)
+        t_foot = float(time[foot_i])
+        chosen_bl = bl_foot
+        x0 = max(float(time[0]), t_foot - min(0.004, bl_s))
+
+        if stim_arr.size > 0:
+            st_s, _ = _resolve_event_stim_onset(k, float(time[pk_i]), stim_arr, paired_stim)
+            if np.isfinite(st_s) and st_s > float(time[0]) + 1e-5:
+                bl_st, st_t0, clean_win = _unmasked_pre_stim_mean(data, time, st_s, bl_s, excl, fs, v_rest)
+                chk_v = float(data[anchor_i]) if k in event_sp_overlap else float(data[pk_i])
+                amp_st = (bl_st - chk_v) if is_neg else (chk_v - bl_st)
+                drift_above = (bl_foot - bl_st) if is_neg else (bl_st - bl_foot)
+                stim_locked = clean_win and (st_s - 0.0015 <= t_foot <= st_s + 0.015)
+                if stim_locked and amp_st > max(0.25, 2.0 * noise_rms) and drift_above <= max(0.35, 2.5 * noise_rms):
+                    chosen_bl = bl_st
+                    x0 = st_t0
+
+        indiv_bl[k] = chosen_bl
+        seg_bx.append([x0, float(time[min(n_data - 1, pk_i)])])
+        seg_by.append([chosen_bl, chosen_bl])
+        hi_fill = int(pks[k + 1]) if (k + 1 < n_ev) else min(n_data, pk_i + max_look_n * 2)
+        full_bl_trace[foot_i : max(foot_i + 1, hi_fill)] = chosen_bl
+
+    return indiv_bl, seg_bx, seg_by, full_bl_trace
+
+
+def compute_baseline_curves_for_events(  # noqa: C901
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    peak_indices: np.ndarray,
+    polarity: str = "negative",
+    baseline_mode: str = "Individual (Pre-Event)",
+    stim_onsets_s: Optional[np.ndarray] = None,
+    paired_stim: bool = False,
+    pre_stim_ms: float = 5.0,
+    spike_episodes: Optional[List[Tuple[int, int]]] = None,
+    exclusion_mask: Optional[np.ndarray] = None,
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Build per-event reference baselines and display baseline overlay for the chosen *baseline_mode*.
+
+    Modes:
+    - ``"Extrapolated Decay"``: Anchors resting baseline at recording start / pre-Stim-1 and
+      extrapolates fitted exponential decay tails of prior events AND post-spike tails smoothly
+      underneath subsequent events and across masked spike intervals.
+    - ``"Per-Trial (Recording Start)"``: Constant resting baseline across the entire trial.
+    - ``"Individual (Pre-Event)"``: Independent spike-safe pre-stimulus or pre-event foot baseline.
+    """
+    n_data = len(data) if data is not None else 0
+    pks = np.asarray(peak_indices if peak_indices is not None else [], dtype=int)
+    n_ev = len(pks)
+    fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
+    stim_arr = (
+        np.asarray(stim_onsets_s, dtype=float).ravel() if stim_onsets_s is not None else np.array([], dtype=float)
+    )
+    first_st = float(stim_arr[0]) if stim_arr.size > 0 else None
+    excl = (
+        np.asarray(exclusion_mask, dtype=bool)
+        if (exclusion_mask is not None and len(exclusion_mask) == n_data)
+        else None
+    )
+    v_rest = estimate_trial_resting_baseline(
+        data,
+        time,
+        fs,
+        first_stim_s=first_st,
+        pre_stim_ms=max(5.0, abs(float(pre_stim_ms))),
+        exclusion_mask=excl,
+        polarity=polarity,
+    )
+    if n_data < 2:
+        return {
+            "resting_baseline": v_rest,
+            "local_baselines": np.array([]),
+            "baseline_curves": None,
+            "continuous_baseline": np.array([], dtype=float),
+            "_baseline_curve_x": None,
+            "_baseline_curve_y": None,
+        }
+
+    mode_low = str(baseline_mode or "Individual (Pre-Event)").strip().lower()
+    if "per-trial" in mode_low or "recording start" in mode_low or "per_trial" in mode_low:
+        flat_curve = np.full(n_data, v_rest, dtype=float)
+        bx, by = _downsample_xy_for_overlay(time, flat_curve)
+        return {
+            "resting_baseline": v_rest,
+            "local_baselines": np.full(n_ev, v_rest, dtype=float),
+            "baseline_curves": [flat_curve for _ in range(n_ev)],
+            "continuous_baseline": flat_curve,
+            "_baseline_curve_x": bx,
+            "_baseline_curve_y": by,
+        }
+
+    sp_eps = list(spike_episodes or [])
+    if "extrap" in mode_low:
+        is_neg = str(polarity).strip().lower() == "negative"
+        pre_guard_n = max(2, int(round(0.003 * fs)))
+        event_sp_overlap, claimed_sp = _build_event_spike_overlap_map(pks, sp_eps, reconstructed_map, pre_guard_n)
+
+        anchors: List[Tuple[int, str, int]] = [(int(pk), "event", k) for k, pk in enumerate(pks)]
+        for ep_idx, (s_i, e_i) in enumerate(sp_eps):
+            if ep_idx not in claimed_sp:
+                anchors.append((int(e_i), "spike", int(s_i)))
+        anchors.sort(key=lambda item: item[0])
+
+        ev_curves: List[np.ndarray] = [np.full(n_data, v_rest, dtype=float) for _ in range(n_ev)]
+        ev_scalars = np.full(n_ev, v_rest, dtype=float)
+        cont_bl = np.full(n_data, v_rest, dtype=float)
+        active_t0, active_amp, active_tau = 0.0, 0.0, 0.050
+        seg_start = 0
+
+        def _eval_tail(t_vec: np.ndarray) -> np.ndarray:
+            if abs(active_amp) <= 1e-12:
+                return np.full(len(t_vec), v_rest, dtype=float)
+            dt_s = np.maximum(0.0, t_vec - active_t0)
+            return v_rest + active_amp * np.exp(-dt_s / max(1e-4, active_tau))
+
+        for a_pos, (idx_pt, kind, aux_i) in enumerate(anchors):
+            prior_curve = _eval_tail(time)
+            cont_bl[seg_start : min(n_data, idx_pt + 1)] = prior_curve[seg_start : min(n_data, idx_pt + 1)]
+            seg_start = min(n_data, idx_pt + 1)
+            tail_start = idx_pt
+            if kind == "event":
+                ev_curves[aux_i] = prior_curve
+                ev_scalars[aux_i] = float(prior_curve[idx_pt])
+                if aux_i in event_sp_overlap:
+                    _, ov_e = event_sp_overlap[aux_i]
+                    tail_start = min(n_data - 1, ov_e + 1)
+
+            next_start = n_data - 1
+            if a_pos + 1 < len(anchors):
+                nxt_idx, nxt_kind, nxt_aux = anchors[a_pos + 1]
+                if nxt_kind == "spike":
+                    next_start = max(tail_start + 1, nxt_aux)
+                elif nxt_aux in event_sp_overlap:
+                    next_start = max(tail_start + 1, event_sp_overlap[nxt_aux][0] - pre_guard_n)
+                else:
+                    next_start = max(tail_start + 1, nxt_idx - pre_guard_n)
+
+            tail = None
+            if kind == "event" and reconstructed_map and aux_i in reconstructed_map:
+                rec = reconstructed_map[aux_i]
+                amp_rec = float(rec.get("amplitude", 0.0))
+                td_s = max(1e-3, float(rec.get("tau_decay_ms", 20.0)) / 1000.0)
+                signed_rec = (-amp_rec if is_neg else amp_rec) + (float(prior_curve[idx_pt]) - v_rest)
+                tail = (float(rec.get("peak_time_s", time[idx_pt])), float(signed_rec), td_s)
+            if tail is None:
+                tail = _fit_tail_component_to_rest(
+                    data, time, tail_start, min(n_data - 1, next_start), v_rest, polarity
+                )
+            if tail is not None:
+                active_t0, active_amp, active_tau = tail
+
+        if seg_start < n_data:
+            cont_bl[seg_start:] = _eval_tail(time)[seg_start:]
+
+        seg_bx, seg_by = _build_extrapolated_baseline_segments(
+            data, time, fs, pks, v_rest, is_neg, ev_curves, event_sp_overlap, excl
+        )
+        return {
+            "resting_baseline": v_rest,
+            "local_baselines": ev_scalars,
+            "baseline_curves": ev_curves,
+            "continuous_baseline": cont_bl,
+            "_baseline_curve_x": seg_bx,
+            "_baseline_curve_y": seg_by,
+        }
+
+    indiv_bl, seg_bx, seg_by, cont_bl = _compute_clean_individual_baselines(
+        data, time, fs, pks, polarity, stim_arr, paired_stim, pre_stim_ms, v_rest, sp_eps, excl, reconstructed_map
+    )
+    return {
+        "resting_baseline": v_rest,
+        "local_baselines": indiv_bl,
+        "baseline_curves": None,
+        "continuous_baseline": cont_bl,
+        "_baseline_curve_x": seg_bx if seg_bx else None,
+        "_baseline_curve_y": seg_by if seg_by else None,
+    }
 
 
 def _interp_upward_crossing(t_seg: np.ndarray, y_seg: np.ndarray, level: float) -> float:
@@ -522,6 +1414,769 @@ def _finite_mean_sd(values: List[float]) -> Tuple[float, float]:
     return float(np.mean(fin)), float(np.std(fin))
 
 
+def _edge_padded_smooth(arr: np.ndarray, k_sm: int) -> np.ndarray:
+    """Boxcar-smooth 1-D *arr* with edge-value padding so boundaries never dip toward zero."""
+    if k_sm <= 1 or len(arr) <= k_sm:
+        return arr
+    pad_l = k_sm // 2
+    pad_r = k_sm - 1 - pad_l
+    padded = np.pad(arr, (pad_l, pad_r), mode="edge")
+    return np.convolve(padded, np.ones(k_sm, dtype=float) / float(k_sm), mode="valid")
+
+
+def _find_clean_decay_limit(y_pos: np.ndarray, start_idx: int, hard_hi: int, fs: float, noise_rms: float) -> int:
+    """Follow *y_pos* decay until baseline return or the local trough preceding the next rising EPSP."""
+    if hard_hi <= start_idx + 2:
+        return max(start_idx, hard_hi)
+    seg = y_pos[start_idx : hard_hi + 1]
+    k_sm = max(1, min(17, int(round(0.0008 * max(1000.0, fs)))))
+    s_y = _edge_padded_smooth(seg, k_sm)
+    rebound_gate = max(4.0 * (noise_rms / np.sqrt(float(k_sm))), 0.35)
+    min_skip = max(2, int(round(0.0012 * max(1000.0, fs))))
+
+    run_min = float(s_y[0])
+    run_min_rel = 0
+    for j in range(1, len(s_y)):
+        vj = float(s_y[j])
+        if j >= 2 and vj <= 0.0:
+            return start_idx + j
+        if vj < run_min:
+            run_min = vj
+            run_min_rel = j
+        elif j >= min_skip and (vj - run_min) > rebound_gate:
+            return start_idx + max(1, run_min_rel)
+    return hard_hi
+
+
+def _biexp_unit_curve(dt_ms: np.ndarray, tau_r_ms: float, tau_d_ms: float) -> Tuple[np.ndarray, float, float]:
+    """Return ``(unit_peak_waveform, peak_norm_factor, t_peak_rel_ms)`` for a bi-exponential PSP."""
+    tr = max(0.05, float(tau_r_ms))
+    td = max(tr * 1.08 + 0.05, float(tau_d_ms))
+    t_pk_ms = (tr * td / (td - tr)) * float(np.log(td / tr))
+    norm_m = max(1e-9, float(np.exp(-t_pk_ms / td) - np.exp(-t_pk_ms / tr)))
+    pos = np.maximum(0.0, dt_ms)
+    u = np.where(dt_ms > 0.0, (np.exp(-pos / td) - np.exp(-pos / tr)) / norm_m, 0.0)
+    return u, norm_m, float(t_pk_ms)
+
+
+def _locate_post_spike_crest_and_decay(
+    y_full: np.ndarray,
+    post_start: int,
+    clamped_hi: int,
+    fs: float,
+    noise_rms: float,
+) -> Tuple[int, int]:
+    """Return ``(crest_idx, dec_end)`` handling spikes that fired on the rising phase of a broad PSP."""
+    if clamped_hi - post_start < 4:
+        return post_start, clamped_hi
+    first_end = _find_clean_decay_limit(y_full, post_start, clamped_hi, fs, noise_rms)
+    fs_eff = max(1000.0, float(fs))
+    y_off = float(np.median(y_full[post_start : min(first_end + 1, post_start + 6)]))
+    early_win = max(4, int(round(0.025 * fs_eff)))
+    crest_win = max(6, int(round(0.048 * fs_eff)))
+
+    if (first_end - post_start) <= early_win and first_end + 3 <= clamped_hi and y_off > max(3.0 * noise_rms, 0.35):
+        y_trough = float(y_full[first_end])
+        retained_shoulder = y_trough >= max(0.58 * y_off, y_off - max(2.5, 5.0 * noise_rms))
+        if retained_shoulder:
+            hi_crest = min(clamped_hi, post_start + crest_win)
+            k_sm = max(1, min(15, int(round(0.0008 * fs_eff))))
+            seg_sm = _edge_padded_smooth(y_full[first_end : hi_crest + 1], k_sm)
+            if seg_sm.size >= 3:
+                rel_pk = int(np.argmax(seg_sm))
+                crest_idx = first_end + rel_pk
+                y_crest = float(seg_sm[rel_pk])
+                modest_crest = (y_crest - y_trough) <= max(5.0, 0.48 * max(y_off, 1.0))
+                if crest_idx > first_end and y_crest > y_trough + max(0.15, noise_rms) and modest_crest:
+                    dec_after = _find_clean_decay_limit(y_full, crest_idx, clamped_hi, fs, noise_rms)
+                    return int(crest_idx), int(max(crest_idx + 1, dec_after))
+    return int(post_start), int(first_end)
+
+
+def _build_sharp_vertical_cut_waveform(
+    time: np.ndarray,
+    y_full: np.ndarray,
+    is_neg: bool,
+    ref_curve: Optional[np.ndarray],
+    bl_val: float,
+    on_idx: int,
+    s_i: int,
+    e_i: int,
+    crest_idx: int,
+    dec_end: int,
+    td_fit: float,
+    tr_fit: float,
+    fs: float,
+    smooth_times: List[float],
+    smooth_values: List[float],
+) -> Dict[str, Any]:
+    """Build a sharp-vertical-cut synaptic event with zero bridged area inside ``[s_i .. e_i]``."""
+    n_data = len(time)
+    ext_s_i = max(0, min(on_idx, s_i))
+    anchor_tail = max(min(n_data - 1, e_i + 1), crest_idx)
+    t_ext_end_s = min(float(time[-1]), float(time[anchor_tail]) + 4.6 * (td_fit / 1000.0))
+    ext_e_i = max(dec_end, min(n_data - 1, int(np.searchsorted(time, t_ext_end_s, side="right"))))
+    ext_e_i = max(min(n_data - 1, ext_s_i + 2), ext_e_i)
+    ext_idx = np.arange(ext_s_i, ext_e_i + 1, dtype=int)
+    t_ext = time[ext_idx]
+
+    k_sm = max(1, min(11, int(round(0.0005 * max(1000.0, fs)))))
+    y_pos_obs = np.maximum(0.0, y_full)
+    g_cut = np.zeros(len(ext_idx), dtype=float)
+    for loc_j, g_i in enumerate(ext_idx.tolist()):
+        if s_i <= g_i <= e_i:
+            g_cut[loc_j] = 0.0
+        elif g_i <= dec_end:
+            g_cut[loc_j] = float(y_pos_obs[g_i])
+        else:
+            dt_ms = (float(time[g_i]) - float(time[dec_end])) * 1000.0
+            g_cut[loc_j] = float(y_pos_obs[dec_end]) * float(np.exp(-dt_ms / max(0.5, td_fit)))
+
+    post_rel = np.flatnonzero(ext_idx > e_i)
+    if post_rel.size >= k_sm and k_sm > 1:
+        p0 = int(post_rel[0])
+        g_cut[p0:] = _edge_padded_smooth(g_cut[p0:], k_sm)
+
+    base_ext = ref_curve[ext_idx] if ref_curve is not None else np.full(len(ext_idx), bl_val, dtype=float)
+    fit_abs = (base_ext - g_cut) if is_neg else (base_ext + g_cut)
+
+    pk_rel = int(np.argmax(g_cut)) if len(g_cut) > 0 else 0
+    pk_idx = int(ext_idx[pk_rel])
+    amp_cut = max(1e-6, float(g_cut[pk_rel]))
+    bl_at_pk = float(ref_curve[pk_idx]) if ref_curve is not None else float(bl_val)
+    pk_val = (bl_at_pk - amp_cut) if is_neg else (bl_at_pk + amp_cut)
+
+    auc_cut_ms = float(np.trapezoid(g_cut, t_ext) * 1000.0)
+    signed_charge_s = (-auc_cut_ms if is_neg else auc_cut_ms) / 1000.0
+    on_t = float(time[ext_s_i])
+    t_pk_s = float(time[pk_idx])
+
+    return {
+        "peak_idx": pk_idx,
+        "peak_time_s": t_pk_s,
+        "peak_value": pk_val,
+        "baseline": bl_at_pk,
+        "amplitude": amp_cut,
+        "fitted_amplitude": amp_cut,
+        "onset_time_s": on_t,
+        "end_time_s": float(t_ext[-1]),
+        "onset_to_peak_ms": max(0.0, (t_pk_s - on_t) * 1000.0),
+        "rise_10_90_ms": float(tr_fit * np.log(9.0)),
+        "tau_rise_ms": tr_fit,
+        "decay_90_10_ms": float(td_fit * np.log(9.0)),
+        "tau_decay_ms": td_fit,
+        "fwhm_ms": float((td_fit + tr_fit) * 0.693),
+        "auc_ms": auc_cut_ms,
+        "charge_s": signed_charge_s,
+        "fit_times": t_ext.tolist(),
+        "fit_values": fit_abs.tolist(),
+        "base_values": base_ext.tolist(),
+        "event_subtype": "sharp_vertical_cut",
+        "_smooth_bridge_times": smooth_times,
+        "_smooth_bridge_values": smooth_values,
+        "_spike_ep": (s_i, e_i),
+        "_crest_end_idx": int(crest_idx),
+    }
+
+
+def reconstruct_spiked_synaptic_event(  # noqa: C901
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    spike_ep: Tuple[int, int],
+    polarity: str,
+    ref_curve: Optional[np.ndarray],
+    bl_val: float,
+    lo_search: int,
+    hi_search: int,
+    noise_rms: float,
+    fallback_tau_d_ms: float = 25.0,
+    removal_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+) -> Optional[Dict[str, Any]]:
+    """Extract a spiked synaptic event via spike-tail subtraction or sharp vertical cut.
+
+    - ``"Spike Tail Subtracted (Fit to Baseline)"`` / ``"Reconstruct Expected PSP (Fit to Baseline)"``:
+      Subtracts the fast action potential and post-spike repolarization dip, fits a smooth
+      bi-exponential synaptic curve across ``[on_idx .. s_i)`` and ``(e_i .. crest .. dec_end]``,
+      and extends it to baseline.
+    - ``"Sharp Vertical Cut"``: Excises ``[s_i .. e_i]`` with a sharp vertical drop directly to the
+      event's active baseline (zero interpolated bridge inside ``[s_i .. e_i]``) while preserving
+      and extending the observed pre-spike foot and post-spike synaptic shoulder/decay.
+    """
+    n_data = len(data)
+    fs = float(sampling_rate) if (sampling_rate and sampling_rate > 0) else 10000.0
+    is_neg = str(polarity).strip().lower() == "negative"
+    s_i, e_i = int(spike_ep[0]), int(spike_ep[1])
+    post_start = min(n_data - 1, e_i + 1)
+
+    y_full = (
+        ((ref_curve - data) if is_neg else (data - ref_curve))
+        if ref_curve is not None
+        else ((bl_val - data) if is_neg else (data - bl_val))
+    )
+    clamped_hi = max(post_start, min(n_data - 1, hi_search))
+    crest_idx, dec_end = _locate_post_spike_crest_and_decay(y_full, post_start, clamped_hi, fs, noise_rms)
+    has_post_tail = (dec_end - post_start) >= 4
+    y_off_raw = (
+        float(np.median(y_full[post_start : min(dec_end + 1, post_start + 6)])) if post_start <= dec_end else 0.0
+    )
+    y_crest = float(y_full[crest_idx]) if crest_idx > post_start else y_off_raw
+    y_off = max(y_off_raw, y_crest)
+    y_on = float(y_full[max(0, s_i - 1)]) if s_i > 0 else y_off
+    min_gate = max(3.0 * noise_rms, 0.30)
+    if (not has_post_tail and max(y_on, y_off) <= min_gate) or (
+        has_post_tail and (not np.isfinite(y_off) or y_off <= min_gate)
+    ):
+        return None
+    eff_off = y_off if (np.isfinite(y_off) and y_off > min_gate) else max(y_on, min_gate)
+    a_sh = max(eff_off, min(max(y_on, 0.0), eff_off * 1.75))
+
+    pre_anchor = max(lo_search, s_i - 1)
+    if pre_anchor > lo_search and y_on > 0.0:
+        on_idx, on_t = _find_event_onset(y_full, time, pre_anchor, lo_search, max(y_on, eff_off))
+    else:
+        on_idx = max(lo_search, s_i - max(2, int(round(0.002 * fs))))
+        on_t = float(time[on_idx])
+
+    post_fit_start = post_start
+    if crest_idx > post_start + 2:
+        ahp_dip = y_full[post_start:crest_idx] < (0.94 * float(y_full[post_start]))
+        if np.any(ahp_dip):
+            post_fit_start = min(crest_idx, post_start + int(np.flatnonzero(ahp_dip)[-1]) + 1)
+
+    if has_post_tail:
+        dec_anchor = crest_idx if crest_idx > post_start else post_start
+        t_post_ms = (time[dec_anchor : dec_end + 1] - float(time[dec_anchor])) * 1000.0
+        y_post = np.maximum(0.0, y_full[dec_anchor : dec_end + 1])
+        tau_d_init = _fast_weighted_decay_tau_ms(t_post_ms, y_post, eff_off)
+        if not np.isfinite(tau_d_init) or tau_d_init <= 0.5:
+            tau_d_init = float(np.clip(max(5.0, float(t_post_ms[-1]) * 0.8), 3.0, 400.0))
+        post_idx = np.arange(post_fit_start, dec_end + 1, dtype=int)
+    else:
+        tau_d_init = float(np.clip(fallback_tau_d_ms, 5.0, 400.0))
+        post_idx = np.array([post_start], dtype=int) if post_start < n_data else np.array([], dtype=int)
+    pre_idx = np.arange(on_idx, max(on_idx + 1, s_i), dtype=int) if s_i > on_idx else np.array([], dtype=int)
+    fit_idx = (
+        np.concatenate((pre_idx, post_idx))
+        if (pre_idx.size > 0 and post_idx.size > 0)
+        else (pre_idx if pre_idx.size > 0 else post_idx)
+    )
+    if fit_idx.size == 0:
+        return None
+    t_fit_s = time[fit_idx]
+    y_fit = np.maximum(0.0, y_full[fit_idx])
+
+    t0_lo = max(float(time[0]), on_t - 0.003)
+    t0_hi = max(t0_lo + 1e-5, float(time[min(n_data - 1, s_i)]))
+    crest_span_ms = max(0.0, (float(time[crest_idx]) - on_t) * 1000.0) if crest_idx > post_start else 0.0
+    td_lo = max(0.8, 0.30 * tau_d_init, crest_span_ms * 0.55)
+    td_hi = max(30.0, 3.5 * tau_d_init, crest_span_ms * 3.0)
+    tr_cap = max(25.0, min(65.0, crest_span_ms * 1.15)) if crest_idx > post_start else 25.0
+    tr_hi = min(tr_cap, 0.72 * td_hi)
+    amp_lo = max(1e-6, 0.85 * a_sh)
+    amp_hi = max(amp_lo * 1.2, a_sh * 1.85, eff_off * 2.0 + 0.5)
+
+    pk_ref_t = float(time[crest_idx]) if crest_idx > post_start else float(time[(s_i + e_i) // 2])
+    p0_tr = float(np.clip(((pk_ref_t - on_t) * 1000.0) * 0.48, 0.3, tr_hi * 0.75))
+    p0 = [
+        float(np.clip(on_t, t0_lo, t0_hi)),
+        p0_tr,
+        float(np.clip(max(tau_d_init, p0_tr * 1.35), td_lo * 1.02, td_hi * 0.92)),
+        float(np.clip(a_sh * 1.08, amp_lo, amp_hi)),
+    ]
+
+    def _model(ts: np.ndarray, t0_p: float, tr_p: float, td_p: float, amp_p: float) -> np.ndarray:
+        u_m, _, _ = _biexp_unit_curve((ts - t0_p) * 1000.0, tr_p, td_p)
+        return amp_p * u_m
+
+    try:
+        popt, _ = curve_fit(
+            _model,
+            t_fit_s,
+            y_fit,
+            p0=p0,
+            bounds=([t0_lo, 0.12, td_lo, amp_lo], [t0_hi, tr_hi, td_hi, amp_hi]),
+            maxfev=1500,
+        )
+        t0_fit, tr_fit, td_fit, amp_fit = (float(popt[0]), float(popt[1]), float(popt[2]), float(popt[3]))
+    except (RuntimeError, ValueError, TypeError):
+        t0_fit, tr_fit, td_fit = float(on_t), p0_tr, float(max(tau_d_init, p0_tr * 1.25))
+        u_fb, _, _ = _biexp_unit_curve((t_fit_s - t0_fit) * 1000.0, tr_fit, td_fit)
+        denom = float(np.dot(u_fb, u_fb))
+        amp_ls = (float(np.dot(u_fb, y_fit)) / denom) if denom > 1e-12 else (a_sh * 1.1)
+        amp_fit = float(np.clip(amp_ls, amp_lo, amp_hi))
+
+    td_fit = max(tr_fit * 1.08 + 0.05, td_fit)
+    _, norm_m, t_pk_rel_ms = _biexp_unit_curve(np.array([1.0]), tr_fit, td_fit)
+    pk_exp_t = float(np.clip(t0_fit + t_pk_rel_ms / 1000.0, float(time[0]), float(time[-1])))
+    pk_exp_idx = min(n_data - 1, max(0, int(np.searchsorted(time, pk_exp_t))))
+
+    t_ext_end_s = min(float(time[-1]), t0_fit + 4.6 * (td_fit / 1000.0))
+    ext_s_i = max(0, int(np.searchsorted(time, t0_fit, side="left")))
+    ext_e_i = max(ext_s_i + 2, min(n_data - 1, int(np.searchsorted(time, t_ext_end_s, side="right"))))
+    ext_idx = np.arange(ext_s_i, ext_e_i + 1, dtype=int)
+    t_ext = time[ext_idx]
+    u_ext, norm_m, _ = _biexp_unit_curve((t_ext - t0_fit) * 1000.0, tr_fit, td_fit)
+    g_ext = amp_fit * u_ext
+    base_ext = ref_curve[ext_idx] if ref_curve is not None else np.full(len(ext_idx), bl_val, dtype=float)
+    fit_abs = (base_ext - g_ext) if is_neg else (base_ext + g_ext)
+    smooth_times_list = t_ext.tolist()
+    smooth_vals_list = fit_abs.tolist()
+
+    mode_low = str(removal_mode or "").strip().lower()
+    if "cut" in mode_low or "vertical" in mode_low:
+        return _build_sharp_vertical_cut_waveform(
+            time,
+            y_full,
+            is_neg,
+            ref_curve,
+            bl_val,
+            on_idx,
+            s_i,
+            e_i,
+            crest_idx,
+            dec_end,
+            td_fit,
+            tr_fit,
+            fs,
+            smooth_times_list,
+            smooth_vals_list,
+        )
+
+    bl_at_pk = float(ref_curve[pk_exp_idx]) if ref_curve is not None else float(bl_val)
+    pk_exp_val = (bl_at_pk - amp_fit) if is_neg else (bl_at_pk + amp_fit)
+
+    # Full analytical area under the expected PSP curve extended to baseline (<unit>*ms)
+    auc_expected_ms = float(amp_fit) * max(0.0, td_fit - tr_fit) / norm_m
+    signed_charge_s = (-auc_expected_ms if is_neg else auc_expected_ms) / 1000.0
+
+    pk_rel_in_ext = int(np.argmax(g_ext))
+    t_r_seg, y_r_seg = t_ext[: pk_rel_in_ext + 1], g_ext[: pk_rel_in_ext + 1]
+    t_d_seg, y_d_seg = t_ext[pk_rel_in_ext:], g_ext[pk_rel_in_ext:]
+    t_r10 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.10 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
+    t_r50 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.50 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
+    t_r90 = _interp_upward_crossing(t_r_seg, y_r_seg, 0.90 * amp_fit) if len(t_r_seg) >= 2 else float("nan")
+    t_d90 = _interp_downward_crossing(t_d_seg, y_d_seg, 0.90 * amp_fit) if len(t_d_seg) >= 2 else float("nan")
+    t_d50 = _interp_downward_crossing(t_d_seg, y_d_seg, 0.50 * amp_fit) if len(t_d_seg) >= 2 else float("nan")
+    t_d10 = _interp_downward_crossing(t_d_seg, y_d_seg, 0.10 * amp_fit) if len(t_d_seg) >= 2 else float("nan")
+
+    r_10_90 = (
+        max(0.0, (t_r90 - t_r10) * 1000.0)
+        if (np.isfinite(t_r10) and np.isfinite(t_r90))
+        else float(tr_fit * np.log(9.0))
+    )
+    d_90_10 = (
+        max(0.0, (t_d10 - t_d90) * 1000.0)
+        if (np.isfinite(t_d90) and np.isfinite(t_d10) and t_d10 >= t_d90)
+        else float(td_fit * np.log(9.0))
+    )
+    fwhm = (
+        float((t_d50 - t_r50) * 1000.0)
+        if (np.isfinite(t_r50) and np.isfinite(t_d50) and t_d50 >= t_r50)
+        else float((td_fit + tr_fit) * 0.693)
+    )
+
+    return {
+        "peak_idx": pk_exp_idx,
+        "peak_time_s": pk_exp_t,
+        "peak_value": pk_exp_val,
+        "baseline": bl_at_pk,
+        "amplitude": amp_fit,
+        "fitted_amplitude": amp_fit,
+        "onset_time_s": float(t0_fit),
+        "end_time_s": float(t_ext[-1]),
+        "onset_to_peak_ms": max(0.0, float(t_pk_rel_ms)),
+        "rise_10_90_ms": r_10_90,
+        "tau_rise_ms": tr_fit,
+        "decay_90_10_ms": d_90_10,
+        "tau_decay_ms": td_fit,
+        "fwhm_ms": fwhm,
+        "auc_ms": auc_expected_ms,
+        "charge_s": signed_charge_s,
+        "fit_times": smooth_times_list,
+        "fit_values": smooth_vals_list,
+        "base_values": base_ext.tolist(),
+        "event_subtype": "spike_tail_subtracted",
+        "_smooth_bridge_times": smooth_times_list,
+        "_smooth_bridge_values": smooth_vals_list,
+        "_spike_ep": (s_i, e_i),
+        "_crest_end_idx": int(crest_idx),
+        "_post_fit_start": int(post_fit_start),
+    }
+
+
+def compute_cleaned_event_traces(
+    data: np.ndarray,
+    time: np.ndarray,
+    spike_episodes: Optional[List[Tuple[int, int]]],
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
+    baseline_bundle: Optional[Dict[str, Any]] = None,
+    removal_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+) -> Dict[str, np.ndarray]:
+    """Build continuous baseline-aligned, spike-tail-subtracted, and sharp-vertical-cut event traces."""
+    n_data = len(data) if data is not None else 0
+    if n_data == 0 or len(time) != n_data:
+        empty = np.array([], dtype=float)
+        return {
+            "time_s": empty,
+            "raw_trace": empty,
+            "baseline_trace": empty,
+            "spike_tail_subtracted_trace": empty,
+            "sharp_vertical_cut_trace": empty,
+            "extracted_events_baseline_aligned": empty,
+            "spike_mask": np.array([], dtype=int),
+        }
+
+    raw_arr = np.asarray(data, dtype=float)
+    t_arr = np.asarray(time, dtype=float)
+    cont_bl = (baseline_bundle or {}).get("continuous_baseline")
+    if cont_bl is not None and len(cont_bl) == n_data:
+        bl_trace = np.asarray(cont_bl, dtype=float).copy()
+    else:
+        v_rest = float((baseline_bundle or {}).get("resting_baseline", np.median(raw_arr)))
+        bl_trace = np.full(n_data, v_rest, dtype=float)
+
+    tail_sub = raw_arr.copy()
+    sharp_cut = raw_arr.copy()
+    sp_mask = np.zeros(n_data, dtype=int)
+
+    ep_to_rec: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for rec in (reconstructed_map or {}).values():
+        sp_ep = rec.get("_spike_ep")
+        if isinstance(sp_ep, tuple) and len(sp_ep) == 2:
+            ep_to_rec[(int(sp_ep[0]), int(sp_ep[1]))] = rec
+
+    for s_raw, e_raw in spike_episodes or []:
+        s_i = max(0, min(n_data - 1, int(s_raw)))
+        e_i = max(s_i, min(n_data - 1, int(e_raw)))
+        sp_mask[s_i : e_i + 1] = 1
+        rec = ep_to_rec.get((s_i, e_i))
+        if rec is not None and len(rec.get("base_values", ())) >= 2 and len(rec.get("fit_times", ())) >= 2:
+            b_seg = np.interp(
+                t_arr[s_i : e_i + 1],
+                np.asarray(rec["fit_times"], dtype=float),
+                np.asarray(rec["base_values"], dtype=float),
+            )
+            bl_trace[s_i : e_i + 1] = b_seg
+        sharp_cut[s_i : e_i + 1] = bl_trace[s_i : e_i + 1]
+
+        sm_t = rec.get("_smooth_bridge_times") if rec is not None else None
+        sm_v = rec.get("_smooth_bridge_values") if rec is not None else None
+        if sm_t and sm_v and len(sm_t) >= 2:
+            end_sub = max(e_i, min(n_data - 1, int(rec.get("_post_fit_start", e_i))))
+            tail_sub[s_i : end_sub + 1] = np.interp(
+                t_arr[s_i : end_sub + 1], np.asarray(sm_t, dtype=float), np.asarray(sm_v, dtype=float)
+            )
+        else:
+            tail_sub[s_i : e_i + 1] = bl_trace[s_i : e_i + 1]
+
+    active_src = (
+        sharp_cut if ("cut" in str(removal_mode).lower() or "vertical" in str(removal_mode).lower()) else tail_sub
+    )
+    aligned = active_src - bl_trace
+    return {
+        "time_s": t_arr,
+        "raw_trace": raw_arr,
+        "baseline_trace": bl_trace,
+        "spike_tail_subtracted_trace": tail_sub,
+        "sharp_vertical_cut_trace": sharp_cut,
+        "extracted_events_baseline_aligned": aligned,
+        "spike_mask": sp_mask,
+    }
+
+
+def build_blanked_spike_overlays(
+    data: np.ndarray,
+    time: np.ndarray,
+    spike_episodes: Optional[List[Tuple[int, int]]],
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
+    sampling_rate: float = 10000.0,
+    polarity: str = "positive",
+    spike_cutoff: float = -20.0,
+    stim_onsets_s: Optional[np.ndarray] = None,
+    baseline_bundle: Optional[Dict[str, Any]] = None,
+    removal_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+) -> Dict[str, Any]:
+    """Build purple excised-spike polygons, separated Spike identities, and cleaned event traces."""
+    n_data = len(data) if data is not None else 0
+    sep_spikes = extract_separated_spikes_summary(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        spike_episodes=spike_episodes,
+        polarity=polarity,
+        spike_cutoff=spike_cutoff,
+        stim_onsets_s=stim_onsets_s,
+    )
+    cleaned_bundle = (
+        compute_cleaned_event_traces(data, time, spike_episodes, reconstructed_map, baseline_bundle, removal_mode)
+        if (0 < n_data <= 250_000 and len(time) == n_data)
+        else None
+    )
+    if not spike_episodes or n_data < 2 or len(time) != n_data:
+        return {
+            **sep_spikes,
+            "_blanked_spike_x": None,
+            "_blanked_spike_y": None,
+            "_blanked_spike_base": None,
+            "_blanked_spike_spans": None,
+            "_cleaned_trace_bundle": cleaned_bundle,
+            "blanked_spike_auc": 0.0,
+        }
+
+    ep_to_rec: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for rec in (reconstructed_map or {}).values():
+        sp_ep = rec.get("_spike_ep")
+        if isinstance(sp_ep, tuple) and len(sp_ep) == 2:
+            ep_to_rec[(int(sp_ep[0]), int(sp_ep[1]))] = rec
+
+    x_segs: List[List[float]] = []
+    y_segs: List[List[float]] = []
+    b_segs: List[List[float]] = []
+    spans: List[List[float]] = []
+    blanked_auc_ms = 0.0
+
+    for s_raw, e_raw in spike_episodes:
+        s_i = max(0, min(n_data - 1, int(s_raw)))
+        e_i = max(s_i, min(n_data - 1, int(e_raw)))
+        idx_s = max(0, s_i - 1)
+        idx_e = min(n_data - 1, e_i + 1)
+        if idx_e <= idx_s:
+            continue
+        tx = time[idx_s : idx_e + 1]
+        ty = data[idx_s : idx_e + 1]
+        rec = ep_to_rec.get((s_i, e_i))
+        if rec is not None and len(rec.get("fit_times", ())) >= 2:
+            tb = np.interp(tx, np.asarray(rec["fit_times"], dtype=float), np.asarray(rec["fit_values"], dtype=float))
+        elif cleaned_bundle is not None and len(cleaned_bundle["baseline_trace"]) == n_data:
+            tb = cleaned_bundle["baseline_trace"][idx_s : idx_e + 1]
+        else:
+            tb = np.linspace(float(ty[0]), float(ty[-1]), len(tx))
+        x_segs.append(tx.tolist())
+        y_segs.append(ty.tolist())
+        b_segs.append(tb.tolist())
+        spans.append([float(time[s_i]), float(time[e_i])])
+        blanked_auc_ms += float(np.trapezoid(np.abs(ty - tb), tx) * 1000.0)
+
+    return {
+        **sep_spikes,
+        "_blanked_spike_x": x_segs if x_segs else None,
+        "_blanked_spike_y": y_segs if y_segs else None,
+        "_blanked_spike_base": b_segs if b_segs else None,
+        "_blanked_spike_spans": spans if spans else None,
+        "_cleaned_trace_bundle": cleaned_bundle,
+        "blanked_spike_auc": blanked_auc_ms,
+    }
+
+
+def resolve_optional_event_stim_onsets(
+    time: np.ndarray, kwargs: Dict[str, Any]
+) -> Tuple[Optional[np.ndarray], List[str]]:
+    """Resolve optional stimulus timestamps (None / Manual Onset+Frequency / TTL) for event tabs."""
+    warnings: List[str] = []
+    explicit = kwargs.get("stim_onsets")
+    if explicit is not None:
+        arr = np.asarray(explicit, dtype=float).ravel()
+        return (arr if arr.size > 0 else None), warnings
+
+    mode = str(kwargs.get("stim_timing_mode", "None (Spontaneous)") or "None (Spontaneous)").strip().lower()
+    if "none" in mode or "spont" in mode or len(time) < 2:
+        return None, warnings
+
+    if "ttl" in mode:
+        ttl_data = kwargs.get("ttl_data")
+        if ttl_data is None or len(ttl_data) == 0:
+            warnings.append(
+                "Stimulus Timing is set to 'From TTL Channel' but no TTL channel is selected; "
+                "select a TTL channel above or switch to 'Manual (Onset + Frequency)'."
+            )
+            return None, warnings
+        from synaptipy.core.analysis.evoked_responses import extract_ttl_epochs
+
+        ttl_thr = float(kwargs.get("ttl_threshold", 2.5))
+        detected, _ = extract_ttl_epochs(np.asarray(ttl_data, dtype=float), time, ttl_thr, auto_threshold=True)
+        if detected is None or len(detected) == 0:
+            warnings.append(f"No TTL rising edges found above {ttl_thr:g}; check TTL channel or threshold.")
+            return None, warnings
+        return detected, warnings
+
+    s0 = float(kwargs.get("stim_start_s", 0.1))
+    freq = float(kwargs.get("stim_frequency_hz", 10.0))
+    n_req = max(1, int(kwargs.get("n_pulses", 20)))
+    isi = (1.0 / freq) if (n_req >= 2 and freq > 0.0) else 0.0
+    cand = np.array([s0 + i * isi for i in range(n_req)], dtype=float)
+    valid = cand[(cand >= float(time[0]) - 1e-6) & (cand < float(time[-1]))]
+    return (valid if valid.size > 0 else None), warnings
+
+
+def _clamp_bounds_against_mask(pk: int, lo_b: int, hi_b: int, excl: Optional[np.ndarray]) -> Tuple[int, int]:
+    """Shrink ``(lo_b, hi_b)`` around *pk* so neither side crosses a True sample in *excl*."""
+    if excl is None or len(excl) == 0:
+        return lo_b, hi_b
+    if lo_b < pk:
+        left_hits = np.flatnonzero(excl[lo_b:pk])
+        if left_hits.size > 0:
+            lo_b = max(lo_b, lo_b + int(left_hits[-1]) + 1)
+    if hi_b > pk + 1:
+        right_hits = np.flatnonzero(excl[pk + 1 : hi_b + 1])
+        if right_hits.size > 0:
+            hi_b = min(hi_b, pk + 1 + int(right_hits[0]) - 1)
+    return lo_b, max(pk, hi_b)
+
+
+def _solve_matched_biexp_rise_tau(t_pk_ms: float, td_ms: float) -> Optional[float]:
+    """Solve ``(tr * td / (td - tr)) * ln(td / tr) == t_pk_ms`` for ``tr`` when ``0 < t_pk_ms < 0.88 * td``."""
+    if not (np.isfinite(t_pk_ms) and np.isfinite(td_ms)) or td_ms <= 0.1 or t_pk_ms <= 0.05:
+        return None
+    ratio = float(t_pk_ms) / float(td_ms)
+    if ratio >= 0.88:
+        return None
+    lo, hi = 1e-4, 0.992
+    for _ in range(16):
+        mid = 0.5 * (lo + hi)
+        val = -mid * float(np.log(mid)) / (1.0 - mid)
+        if val < ratio:
+            lo = mid
+        else:
+            hi = mid
+    return float(0.5 * (lo + hi) * td_ms)
+
+
+def _build_full_event_fit_curve(  # noqa: C901
+    time: np.ndarray,
+    on_idx: int,
+    pk: int,
+    end_idx: int,
+    is_neg: bool,
+    bl_val: float,
+    ref_curve: Optional[np.ndarray],
+    y_foot: float,
+    span: float,
+    amp: float,
+    tau_r_ms: float,
+    tau_mono_ms: float,
+    kin_rel_t: Optional[np.ndarray],
+    kin_fit_v: Optional[np.ndarray],
+    extend_to_baseline: bool = False,
+    mono_params: Optional[Tuple[float, float]] = None,
+    bi_params: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[List[float], List[float], float, Optional[np.ndarray], Optional[np.ndarray], float]:
+    """Assemble C1-smooth rising + decaying fitted waveform curve (optionally extended to baseline)."""
+    nan = float("nan")
+    if end_idx <= on_idx or amp <= 1e-12:
+        return [], [], nan, None, None, 0.0
+    n_data = len(time)
+    fit_amp_pos = nan
+    rem_tail_auc_ms = 0.0
+
+    obs_dec_ms = max(0.0, (float(time[end_idx]) - float(time[pk])) * 1000.0)
+    use_bi_ext = bool(
+        extend_to_baseline
+        and bi_params is not None
+        and min(float(bi_params[0]), float(bi_params[2])) >= 0.0
+        and obs_dec_ms >= 1.5 * max(float(bi_params[1]), float(bi_params[3]))
+        and max(float(bi_params[1]), float(bi_params[3])) <= max(250.0, 4.0 * obs_dec_ms)
+    )
+    eff_end = end_idx
+    tail_tau_ms = nan
+    if extend_to_baseline:
+        tail_tau_ms = (
+            max(bi_params[1], bi_params[3])
+            if use_bi_ext and bi_params is not None
+            else (tau_mono_ms if (np.isfinite(tau_mono_ms) and tau_mono_ms > 0) else nan)
+        )
+        if np.isfinite(tail_tau_ms) and tail_tau_ms > 0.0:
+            t_target = min(float(time[-1]), float(time[pk]) + 4.6 * (float(tail_tau_ms) / 1000.0))
+            eff_end = max(end_idx, min(n_data - 1, int(np.searchsorted(time, t_target, side="right"))))
+        if pk < n_data - 1:
+            eff_end = max(eff_end, pk + 1)
+
+    # Decay segment [pk .. eff_end]
+    dt_ms = np.array([], dtype=float)
+    eff_td_ms = float(tau_mono_ms) if (np.isfinite(tau_mono_ms) and tau_mono_ms > 0.0) else 20.0
+    if use_bi_ext and bi_params is not None:
+        dec_idx = np.arange(pk, eff_end + 1, dtype=int)
+        dt_ms = (time[dec_idx] - float(time[pk])) * 1000.0
+        a_f, t_f, a_s, t_s = bi_params
+        y_dec_pos = a_f * np.exp(-dt_ms / t_f) + a_s * np.exp(-dt_ms / t_s)
+        fit_amp_pos = float(y_dec_pos[0])
+        eff_td_ms = max(float(t_f), float(t_s))
+        if eff_end == n_data - 1 and len(dt_ms) > 0:
+            dt_end = float(dt_ms[-1])
+            rem_tail_auc_ms = float(a_f * t_f * np.exp(-dt_end / t_f) + a_s * t_s * np.exp(-dt_end / t_s))
+    elif extend_to_baseline and (mono_params is not None or (np.isfinite(tau_mono_ms) and tau_mono_ms > 0.0)):
+        dec_idx = np.arange(pk, eff_end + 1, dtype=int)
+        dt_ms = (time[dec_idx] - float(time[pk])) * 1000.0
+        a_m, t_m = mono_params if mono_params is not None else (float(amp), float(tau_mono_ms))
+        t_m = float(np.clip(t_m, 0.2, max(350.0, 5.0 * max(obs_dec_ms, 10.0))))
+        y_dec_pos = a_m * np.exp(-dt_ms / t_m)
+        fit_amp_pos = float(a_m)
+        eff_td_ms = t_m
+        if eff_end == n_data - 1 and len(dt_ms) > 0:
+            rem_tail_auc_ms = float(y_dec_pos[-1] * t_m)
+    elif kin_rel_t is not None and kin_fit_v is not None and len(kin_fit_v) >= 2:
+        dec_len = min(len(kin_fit_v), n_data - pk)
+        dec_idx = np.arange(pk, pk + dec_len, dtype=int)
+        dt_ms = (time[dec_idx] - float(time[pk])) * 1000.0
+        y_dec_pos = (bl_val - kin_fit_v[:dec_len]) if is_neg else (kin_fit_v[:dec_len] - bl_val)
+        fit_amp_pos = float(y_dec_pos[0])
+    elif np.isfinite(tau_mono_ms) and tau_mono_ms > 0.0 and eff_end > pk:
+        dec_idx = np.arange(pk, eff_end + 1, dtype=int)
+        dt_ms = (time[dec_idx] - float(time[pk])) * 1000.0
+        y_dec_pos = amp * np.exp(-dt_ms / float(tau_mono_ms))
+        fit_amp_pos = float(amp)
+    else:
+        return [], [], nan, None, None, 0.0
+
+    if np.isfinite(fit_amp_pos) and fit_amp_pos > 1e-12:
+        clamped_a = float(np.clip(fit_amp_pos, 0.75 * amp, 1.15 * amp))
+        scale_a = clamped_a / fit_amp_pos
+        y_dec_pos = y_dec_pos * scale_a
+        rem_tail_auc_ms *= scale_a
+        fit_amp_pos = clamped_a
+
+    # C1-smooth Rise + rounded Crest [on_idx .. pk] so dV/dt == 0 at time[pk] (no pointy tent cusp)
+    if pk > on_idx and span > 1e-12:
+        rise_idx = np.arange(on_idx, pk, dtype=int)
+        t_pk_ms = max(1e-6, (float(time[pk]) - float(time[on_idx])) * 1000.0)
+        t_r_ms = (time[rise_idx] - float(time[on_idx])) * 1000.0
+        tr_matched = _solve_matched_biexp_rise_tau(t_pk_ms, eff_td_ms)
+        if tr_matched is not None:
+            u_r, _, _ = _biexp_unit_curve(t_r_ms, tr_matched, eff_td_ms)
+            y_rise_pos = y_foot + (fit_amp_pos - y_foot) * u_r
+            if len(dt_ms) >= 2:
+                u_d, _, _ = _biexp_unit_curve(t_pk_ms + dt_ms, tr_matched, eff_td_ms)
+                w_d = np.exp(-dt_ms / max(0.35, min(2.5, 0.65 * tr_matched)))
+                y_dec_pos = w_d * (fit_amp_pos * u_d) + (1.0 - w_d) * y_dec_pos
+        else:
+            phase = np.clip(t_r_ms / t_pk_ms, 0.0, 1.0)
+            p_exp = (
+                float(np.clip(t_pk_ms / max(0.4, float(tau_r_ms)), 1.6, 3.6))
+                if (np.isfinite(tau_r_ms) and tau_r_ms > 0.0)
+                else 2.2
+            )
+            y_rise_pos = y_foot + (fit_amp_pos - y_foot) * (1.0 - (1.0 - phase) ** p_exp)
+            if len(dt_ms) >= 2:
+                w_d = np.exp(-dt_ms / max(0.35, min(1.8, 0.20 * eff_td_ms)))
+                y_dec_pos = w_d * fit_amp_pos + (1.0 - w_d) * y_dec_pos
+        full_idx = np.concatenate((rise_idx, dec_idx))
+        y_pos_full = np.concatenate((y_rise_pos, y_dec_pos))
+    else:
+        full_idx = dec_idx
+        y_pos_full = y_dec_pos
+
+    base_seg = ref_curve[full_idx] if ref_curve is not None else np.full(len(full_idx), bl_val, dtype=float)
+    fit_abs = (base_seg - y_pos_full) if is_neg else (base_seg + y_pos_full)
+    return (
+        time[full_idx].tolist(),
+        fit_abs.tolist(),
+        fit_amp_pos,
+        full_idx,
+        np.maximum(0.0, y_pos_full),
+        rem_tail_auc_ms,
+    )
+
+
 def characterize_detected_events(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
@@ -532,9 +2187,12 @@ def characterize_detected_events(  # noqa: C901
     baseline_curves: Optional[List[np.ndarray]] = None,
     stim_onsets_s: Optional[np.ndarray] = None,
     paired_stim: bool = False,
-    max_rise_ms: float = 25.0,
+    max_rise_ms: float = 40.0,
     max_decay_ms: float = 100.0,
     fit_biexp: bool = True,
+    exclusion_mask: Optional[np.ndarray] = None,
+    extend_to_baseline: bool = False,
+    reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Compute complete per-event kinetics, AUCs, and Matplotlib Orange overlay segments.
 
@@ -581,10 +2239,20 @@ def characterize_detected_events(  # noqa: C901
     use_nonlinear_fits = bool(fit_biexp) and (n_ev <= 150)
     ln9 = float(np.log(9.0))
 
+    excl_arr = (
+        np.asarray(exclusion_mask, dtype=bool)
+        if (exclusion_mask is not None and len(exclusion_mask) == n_data)
+        else None
+    )
+    clean_rms = 0.0
+    if extend_to_baseline and n_data >= 4:
+        clean_src = data[~excl_arr] if (excl_arr is not None and np.any(~excl_arr)) else data
+        clean_rms, _ = find_quiescent_baseline_rms(clean_src, fs)
     ev_times: List[float] = []
     ev_peaks: List[float] = []
     ev_baselines: List[float] = []
     ev_amps: List[float] = []
+    ev_fit_amps: List[float] = []
     ev_onsets_s: List[float] = []
     ev_ends_s: List[float] = []
     ev_stim_s: List[float] = []
@@ -599,6 +2267,7 @@ def characterize_detected_events(  # noqa: C901
     ev_fwhm_ms: List[float] = []
     ev_aucs_ms: List[float] = []
     ev_charges_s: List[float] = []
+    ev_types: List[str] = []
 
     win_starts_s: List[float] = []
     win_ends_s: List[float] = []
@@ -607,10 +2276,48 @@ def characterize_detected_events(  # noqa: C901
     int_base_list: List[List[float]] = []
     fit_times_list: List[List[float]] = []
     fit_vals_list: List[List[float]] = []
+    running_taus: List[float] = [
+        float(r["tau_decay_ms"])
+        for r in (reconstructed_map or {}).values()
+        if np.isfinite(float(r.get("tau_decay_ms", nan))) and float(r.get("tau_decay_ms", 0.0)) > 0.0
+    ]
 
     for k in range(n_ev):
         pk = int(idx_arr[k])
         pk_t = float(time[pk])
+        if reconstructed_map and k in reconstructed_map:
+            rec = reconstructed_map[k]
+            st_s, st_to_pk = _resolve_event_stim_onset(k, float(rec["peak_time_s"]), stim_arr, paired_stim)
+            fit_times_list.append(rec["fit_times"])
+            fit_vals_list.append(rec["fit_values"])
+            if len(rec["fit_times"]) >= 2:
+                win_starts_s.append(float(rec["fit_times"][0]))
+                win_ends_s.append(float(rec["fit_times"][-1]))
+                int_x_list.append(rec["fit_times"])
+                int_y_list.append(rec["fit_values"])
+                int_base_list.append(rec["base_values"])
+            ev_times.append(float(rec["peak_time_s"]))
+            ev_peaks.append(float(rec["peak_value"]))
+            ev_baselines.append(float(rec["baseline"]))
+            ev_amps.append(float(rec["amplitude"]))
+            ev_fit_amps.append(float(rec["fitted_amplitude"]))
+            ev_onsets_s.append(float(rec["onset_time_s"]))
+            ev_ends_s.append(float(rec["end_time_s"]))
+            ev_stim_s.append(st_s)
+            ev_stim_to_pk_ms.append(st_to_pk)
+            ev_onset_to_pk_ms.append(float(rec["onset_to_peak_ms"]))
+            ev_rise_ms.append(float(rec["rise_10_90_ms"]))
+            ev_tau_rise_ms.append(float(rec["tau_rise_ms"]))
+            ev_decay_ms.append(float(rec["decay_90_10_ms"]))
+            ev_tau_decay_ms.append(float(rec["tau_decay_ms"]))
+            ev_tau_fast_ms.append(nan)
+            ev_tau_slow_ms.append(nan)
+            ev_fwhm_ms.append(float(rec["fwhm_ms"]))
+            ev_aucs_ms.append(float(rec["auc_ms"]))
+            ev_charges_s.append(float(rec["charge_s"]))
+            ev_types.append(str(rec.get("event_subtype", "spike_tail_subtracted")))
+            continue
+
         pk_raw = float(data[pk])
         bl_val = float(bl_arr[k])
 
@@ -630,18 +2337,25 @@ def characterize_detected_events(  # noqa: C901
         if k > 0:
             lo_b = max(lo_b, int(idx_arr[k - 1]) + 1)
         if np.isfinite(st_s):
-            lo_b = max(lo_b, int(np.searchsorted(time, st_s, side="left")))
+            st_idx = min(n_data - 1, max(0, int(np.searchsorted(time, st_s, side="left"))))
+            if float(y_full[st_idx]) <= 0.20 * max(amp, 0.0):
+                lo_b = max(lo_b, st_idx)
 
         hi_b = min(n_data - 1, pk + max_decay_n)
         if k + 1 < n_ev:
             hi_b = min(hi_b, max(pk + 1, int(idx_arr[k + 1]) - 1))
-        if paired_stim and (k + 1) < stim_arr.size:
+        if not extend_to_baseline and paired_stim and (k + 1) < stim_arr.size:
             next_st_idx = int(np.searchsorted(time, float(stim_arr[k + 1]), side="left"))
             if next_st_idx > pk:
                 hi_b = min(hi_b, next_st_idx)
+        lo_b, hi_b = _clamp_bounds_against_mask(pk, lo_b, hi_b, excl_arr)
 
         on_idx, on_t = _find_event_onset(y_full, time, pk, lo_b, max(amp, 0.0))
-        end_idx = _find_event_decay_end(y_full, pk, hi_b, fs)
+        end_idx = (
+            _find_clean_decay_limit(y_full, pk, hi_b, fs, clean_rms)
+            if extend_to_baseline
+            else _find_event_decay_end(y_full, pk, hi_b, fs)
+        )
         end_t = float(time[end_idx])
         on_to_pk_ms = max(0.0, (pk_t - on_t) * 1000.0)
 
@@ -669,26 +2383,65 @@ def characterize_detected_events(  # noqa: C901
             t_d90, t_d50, t_d10 = nan, nan, nan
 
         tau_mono, tau_fast, tau_slow = nan, nan, nan
+        kin_rel_t: Optional[np.ndarray] = None
+        kin_fit_v: Optional[np.ndarray] = None
+        mono_p: Optional[Tuple[float, float]] = None
+        bi_p: Optional[Tuple[float, float, float, float]] = None
         if use_nonlinear_fits and (end_idx - pk) >= 4 and amp > 1e-12:
             iso_trace = (bl_val - y_full) if is_neg else (bl_val + y_full)
+            bound_end = min(len(iso_trace), (end_idx + 2) if float(y_full[end_idx]) <= 0.0 else (end_idx + 1))
             fit_win_ms = max(5.0, (end_t - pk_t) * 1000.0 + 1.0)
-            kin = fit_biexponential_decay(iso_trace, pk, fs, bl_val, polarity=polarity, fit_window_ms=fit_win_ms)
+            kin = fit_biexponential_decay(
+                iso_trace[:bound_end], pk, fs, bl_val, polarity=polarity, fit_window_ms=fit_win_ms
+            )
             if kin["tau_mono_ms"] is not None and np.isfinite(kin["tau_mono_ms"]):
                 tau_mono = float(kin["tau_mono_ms"])
+                mono_p = kin.get("_mono_params")
                 if "_fit_rel_time_s" in kin and "_fit_values" in kin:
-                    rel_t = np.asarray(kin["_fit_rel_time_s"], dtype=float)
-                    fit_v = np.asarray(kin["_fit_values"], dtype=float)
-                    if ref_curve is not None:
-                        fit_len = min(len(fit_v), n_data - pk)
-                        fit_v = fit_v[:fit_len] + (ref_curve[pk : pk + fit_len] - bl_val)
-                        rel_t = rel_t[:fit_len]
-                    fit_times_list.append((pk_t + rel_t).tolist())
-                    fit_vals_list.append(fit_v.tolist())
+                    kin_rel_t = np.asarray(kin["_fit_rel_time_s"], dtype=float)
+                    kin_fit_v = np.asarray(kin["_fit_values"], dtype=float)
             if kin["bi_exp_converged"]:
                 tau_fast = float(kin["tau_fast_ms"])
                 tau_slow = float(kin["tau_slow_ms"])
+                bi_p = kin.get("_bi_params")
         if not np.isfinite(tau_mono):
             tau_mono = _fast_weighted_decay_tau_ms(t_dec_ms, y_dec, amp)
+        if np.isfinite(tau_mono) and tau_mono > 0.0:
+            running_taus.append(float(tau_mono))
+
+        tau_curve = (
+            tau_mono
+            if (np.isfinite(tau_mono) and tau_mono > 0.0)
+            else ((float(np.median(running_taus)) if running_taus else 20.0) if extend_to_baseline else nan)
+        )
+        tau_r_curve = (
+            tau_r
+            if (np.isfinite(tau_r) and tau_r > 0.0)
+            else (max(0.3, min(10.0, on_to_pk_ms * 0.45)) if extend_to_baseline else nan)
+        )
+
+        ft_seg, fv_seg, fit_amp_val, fit_idx_arr, fit_ypos_arr, rem_tail_ms = _build_full_event_fit_curve(
+            time,
+            on_idx,
+            pk,
+            end_idx,
+            is_neg,
+            bl_val,
+            ref_curve,
+            y_foot,
+            span,
+            amp,
+            tau_r_curve,
+            tau_curve,
+            kin_rel_t,
+            kin_fit_v,
+            extend_to_baseline=extend_to_baseline,
+            mono_params=mono_p,
+            bi_params=bi_p,
+        )
+        if ft_seg:
+            fit_times_list.append(ft_seg)
+            fit_vals_list.append(fv_seg)
 
         if np.isfinite(t_d90) and np.isfinite(t_d10) and t_d10 >= t_d90:
             d_90_10 = float((t_d10 - t_d90) * 1000.0)
@@ -701,26 +2454,41 @@ def characterize_detected_events(  # noqa: C901
             float((t_d50 - t_r50) * 1000.0) if (np.isfinite(t_r50) and np.isfinite(t_d50) and t_d50 >= t_r50) else nan
         )
 
-        s_i = min(on_idx, end_idx)
-        e_i = max(s_i + 1, min(n_data - 1, end_idx))
-        seg_t = time[s_i : e_i + 1]
-        seg_raw = data[s_i : e_i + 1]
-        seg_ref = ref_curve[s_i : e_i + 1] if ref_curve is not None else np.full(len(seg_t), bl_val, dtype=float)
-        if len(seg_t) >= 2:
-            signed_charge_s = float(np.trapezoid(seg_raw - seg_ref, seg_t))
-            auc_pos_ms = float(np.trapezoid(np.maximum(0.0, y_full[s_i : e_i + 1]), seg_t) * 1000.0)
-            win_starts_s.append(float(seg_t[0]))
-            win_ends_s.append(float(seg_t[-1]))
-            int_x_list.append(seg_t.tolist())
-            int_y_list.append(seg_raw.tolist())
-            int_base_list.append(seg_ref.tolist())
+        if extend_to_baseline and fit_idx_arr is not None and fit_ypos_arr is not None and len(fit_idx_arr) >= 2:
+            t_ext_arr = time[fit_idx_arr]
+            ref_ext_arr = (
+                ref_curve[fit_idx_arr] if ref_curve is not None else np.full(len(fit_idx_arr), bl_val, dtype=float)
+            )
+            auc_pos_ms = float(np.trapezoid(fit_ypos_arr, t_ext_arr) * 1000.0 + rem_tail_ms)
+            signed_charge_s = (-auc_pos_ms if is_neg else auc_pos_ms) / 1000.0
+            end_t = float(t_ext_arr[-1])
+            win_starts_s.append(float(time[min(on_idx, end_idx)]))
+            win_ends_s.append(float(time[max(on_idx, end_idx)]))
+            int_x_list.append(ft_seg)
+            int_y_list.append(fv_seg)
+            int_base_list.append(ref_ext_arr.tolist())
         else:
-            signed_charge_s, auc_pos_ms = 0.0, 0.0
+            s_i = min(on_idx, end_idx)
+            e_i = max(s_i + 1, min(n_data - 1, end_idx))
+            seg_t = time[s_i : e_i + 1]
+            seg_raw = data[s_i : e_i + 1]
+            seg_ref = ref_curve[s_i : e_i + 1] if ref_curve is not None else np.full(len(seg_t), bl_val, dtype=float)
+            if amp > 0.0 and len(seg_t) >= 2:
+                signed_charge_s = float(np.trapezoid(seg_raw - seg_ref, seg_t))
+                auc_pos_ms = float(np.trapezoid(np.maximum(0.0, y_full[s_i : e_i + 1]), seg_t) * 1000.0)
+                win_starts_s.append(float(seg_t[0]))
+                win_ends_s.append(float(seg_t[-1]))
+                int_x_list.append(seg_t.tolist())
+                int_y_list.append(seg_raw.tolist())
+                int_base_list.append(seg_ref.tolist())
+            else:
+                signed_charge_s, auc_pos_ms = 0.0, 0.0
 
         ev_times.append(pk_t)
         ev_peaks.append(pk_raw)
         ev_baselines.append(ref_at_pk)
         ev_amps.append(amp)
+        ev_fit_amps.append(fit_amp_val)
         ev_onsets_s.append(on_t)
         ev_ends_s.append(end_t)
         ev_stim_s.append(st_s)
@@ -735,6 +2503,7 @@ def characterize_detected_events(  # noqa: C901
         ev_fwhm_ms.append(fwhm)
         ev_aucs_ms.append(auc_pos_ms)
         ev_charges_s.append(signed_charge_s)
+        ev_types.append("subthreshold")
 
     m_rise, sd_rise = _finite_mean_sd(ev_rise_ms)
     m_trise, sd_trise = _finite_mean_sd(ev_tau_rise_ms)
@@ -748,10 +2517,12 @@ def characterize_detected_events(  # noqa: C901
     m_auc, sd_auc = _finite_mean_sd(ev_aucs_ms)
     m_chg, _ = _finite_mean_sd(ev_charges_s)
     m_loc_amp, _ = _finite_mean_sd(ev_amps)
+    m_fit_amp, _ = _finite_mean_sd(ev_fit_amps)
     tot_auc = float(np.nansum(ev_aucs_ms)) if ev_aucs_ms else nan
 
     summary: Dict[str, Any] = {
         "mean_local_amplitude": m_loc_amp,
+        "mean_fitted_amplitude": m_fit_amp,
         "mean_onset_to_peak_ms": m_on2pk,
         "mean_rise_time_ms": m_rise,
         "rise_time_sd_ms": sd_rise,
@@ -779,6 +2550,7 @@ def characterize_detected_events(  # noqa: C901
         "event_peaks": ev_peaks,
         "event_baselines": ev_baselines,
         "event_local_amplitudes": ev_amps,
+        "event_fitted_amplitudes": ev_fit_amps,
         "event_onset_times_s": ev_onsets_s,
         "event_end_times_s": ev_ends_s,
         "event_onset_to_peak_ms": ev_onset_to_pk_ms,
@@ -789,6 +2561,7 @@ def characterize_detected_events(  # noqa: C901
         "event_fwhm_ms": ev_fwhm_ms,
         "event_aucs": ev_aucs_ms,
         "event_charges": ev_charges_s,
+        "event_types": ev_types,
     }
     if any(np.isfinite(v) for v in ev_tau_fast_ms):
         arrays_dict["event_tau_fast_ms"] = ev_tau_fast_ms
@@ -800,6 +2573,7 @@ def characterize_detected_events(  # noqa: C901
     overlays_dict: Dict[str, Any] = {
         "_event_times": ev_times,
         "_event_peaks": ev_peaks,
+        "_event_types": ev_types,
         "_local_baselines": ev_baselines,
         "_local_amplitudes": ev_amps,
         "_event_charges": ev_charges_s,
@@ -1064,6 +2838,48 @@ def calculate_paired_pulse_ratio(
     return result
 
 
+def _merge_slow_floor_burst_peaks(
+    peaks: np.ndarray,
+    clean_src: np.ndarray,
+    fs: float,
+    rolling_baseline_window_ms: Optional[float],
+    is_negative: bool,
+    min_prominence: float,
+    abs_threshold: float,
+    distance_samples: int,
+    min_width_samples: int,
+) -> np.ndarray:
+    """Recover summating burst events suppressed when a short rolling median rises into the burst."""
+    if rolling_baseline_window_ms is None or not (0.0 < float(rolling_baseline_window_ms) < 400.0):
+        return peaks
+    if len(clean_src) < 7:
+        return peaks
+    from scipy.ndimage import median_filter
+
+    fast_n = max(3, int((float(rolling_baseline_window_ms) / 1000.0) * fs) | 1)
+    slow_n = min(
+        len(clean_src) if len(clean_src) % 2 == 1 else len(clean_src) - 1, max(fast_n * 5, int(0.500 * fs)) | 1
+    )
+    if slow_n <= fast_n or slow_n < 5:
+        return peaks
+    slow_bl = median_filter(clean_src, size=slow_n)
+    slow_work = -(clean_src - slow_bl) if is_negative else (clean_src - slow_bl)
+    slow_pks, _ = signal.find_peaks(
+        slow_work,
+        prominence=min_prominence,
+        height=abs_threshold,
+        distance=distance_samples,
+        width=min_width_samples,
+    )
+    if len(slow_pks) == 0:
+        return peaks
+    merged = list(peaks.tolist())
+    for sp in slow_pks.tolist():
+        if not merged or int(np.min(np.abs(np.asarray(merged, dtype=int) - int(sp)))) >= distance_samples:
+            merged.append(int(sp))
+    return np.asarray(sorted(merged), dtype=int)
+
+
 def detect_events_threshold(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
@@ -1088,6 +2904,7 @@ def detect_events_threshold(  # noqa: C901
 
     try:
         fs = 1.0 / (time[1] - time[0]) if len(time) > 1 else 10000.0
+        clean_src = interpolate_masked_transients(data, artifact_mask) if artifact_mask is not None else data
 
         if rolling_baseline_window_ms is not None and rolling_baseline_window_ms > 0:
             from scipy.ndimage import median_filter
@@ -1096,12 +2913,12 @@ def detect_events_threshold(  # noqa: C901
             if window_samples % 2 == 0:
                 window_samples += 1
             if window_samples >= 3:
-                baseline = median_filter(data, size=window_samples)
-                baseline_corrected_data = data - baseline
+                baseline = median_filter(clean_src, size=window_samples)
+                baseline_corrected_data = clean_src - baseline
             else:
-                baseline_corrected_data = data
+                baseline_corrected_data = clean_src
         else:
-            baseline_corrected_data = data
+            baseline_corrected_data = clean_src
 
         is_negative = polarity == "negative"
         work_data = -baseline_corrected_data if is_negative else baseline_corrected_data
@@ -1128,6 +2945,17 @@ def detect_events_threshold(  # noqa: C901
             distance=distance_samples,
             width=min_width_samples,
         )
+        peaks = _merge_slow_floor_burst_peaks(
+            peaks,
+            clean_src,
+            fs,
+            rolling_baseline_window_ms,
+            is_negative,
+            min_prominence,
+            abs_threshold,
+            distance_samples,
+            min_width_samples,
+        )
 
         n_artifacts_rejected = 0
         if artifact_mask is not None and len(peaks) > 0:
@@ -1143,7 +2971,7 @@ def detect_events_threshold(  # noqa: C901
         # baseline slopes over wide refractory windows.
         if len(peaks) > 0:
             _refine_r = min(max(3, int(0.001 * fs)), max(1, distance_samples // 2))
-            _search = data if not is_negative else -data
+            _search = clean_src if not is_negative else -clean_src
             _corr = np.empty_like(peaks)
             for _i, _pk in enumerate(peaks):
                 _left_lim = (int(peaks[_i - 1]) + int(_pk)) // 2 + 1 if _i > 0 else 0
@@ -1158,6 +2986,10 @@ def detect_events_threshold(  # noqa: C901
                 clean_post = ~artifact_mask[peaks]
                 n_artifacts_rejected += int(np.sum(~clean_post))
                 peaks = peaks[clean_post]
+                peaks, n_tail_rej = _reject_post_mask_tail_peaks(
+                    peaks, data, artifact_mask, is_negative, fs, min_prominence
+                )
+                n_artifacts_rejected += n_tail_rej
 
         event_indices = peaks.astype(int)
         if len(event_indices) > 0:
@@ -1197,12 +3029,543 @@ def detect_events_threshold(  # noqa: C901
         return EventDetectionResult(value=0, unit="Hz", is_valid=False, error_message=str(e))
 
 
+SHARED_ARTIFACT_REJECTION_UI_PARAMS: List[Dict[str, Any]] = [
+    {
+        "name": "reject_artifacts",
+        "label": "Reject Stimulus Artifacts",
+        "type": "bool",
+        "default": False,
+        "tooltip": (
+            "Subtract or mask electrical stimulation artefacts before baseline and event detection. "
+            "Defaults to the AnalysePPR Symlet-4 wavelet + Tukey bisquare bi-exponential template solver."
+        ),
+    },
+    {
+        "name": "artifact_rejection_method",
+        "label": "Artifact Method:",
+        "type": "choice",
+        "choices": [
+            "AnalysePPR (Wavelet + Bi-Exp Subtraction)",
+            "AnalysePPR + Pass-2 Residual",
+            "Slope Threshold Masking",
+        ],
+        "default": "AnalysePPR (Wavelet + Bi-Exp Subtraction)",
+        "tooltip": (
+            "AnalysePPR (Wavelet + Bi-Exp Subtraction): 10x cubic-spline upsampling, Symlet-4 level-5 wavelet "
+            "event-onset detection on ensemble variance, IRLS Tukey bisquare bi-exponential slow-tail fit, and "
+            "per-sweep least-squares fast-core rescaling.\n"
+            "AnalysePPR + Pass-2 Residual: adds second-pass pre-onset residual template subtraction.\n"
+            "Slope Threshold Masking: masks high-dV/dt transients without subtracting capacitive decay tails."
+        ),
+        "visible_when": {"param": "reject_artifacts", "value": True},
+    },
+    {
+        "name": "artifact_polarity",
+        "label": "Artifact Polarity:",
+        "type": "choice",
+        "choices": ["auto", "negative (-1)", "positive (+1)"],
+        "default": "auto",
+        "tooltip": "Polarity of the slow capacitive artefact tail (-1 for negative tail, +1 for positive tail).",
+        "visible_when": {"param": "reject_artifacts", "value": True},
+    },
+    {
+        "name": "artifact_upsampling",
+        "label": "Artifact Upsampling:",
+        "type": "int",
+        "default": 10,
+        "min": 1,
+        "max": 50,
+        "tooltip": "Cubic spline upsampling factor for sub-sample artefact alignment and template fitting (default 10x).",
+        "visible_when": {"param": "reject_artifacts", "value": True},
+    },
+    {
+        "name": "artifact_slope_threshold",
+        "label": "Artifact Slope Thresh:",
+        "type": "float",
+        "default": 20.0,
+        "min": 0.0,
+        "max": 1e6,
+        "decimals": 1,
+        "tooltip": "Slope threshold (units/ms) used for auto-locating artefacts when no stimulus times are given.",
+        "visible_when": {"param": "reject_artifacts", "value": True},
+    },
+    {
+        "name": "artifact_padding_ms",
+        "label": "Artifact Padding (ms):",
+        "type": "float",
+        "default": 2.0,
+        "min": 0.0,
+        "max": 100.0,
+        "decimals": 1,
+        "tooltip": "Padding window around slope transients (Slope Threshold Masking mode only).",
+        "visible_when": [
+            {"param": "reject_artifacts", "value": True},
+            {"param": "artifact_rejection_method", "value": "Slope Threshold Masking"},
+        ],
+    },
+]
+
+
+def prepare_artifact_corrected_trace_and_masks(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    direction: str,
+    kwargs: Dict[str, Any],
+    stim_onsets_s: Optional[Sequence[float]] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], int, List[Tuple[int, int]], Dict[str, Any]]:
+    """Run optional ``AnalysePPR`` artefact subtraction or slope masking, then spike exclusion on ``work_data``."""
+    work_data = data
+    art_mask: Optional[np.ndarray] = None
+    art_diag: Dict[str, Any] = {}
+
+    if bool(kwargs.get("reject_artifacts", False)):
+        slope_thr = float(kwargs.get("artifact_slope_threshold", 20.0))
+        pad_ms = float(kwargs.get("artifact_padding_ms", 2.0))
+        method = str(kwargs.get("artifact_rejection_method", "AnalysePPR (Wavelet + Bi-Exp Subtraction)"))
+        m_low = method.strip().lower()
+        if "slope" in m_low:
+            art_mask = find_artifact_windows(data, sampling_rate, slope_thr, pad_ms)
+            art_diag = {"artifact_method_applied": "slope_masking"}
+        else:
+            pass2 = ("pass-2" in m_low) or ("pass2" in m_low) or bool(kwargs.get("artifact_pass2", False))
+            sub_out = subtract_stimulus_artifacts_analyseppr(
+                data=data,
+                time=time,
+                sampling_rate=sampling_rate,
+                stim_onsets_s=stim_onsets_s,
+                ensemble_traces=kwargs.get("_ensemble_traces"),
+                upsampling=int(kwargs.get("artifact_upsampling", 10)),
+                artefact_polarity=kwargs.get("artifact_polarity", "auto"),
+                pass2_correction=pass2,
+                slope_threshold_for_auto=slope_thr,
+            )
+            if bool(sub_out["applied"]):
+                work_data = sub_out["corrected_data"]
+                art_mask = sub_out["artifact_mask"]
+                diag = sub_out["diagnostics"]
+                art_diag = {
+                    "artifact_method_applied": "analyseppr_pass2" if pass2 else "analyseppr",
+                    "artifact_event_onset_ms": diag.get("event_onset_ms_from_peak"),
+                    "artifact_fast_core_ms": diag.get("artefact_min_ms_from_peak"),
+                    "artifact_fit_params": diag.get("fit_params"),
+                    "artifact_rescaling": diag.get("rescaling_per_sweep"),
+                    "_artifact_cleaned_trace": work_data,
+                }
+            else:
+                art_mask = find_artifact_windows(data, sampling_rate, slope_thr, pad_ms)
+                art_diag = {"artifact_method_applied": "slope_fallback"}
+
+    n_spikes = 0
+    spike_eps: List[Tuple[int, int]] = []
+    spike_mask: Optional[np.ndarray] = None
+    if bool(kwargs.get("ignore_spikes", False)):
+        cutoff = float(kwargs.get("spike_cutoff", -20.0))
+        post_ms = float(kwargs.get("spike_pad_ms", 8.0))
+        pad_mode = str(kwargs.get("spike_pad_mode", "Auto (Derivative Knee)"))
+        spike_mask, n_spikes, spike_eps = build_spike_exclusion_mask(
+            work_data,
+            sampling_rate,
+            spike_cutoff=cutoff,
+            polarity=direction,
+            post_spike_ms=post_ms,
+            spike_pad_mode=pad_mode,
+        )
+        if n_spikes == 0:
+            spike_mask = None
+
+    if art_mask is not None and spike_mask is not None:
+        combined: Optional[np.ndarray] = np.asarray(art_mask, dtype=bool) | np.asarray(spike_mask, dtype=bool)
+    else:
+        combined = spike_mask if spike_mask is not None else art_mask
+    return work_data, combined, art_mask, n_spikes, spike_eps, art_diag
+
+
+def _prepare_event_exclusion_masks(
+    data: np.ndarray, sampling_rate: float, direction: str, kwargs: Dict[str, Any]
+) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], int, List[Tuple[int, int]]]:
+    """Backward-compatible wrapper returning ``(combined_mask, art_mask, n_spikes, spike_eps)``."""
+    t_synth = np.arange(len(data), dtype=float) / max(1.0, float(sampling_rate))
+    _, combined, art_mask, n_spikes, spike_eps, _ = prepare_artifact_corrected_trace_and_masks(
+        data, t_synth, sampling_rate, direction, kwargs
+    )
+    return combined, art_mask, n_spikes, spike_eps
+
+
+def _spike_episode_search_bounds(
+    sp_j: int,
+    s_i: int,
+    e_i: int,
+    spike_eps: List[Tuple[int, int]],
+    sub_list: List[int],
+    n_data: int,
+    pre_look: int,
+    max_look: int,
+    pre_abs: int,
+) -> Tuple[int, int]:
+    """Compute non-overlapping ``(lo_s, hi_s)`` search bounds around spike episode ``sp_j``."""
+    lo_s = max(0, s_i - pre_look)
+    if sp_j > 0:
+        lo_s = max(lo_s, spike_eps[sp_j - 1][1] + 1)
+    prev_subs = [int(p) for p in sub_list if int(p) < s_i - pre_abs]
+    if prev_subs:
+        lo_s = max(lo_s, prev_subs[-1] + 1)
+    hi_s = min(n_data - 1, e_i + max_look)
+    if sp_j + 1 < len(spike_eps):
+        hi_s = min(hi_s, max(e_i + 2, spike_eps[sp_j + 1][0] - 1))
+    return lo_s, hi_s
+
+
+def _merge_reconstructed_spiked_events(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    sub_indices: np.ndarray,
+    spike_eps: List[Tuple[int, int]],
+    direction: str,
+    baseline_mode: str,
+    stim_onsets_s: Any,
+    combined_mask: Optional[np.ndarray],
+    pre_stim_ms: float = 5.0,
+    removal_mode: str = "Spike Tail Subtracted (Fit to Baseline)",
+) -> Tuple[np.ndarray, Dict[str, Any], Dict[int, Dict[str, Any]]]:
+    """Augment subthreshold event peaks with spike-tail-subtracted or sharp-cut PSPs across spiked episodes."""
+    if not spike_eps:
+        bl_b = compute_baseline_curves_for_events(
+            data=data,
+            time=time,
+            sampling_rate=sampling_rate,
+            peak_indices=sub_indices,
+            polarity=direction,
+            baseline_mode=baseline_mode,
+            stim_onsets_s=stim_onsets_s,
+            pre_stim_ms=pre_stim_ms,
+            spike_episodes=spike_eps,
+            exclusion_mask=combined_mask,
+        )
+        return sub_indices, bl_b, {}
+
+    fs_eff = max(1000.0, float(sampling_rate))
+    clean_slice = data[~combined_mask] if (combined_mask is not None and np.any(~combined_mask)) else data
+    noise_rms, _ = find_quiescent_baseline_rms(clean_slice, sampling_rate)
+    mid_pks = [int((s_i + e_i) // 2) for s_i, e_i in spike_eps]
+    cand_all = sorted(
+        [(int(p), "sub", -1) for p in sub_indices.tolist()] + [(mp, "sp", j) for j, mp in enumerate(mid_pks)]
+    )
+    cand_pks = np.asarray([c[0] for c in cand_all], dtype=int)
+
+    bl_try = compute_baseline_curves_for_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=cand_pks,
+        polarity=direction,
+        baseline_mode=baseline_mode,
+        stim_onsets_s=stim_onsets_s,
+        pre_stim_ms=pre_stim_ms,
+        spike_episodes=spike_eps,
+        exclusion_mask=combined_mask,
+    )
+    sp_pos_map = {sp_j: pos for pos, (_, kind, sp_j) in enumerate(cand_all) if kind == "sp"}
+    n_data = len(data)
+    max_look = max(10, int(round(0.250 * fs_eff)))
+    pre_look = max(6, int(round(0.040 * fs_eff)))
+    pre_abs = max(2, int(round(0.005 * fs_eff)))
+    post_abs = max(3, int(round(0.006 * fs_eff)))
+
+    sub_list = [int(p) for p in sub_indices.tolist()]
+    sp_recs: List[Tuple[int, Dict[str, Any], int, int]] = []
+    absorbed_spans: List[Tuple[int, int]] = []
+    for sp_j, (s_i, e_i) in enumerate(spike_eps):
+        pos = sp_pos_map[sp_j]
+        lo_s, hi_s = _spike_episode_search_bounds(
+            sp_j, s_i, e_i, spike_eps, sub_list, n_data, pre_look, max_look, pre_abs
+        )
+        ref_c = bl_try["baseline_curves"][pos] if bl_try["baseline_curves"] is not None else None
+        bl_v = (
+            float(bl_try["local_baselines"][pos])
+            if pos < len(bl_try["local_baselines"])
+            else bl_try["resting_baseline"]
+        )
+        rec = reconstruct_spiked_synaptic_event(
+            data,
+            time,
+            sampling_rate,
+            (s_i, e_i),
+            direction,
+            ref_c,
+            bl_v,
+            lo_s,
+            hi_s,
+            noise_rms,
+            removal_mode=removal_mode,
+        )
+        if rec is not None:
+            crest_end = max(e_i, int(rec.get("_crest_end_idx", e_i)), int(rec["peak_idx"]))
+            absorbed_spans.append(
+                (max(0, min(s_i, int(rec["peak_idx"])) - pre_abs), min(n_data - 1, crest_end + post_abs))
+            )
+            sp_recs.append((int(rec["peak_idx"]), rec, lo_s, hi_s))
+
+    merged_entries: List[Tuple[int, Optional[Dict[str, Any]], int, int]] = []
+    for p_sub in sub_indices.tolist():
+        p_i = int(p_sub)
+        if any(a_lo <= p_i <= a_hi for a_lo, a_hi in absorbed_spans):
+            continue
+        merged_entries.append((p_i, None, 0, 0))
+    for pk_r, rec_r, lo_s, hi_s in sp_recs:
+        merged_entries.append((pk_r, rec_r, lo_s, hi_s))
+    merged_entries.sort(key=lambda item: item[0])
+
+    final_idx = np.asarray([m[0] for m in merged_entries], dtype=int)
+    rec_map: Dict[int, Dict[str, Any]] = {k: m[1] for k, m in enumerate(merged_entries) if m[1] is not None}
+    bl_final = compute_baseline_curves_for_events(
+        data=data,
+        time=time,
+        sampling_rate=sampling_rate,
+        peak_indices=final_idx,
+        polarity=direction,
+        baseline_mode=baseline_mode,
+        stim_onsets_s=stim_onsets_s,
+        pre_stim_ms=pre_stim_ms,
+        spike_episodes=spike_eps,
+        exclusion_mask=combined_mask,
+        reconstructed_map=rec_map,
+    )
+    _refit_merged_spiked_entries(
+        data,
+        time,
+        sampling_rate,
+        merged_entries,
+        bl_final,
+        final_idx,
+        rec_map,
+        direction,
+        noise_rms,
+        removal_mode,
+    )
+    return final_idx, bl_final, rec_map
+
+
+def _refit_merged_spiked_entries(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    merged_entries: List[Tuple[int, Optional[Dict[str, Any]], int, int]],
+    bl_final: Dict[str, Any],
+    final_idx: np.ndarray,
+    rec_map: Dict[int, Dict[str, Any]],
+    direction: str,
+    noise_rms: float,
+    removal_mode: str,
+) -> None:
+    """Re-fit merged spiked-event waveforms against the finalized baseline curves in-place."""
+    for k, (_, rec_old, lo_s, hi_s) in enumerate(merged_entries):
+        if rec_old is None:
+            continue
+        ref_f = bl_final["baseline_curves"][k] if bl_final["baseline_curves"] is not None else None
+        bl_f = (
+            float(bl_final["local_baselines"][k])
+            if k < len(bl_final["local_baselines"])
+            else bl_final["resting_baseline"]
+        )
+        rec_refit = reconstruct_spiked_synaptic_event(
+            data,
+            time,
+            sampling_rate,
+            rec_old["_spike_ep"],
+            direction,
+            ref_f,
+            bl_f,
+            lo_s,
+            hi_s,
+            noise_rms,
+            removal_mode=removal_mode,
+        )
+        if rec_refit is not None:
+            rec_map[k] = rec_refit
+            final_idx[k] = int(rec_refit["peak_idx"])
+
+
+_OPTIONAL_EVENT_TTL_CHANNEL: Dict[str, Any] = {
+    "param_name": "ttl_data",
+    "label": "TTL / Stimulus Channel (optional):",
+    "optional": True,
+    "tooltip": (
+        "Optional TTL/trigger channel. Leave as (None) for spontaneous events or manual stimulus frequency, "
+        "or choose a TTL channel when Stimulus Timing is set to 'From TTL Channel'."
+    ),
+}
+
+_SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
+    {
+        "name": "stim_timing_mode",
+        "label": "Stimulus Timing:",
+        "type": "choice",
+        "choices": ["None (Spontaneous)", "Manual (Onset + Frequency)", "From TTL Channel"],
+        "default": "None (Spontaneous)",
+        "tooltip": (
+            "None (Spontaneous): pure event detection with no stimulus markers.\n"
+            "Manual (Onset + Frequency): generate stimulus markers from onset, frequency, and pulse count.\n"
+            "From TTL Channel: detect stimulus onsets from the optional TTL channel above."
+        ),
+    },
+    {
+        "name": "ttl_threshold",
+        "label": "TTL Threshold (V):",
+        "type": "float",
+        "default": 2.5,
+        "min": -1e9,
+        "max": 1e9,
+        "decimals": 3,
+        "visible_when": {"param": "stim_timing_mode", "value": "From TTL Channel"},
+    },
+    {
+        "name": "stim_start_s",
+        "label": "First Stim Onset (s):",
+        "type": "float",
+        "default": 0.1,
+        "min": -1e9,
+        "max": 1e9,
+        "decimals": 4,
+        "visible_when": {"param": "stim_timing_mode", "value": "Manual (Onset + Frequency)"},
+    },
+    {
+        "name": "stim_frequency_hz",
+        "label": "Stim Frequency (Hz):",
+        "type": "float",
+        "default": 10.0,
+        "min": 0.01,
+        "max": 1000.0,
+        "decimals": 2,
+        "visible_when": {"param": "stim_timing_mode", "value": "Manual (Onset + Frequency)"},
+    },
+    {
+        "name": "n_pulses",
+        "label": "Number of Pulses:",
+        "type": "int",
+        "default": 20,
+        "min": 1,
+        "max": 1000,
+        "visible_when": {"param": "stim_timing_mode", "value": "Manual (Onset + Frequency)"},
+    },
+    {
+        "name": "baseline_mode",
+        "label": "Baseline Mode:",
+        "type": "choice",
+        "choices": ["Individual (Pre-Event)", "Extrapolated Decay", "Per-Trial (Recording Start)"],
+        "default": "Individual (Pre-Event)",
+        "tooltip": (
+            "Individual (Pre-Event): local foot/pre-stimulus baseline before each event.\n"
+            "Extrapolated Decay: starts at recording-start rest and extrapolates prior event / post-spike exponential decay.\n"
+            "Per-Trial (Recording Start): flat resting baseline anchored at recording start."
+        ),
+    },
+    {
+        "name": "baseline_window_ms",
+        "label": "Pre-Baseline Window (ms):",
+        "type": "float",
+        "default": 5.0,
+        "min": -5000.0,
+        "max": 5000.0,
+        "decimals": 1,
+        "tooltip": (
+            "Duration (ms) immediately BEFORE stimulus/event onset averaged as baseline "
+            "(both +5 and -5 use the 5 ms preceding onset)."
+        ),
+    },
+    {
+        "name": "extend_to_baseline",
+        "label": "Extend Fit & AUC to Baseline",
+        "type": "bool",
+        "default": True,
+        "tooltip": "Extend each fitted synaptic decay curve smoothly down to baseline and integrate full fitted AUC.",
+    },
+    {
+        "name": "ignore_spikes",
+        "label": "Ignore Spikes",
+        "type": "bool",
+        "default": False,
+        "tooltip": (
+            "Mask suprathreshold spikes and either reconstruct expected underlying PSPs "
+            "or keep subthreshold events only."
+        ),
+    },
+    {
+        "name": "spiked_event_mode",
+        "label": "Spiked Responses:",
+        "type": "choice",
+        "choices": [
+            "Spike Tail Subtracted (Fit to Baseline)",
+            "Sharp Vertical Cut",
+            "Reconstruct Expected PSP (Fit to Baseline)",
+            "Exclude Spiked Windows (Subthreshold Only)",
+        ],
+        "default": "Spike Tail Subtracted (Fit to Baseline)",
+        "tooltip": (
+            "Spike Tail Subtracted (Fit to Baseline): separates each spike with its own identity, subtracts the fast "
+            "spike and repolarization dip, fits the underlying PSP curve to baseline, and computes AUC.\n"
+            "Sharp Vertical Cut: excises each spike window with a sharp vertical drop directly to the active baseline "
+            "(zero bridged area across the spike cut) while preserving pre-spike foot and post-spike decay.\n"
+            "Exclude Spiked Windows (Subthreshold Only): omits spiked responses and measures non-spiking PSPs/PSCs only."
+        ),
+        "visible_when": {"param": "ignore_spikes", "value": True},
+    },
+    {
+        "name": "spike_cutoff",
+        "label": "Spike Cutoff (mV/pA):",
+        "type": "float",
+        "default": -20.0,
+        "min": -1e9,
+        "max": 1e9,
+        "decimals": 2,
+        "default_by_clamp_mode": {"current_clamp": -20.0, "voltage_clamp": -1000.0},
+        "tooltip": (
+            "Voltage ceiling (e.g. -20 mV in CC) or excursion threshold "
+            "(e.g. -1000 pA escape spike in VC) treated as a spike."
+        ),
+        "visible_when": {"param": "ignore_spikes", "value": True},
+    },
+    {
+        "name": "spike_pad_mode",
+        "label": "Post-Spike Window:",
+        "type": "choice",
+        "choices": ["Auto (Derivative Knee)", "Manual (ms)"],
+        "default": "Auto (Derivative Knee)",
+        "tooltip": (
+            "Auto (Derivative Knee): locates spike takeoff and post-repolarization transition onto the "
+            "synaptic shoulder using full-trace multi-scale variance and dV/dt knees.\n"
+            "Manual (ms): uses a fixed post-spike exclusion duration."
+        ),
+        "visible_when": {"param": "ignore_spikes", "value": True},
+    },
+    {
+        "name": "spike_pad_ms",
+        "label": "Spike Post-Mask (ms):",
+        "type": "float",
+        "default": 8.0,
+        "min": 0.5,
+        "max": 100.0,
+        "decimals": 1,
+        "tooltip": "Manual post-spike exclusion duration after downward crossing.",
+        "visible_when": [
+            {"param": "ignore_spikes", "value": True},
+            {"param": "spike_pad_mode", "value": "Manual (ms)"},
+        ],
+    },
+]
+
+
 @AnalysisRegistry.register(
     "event_detection_threshold",
     label="Event (Amplitude)",
+    requires_secondary_channel=_OPTIONAL_EVENT_TTL_CHANNEL,
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "vlines", "data": "_stim_onsets"},
+        {"type": "blanked_spike_overlay"},
         {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
+        {"type": "baseline_curve_overlay", "times_key": "_baseline_curve_x", "values_key": "_baseline_curve_y"},
         {"type": "trace_overlay", "start_time": "_event_window_starts_s", "end_time": "_event_window_ends_s"},
         {"type": "markers", "x": "_event_times", "y": "_event_peaks", "role": "primary", "symbol": "o"},
         {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
@@ -1225,6 +3588,7 @@ def detect_events_threshold(  # noqa: C901
             "type": "choice",
             "choices": ["negative", "positive"],
             "default": "negative",
+            "default_by_clamp_mode": {"voltage_clamp": "negative", "current_clamp": "positive"},
         },
         {
             "name": "refractory_period",
@@ -1244,6 +3608,7 @@ def detect_events_threshold(  # noqa: C901
             "max": 5000.0,
             "decimals": 1,
         },
+        *_SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
         {
             "name": "use_quiescent_noise_floor",
             "label": "Quiescent Noise Floor",
@@ -1268,36 +3633,10 @@ def detect_events_threshold(  # noqa: C901
             "default": True,
             "tooltip": "Fit rise/decay kinetics and AUC for every detected event and draw overlays.",
         },
-        {
-            "name": "reject_artifacts",
-            "label": "Reject Slope Artifacts",
-            "type": "bool",
-            "default": False,
-            "tooltip": "Detect and mask sharp stimulation or hardware slope artifacts before event detection.",
-        },
-        {
-            "name": "artifact_slope_threshold",
-            "label": "Artifact Slope Thresh:",
-            "type": "float",
-            "default": 20.0,
-            "min": 0.0,
-            "max": 1e6,
-            "decimals": 1,
-            "visible_when": {"param": "reject_artifacts", "value": True},
-        },
-        {
-            "name": "artifact_padding_ms",
-            "label": "Artifact Padding (ms):",
-            "type": "float",
-            "default": 2.0,
-            "min": 0.0,
-            "max": 100.0,
-            "decimals": 1,
-            "visible_when": {"param": "reject_artifacts", "value": True},
-        },
+        *SHARED_ARTIFACT_REJECTION_UI_PARAMS,
     ],
 )
-def run_event_detection_threshold_wrapper(  # noqa: C901
+def run_event_detection_threshold_wrapper(
     data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
 ) -> Dict[str, Any]:
     """Wrapper for adaptive threshold event detection."""
@@ -1308,22 +3647,21 @@ def run_event_detection_threshold_wrapper(  # noqa: C901
     use_quiescent_noise_floor = kwargs.get("use_quiescent_noise_floor", True)
     quiescent_window_ms = float(kwargs.get("quiescent_window_ms", 20.0))
     compute_kinetics = kwargs.get("compute_kinetics", True)
+    baseline_mode = str(kwargs.get("baseline_mode", "Individual (Pre-Event)"))
 
-    reject_artifacts = kwargs.get("reject_artifacts", False)
-    artifact_mask = None
-    if reject_artifacts:
-        slope_thresh = kwargs.get("artifact_slope_threshold", 20.0)
-        padding_ms = kwargs.get("artifact_padding_ms", 2.0)
-        artifact_mask = find_artifact_windows(data, sampling_rate, slope_thresh, padding_ms)
+    stim_arr, stim_warnings = resolve_optional_event_stim_onsets(time, kwargs)
+    work_data, combined_mask, artifact_mask, n_spikes_ignored, spike_eps, art_diag = (
+        prepare_artifact_corrected_trace_and_masks(data, time, sampling_rate, direction, kwargs, stim_onsets_s=stim_arr)
+    )
 
     result = detect_events_threshold(
-        data,
+        work_data,
         time,
         threshold,
         direction,
         refractory_period,
         rolling_baseline_window_ms=rolling_baseline_window_ms,
-        artifact_mask=artifact_mask,
+        artifact_mask=combined_mask,
         use_quiescent_noise_floor=use_quiescent_noise_floor,
         quiescent_window_ms=quiescent_window_ms,
     )
@@ -1331,55 +3669,127 @@ def run_event_detection_threshold_wrapper(  # noqa: C901
     if not result.is_valid:
         return {"module_used": "synaptic_events", "metrics": {"event_error": result.error_message}}
 
-    _idx = np.asarray(result.event_indices if result.event_indices is not None else [], dtype=int)
-    local_baselines = compute_local_pre_event_baseline(data, _idx, sampling_rate, polarity=direction)
+    _sub_idx = np.asarray(result.event_indices if result.event_indices is not None else [], dtype=int)
+    ignore_sp = bool(kwargs.get("ignore_spikes", False))
+    extend_bl = bool(kwargs.get("extend_to_baseline", True) or ignore_sp)
+    bl_win_ms = float(kwargs.get("baseline_window_ms", 5.0))
+    sp_mode = str(kwargs.get("spiked_event_mode", "Spike Tail Subtracted (Fit to Baseline)"))
+    sp_low = sp_mode.strip().lower()
+    do_reconstruct = ignore_sp and ("exclude" not in sp_low and "subthreshold only" not in sp_low)
+    if do_reconstruct and spike_eps:
+        _idx, bl_bundle, rec_map = _merge_reconstructed_spiked_events(
+            work_data,
+            time,
+            sampling_rate,
+            _sub_idx,
+            spike_eps,
+            direction,
+            baseline_mode,
+            stim_arr,
+            combined_mask,
+            pre_stim_ms=bl_win_ms,
+            removal_mode=sp_mode,
+        )
+    else:
+        _idx = _sub_idx
+        rec_map = {}
+        bl_bundle = compute_baseline_curves_for_events(
+            data=work_data,
+            time=time,
+            sampling_rate=sampling_rate,
+            peak_indices=_idx,
+            polarity=direction,
+            baseline_mode=baseline_mode,
+            stim_onsets_s=stim_arr,
+            pre_stim_ms=bl_win_ms,
+            spike_episodes=spike_eps,
+            exclusion_mask=combined_mask,
+        )
+    local_baselines = bl_bundle["local_baselines"]
     char = characterize_detected_events(
-        data=data,
+        data=work_data,
         time=time,
         sampling_rate=sampling_rate,
         peak_indices=_idx,
         polarity=direction,
         local_baselines=local_baselines,
-        stim_onsets_s=kwargs.get("stim_onsets"),
+        baseline_curves=bl_bundle["baseline_curves"],
+        stim_onsets_s=stim_arr,
         fit_biexp=bool(compute_kinetics),
+        exclusion_mask=combined_mask,
+        extend_to_baseline=extend_bl,
+        reconstructed_map=rec_map,
+    )
+    blanked_ov = build_blanked_spike_overlays(
+        work_data,
+        time,
+        spike_eps if ignore_sp else None,
+        rec_map,
+        sampling_rate=sampling_rate,
+        polarity=direction,
+        spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
+        stim_onsets_s=stim_arr,
+        baseline_bundle=bl_bundle,
+        removal_mode=sp_mode,
     )
 
-    # Preserve historical dynamic post-peak charge when compute_kinetics=False if needed;
-    # characterize_detected_events already computes full onset-to-return AUC & signed charge.
-    event_charges = [
-        calculate_event_charge_dynamic(data, int(idx), sampling_rate, float(local_baselines[k]), polarity=direction)
-        for k, idx in enumerate(_idx)
-    ]
+    event_charges = (
+        list(char["arrays"]["event_charges"])
+        if ignore_sp
+        else [
+            calculate_event_charge_dynamic(
+                work_data, int(idx), sampling_rate, float(local_baselines[k]), polarity=direction
+            )
+            for k, idx in enumerate(_idx)
+        ]
+    )
     mean_charge = float(np.mean(event_charges)) if event_charges else float("nan")
 
-    baseline_median = float(np.median(data)) if len(data) > 0 else 0.0
+    clean_for_med = work_data[~combined_mask] if (combined_mask is not None and np.any(~combined_mask)) else work_data
+    baseline_median = float(np.median(clean_for_med)) if len(clean_for_med) > 0 else 0.0
     abs_thr = abs(float(threshold))
     plot_thr_level = (baseline_median - abs_thr) if direction == "negative" else (baseline_median + abs_thr)
+    dur_s = float(time[-1] - time[0]) if len(time) > 1 else 0.0
+    eff_count = len(char["arrays"]["event_times"])
+    eff_freq = (eff_count / dur_s) if dur_s > 0 else 0.0
 
     metrics_out: Dict[str, Any] = {
-        "event_count": result.event_count,
-        "frequency_hz": result.frequency_hz,
-        "mean_amplitude": result.mean_amplitude,
+        "event_count": eff_count,
+        "frequency_hz": eff_freq,
+        "mean_amplitude": char["summary"]["mean_local_amplitude"] if do_reconstruct else result.mean_amplitude,
         "amplitude_sd": result.amplitude_sd,
+        "resting_baseline": bl_bundle["resting_baseline"],
+        "baseline_mode": baseline_mode,
+        "spikes_ignored_count": n_spikes_ignored,
         **char["summary"],
         "mean_event_charge": mean_charge,
         **char["arrays"],
         "event_amplitudes": (
-            result.event_amplitudes.tolist()
-            if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
-            else []
+            list(char["arrays"]["event_local_amplitudes"])
+            if do_reconstruct
+            else (
+                result.event_amplitudes.tolist()
+                if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
+                else []
+            )
         ),
         "event_charges": event_charges,
         **char["overlays"],
+        **blanked_ov,
+        "_stim_onsets": (stim_arr.tolist() if stim_arr is not None and len(stim_arr) > 0 else None),
+        "_baseline_curve_x": bl_bundle["_baseline_curve_x"],
+        "_baseline_curve_y": bl_bundle["_baseline_curve_y"],
         "_event_charges": event_charges,
         "_baseline_median": baseline_median,
         "_plot_threshold_level": plot_thr_level,
         "artifact_mask": artifact_mask,
+        **art_diag,
         "_result_obj": result,
     }
     return {
         "module_used": "synaptic_events",
         "metrics": metrics_out,
+        "warnings": stim_warnings,
     }
 
 
@@ -1457,100 +3867,131 @@ def detect_events_template(  # noqa: C901
 
         _multipliers: List[float] = kernel_multipliers if kernel_multipliers else [1.0, 2.0, 3.0]
         kernels = [_build_kernel(tau_decay * scale) for scale in _multipliers]
+        if tau_decay > 0.012:
+            burst_td = max(2.2 * max(tau_rise, dt), min(0.28 * tau_decay, 0.007))
+            if burst_td < tau_decay * min(_multipliers) * 0.85:
+                kernels.append(_build_kernel(burst_td))
+        clean_src = interpolate_masked_transients(data, artifact_mask) if artifact_mask is not None else data
 
         if rolling_baseline_window_ms is not None and rolling_baseline_window_ms > 0:
             from scipy.ndimage import median_filter
 
-            window_samples = int((rolling_baseline_window_ms / 1000.0) * sampling_rate)
+            eff_roll_ms = max(float(rolling_baseline_window_ms), 8.0 * float(tau_decay) * 1000.0)
+            window_samples = int((eff_roll_ms / 1000.0) * sampling_rate)
             if window_samples % 2 == 0:
                 window_samples += 1
             if window_samples >= 3:
-                baseline = median_filter(data, size=window_samples)
-                baseline_corrected_data = data - baseline
+                baseline = median_filter(clean_src, size=window_samples)
+                baseline_corrected_data = clean_src - baseline
             else:
-                baseline_corrected_data = data
+                baseline_corrected_data = clean_src
         else:
-            baseline_corrected_data = data
+            baseline_corrected_data = clean_src
 
         is_negative = polarity == "negative"
         work_data = -baseline_corrected_data if is_negative else baseline_corrected_data
 
-        # Compute filtered traces and z-scores for each kernel.
-        # Each kernel's matched-filter peak is shifted from the true event time by
-        # (kernel_peak_idx - kernel_center) samples; align all z-score traces to
-        # the primary (1x) kernel reference so that the max-combination produces a
-        # single sharp peak per event rather than multiple spread-out humps.
-        primary_kernel = kernels[0]
-        kernel_center_0 = (len(primary_kernel) - 1) // 2
-        ref_offset = int(np.argmax(primary_kernel)) - kernel_center_0  # 1x shift
+        raw_q_rms = 0.0
+        if artifact_mask is not None:
+            unmasked_w = work_data[~artifact_mask] if np.any(~artifact_mask) else work_data
+            raw_q_rms, _ = find_quiescent_baseline_rms(unmasked_w, sampling_rate, window_ms=25.0)
 
         z_traces = []
-        for k in kernels:
-            # Zero-mean template projection (Clements & Bekkers, 1997): subtracting
-            # the template mean makes cross-correlation invariant to DC offsets and
-            # eliminates zero-padded edge ramps in fftconvolve(..., mode="same").
+        primary_mad = 1e-12
+        for k_idx, k in enumerate(kernels):
+            # Zero-mean causal cross-correlation aligned directly to each kernel's peak index
+            # so events near the end of the recording are never truncated by mode="same" shifts.
             k_zm = k - float(np.mean(k))
             matched_k = k_zm[::-1]
-            filtered = signal.fftconvolve(work_data, matched_k, mode="same")
-            mad = median_abs_deviation(filtered, scale="normal")
-            if mad == 0:
-                mad = 1e-12
-            z = (filtered - np.median(filtered)) / mad
-            # Align this kernel's peak to the primary kernel's reference
-            k_offset = int(np.argmax(k)) - (len(k) - 1) // 2
-            relative_shift = k_offset - ref_offset
-            if relative_shift != 0:
-                z = np.roll(z, relative_shift)
-                if relative_shift > 0:
-                    z[:relative_shift] = 0.0
-                else:
-                    z[relative_shift:] = 0.0
+            padded_w = np.pad(work_data, (0, max(0, len(k_zm) - 1)), mode="constant")
+            filtered = signal.fftconvolve(padded_w, matched_k, mode="valid")[:n_points]
+            mad_k = float(median_abs_deviation(filtered, scale="normal"))
+            if k_idx == 0:
+                primary_mad = mad_k if mad_k > 0 else 1e-12
+            if artifact_mask is not None and raw_q_rms > 0.0:
+                theo_sd = float(raw_q_rms) * float(np.linalg.norm(matched_k))
+                mad_k = min(mad_k, max(1.35 * theo_sd, 1e-12))
+            if mad_k == 0:
+                mad_k = 1e-12
+            z_raw = (filtered - np.median(filtered)) / mad_k
+            k_pk = int(np.argmax(k))
+            if 0 < k_pk < n_points:
+                z = np.empty_like(z_raw)
+                z[:k_pk] = 0.0
+                z[k_pk:] = z_raw[: n_points - k_pk]
+            else:
+                z = z_raw
             z_traces.append(z)
 
         z_score_trace = np.max(np.stack(z_traces, axis=0), axis=0)
-        # Noise estimate from the primary (unscaled) zero-mean kernel for return metadata
-        primary_zm = kernels[0] - float(np.mean(kernels[0]))
-        mad = float(median_abs_deviation(signal.fftconvolve(work_data, primary_zm[::-1], mode="same"), scale="normal"))
-        if mad == 0:
-            mad = 1e-12
+        mad = primary_mad
 
         if min_event_distance_ms > 0:
             min_dist_samples = int((min_event_distance_ms / 1000.0) * sampling_rate)
         else:
-            min_dist_samples = int(tau_decay * sampling_rate)
+            eff_min_s = max(1.8 * max(0.0, float(tau_rise)), min(float(tau_decay), 0.006))
+            min_dist_samples = int(eff_min_s * sampling_rate)
         if min_dist_samples < 1:
             min_dist_samples = 1
 
-        peak_indices, _ = signal.find_peaks(
-            z_score_trace,
+        prom_z = max(0.8, 0.30 * float(threshold_std))
+        # Seed with the sharp primary (1x) and burst kernels first so their unstretched
+        # peak timestamps take precedence over 2x/3x dendritic kernels.
+        seed_peaks, _ = signal.find_peaks(
+            z_traces[0],
             height=threshold_std,
-            prominence=max(1.0, 0.5 * float(threshold_std)),
+            prominence=prom_z,
             distance=min_dist_samples,
         )
+        merged_z = list(seed_peaks.tolist())
+        for extra_z in ([z_traces[-1], z_score_trace] if len(z_traces) > 1 else [z_score_trace]):
+            cand_p, _ = signal.find_peaks(
+                extra_z,
+                height=threshold_std,
+                prominence=prom_z,
+                distance=min_dist_samples,
+            )
+            for p_cand in cand_p.tolist():
+                if (
+                    not merged_z
+                    or int(np.min(np.abs(np.asarray(merged_z, dtype=int) - int(p_cand)))) >= min_dist_samples
+                ):
+                    merged_z.append(int(p_cand))
+        peak_indices = np.asarray(sorted(merged_z), dtype=int)
 
-        # Peak refinement: z_score peaks are aligned to the primary kernel reference,
-        # so apply only the primary kernel's offset when searching for the raw data peak.
-        kernel_peak_idx = int(np.argmax(primary_kernel))
-        template_offset = kernel_peak_idx - kernel_center_0
-        refine_radius = max(20, int(tau_decay * sampling_rate * max(_multipliers)))
-        # Search polarity-oriented work_data within a Voronoi-bounded radius so argmax
-        # locates the true inward (negative) or outward (positive) event extremum.
-        _refine_search = work_data
+        # Peak refinement: z_score peaks are already aligned to kernel_peak_idx (template_offset = 0).
+        template_offset = 0
+        refine_radius = max(
+            10, int(min(tau_decay * max(_multipliers), max(5.0 * tau_rise, 0.5 * tau_decay, 0.015)) * sampling_rate)
+        )
+        _refine_search = (-clean_src if is_negative else clean_src) if tau_decay >= 0.015 else work_data
 
+        if artifact_mask is not None and len(peak_indices) > 0:
+            sh_check = np.clip(peak_indices + template_offset, 0, n_points - 1)
+            peak_indices = peak_indices[(sh_check < len(artifact_mask)) & (~artifact_mask[sh_check])]
+
+        eff_refine_r = (
+            min(refine_radius, max(12, int(max(5.0 * tau_rise, 0.45 * tau_decay, 0.008) * sampling_rate)))
+            if artifact_mask is not None
+            else refine_radius
+        )
         if len(peak_indices) > 0:
             corrected_indices = np.empty_like(peak_indices)
             for i, idx in enumerate(peak_indices):
-                shifted = idx + template_offset
+                shifted = int(np.clip(int(idx) + template_offset, 0, n_points - 1))
                 left_lim = max(0, (int(peak_indices[i - 1]) + int(idx)) // 2 + template_offset) if i > 0 else 0
                 right_lim = (
                     min(n_points, (int(idx) + int(peak_indices[i + 1])) // 2 + template_offset + 1)
                     if i + 1 < len(peak_indices)
                     else n_points
                 )
-                win_start = max(left_lim, max(0, shifted - refine_radius))
-                win_end = min(right_lim, min(n_points, shifted + refine_radius + 1))
+                win_start = max(left_lim, max(0, shifted - eff_refine_r))
+                win_end = min(right_lim, min(n_points, shifted + eff_refine_r + 1))
+                if artifact_mask is not None and win_end > win_start:
+                    cl_lo, cl_hi = _clamp_bounds_against_mask(shifted, win_start, win_end - 1, artifact_mask)
+                    win_start, win_end = cl_lo, cl_hi + 1
                 if win_end <= win_start:
-                    corrected_indices[i] = np.clip(shifted, 0, n_points - 1)
+                    corrected_indices[i] = shifted
                 else:
                     local_peak = int(np.argmax(_refine_search[win_start:win_end]))
                     corrected_indices[i] = win_start + local_peak
@@ -1561,6 +4002,34 @@ def detect_events_template(  # noqa: C901
             valid_mask = peak_indices < n_mask
             not_artifact = ~artifact_mask[peak_indices[valid_mask]]
             peak_indices = peak_indices[valid_mask][not_artifact]
+            q_rms = raw_q_rms if raw_q_rms > 0.0 else find_quiescent_baseline_rms(work_data, sampling_rate)[0]
+            peak_indices, _ = _reject_post_mask_tail_peaks(
+                peak_indices, data, artifact_mask, is_negative, sampling_rate, max(3.5 * q_rms, 0.45)
+            )
+            if len(peak_indices) > 0:
+                k_r = max(1, min(15, int(round(0.0006 * max(1000.0, float(sampling_rate))))))
+                oriented_raw = _edge_padded_smooth(
+                    (-np.asarray(data, dtype=float)) if is_negative else np.asarray(data, dtype=float), k_r
+                )
+                rise_look = max(4, int(round(max(0.020, 4.0 * tau_rise) * sampling_rate)))
+                rise_gate = max(4.0 * q_rms, 0.45)
+                kept_tpl: List[int] = []
+                for pk_c in peak_indices.tolist():
+                    p_i = int(pk_c)
+                    lo_r, hi_r = _clamp_bounds_against_mask(
+                        p_i, max(0, p_i - rise_look), min(len(oriented_raw) - 1, p_i + k_r), artifact_mask
+                    )
+                    seg_r = oriented_raw[lo_r : p_i + 1]
+                    not_rising_into_mask = (hi_r <= p_i) or (
+                        float(oriented_raw[p_i]) >= float(oriented_raw[hi_r]) - 0.5 * q_rms
+                    )
+                    if (
+                        seg_r.size >= 2
+                        and not_rising_into_mask
+                        and float(oriented_raw[p_i] - np.min(seg_r)) >= rise_gate
+                    ):
+                        kept_tpl.append(p_i)
+                peak_indices = np.asarray(kept_tpl, dtype=int)
 
         event_count = len(peak_indices)
         event_indices = peak_indices.astype(int)
@@ -1624,9 +4093,13 @@ def _snap_filtered_peaks_to_raw(
 @AnalysisRegistry.register(
     "event_detection_deconvolution",
     label="Event (Template)",
+    requires_secondary_channel=_OPTIONAL_EVENT_TTL_CHANNEL,
     plots=[
         {"name": "Trace", "type": "trace"},
+        {"type": "vlines", "data": "_stim_onsets"},
+        {"type": "blanked_spike_overlay"},
         {"type": "fill_between", "x": "_event_int_x", "y1": "_event_int_y", "y2": "_event_int_base"},
+        {"type": "baseline_curve_overlay", "times_key": "_baseline_curve_x", "values_key": "_baseline_curve_y"},
         {"type": "trace_overlay", "start_time": "_event_window_starts_s", "end_time": "_event_window_ends_s"},
         {"type": "markers", "x": "_event_times", "y": "_event_peaks", "role": "primary", "symbol": "o"},
         {"type": "event_fit_overlay", "times_key": "_event_fit_times", "values_key": "_event_fit_values"},
@@ -1678,6 +4151,7 @@ def _snap_filtered_peaks_to_raw(
             "type": "choice",
             "choices": ["negative", "positive"],
             "default": "negative",
+            "default_by_clamp_mode": {"voltage_clamp": "negative", "current_clamp": "positive"},
         },
         {
             "name": "rolling_baseline_window_ms",
@@ -1688,6 +4162,7 @@ def _snap_filtered_peaks_to_raw(
             "max": 5000.0,
             "decimals": 1,
         },
+        *_SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
         {
             "name": "min_event_distance_ms",
             "label": "Min Event Distance (ms):",
@@ -1709,33 +4184,7 @@ def _snap_filtered_peaks_to_raw(
                 "slowdown for distal inputs)."
             ),
         },
-        {
-            "name": "reject_artifacts",
-            "label": "Reject Slope Artifacts",
-            "type": "bool",
-            "default": False,
-            "tooltip": "Detect and mask sharp stimulation or hardware slope artifacts before template matching.",
-        },
-        {
-            "name": "artifact_slope_threshold",
-            "label": "Artifact Slope Thresh:",
-            "type": "float",
-            "default": 20.0,
-            "min": 0.0,
-            "max": 1e6,
-            "decimals": 1,
-            "visible_when": {"param": "reject_artifacts", "value": True},
-        },
-        {
-            "name": "artifact_padding_ms",
-            "label": "Artifact Padding (ms):",
-            "type": "float",
-            "default": 2.0,
-            "min": 0.0,
-            "max": 100.0,
-            "decimals": 1,
-            "visible_when": {"param": "reject_artifacts", "value": True},
-        },
+        *SHARED_ARTIFACT_REJECTION_UI_PARAMS,
         {
             "name": "filter_freq_hz",
             "label": "Filter Freq (Hz):",
@@ -1756,11 +4205,11 @@ def run_event_detection_template_wrapper(
     tau_decay_ms = kwargs.get("tau_decay_ms", 5.0)
     threshold_sd = kwargs.get("threshold_sd", 4.0)
     direction = kwargs.get("direction", "negative")
+    baseline_mode = str(kwargs.get("baseline_mode", "Individual (Pre-Event)"))
 
     tau_rise = tau_rise_ms / 1000.0
     tau_decay = tau_decay_ms / 1000.0
 
-    # Parse kernel_multipliers from the comma-separated string provided by the UI.
     raw_multipliers: str = kwargs.get("kernel_multipliers", "1.0, 2.0, 3.0")
     try:
         kernel_multipliers: List[float] = [float(x.strip()) for x in raw_multipliers.split(",") if x.strip()]
@@ -1773,20 +4222,19 @@ def run_event_detection_template_wrapper(
         )
         kernel_multipliers = [1.0, 2.0, 3.0]
 
-    reject_artifacts = kwargs.get("reject_artifacts", False)
-    artifact_mask = None
-    if reject_artifacts:
-        slope_thresh = kwargs.get("artifact_slope_threshold", 20.0)
-        padding_ms = kwargs.get("artifact_padding_ms", 2.0)
-        artifact_mask = find_artifact_windows(data, sampling_rate, slope_thresh, padding_ms)
+    stim_arr, stim_warnings = resolve_optional_event_stim_onsets(time, kwargs)
+    work_data, combined_mask, artifact_mask, n_spikes_ignored, spike_eps, art_diag = (
+        prepare_artifact_corrected_trace_and_masks(data, time, sampling_rate, direction, kwargs, stim_onsets_s=stim_arr)
+    )
 
     filter_freq_hz = float(kwargs.get("filter_freq_hz", 0.0) or 0.0)
-    if data is not None and sampling_rate > 0 and 0.0 < filter_freq_hz < 0.5 * sampling_rate:
+    if work_data is not None and sampling_rate > 0 and 0.0 < filter_freq_hz < 0.5 * sampling_rate:
         from synaptipy.core import signal_processor
 
-        detection_data = signal_processor.lowpass_filter(data.copy(), cutoff=filter_freq_hz, fs=sampling_rate)
+        src_for_lp = interpolate_masked_transients(work_data, combined_mask) if combined_mask is not None else work_data
+        detection_data = signal_processor.lowpass_filter(src_for_lp.copy(), cutoff=filter_freq_hz, fs=sampling_rate)
     else:
-        detection_data = data
+        detection_data = work_data
 
     result = detect_events_template(
         data=detection_data,
@@ -1796,7 +4244,7 @@ def run_event_detection_template_wrapper(
         tau_decay=tau_decay,
         polarity=direction,
         rolling_baseline_window_ms=kwargs.get("rolling_baseline_window_ms", 100.0),
-        artifact_mask=artifact_mask,
+        artifact_mask=combined_mask,
         time=time,
         min_event_distance_ms=kwargs.get("min_event_distance_ms", 0.0),
         kernel_multipliers=kernel_multipliers,
@@ -1808,29 +4256,87 @@ def run_event_detection_template_wrapper(
 
     _idx = np.asarray(result.event_indices if result.event_indices is not None else [], dtype=int)
     if len(_idx) > 0:
+        clean_raw = interpolate_masked_transients(work_data, combined_mask) if combined_mask is not None else work_data
         _idx = _snap_filtered_peaks_to_raw(
-            data, detection_data, _idx[(_idx >= 0) & (_idx < len(data))], direction, sampling_rate
+            clean_raw, detection_data, _idx[(_idx >= 0) & (_idx < len(work_data))], direction, sampling_rate
         )
+        if combined_mask is not None and len(_idx) > 0:
+            _idx = _idx[~combined_mask[_idx]]
 
-    local_baselines = compute_local_pre_event_baseline(data, _idx, sampling_rate, polarity=direction)
+    ignore_sp = bool(kwargs.get("ignore_spikes", False))
+    extend_bl = bool(kwargs.get("extend_to_baseline", True) or ignore_sp)
+    bl_win_ms = float(kwargs.get("baseline_window_ms", 5.0))
+    sp_mode = str(kwargs.get("spiked_event_mode", "Spike Tail Subtracted (Fit to Baseline)"))
+    sp_low = sp_mode.strip().lower()
+    do_reconstruct = ignore_sp and ("exclude" not in sp_low and "subthreshold only" not in sp_low)
+    if do_reconstruct and spike_eps:
+        _idx, bl_bundle, rec_map = _merge_reconstructed_spiked_events(
+            work_data,
+            time,
+            sampling_rate,
+            _idx,
+            spike_eps,
+            direction,
+            baseline_mode,
+            stim_arr,
+            combined_mask,
+            pre_stim_ms=bl_win_ms,
+            removal_mode=sp_mode,
+        )
+    else:
+        rec_map = {}
+        bl_bundle = compute_baseline_curves_for_events(
+            data=work_data,
+            time=time,
+            sampling_rate=sampling_rate,
+            peak_indices=_idx,
+            polarity=direction,
+            baseline_mode=baseline_mode,
+            stim_onsets_s=stim_arr,
+            pre_stim_ms=bl_win_ms,
+            spike_episodes=spike_eps,
+            exclusion_mask=combined_mask,
+        )
     char = characterize_detected_events(
-        data=data,
+        data=work_data,
         time=time,
         sampling_rate=sampling_rate,
         peak_indices=_idx,
         polarity=direction,
-        local_baselines=local_baselines,
-        stim_onsets_s=kwargs.get("stim_onsets"),
+        local_baselines=bl_bundle["local_baselines"],
+        baseline_curves=bl_bundle["baseline_curves"],
+        stim_onsets_s=stim_arr,
         fit_biexp=bool(kwargs.get("compute_kinetics", True)),
+        exclusion_mask=combined_mask,
+        extend_to_baseline=extend_bl,
+        reconstructed_map=rec_map,
+    )
+    blanked_ov = build_blanked_spike_overlays(
+        work_data,
+        time,
+        spike_eps if ignore_sp else None,
+        rec_map,
+        sampling_rate=sampling_rate,
+        polarity=direction,
+        spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
+        stim_onsets_s=stim_arr,
+        baseline_bundle=bl_bundle,
+        removal_mode=sp_mode,
     )
     meas_tr = char["summary"]["mean_tau_rise_ms"]
     meas_td = char["summary"]["mean_tau_decay_ms"]
+    dur_s = float(time[-1] - time[0]) if len(time) > 1 else 0.0
+    eff_count = len(char["arrays"]["event_times"])
+    eff_freq = (eff_count / dur_s) if dur_s > 0 else 0.0
 
     metrics_out: Dict[str, Any] = {
-        "event_count": result.event_count,
-        "frequency_hz": result.frequency_hz,
-        "mean_amplitude": result.mean_amplitude,
+        "event_count": eff_count,
+        "frequency_hz": eff_freq,
+        "mean_amplitude": char["summary"]["mean_local_amplitude"] if do_reconstruct else result.mean_amplitude,
         "amplitude_sd": result.amplitude_sd,
+        "resting_baseline": bl_bundle["resting_baseline"],
+        "baseline_mode": baseline_mode,
+        "spikes_ignored_count": n_spikes_ignored,
         "template_tau_rise_ms": result.tau_rise_ms,
         "template_tau_decay_ms": result.tau_decay_ms,
         "tau_rise_ms": meas_tr if np.isfinite(meas_tr) else result.tau_rise_ms,
@@ -1839,17 +4345,27 @@ def run_event_detection_template_wrapper(
         **char["summary"],
         **char["arrays"],
         "event_amplitudes": (
-            result.event_amplitudes.tolist()
-            if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
-            else []
+            list(char["arrays"]["event_local_amplitudes"])
+            if do_reconstruct
+            else (
+                result.event_amplitudes.tolist()
+                if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
+                else []
+            )
         ),
         **char["overlays"],
+        **blanked_ov,
+        "_stim_onsets": (stim_arr.tolist() if stim_arr is not None and len(stim_arr) > 0 else None),
+        "_baseline_curve_x": bl_bundle["_baseline_curve_x"],
+        "_baseline_curve_y": bl_bundle["_baseline_curve_y"],
         "artifact_mask": artifact_mask,
+        **art_diag,
         "_result_obj": result,
     }
     return {
         "module_used": "synaptic_events",
         "metrics": metrics_out,
+        "warnings": stim_warnings,
     }
 
 
@@ -1859,6 +4375,7 @@ def run_event_detection_template_wrapper(
 @AnalysisRegistry.register(
     "synaptic_events",
     label="Synaptic Events",
+    requires_secondary_channel=_OPTIONAL_EVENT_TTL_CHANNEL,
     method_selector={
         "Amplitude": "event_detection_threshold",
         "Template": "event_detection_deconvolution",

@@ -147,7 +147,7 @@ def test_synaptic_events_multi_event_kinetics_and_orange_overlays(qapp, analysis
 
 
 def test_evoked_ppr_and_stp_kinetics_stim_to_peak_and_orange_overlays(qapp):
-    """Evoked Sync, N-pulse PPR, and Stimulus Train STP must report stim_to_peak_ms, kinetics, and orange AUC fills."""
+    """Evoked, N-pulse PPR, and Stimulus Train STP must report stim_to_peak_ms, kinetics, and orange AUC fills."""
     stim_times = (0.10, 0.30, 0.50)
     fs = 20000.0
     t = np.arange(int(0.8 * fs), dtype=float) / fs
