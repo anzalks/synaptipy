@@ -9,7 +9,7 @@ Downloads SHA-256-pinned public electrophysiology recordings defined in
 ``paper/data/external_format_cache/``, then verifies every file end to end:
 
 1. ``NeoAdapter.read_recording(...)`` (including multi-series HEKA protocol splitting)
-2. ``neo.test.iotest.common_io_test.assert_neo_object_is_compliant(block)``
+2. ``neo.test.tools.assert_neo_object_is_compliant(block)``
 3. ``BatchAnalysisEngine.run_batch(...)``
 4. ``CSVExporter`` and ``NWBExporter`` + ``pynwb.validate(...)``
 """
@@ -30,7 +30,7 @@ from typing import Any, Dict, List
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from neo.test.iotest.common_io_test import assert_neo_object_is_compliant  # noqa: E402
+from neo.test.tools import assert_neo_object_is_compliant  # noqa: E402
 from pynwb import NWBHDF5IO, validate  # noqa: E402
 
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E402

@@ -14,7 +14,7 @@ import neo.io
 import numpy as np
 import pytest
 import quantities as pq
-from neo.test.iotest.common_io_test import assert_neo_object_is_compliant
+from neo.test.tools import assert_neo_object_is_compliant
 
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
 from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter

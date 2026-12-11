@@ -2,7 +2,7 @@
   "schema_version": 1,
   "dataset_name": "SynaptiPy multi-vendor format and Neo schema compliance validation suite",
   "cache_directory": "paper/data/external_format_cache",
-  "purpose": "End-to-end validation of SynaptiPy file parsing, Neo Block schema compliance (neo.test.iotest.common_io_test.assert_neo_object_is_compliant), BatchAnalysisEngine execution, and CSV / NWB 2.x export across public multi-vendor hardware recordings.",
+  "purpose": "End-to-end validation of SynaptiPy file parsing, Neo Block schema compliance (neo.test.tools.assert_neo_object_is_compliant), BatchAnalysisEngine execution, and CSV / NWB 2.x export across public multi-vendor hardware recordings.",
   "files": [
     {
       "id": "heka_miniml_vc",

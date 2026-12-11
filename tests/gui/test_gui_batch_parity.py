@@ -466,3 +466,34 @@ def test_real_abf_preprocessing_plus_spike_detection_gui_vs_batch_parity(qtbot):
     assert pairs
     for k, (gv, bv) in pairs.items():
         np.testing.assert_allclose(gv, bv, rtol=1e-12, atol=1e-12, err_msg=f"Filtered ABF mismatch on {k}")
+
+
+def test_gui_preferences_and_batch_dialog_share_sweep_parallel_settings(qtbot):
+    """GUI PreferencesDialog, SessionManager, and BatchAnalysisDialog must forward sweep/seed settings."""
+    from synaptipy.application.gui.batch_dialog import BatchAnalysisDialog
+    from synaptipy.application.gui.preferences_dialog import PreferencesDialog
+    from synaptipy.application.session_manager import SessionManager
+
+    sm = SessionManager()
+    orig_perf = sm.performance_settings
+    try:
+        pref_dlg = PreferencesDialog()
+        qtbot.addWidget(pref_dlg)
+        pref_dlg.cpu_cores_spinbox.setValue(min(2, pref_dlg._cpu_count))
+        pref_dlg.parallelize_sweeps_checkbox.setChecked(True)
+        pref_dlg.random_seed_spinbox.setValue(2026)
+
+        emitted = []
+        pref_dlg.sigPerformanceChanged.connect(emitted.append)
+        pref_dlg._apply_settings()
+        assert emitted, "PreferencesDialog must emit sigPerformanceChanged when sweep/seed controls change"
+        sm.performance_settings = emitted[-1]
+
+        batch_dlg = BatchAnalysisDialog(files=[])
+        qtbot.addWidget(batch_dlg)
+        assert batch_dlg.engine.parallelize_sweeps is True
+        assert batch_dlg.engine.random_seed == 2026
+        pref_dlg._reset_to_defaults()
+        pref_dlg._apply_settings()
+    finally:
+        sm.performance_settings = orig_perf
