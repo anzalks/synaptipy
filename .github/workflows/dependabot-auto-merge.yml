@@ -2,8 +2,8 @@ name: Dependabot Auto-close
 
 on:
   schedule:
-    # Run daily at 00:00 UTC
-    - cron: '0 0 * * *'
+    # Run weekly on Mondays at 01:00 UTC
+    - cron: '0 1 * * 1'
   workflow_dispatch:
 
 permissions:

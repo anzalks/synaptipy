@@ -8,6 +8,7 @@ produces identical scalar metrics when driven from GUI widget dictionaries
 versus headless ``BatchAnalysisEngine.run_batch``.
 """
 
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, Tuple
 from unittest.mock import MagicMock
@@ -27,8 +28,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = REPO_ROOT / "examples" / "data"
 
 
-def _make_spiking_step_recording(units: str = "mV", scale: float = 1.0) -> Recording:
-    """Create a 5-trial current-clamp step recording with passive hyperpolarization and active spikes."""
+@lru_cache(maxsize=1)
+def _base_spiking_step_trials() -> Tuple[np.ndarray, ...]:
+    """Synthesize base mV trial arrays once and clone per test."""
     dur = 1.0
     n = int(FS * dur)
     t = np.arange(n, dtype=float) / FS
@@ -42,7 +44,7 @@ def _make_spiking_step_recording(units: str = "mV", scale: float = 1.0) -> Recor
     mask_post = t >= 0.6
     tp = t[mask_post] - 0.6
     v0[mask_post] = -65.0 - 9.0 * np.exp(-tp / 0.020)
-    trials.append(v0 * scale)
+    trials.append(v0)
 
     # Trials 1..4: increasing suprathreshold burst trains + downward synaptic events
     spike_counts = (2, 4, 6, 8)
@@ -63,17 +65,22 @@ def _make_spiking_step_recording(units: str = "mV", scale: float = 1.0) -> Recor
             idx = int(ev_t * FS)
             el = t[idx:] - ev_t
             v[idx:] -= 6.5 * (np.exp(-el / 0.012) - np.exp(-el / 0.0015))
-        trials.append(v * scale)
+        trials.append(v)
+    return tuple(trials)
 
+
+def _make_spiking_step_recording(units: str = "mV", scale: float = 1.0) -> Recording:
+    """Create a 5-trial current-clamp step recording with passive hyperpolarization and active spikes."""
+    trials = [arr * scale for arr in _base_spiking_step_trials()]
     rec = Recording(Path("synth_step.abf"))
     rec.sampling_rate = FS
-    rec.duration = dur
+    rec.duration = 1.0
     rec.channels = {"0": Channel("0", "Vm", units, FS, trials)}
     return rec
 
 
-def _make_vc_capacitance_recording() -> Recording:
-    """Create a voltage-clamp current trace (pA) with fast capacitive transient and steady-state leak."""
+@lru_cache(maxsize=1)
+def _base_vc_capacitance_trace() -> np.ndarray:
     dur = 0.5
     n = int(FS * dur)
     t = np.arange(n, dtype=float) / FS
@@ -81,15 +88,20 @@ def _make_vc_capacitance_recording() -> Recording:
     mask = (t >= 0.1) & (t < 0.35)
     ts = t[mask] - 0.1
     i_pa[mask] = -20.0 - 380.0 * np.exp(-ts / 0.0018) - 85.0
+    return i_pa
+
+
+def _make_vc_capacitance_recording() -> Recording:
+    """Create a voltage-clamp current trace (pA) with fast capacitive transient and steady-state leak."""
     rec = Recording(Path("synth_vc.abf"))
     rec.sampling_rate = FS
-    rec.duration = dur
-    rec.channels = {"0": Channel("0", "Im", "pA", FS, [i_pa])}
+    rec.duration = 0.5
+    rec.channels = {"0": Channel("0", "Im", "pA", FS, [_base_vc_capacitance_trace().copy()])}
     return rec
 
 
-def _make_evoked_ttl_recording() -> Recording:
-    """Create a sweep with TTL pulse train on channel 1 and evoked post-synaptic responses on channel 0."""
+@lru_cache(maxsize=1)
+def _base_evoked_ttl_traces() -> Tuple[np.ndarray, np.ndarray]:
     dur = 1.2
     n = int(FS * dur)
     t = np.arange(n, dtype=float) / FS
@@ -103,13 +115,18 @@ def _make_evoked_ttl_recording() -> Recording:
         s_resp = int((onset + 0.0035) * FS)
         el = t[s_resp:] - (onset + 0.0035)
         vm[s_resp:] += amp * (np.exp(-el / 0.018) - np.exp(-el / 0.0018))
+    return vm, ttl
 
+
+def _make_evoked_ttl_recording() -> Recording:
+    """Create a sweep with TTL pulse train on channel 1 and evoked post-synaptic responses on channel 0."""
+    vm, ttl = _base_evoked_ttl_traces()
     rec = Recording(Path("synth_evoked.abf"))
     rec.sampling_rate = FS
-    rec.duration = dur
+    rec.duration = 1.2
     rec.channels = {
-        "0": Channel("0", "Vm", "mV", FS, [vm]),
-        "1": Channel("1", "TTL", "V", FS, [ttl]),
+        "0": Channel("0", "Vm", "mV", FS, [vm.copy()]),
+        "1": Channel("1", "TTL", "V", FS, [ttl.copy()]),
     }
     return rec
 
@@ -135,6 +152,19 @@ def _extract_comparable_scalars(gui_res: Dict[str, Any], batch_row: Dict[str, An
     return pairs
 
 
+def _select_combobox_data(combobox, target_data: Any) -> bool:
+    """Select the item matching *target_data* if not already active; return True when changed."""
+    if combobox is None:
+        return False
+    for idx in range(combobox.count()):
+        if combobox.itemData(idx) == target_data:
+            if combobox.currentIndex() != idx:
+                combobox.setCurrentIndex(idx)
+                return True
+            return False
+    return False
+
+
 def _run_gui_and_batch(
     qtbot,
     analysis_name: str,
@@ -150,19 +180,12 @@ def _run_gui_and_batch(
     tab._analysis_items = [{"path": recording.source_file, "target_type": "Current Trial", "trial_index": trial_index}]
     tab._selected_item_index = 0
     tab._on_item_load_success(recording)
-    if tab.data_source_combobox is not None:
-        for idx in range(tab.data_source_combobox.count()):
-            if tab.data_source_combobox.itemData(idx) == trial_index:
-                tab.data_source_combobox.setCurrentIndex(idx)
-                break
-    tab._plot_selected_data()
+    switched = _select_combobox_data(tab.data_source_combobox, trial_index)
+    if not switched and not tab._current_plot_data:
+        tab._plot_selected_data()
 
-    if secondary_channel_id is not None and tab._secondary_channel_combobox is not None:
-        cb = tab._secondary_channel_combobox
-        for idx in range(cb.count()):
-            if cb.itemData(idx) == secondary_channel_id:
-                cb.setCurrentIndex(idx)
-                break
+    if secondary_channel_id is not None:
+        _select_combobox_data(tab._secondary_channel_combobox, secondary_channel_id)
 
     params = dict(tab._gather_analysis_parameters())
     if param_overrides:

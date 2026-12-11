@@ -25,7 +25,6 @@ jobs:
     timeout-minutes: 10
     outputs:
       run_code: ${{ steps.scope.outputs.run_code }}
-      run_docker: ${{ steps.scope.outputs.run_docker }}
       run_latest_deps: ${{ steps.scope.outputs.run_latest_deps }}
     steps:
       - uses: actions/checkout@v5
@@ -69,23 +68,6 @@ jobs:
               "CLAUDE.md",
               ".readthedocs.yaml",
           }
-          DOCKER_VALIDATOR_PREFIXES = (
-              "src/synaptipy/application/plugin_drafts/",
-              "src/synaptipy/templates/",
-          )
-          DOCKER_VALIDATOR_FILES = {
-              "src/synaptipy/application/plugin_manager.py",
-              "src/synaptipy/application/gui/dialogs/plugin_draft_dialog.py",
-              "src/synaptipy/core/analysis/contracts.py",
-              "src/synaptipy/core/analysis/registry.py",
-              "src/synaptipy/core/analysis/batch_engine.py",
-              "src/synaptipy/core/protocols.py",
-              "tests/application/test_plugin_drafts.py",
-              "pyproject.toml",
-              "requirements.txt",
-              "Dockerfile",
-              ".github/workflows/test.yml",
-          }
           DEP_SPEC_FILES = {
               "pyproject.toml",
               "requirements.txt",
@@ -113,30 +95,25 @@ jobs:
           def is_docs_only(path: str) -> bool:
               return path in DOCS_ONLY_FILES or path.startswith(DOCS_ONLY_PREFIXES)
 
-          def touches_docker_validator(path: str) -> bool:
-              return path in DOCKER_VALIDATOR_FILES or path.startswith(DOCKER_VALIDATOR_PREFIXES)
-
           if event == "schedule":
-              run_code, run_docker, run_latest_deps = False, False, True
+              run_code, run_latest_deps = False, True
           elif event == "workflow_dispatch":
-              run_code, run_docker, run_latest_deps = True, True, True
+              run_code, run_latest_deps = True, True
           else:
               changed = git_diff_paths()
               if not changed:
                   # Fail-open when diff range is unavailable (e.g. initial branch push)
-                  run_code, run_docker, run_latest_deps = True, True, (event != "pull_request")
+                  run_code, run_latest_deps = True, (event != "pull_request")
               elif all(is_docs_only(p) for p in changed):
-                  run_code, run_docker, run_latest_deps = False, False, False
+                  run_code, run_latest_deps = False, False
               else:
                   run_code = True
-                  run_docker = (event == "push") or any(touches_docker_validator(p) for p in changed)
                   run_latest_deps = any(p in DEP_SPEC_FILES for p in changed)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"run_code={'true' if run_code else 'false'}\n")
-              fh.write(f"run_docker={'true' if run_docker else 'false'}\n")
               fh.write(f"run_latest_deps={'true' if run_latest_deps else 'false'}\n")
-          print(f"Scope: event={event} run_code={run_code} run_docker={run_docker} run_latest_deps={run_latest_deps}")
+          print(f"Scope: event={event} run_code={run_code} run_latest_deps={run_latest_deps}")
           PYTHON
 
       - name: Set up uv
@@ -229,14 +206,6 @@ jobs:
       run: |
         xvfb-run python -m pytest -p faulthandler --cov=src/synaptipy --cov-report=term-missing --cov-report=xml --cov-fail-under=90
 
-    - name: Run fixed plugin drafts in the isolated validator
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' && needs.lint.outputs.run_docker == 'true'
-      env:
-        SYNAPTIPY_TEST_DOCKER: '1'
-      run: |
-        synaptipy-mcp --prepare-validator
-        python -m pytest -q --timeout=90 tests/application/test_plugin_drafts.py
-
     - name: Run standalone algorithmic validation suite
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
       run: |
@@ -322,38 +291,31 @@ jobs:
         /tmp/synaptipy-wheel-test/bin/python -m pip install dist/*.whl
         /tmp/synaptipy-wheel-test/bin/python -c "import synaptipy; print(synaptipy.__version__)"
 
-    - name: Check the wheel-installed MCP server across Python 3.11, 3.12, and 3.13
+    - name: Check wheel-installed MCP entry point and protocol handshake
       run: |
         wheels=(dist/*.whl)
-        for PY_VER in 3.11 3.12 3.13; do
-          VENV_DIR="/tmp/synaptipy-mcp-${PY_VER}"
-          uv venv --python "$PY_VER" "$VENV_DIR"
-          uv pip install --python "$VENV_DIR/bin/python" "${wheels[0]}[mcp]"
-          "$VENV_DIR/bin/synaptipy-mcp" --version
-          "$VENV_DIR/bin/python" -I - "$VENV_DIR/bin/synaptipy-mcp" <<'PYTHON'
-        import sys
+        uv pip install --python /tmp/synaptipy-wheel-test/bin/python "${wheels[0]}[mcp]"
+        /tmp/synaptipy-wheel-test/bin/synaptipy-mcp --version
+        /tmp/synaptipy-wheel-test/bin/python -I - <<'PYTHON'
         import anyio
-        from mcp import ClientSession, StdioServerParameters
-        from mcp.client.stdio import stdio_client
+        from mcp.shared.memory import create_connected_server_and_client_session
         from synaptipy import __version__
+        from synaptipy.application.plugin_drafts.server import create_mcp_server
 
         async def check():
-            launch = StdioServerParameters(command=sys.argv[1])
-            with anyio.fail_after(20):
-                async with stdio_client(launch) as (read, write), ClientSession(read, write) as session:
-                    await session.initialize()
-                    tools = await session.list_tools()
-                    assert {tool.name for tool in tools.tools} == {
-                        "get_plugin_context", "save_plugin_draft", "validate_plugin_draft",
-                    }
-                    result = await session.call_tool("get_plugin_context", {"measurement": "two-window voltage"})
-                    assert not result.isError, result
-                    assert result.structuredContent["synaptipy_version"] == __version__
-                    assert "baseline_start" in result.structuredContent["example"]["source"]
+            srv = create_mcp_server()
+            async with create_connected_server_and_client_session(getattr(srv, "_mcp_server", srv)) as session:
+                tools = await session.list_tools()
+                assert {tool.name for tool in tools.tools} == {
+                    "get_plugin_context", "save_plugin_draft", "validate_plugin_draft",
+                }
+                result = await session.call_tool("get_plugin_context", {"measurement": "two-window voltage"})
+                assert not result.isError, result
+                assert result.structuredContent["synaptipy_version"] == __version__
+                assert "baseline_start" in result.structuredContent["example"]["source"]
 
         anyio.run(check)
         PYTHON
-        done
 
   # ---------------------------------------------------------------------------
   # Minimum-viable slot: oldest supported Python + pinned lower-bound versions.

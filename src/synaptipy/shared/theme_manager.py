@@ -40,6 +40,13 @@ _initial_system_dark: Optional[bool] = None
 _palette_overwritten: bool = False
 _preview_theme_mode: Optional[ThemeMode] = None
 _applying_theme: bool = False
+_initial_style_name: Optional[str] = None
+_applied_stylesheet: Optional[str] = None
+
+
+def is_theme_preview_active() -> bool:
+    """Return True while an unapplied live theme preview is active."""
+    return _preview_theme_mode is not None
 
 
 def get_theme_signals() -> ThemeSignals:
@@ -506,32 +513,77 @@ def apply_theme(mode: Optional[ThemeMode] = None, preview: bool = False) -> None
     get_theme_signals().theme_changed.emit(mode.value)
 
 
+def _set_style_if_changed(app: QtWidgets.QApplication, style_name: str, *, force: bool = False) -> None:
+    """Apply *style_name* only when the active QApplication style differs."""
+    global _initial_style_name
+    current = app.style()
+    current_name = current.objectName() if current is not None else ""
+    if force or current_name.lower() != style_name.lower():
+        app.setStyle(style_name)
+        _initial_style_name = style_name
+
+
+def _apply_stylesheet_if_changed(app: QtWidgets.QApplication, target_qss: str, *, force: bool = False) -> None:
+    """Apply *target_qss*, avoiding O(N) repolish across closed offscreen windows in large test runs."""
+    global _applied_stylesheet
+    if not force and _applied_stylesheet == target_qss and app.styleSheet() in (target_qss, ""):
+        return
+    import os
+
+    top_widgets = [] if force else app.topLevelWidgets()
+    if not force and os.environ.get("QT_QPA_PLATFORM") == "offscreen" and len(top_widgets) > 16:
+        targets = [w for w in top_widgets if w.isVisible()]
+        for w in top_widgets[-6:]:
+            if w not in targets:
+                targets.append(w)
+        for w in targets:
+            if w.styleSheet() != target_qss:
+                w.setStyleSheet(target_qss)
+        _applied_stylesheet = target_qss
+        return
+    if force or app.styleSheet() != target_qss:
+        app.setStyleSheet(target_qss)
+    _applied_stylesheet = target_qss
+
+
 def _apply_light_theme(app: QtWidgets.QApplication) -> None:
     """Apply light theme using the native OS style and palette."""
     global _palette_overwritten
+    force = _initial_style_name is None
     style_name, uses_native_palette = select_platform_style(dark=False)
-    app.setStyle(style_name)
+    _set_style_if_changed(app, style_name, force=force)
     if uses_native_palette:
         if _palette_overwritten:
             app.setPalette(QtGui.QPalette())
             _palette_overwritten = False
-    else:
+    elif (
+        force
+        or not _palette_overwritten
+        or app.palette().color(QtGui.QPalette.ColorRole.Window) != QtGui.QColor(240, 240, 240)
+    ):
         _apply_light_palette(app)
-    app.setStyleSheet(_build_global_stylesheet(dark=False, native_macos=(style_name.lower() == "macos")))
+    target_qss = _build_global_stylesheet(dark=False, native_macos=(style_name.lower() == "macos"))
+    _apply_stylesheet_if_changed(app, target_qss, force=force)
 
 
 def _apply_dark_theme(app: QtWidgets.QApplication) -> None:
     """Apply dark theme using the native OS style and palette."""
     global _palette_overwritten
+    force = _initial_style_name is None
     style_name, uses_native_palette = select_platform_style(dark=True)
-    app.setStyle(style_name)
+    _set_style_if_changed(app, style_name, force=force)
     if uses_native_palette:
         if _palette_overwritten:
             app.setPalette(QtGui.QPalette())
             _palette_overwritten = False
-    else:
+    elif (
+        force
+        or not _palette_overwritten
+        or app.palette().color(QtGui.QPalette.ColorRole.Window) != QtGui.QColor(53, 53, 53)
+    ):
         _apply_dark_palette(app)
-    app.setStyleSheet(_build_global_stylesheet(dark=True, native_macos=(style_name.lower() == "macos")))
+    target_qss = _build_global_stylesheet(dark=True, native_macos=(style_name.lower() == "macos"))
+    _apply_stylesheet_if_changed(app, target_qss, force=force)
 
 
 def _apply_light_palette(app: QtWidgets.QApplication) -> None:

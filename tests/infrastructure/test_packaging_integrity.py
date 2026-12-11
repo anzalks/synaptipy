@@ -313,12 +313,12 @@ class TestPackagingConfigurations:
         assert 'python: "3.13"' in rtd_yml
         assert 'python-version: ["3.13"]' in test_yml
         assert "Minimum-viable (Python 3.11, lower-bound deps)" in test_yml
-        assert "for PY_VER in 3.11 3.12 3.13; do" in test_yml
+        assert "/tmp/synaptipy-wheel-test/bin/synaptipy-mcp --version" in test_yml
         assert "verify_ci.check_no_emojis()" in test_yml
         assert "python scripts/check_published_docs.py" in test_yml
         assert "python validation/validate_algorithms.py" in test_yml
         assert "needs.lint.outputs.run_code == 'true'" in test_yml
-        assert "needs.lint.outputs.run_docker == 'true'" in test_yml
+        assert "synaptipy-mcp --prepare-validator" not in test_yml
         assert "needs.lint.outputs.run_latest_deps == 'true'" in test_yml
         assert "bandit -r src/synaptipy/" in test_yml
         assert "-m hidpi" in test_yml

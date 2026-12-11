@@ -395,22 +395,21 @@ groups in fresh Qt processes while preserving hand-authored figures.
 a 180-second timeout.
 
 Additional release-safety gates run automatically in CI (`test.yml`), scoped by
-change type so docs-only PRs skip heavy OS/Qt/Docker runners:
+change type so docs-only PRs skip heavy OS/Qt runners:
 
 - **`lint` (Format, Lint, and Security)**: Runs `black`, `isort`, `flake8`,
   zero-emoji and published-docs checks, Bandit HIGH-severity SAST, and computes
-  `run_code`, `run_docker`, and `run_latest_deps` scopes for downstream jobs.
+  `run_code` and `run_latest_deps` scopes for downstream jobs.
 - **`test` (Cross-OS Python 3.13 matrix)**: Runs on `ubuntu-latest` (with 90 %
   coverage gate, standalone `validation/validate_algorithms.py`, `QT_SCALE_FACTOR=2`
-  HiDPI plot checks, `--nbval-lax` tutorial notebooks, and Docker-isolated MCP
-  draft validation on `main` pushes and MCP/contract/packaging PRs),
+  HiDPI plot checks, and `--nbval-lax` tutorial notebooks),
   `windows-latest`, and `macos-latest`.
 - **`minimum-viable`**: Python 3.11 (oldest supported Python) with lower-bound
   dependency versions (`numpy==2.1.0`, `scipy==1.14.1`, `matplotlib==3.10.0`,
   `neo==0.14.0`, `pyqtgraph==0.14.0`, `PySide6==6.11.3`, `pandas==2.3.0`).
 - **`wheel-install`**: Builds the wheel and sdist (`twine check`), verifies
-  standard `pip` installation, and smoke-tests the `synaptipy[mcp]` STDIO server
-  across Python 3.11, 3.12, and 3.13.
+  standard `pip` installation, and smoke-tests the `synaptipy[mcp]` CLI entry point
+  and MCP tool protocol handshake.
 - **`latest-dependencies`**: Python 3.13 with upgraded scientific dependencies
   (`PySide6` remains pinned to `6.11.3`); runs on a weekly `schedule`, manual
   `workflow_dispatch`, and PRs/pushes modifying dependency manifests so floating

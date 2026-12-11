@@ -3,14 +3,12 @@
 import copy
 import os
 import sys
-from pathlib import Path
 
 import pytest
 
-import synaptipy
 from synaptipy.application import plugin_manager
-from synaptipy.application.plugin_drafts import sandbox, store
-from synaptipy.application.plugin_drafts.server import SYNTHETIC_TEST, get_plugin_context
+from synaptipy.application.plugin_drafts import sandbox, server, store
+from synaptipy.application.plugin_drafts.server import SYNTHETIC_TEST, create_mcp_server, get_plugin_context
 from synaptipy.application.plugin_drafts.worker import validate
 from synaptipy.core.analysis.registry import AnalysisRegistry
 
@@ -129,31 +127,17 @@ def test_validator_accepts_manual_timing_and_checks_missing_stimulus(draft_envir
     assert report["cases"][0]["checks"]["missing_secondary_channel"]["passed"]
 
 
-def test_stdio_mcp_exposes_context_and_draft_tools(tmp_path):
+def test_stdio_mcp_exposes_context_and_draft_tools(draft_environment):
     pytest.importorskip("mcp")
     import anyio
-    from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import get_default_environment, stdio_client
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    mcp_server = create_mcp_server()
+    low_level_server = getattr(mcp_server, "_mcp_server", mcp_server)
 
     async def check():
-        # Run the actual stdio server with its review directory pointed at test storage.
-        launch = (
-            "from pathlib import Path; import sys; "
-            "from synaptipy.application.plugin_drafts import server, store; "
-            "store.DRAFT_DIR = Path(sys.argv.pop()); server.main()"
-        )
-        params = StdioServerParameters(
-            command=sys.executable,
-            args=["-c", launch, str(tmp_path)],
-            env={
-                **get_default_environment(),
-                "PYTHONPATH": str(Path(synaptipy.__file__).resolve().parent.parent),
-                "PYTHONUTF8": "1",
-            },
-        )
-        with anyio.fail_after(60):
-            async with stdio_client(params) as (read, write), ClientSession(read, write) as session:
-                await session.initialize()
+        with anyio.fail_after(15):
+            async with create_connected_server_and_client_session(low_level_server) as session:
                 tools = await session.list_tools()
                 assert {tool.name for tool in tools.tools} == {
                     "get_plugin_context",
@@ -172,15 +156,33 @@ def test_stdio_mcp_exposes_context_and_draft_tools(tmp_path):
                 )
                 assert not saved.isError, saved
                 draft = saved.structuredContent
-                assert (tmp_path / draft["draft_id"] / "draft.json").is_file()
-                if os.environ.get("SYNAPTIPY_TEST_DOCKER") == "1":
-                    validated = await session.call_tool("validate_plugin_draft", draft)
-                    assert not validated.isError, validated
-                    assert validated.structuredContent["passed"], validated.structuredContent
-                    assert validated.structuredContent["revision"] == draft["revision"]
+                assert (store.DRAFT_DIR / draft["draft_id"] / "draft.json").is_file()
+                validated = await session.call_tool("validate_plugin_draft", draft)
+                assert not validated.isError, validated
+                assert validated.structuredContent["passed"], validated.structuredContent
+                assert validated.structuredContent["revision"] == draft["revision"]
         assert not result.isError
         context = result.structuredContent
         assert context["example"]["filename"] == "threshold_events.py"
         assert "event_times" in context["declarations"]["per_event"]["columns"]["Peak Time (s)"]
 
     anyio.run(check)
+
+
+def test_mcp_cli_entrypoint_dispatches_stdio_and_prepare_validator(monkeypatch):
+    transports = []
+
+    class _DummyServer:
+        def run(self, transport: str) -> None:
+            transports.append(transport)
+
+    monkeypatch.setattr(server, "create_mcp_server", lambda: _DummyServer())
+    monkeypatch.setattr(sys, "argv", ["synaptipy-mcp"])
+    server.main()
+    assert transports == ["stdio"]
+
+    prepared = []
+    monkeypatch.setattr(sandbox, "prepare_validator", lambda: prepared.append(True))
+    monkeypatch.setattr(sys, "argv", ["synaptipy-mcp", "--prepare-validator"])
+    server.main()
+    assert prepared == [True]

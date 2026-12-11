@@ -116,6 +116,16 @@ def validate_plugin_draft(draft_id: str, revision: str) -> dict[str, Any]:
     return validate_draft(draft_id, revision)
 
 
+def create_mcp_server() -> Any:
+    """Create and configure the local Synaptipy FastMCP server."""
+    from mcp.server.fastmcp import FastMCP
+
+    server = FastMCP("Synaptipy", instructions=INSTRUCTIONS)
+    for tool in (get_plugin_context, save_plugin_draft, validate_plugin_draft):
+        server.add_tool(tool, structured_output=True)
+    return server
+
+
 def main() -> None:
     """Prepare the validator image or serve the draft tools over stdio."""
     parser = argparse.ArgumentParser(description="Synaptipy local plugin draft MCP server")
@@ -129,15 +139,12 @@ def main() -> None:
         return
 
     try:
-        from mcp.server.fastmcp import FastMCP
+        server = create_mcp_server()
     except ModuleNotFoundError as exc:
         if exc.name != "mcp":
             raise
         parser.exit(1, 'Install the Synaptipy MCP extra with: python -m pip install "synaptipy[mcp]"\n')
 
-    server = FastMCP("Synaptipy", instructions=INSTRUCTIONS)
-    for tool in (get_plugin_context, save_plugin_draft, validate_plugin_draft):
-        server.add_tool(tool, structured_output=True)
     server.run(transport="stdio")
 
 

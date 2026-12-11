@@ -372,11 +372,15 @@ class PreferencesDialog(QtWidgets.QDialog):
         set_scroll_direction(new_scroll)
         log.debug(f"Applied scroll direction: {new_scroll.value}")
 
-        # Save theme mode and apply (apply_theme emits theme_changed after palette update)
+        # Save theme mode and apply when modified or previewed
+        from synaptipy.shared.theme_manager import is_theme_preview_active
+
         new_theme = self._get_selected_theme_mode()
+        theme_dirty = (new_theme != self._original_theme_mode) or is_theme_preview_active()
         set_theme_mode(new_theme, emit_signal=False)
-        apply_theme(new_theme)
-        log.debug(f"Applied theme mode: {new_theme.value}")
+        if theme_dirty:
+            apply_theme(new_theme)
+            log.debug(f"Applied theme mode: {new_theme.value}")
 
         # Save plugins toggle and emit signal if it changed
         plugins_enabled = self.enable_plugins_checkbox.isChecked()
@@ -436,7 +440,10 @@ class PreferencesDialog(QtWidgets.QDialog):
 
     def _on_rejected(self):
         """Handle Cancel button click - revert any unapplied preview changes."""
-        apply_theme(self._original_theme_mode)
+        from synaptipy.shared.theme_manager import is_theme_preview_active
+
+        if (self._get_selected_theme_mode() != self._original_theme_mode) or is_theme_preview_active():
+            apply_theme(self._original_theme_mode)
         self.reject()
 
     def _reset_to_defaults(self):

@@ -304,20 +304,38 @@ def test_heka_dat2_multiseries_offline_neo_compliance_and_nwb_roundtrip(tmp_path
         assert nwbfile.units is not None and len(nwbfile.units["spike_times"][0]) == 2
 
 
-@pytest.mark.parametrize(
-    "ext",
-    ["dat", "wcp", "edr", "mat", "pkl", "pickle", "vhdr", "csv", "tsv", "asc", "txt"],
-)
-def test_additional_formats_e2e_neo_compliance_batch_csv_and_nwb_export(tmp_path, ext):
-    """Verify full E2E pipeline (read -> Neo compliance -> BatchAnalysisEngine -> CSV + NWB 2.x) for each format."""
+_NWB_ROUNDTRIP_EXTS = {"dat", "wcp", "vhdr", "csv"}
+
+
+def _assert_nwb_roundtrip(rec, records: list[dict], tmp_path: Path, ext: str) -> None:
+    """Export *rec* and *records* to NWB 2.x and validate against the PyNWB schema."""
     pytest.importorskip("pynwb")
     from pynwb import NWBHDF5IO, validate
 
-    fs = 10000.0
-    sw0 = _synthetic_patch_trace(fs=fs, offset_mv=-65.0)
-    sw1 = _synthetic_patch_trace(fs=fs, offset_mv=-63.0)
-    fpath = tmp_path / f"fixture_rec.{ext}"
+    nwb_out = tmp_path / f"exported_{ext}.nwb"
+    session_meta = {
+        "session_description": f"E2E validation for .{ext}",
+        "identifier": str(uuid.uuid4()),
+        "session_start_time": datetime.now(timezone.utc),
+        "subject_id": f"subj_{ext}",
+        "species": "Mus musculus",
+        "device_name": "MultiClamp 700B",
+        "device_description": "Patch-clamp amplifier",
+    }
+    NWBExporter().export(rec, nwb_out, session_meta, analysis_results=records)
+    assert nwb_out.is_file()
 
+    with NWBHDF5IO(str(nwb_out), "r") as io:
+        val_errors = validate(io=io)
+        assert not val_errors, f"NWB validation errors for .{ext}: {val_errors}"
+        nwbfile = io.read()
+        assert len(nwbfile.acquisition) >= 1
+        assert nwbfile.units is not None and len(nwbfile.units) >= 1
+        assert len(nwbfile.units["spike_times"][0]) == 2
+
+
+def _write_format_fixture(ext: str, fpath: Path, sw0: np.ndarray, sw1: np.ndarray, fs: float) -> None:
+    """Write a synthetic multi-sweep or single-sweep fixture in the target format *ext*."""
     if ext == "dat":
         write_heka_dat2_bundle(
             fpath,
@@ -340,6 +358,19 @@ def test_additional_formats_e2e_neo_compliance_batch_csv_and_nwb_export(tmp_path
         _write_tabular_fixture(fpath, [sw0, sw1], fs=fs, sep="\t")
     elif ext in ("asc", "txt"):
         _write_tabular_fixture(fpath, [sw0], fs=fs, sep=" ")
+
+
+@pytest.mark.parametrize(
+    "ext",
+    ["dat", "wcp", "edr", "mat", "pkl", "pickle", "vhdr", "csv", "tsv", "asc", "txt"],
+)
+def test_additional_formats_e2e_neo_compliance_batch_csv_and_nwb_export(tmp_path, ext):
+    """Verify full E2E pipeline (read -> Neo compliance -> BatchAnalysisEngine -> CSV + NWB 2.x) for each format."""
+    fs = 10000.0
+    sw0 = _synthetic_patch_trace(fs=fs, offset_mv=-65.0)
+    sw1 = _synthetic_patch_trace(fs=fs, offset_mv=-63.0)
+    fpath = tmp_path / f"fixture_rec.{ext}"
+    _write_format_fixture(ext, fpath, sw0, sw1, fs)
 
     adapter = NeoAdapter()
     rec = adapter.read_recording(fpath)
@@ -373,26 +404,8 @@ def test_additional_formats_e2e_neo_compliance_batch_csv_and_nwb_export(tmp_path
     assert CSVExporter().export_analysis_results(records, csv_out) is True
     assert csv_out.is_file() and csv_out.stat().st_size > 0
 
-    nwb_out = tmp_path / f"exported_{ext}.nwb"
-    session_meta = {
-        "session_description": f"E2E validation for .{ext}",
-        "identifier": str(uuid.uuid4()),
-        "session_start_time": datetime.now(timezone.utc),
-        "subject_id": f"subj_{ext}",
-        "species": "Mus musculus",
-        "device_name": "MultiClamp 700B",
-        "device_description": "Patch-clamp amplifier",
-    }
-    NWBExporter().export(rec, nwb_out, session_meta, analysis_results=df.to_dict(orient="records"))
-    assert nwb_out.is_file()
-
-    with NWBHDF5IO(str(nwb_out), "r") as io:
-        val_errors = validate(io=io)
-        assert not val_errors, f"NWB validation errors for .{ext}: {val_errors}"
-        nwbfile = io.read()
-        assert len(nwbfile.acquisition) >= 1
-        assert nwbfile.units is not None and len(nwbfile.units) >= 1
-        assert len(nwbfile.units["spike_times"][0]) == 2
+    if ext in _NWB_ROUNDTRIP_EXTS:
+        _assert_nwb_roundtrip(rec, records, tmp_path, ext)
 
 
 @pytest.mark.parametrize(

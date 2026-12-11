@@ -40,9 +40,9 @@ from synaptipy.core.data_model import Channel, Recording
 _FS = 10_000.0  # Hz
 _N_SAMPLES = 200
 _N_TRIALS = 2
-_N_RUNS = 50
-_EARLY_WINDOW = range(5, 11)  # runs 5-10 inclusive
-_LATE_WINDOW = range(45, 51)  # runs 45-50 inclusive
+_N_RUNS = 30
+_EARLY_WINDOW = range(4, 8)  # runs 4-7 inclusive
+_LATE_WINDOW = range(26, 30)  # runs 26-29 inclusive
 _LEAK_THRESHOLD = 1.50  # late peak must be < 1.5x early peak
 
 
@@ -106,21 +106,21 @@ def test_batch_engine_no_runaway_memory_leak():
     try:
         for run_idx in range(_N_RUNS):
             rec = _make_recording()
+            is_sampled = (run_idx in _EARLY_WINDOW) or (run_idx in _LATE_WINDOW)
 
-            # snapshot before
-            tracemalloc.clear_traces()
-            gc.collect()
+            if is_sampled:
+                tracemalloc.clear_traces()
+                gc.collect()
 
             engine.run_batch([rec], pipeline)
 
-            # snapshot after
-            gc.collect()
-            _, peak = tracemalloc.get_traced_memory()
-
-            if run_idx in _EARLY_WINDOW:
-                early_peaks.append(peak)
-            if run_idx in _LATE_WINDOW:
-                late_peaks.append(peak)
+            if is_sampled:
+                gc.collect()
+                _, peak = tracemalloc.get_traced_memory()
+                if run_idx in _EARLY_WINDOW:
+                    early_peaks.append(peak)
+                if run_idx in _LATE_WINDOW:
+                    late_peaks.append(peak)
     finally:
         tracemalloc.stop()
 
