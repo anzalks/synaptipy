@@ -397,23 +397,17 @@ class ExplorerPlotCanvas(SynaptipyPlotCanvas):
         # Swap into the layout
         if parent_layout is not None and layout_pos is not None:
             parent_layout.removeWidget(old_widget)
-            old_widget.hide()
-            old_widget.setParent(None)
-            old_widget.deleteLater()
+            self._retire_graphics_widget(old_widget)
             row, col, rspan, cspan = layout_pos
             parent_layout.addWidget(new_widget, row, col, rspan, cspan)
         elif parent_layout is not None:
             # Fallback: simple replace
             parent_layout.removeWidget(old_widget)
-            old_widget.hide()
-            old_widget.setParent(None)
-            old_widget.deleteLater()
+            self._retire_graphics_widget(old_widget)
             parent_layout.addWidget(new_widget)
         else:
-            # No parent layout — just swap the reference
-            if old_widget:
-                old_widget.hide()
-                old_widget.deleteLater()
+            # No parent layout - just swap the reference
+            self._retire_graphics_widget(old_widget)
 
         self.widget = new_widget
 

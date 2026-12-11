@@ -213,7 +213,6 @@ def test_xrange_signal_contains_correct_channel_id(qapp, qtbot):
         }
         for cid, (xmin, xmax) in unique_ranges.items():
             canvas.channel_plots[cid].setXRange(xmin, xmax, padding=0)
-            qtbot.wait(10)
 
         # Every unique xmin we set should map to the correct cid
         received_map = {r: c for c, r in received}  # xmin -> emitted_cid

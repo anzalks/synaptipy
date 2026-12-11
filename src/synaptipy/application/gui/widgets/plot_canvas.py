@@ -28,6 +28,7 @@ class SynaptipyPlotCanvas(QtCore.QObject):
     # Signals for range changes
     x_range_changed = QtCore.Signal(str, object)  # (plot_id, range_tuple)
     y_range_changed = QtCore.Signal(str, object)  # (plot_id, range_tuple)
+    _OFFSCREEN_RETIRED_WIDGETS: list = []
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -395,6 +396,21 @@ class SynaptipyPlotCanvas(QtCore.QObject):
                 return True
         return False
 
+    @staticmethod
+    def _retire_graphics_widget(old_widget) -> None:
+        """Detach *old_widget* and schedule deletion (or retain safely in offscreen CI mode)."""
+        if old_widget is None:
+            return
+        try:
+            old_widget.hide()
+            old_widget.setParent(None)
+            if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+                SynaptipyPlotCanvas._OFFSCREEN_RETIRED_WIDGETS.append(old_widget)
+            else:
+                old_widget.deleteLater()
+        except RuntimeError:
+            pass
+
     def _replace_graphics_widget(self) -> None:
         """Replace ``self.widget`` with a fresh ``GraphicsLayoutWidget`` instance.
 
@@ -421,9 +437,7 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         new_widget.setBackground("white")
         try:
             self._detach_and_replace_in_layout(old_widget, new_widget)
-            old_widget.hide()
-            old_widget.setParent(None)
-            old_widget.deleteLater()
+            self._retire_graphics_widget(old_widget)
         except RuntimeError:
             pass
         self.widget = new_widget
