@@ -317,6 +317,13 @@ class TestPackagingConfigurations:
         assert "verify_ci.check_no_emojis()" in test_yml
         assert "python scripts/check_published_docs.py" in test_yml
         assert "python validation/validate_algorithms.py" in test_yml
+        assert "needs.lint.outputs.run_code == 'true'" in test_yml
+        assert "needs.lint.outputs.run_docker == 'true'" in test_yml
+        assert "needs.lint.outputs.run_latest_deps == 'true'" in test_yml
+        assert "bandit -r src/synaptipy/" in test_yml
+        assert "-m hidpi" in test_yml
+        assert "--nbval-lax" in test_yml
+        assert "schedule:" in test_yml
         assert "paper/scripts/" not in test_yml
         assert 'python-version: ["3.13"]' in release_yml
         assert 'python-version: "3.13"' in installer_yml

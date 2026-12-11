@@ -71,9 +71,13 @@ git push origin main && git push origin v0.1.9
 Pushing `main` and `vX.Y.Z` together coordinates all three GitHub Actions
 workflows cleanly:
 
-1. `test.yml` runs the cross-OS Python 3.13 matrix, dependency bounds, Bandit SAST,
-   High-DPI checks, notebooks, and wheel installation on `main`. Its `auto-tag`
-   job detects that `vX.Y.Z` already exists on `origin` and skips re-tagging.
+1. `test.yml` runs `lint` (including Bandit SAST, emoji, and published-docs
+   hygiene), the cross-OS Python 3.13 matrix (including HiDPI, notebooks, and
+   Docker-isolated MCP draft validation), Python 3.11 `minimum-viable` bounds,
+   `latest-dependencies` (triggered automatically because `bump_version.py`
+   updates `pyproject.toml`), and Python 3.11–3.13 `wheel-install` on `main`. Its
+   `auto-tag` job detects that `vX.Y.Z` already exists on `origin` and skips
+   re-tagging.
    (If you push `main` *without* pushing `vX.Y.Z`, `auto-tag` creates an
    annotated `vX.Y.Z` tag after CI succeeds and dispatches `installer.yml` and
    `release.yml` via `workflow_dispatch` with `dry_run=false`.)

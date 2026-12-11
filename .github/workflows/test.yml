@@ -5,6 +5,9 @@ on:
     branches: ["main", "master"]
   pull_request:
     branches: ["**"]
+  schedule:
+    # Weekly upstream scientific stack compatibility check (Mondays 06:00 UTC)
+    - cron: "0 6 * * 1"
   workflow_dispatch:
 
 concurrency:
@@ -17,16 +20,124 @@ permissions:
 
 jobs:
   lint:
-    name: Format and Lint
+    name: Format, Lint, and Security
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      run_code: ${{ steps.scope.outputs.run_code }}
+      run_docker: ${{ steps.scope.outputs.run_docker }}
+      run_latest_deps: ${{ steps.scope.outputs.run_latest_deps }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v6
         with:
           python-version: "3.13"
+
+      - name: Detect changed scopes
+        id: scope
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python - <<'PYTHON'
+          import os
+          import subprocess
+
+          event = os.environ.get("EVENT_NAME", "")
+          base_ref = os.environ.get("BASE_REF", "")
+          before = os.environ.get("EVENT_BEFORE", "")
+          head = os.environ.get("HEAD_SHA", "HEAD")
+
+          DOCS_ONLY_PREFIXES = (
+              "docs/",
+              "paper/",
+              "graphify-out/",
+              ".github/ISSUE_TEMPLATE/",
+              ".github/PULL_REQUEST_TEMPLATE/",
+          )
+          DOCS_ONLY_FILES = {
+              "README.md",
+              "CHANGELOG.md",
+              "CONTRIBUTING.md",
+              "CITATION.cff",
+              "CLAUDE.md",
+              ".readthedocs.yaml",
+          }
+          DOCKER_VALIDATOR_PREFIXES = (
+              "src/synaptipy/application/plugin_drafts/",
+              "src/synaptipy/templates/",
+          )
+          DOCKER_VALIDATOR_FILES = {
+              "src/synaptipy/application/plugin_manager.py",
+              "src/synaptipy/application/gui/dialogs/plugin_draft_dialog.py",
+              "src/synaptipy/core/analysis/contracts.py",
+              "src/synaptipy/core/analysis/registry.py",
+              "src/synaptipy/core/analysis/batch_engine.py",
+              "src/synaptipy/core/protocols.py",
+              "tests/application/test_plugin_drafts.py",
+              "pyproject.toml",
+              "requirements.txt",
+              "Dockerfile",
+              ".github/workflows/test.yml",
+          }
+          DEP_SPEC_FILES = {
+              "pyproject.toml",
+              "requirements.txt",
+              "environment.yml",
+              ".github/workflows/test.yml",
+          }
+
+          def git_diff_paths():
+              try:
+                  if event == "pull_request" and base_ref:
+                      subprocess.run(["git", "fetch", "--no-tags", "origin", base_ref], check=True)
+                      out = subprocess.check_output(
+                          ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"], text=True
+                      )
+                      return [line.strip() for line in out.splitlines() if line.strip()]
+                  if event == "push" and before and set(before) != {"0"}:
+                      out = subprocess.check_output(
+                          ["git", "diff", "--name-only", f"{before}..{head}"], text=True
+                      )
+                      return [line.strip() for line in out.splitlines() if line.strip()]
+              except subprocess.SubprocessError:
+                  return None
+              return None
+
+          def is_docs_only(path: str) -> bool:
+              return path in DOCS_ONLY_FILES or path.startswith(DOCS_ONLY_PREFIXES)
+
+          def touches_docker_validator(path: str) -> bool:
+              return path in DOCKER_VALIDATOR_FILES or path.startswith(DOCKER_VALIDATOR_PREFIXES)
+
+          if event == "schedule":
+              run_code, run_docker, run_latest_deps = False, False, True
+          elif event == "workflow_dispatch":
+              run_code, run_docker, run_latest_deps = True, True, True
+          else:
+              changed = git_diff_paths()
+              if not changed:
+                  # Fail-open when diff range is unavailable (e.g. initial branch push)
+                  run_code, run_docker, run_latest_deps = True, True, (event != "pull_request")
+              elif all(is_docs_only(p) for p in changed):
+                  run_code, run_docker, run_latest_deps = False, False, False
+              else:
+                  run_code = True
+                  run_docker = (event == "push") or any(touches_docker_validator(p) for p in changed)
+                  run_latest_deps = any(p in DEP_SPEC_FILES for p in changed)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"run_code={'true' if run_code else 'false'}\n")
+              fh.write(f"run_docker={'true' if run_docker else 'false'}\n")
+              fh.write(f"run_latest_deps={'true' if run_latest_deps else 'false'}\n")
+          print(f"Scope: event={event} run_code={run_code} run_docker={run_docker} run_latest_deps={run_latest_deps}")
+          PYTHON
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
@@ -36,10 +147,10 @@ jobs:
             requirements.txt
             pyproject.toml
 
-      - name: Install lint tools
+      - name: Install lint and security tools
         run: |
           PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-          uv pip install --system --python "$PY_EXE" flake8 'black~=26.1' 'isort~=8.0'
+          uv pip install --system --python "$PY_EXE" flake8 'black~=26.1' 'isort~=8.0' bandit
 
       - name: Check formatting with black and isort
         run: |
@@ -56,8 +167,18 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'scripts'); import verify_ci; sys.exit(0 if verify_ci.check_no_emojis() else 1)"
           python scripts/check_published_docs.py
 
+      - name: Run Bandit security scan (fail on HIGH severity)
+        run: |
+          bandit -r src/synaptipy/ \
+            -c bandit.yaml \
+            --severity-level high \
+            --confidence-level low \
+            --format txt
+
   test:
     name: Test and Lint
+    needs: lint
+    if: needs.lint.outputs.run_code == 'true'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -109,7 +230,7 @@ jobs:
         xvfb-run python -m pytest -p faulthandler --cov=src/synaptipy --cov-report=term-missing --cov-report=xml --cov-fail-under=90
 
     - name: Run fixed plugin drafts in the isolated validator
-      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' && needs.lint.outputs.run_docker == 'true'
       env:
         SYNAPTIPY_TEST_DOCKER: '1'
       run: |
@@ -120,6 +241,24 @@ jobs:
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
       run: |
         python validation/validate_algorithms.py
+
+    - name: Run marked high-DPI plot checks
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+      timeout-minutes: 8
+      env:
+        QT_QPA_PLATFORM: offscreen
+        QT_SCALE_FACTOR: "2"
+      run: |
+        xvfb-run python -m pytest -p faulthandler -m hidpi --no-cov -v --tb=short
+
+    - name: Test example notebooks
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+      timeout-minutes: 12
+      env:
+        QT_QPA_PLATFORM: offscreen
+        MPLBACKEND: Agg
+      run: |
+        xvfb-run python -m pytest --no-cov --nbval-lax --maxfail=1 examples/ -v --tb=short
 
     - name: Run tests (parallel core + offscreen GUI/integration)
       if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
@@ -154,91 +293,10 @@ jobs:
         disable_search: true      # prevent auto-discovery of python-coverage-comment-action.txt
         verbose: true             # surface any path-matching or processing errors
 
-  # A small, explicitly marked set of layout/plot checks. This avoids
-  # repeating every GUI test under a different scale factor while retaining a
-  # reliable regression gate for Qt's high-DPI rendering path.
-  hidpi:
-    name: High-DPI plot checks
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v5
-    - uses: actions/setup-python@v6
-      with:
-        python-version: "3.13"
-    - name: Set up uv
-      uses: astral-sh/setup-uv@v7
-      with:
-        enable-cache: true
-        cache-dependency-glob: |
-          requirements.txt
-          pyproject.toml
-    - name: Install Linux display dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
-          libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 \
-          libxcb-xfixes0 libegl1 libxcb-cursor0
-    - name: Install test dependencies
-      run: |
-        PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-        if [ -f requirements.txt ]; then uv pip install --system --python "$PY_EXE" -r requirements.txt; fi
-        uv pip install --system --python "$PY_EXE" pytest pytest-qt pytest-mock pytest-cov matplotlib
-        uv pip install --system --python "$PY_EXE" -e .
-    - name: Run marked high-DPI tests
-      timeout-minutes: 8
-      env:
-        QT_QPA_PLATFORM: offscreen
-        QT_SCALE_FACTOR: "2"
-      run: |
-        xvfb-run python -m pytest -p faulthandler -m hidpi --no-cov -v --tb=short
-
-  # Notebook validation is independent of the application matrix so a slow
-  # tutorial execution never conceals a completed core test result.
-  notebooks:
-    name: Example notebooks
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v5
-    - uses: actions/setup-python@v6
-      with:
-        python-version: "3.13"
-    - name: Set up uv
-      uses: astral-sh/setup-uv@v7
-      with:
-        enable-cache: true
-        cache-dependency-glob: |
-          requirements.txt
-          pyproject.toml
-    - name: Install Linux display dependencies
-      run: |
-        sudo apt-get update
-        sudo apt-get install -y xvfb libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 \
-          libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 libxcb-xinerama0 \
-          libxcb-xfixes0 libegl1 libxcb-cursor0
-    - name: Install notebook dependencies
-      run: |
-        PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-        if [ -f requirements.txt ]; then uv pip install --system --python "$PY_EXE" -r requirements.txt; fi
-        uv pip install --system --python "$PY_EXE" pytest pytest-qt pytest-mock pytest-cov nbval matplotlib
-        uv pip install --system --python "$PY_EXE" -e .
-    - name: Test example notebooks
-      timeout-minutes: 12
-      env:
-        QT_QPA_PLATFORM: offscreen
-        MPLBACKEND: Agg
-      run: |
-        xvfb-run python -m pytest --no-cov --nbval-lax --maxfail=1 examples/ -v --tb=short
-
   wheel-install:
     name: Build and install wheel
+    needs: lint
+    if: needs.lint.outputs.run_code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -304,6 +362,8 @@ jobs:
   # ---------------------------------------------------------------------------
   minimum-viable:
     name: Minimum-viable (Python 3.11, lower-bound deps)
+    needs: lint
+    if: needs.lint.outputs.run_code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -363,51 +423,15 @@ jobs:
           --timeout=90 -q --tb=short --no-cov
 
   # ---------------------------------------------------------------------------
-  # Security: Bandit static analysis for HIGH-severity vulnerabilities.
-  # Scoped to a single matrix slot to keep CI time cheap.
-  # Fails if any HIGH-severity issue is found (B2/B3 SAST checks).
-  # LOW / MEDIUM findings are reported but do not block the build.
-  # ---------------------------------------------------------------------------
-  security:
-    name: Security scan (Bandit)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: bash
-    steps:
-    - uses: actions/checkout@v5
-
-    - name: Set up Python 3.13
-      uses: actions/setup-python@v6
-      with:
-        python-version: "3.13"
-
-    - name: Set up uv
-      uses: astral-sh/setup-uv@v7
-      with:
-        enable-cache: true
-
-    - name: Install Bandit
-      run: |
-        PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-        uv pip install --system --python "$PY_EXE" bandit
-
-    - name: Run Bandit (fail on HIGH severity)
-      run: |
-        bandit -r src/synaptipy/ \
-          -c bandit.yaml \
-          --severity-level high \
-          --confidence-level low \
-          --format txt
-
-  # ---------------------------------------------------------------------------
   # Latest-dependency slot: newest supported scientific stack. PySide6 remains
   # pinned because its version is an application compatibility requirement.
-  # This is a required release gate alongside the minimum-bound dependency job.
+  # Runs on weekly schedule, manual dispatch, and PRs/pushes modifying dependency specs
+  # so floating upstream PyPI releases never randomly block unrelated bugfix PRs.
   # ---------------------------------------------------------------------------
   latest-dependencies:
     name: Latest dependencies (Python 3.13)
+    needs: lint
+    if: needs.lint.outputs.run_latest_deps == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -479,8 +503,16 @@ jobs:
   auto-tag:
     name: Auto-tag release
     runs-on: ubuntu-latest
-    needs: [lint, test, minimum-viable, latest-dependencies, security, hidpi, notebooks, wheel-install]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [lint, test, minimum-viable, latest-dependencies, wheel-install]
+    if: >-
+      always() &&
+      github.ref == 'refs/heads/main' &&
+      github.event_name == 'push' &&
+      needs.lint.result == 'success' &&
+      needs.test.result == 'success' &&
+      needs.minimum-viable.result == 'success' &&
+      needs.wheel-install.result == 'success' &&
+      (needs.latest-dependencies.result == 'success' || needs.latest-dependencies.result == 'skipped')
     permissions:
       contents: write
       actions: write
