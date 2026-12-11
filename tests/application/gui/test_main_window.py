@@ -238,6 +238,26 @@ def test_cancelled_plugin_reload_keeps_current_analyser_ui(main_window):
     assert applied is False
 
 
+def test_reviewed_draft_reloads_plugins_and_refreshes_analyser(main_window):
+    """Desktop approval reuses the plugin reload and Analyser refresh path."""
+    from PySide6.QtWidgets import QDialog
+
+    with (
+        patch("synaptipy.application.gui.dialogs.plugin_draft_dialog.PluginDraftDialog") as dialog_class,
+        patch.object(main_window.settings, "value", return_value=True),
+        patch("synaptipy.application.plugin_manager.PluginManager.reload_plugins", return_value=[]) as reload_plugins,
+        patch.object(main_window.analyser_tab, "rebuild_analysis_tabs") as rebuild_tabs,
+    ):
+        dialog = dialog_class.return_value
+        dialog.exec.return_value = QDialog.DialogCode.Accepted
+        dialog.installed_path = Path("two_window_voltage.py")
+        main_window._review_plugin_drafts()
+
+    dialog_class.assert_called_once_with(main_window, plugins_enabled=True)
+    reload_plugins.assert_called_once_with(enabled=True)
+    rebuild_tabs.assert_called_once_with()
+
+
 def test_downloaded_plugins_hot_load_when_enabled(main_window):
     """A completed example-plugin download must activate without a restart."""
     with (

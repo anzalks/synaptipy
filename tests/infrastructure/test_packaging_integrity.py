@@ -190,6 +190,22 @@ class TestPackagingConfigurations:
             assert required_token in spec
         assert 'datas += [("examples/plugins", "synaptipy/examples/plugins")]' not in spec
 
+    def test_mcp_server_is_a_wheel_extra_with_bundled_client_configs(self):
+        """Keep the MCP server available independently of the desktop runtime."""
+        import json
+        import tomllib
+
+        project = tomllib.loads(_read("pyproject.toml"))["project"]
+        assert project["scripts"]["synaptipy-mcp"] == "synaptipy.application.plugin_drafts.server:main"
+        assert not any(dependency.startswith("mcp") for dependency in project["dependencies"])
+        assert any(dependency.startswith("mcp") for dependency in project["optional-dependencies"]["mcp"])
+        assert "synaptipy[mcp]" in project["optional-dependencies"]["dev"]
+        resources = "src/synaptipy/templates/mcp"
+        desktop = json.loads(_read(f"{resources}/claude-gemini.json"))
+        codex = tomllib.loads(_read(f"{resources}/codex.toml"))
+        assert desktop["mcpServers"]["synaptipy"]["command"].endswith("/synaptipy-mcp")
+        assert codex["mcp_servers"]["synaptipy"]["command"] == desktop["mcpServers"]["synaptipy"]["command"]
+
     def test_windows_inno_setup_enforces_64bit_mode_and_clean_upgrade(self):
         iss = _read("installer/windows_setup.iss")
 

@@ -13,6 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added `synaptipy-mcp` to draft analysis plugins with a local assistant, validate
+  them against synthetic traces in Docker, and review and install passing
+  revisions through **Help > Review Plugin Drafts**.
+
 - Exposed `Butterworth`, `Bessel` (`-3 dB` magnitude-normalized), and `Gaussian` filter topologies on Lowpass, Highpass, and Bandpass controls and added `Harmonic Comb` (`comb_filter`) to `PreprocessingWidget` for full GUI-to-batch preprocessing parity, plus `ui_params` schemas on all registered preprocessors in `synaptipy.core.analysis.preprocessing`.
 - Added `max_workers="auto"` workload-aware sequential fallback and file-count worker capping in `BatchAnalysisEngine._effective_worker_count`, macOS OpenGL deprecation guidance in `PreferencesDialog`, and `scripts/build_blind_extended_data.py` for generating anonymized double-blind review archives (`Extended Data 1`).
 

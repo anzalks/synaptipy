@@ -10,6 +10,10 @@ to register themselves via decorators, enabling flexible pipeline configuration.
 import logging
 from typing import Any, Callable, Dict, Optional, Set
 
+from .contracts import ANALYSIS_RESULT_SCHEMA_VERSION, AnalysisResult
+
+ANALYSIS_PLUGIN_API_VERSION = 1
+
 log = logging.getLogger(__name__)
 
 
@@ -74,7 +78,8 @@ class AnalysisRegistry:
         def decorator(func: Callable) -> Callable:
             effective_name = name
             if effective_name in cls._registry:
-                if effective_name in cls._core_analyses:
+                is_core_reimport = getattr(func, "__module__", "").startswith("synaptipy.core.analysis.")
+                if effective_name in cls._core_analyses and not is_core_reimport:
                     # Plugin is trying to shadow a core analysis: rename the plugin
                     # by appending an integer suffix to prevent silent overwrite.
                     log.critical(
@@ -107,8 +112,8 @@ class AnalysisRegistry:
             # Registered analyses are a versioned plugin boundary.  The
             # runtime accepts convenient implementation return values, but its
             # consumers always receive AnalysisResult schema v1.
-            meta.setdefault("api_version", 1)
-            meta.setdefault("result_schema_version", 1)
+            meta.setdefault("api_version", ANALYSIS_PLUGIN_API_VERSION)
+            meta.setdefault("result_schema_version", ANALYSIS_RESULT_SCHEMA_VERSION)
             cls._metadata[effective_name] = meta
             # Store deep copy as factory default
             cls._original_metadata[effective_name] = copy.deepcopy(meta)
@@ -159,8 +164,6 @@ class AnalysisRegistry:
         result = func(*args, **kwargs)
         if cls.get_metadata(name).get("type") == "preprocessing":
             return result
-        from synaptipy.core.analysis.contracts import AnalysisResult
-
         return AnalysisResult.from_raw(name, result)
 
     @classmethod

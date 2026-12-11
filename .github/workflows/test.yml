@@ -94,7 +94,7 @@ jobs:
         if [ -f requirements.txt ]; then uv pip install --system --python "$PY_EXE" -r requirements.txt; fi
         uv pip install --system --python "$PY_EXE" \
           pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist nbval matplotlib
-        uv pip install --system --python "$PY_EXE" -e .
+        uv pip install --system --python "$PY_EXE" -e ".[mcp]"
 
     - name: Run tests with coverage (canonical Linux 3.13 gate)
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
@@ -102,6 +102,14 @@ jobs:
         QT_QPA_PLATFORM: offscreen
       run: |
         xvfb-run python -m pytest -p faulthandler --cov=src/synaptipy --cov-report=term-missing --cov-report=xml --cov-fail-under=90
+
+    - name: Run fixed plugin drafts in the isolated validator
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+      env:
+        SYNAPTIPY_TEST_DOCKER: '1'
+      run: |
+        synaptipy-mcp --prepare-validator
+        python -m pytest -q --timeout=90 tests/application/test_plugin_drafts.py
 
     - name: Run tests (parallel core + offscreen GUI/integration)
       if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
@@ -245,6 +253,34 @@ jobs:
         /tmp/synaptipy-wheel-test/bin/python -m pip install --upgrade pip
         /tmp/synaptipy-wheel-test/bin/python -m pip install dist/*.whl
         /tmp/synaptipy-wheel-test/bin/python -c "import synaptipy; print(synaptipy.__version__)"
+
+    - name: Check the wheel-installed MCP server
+      run: |
+        wheels=(dist/*.whl)
+        /tmp/synaptipy-wheel-test/bin/python -m pip install "${wheels[0]}[mcp]"
+        /tmp/synaptipy-wheel-test/bin/synaptipy-mcp --version
+        /tmp/synaptipy-wheel-test/bin/python -I - <<'PYTHON'
+        import anyio
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        from synaptipy import __version__
+
+        async def check():
+            launch = StdioServerParameters(command="/tmp/synaptipy-wheel-test/bin/synaptipy-mcp")
+            with anyio.fail_after(20):
+                async with stdio_client(launch) as (read, write), ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+                    assert {tool.name for tool in tools.tools} == {
+                        "get_plugin_context", "save_plugin_draft", "validate_plugin_draft",
+                    }
+                    result = await session.call_tool("get_plugin_context", {"measurement": "two-window voltage"})
+                    assert not result.isError, result
+                    assert result.structuredContent["synaptipy_version"] == __version__
+                    assert "baseline_start" in result.structuredContent["example"]["source"]
+
+        anyio.run(check)
+        PYTHON
 
   # ---------------------------------------------------------------------------
   # Minimum-viable slot: oldest supported Python + pinned lower-bound versions.

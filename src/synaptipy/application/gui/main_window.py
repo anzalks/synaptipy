@@ -332,6 +332,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.example_plugins_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
         self.example_plugins_action.triggered.connect(self._show_plugin_download_banner)
 
+        review_drafts_action = help_menu.addAction("Review Plugin &Drafts...")
+        review_drafts_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
+        review_drafts_action.triggered.connect(self._review_plugin_drafts)
+
         log.debug("Menu bar and status bar setup complete.")
 
         # --- Keyboard Shortcuts for File Navigation ---
@@ -834,6 +838,22 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             log.error(f"Failed to show preferences dialog: {e}")
             QtWidgets.QMessageBox.critical(self, "Error", f"Failed to open preferences:\n{e}")
+
+    def _review_plugin_drafts(self) -> None:
+        from synaptipy.application.gui.dialogs.plugin_draft_dialog import PluginDraftDialog
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        dialog = PluginDraftDialog(self, plugins_enabled=self.settings.value("enable_plugins", True, type=bool))
+        if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return
+
+        path = dialog.installed_path
+        reloaded = self._on_plugins_toggled(True)
+        function = AnalysisRegistry.get_function(path.stem) if reloaded else None
+        if getattr(function, "__module__", None) == f"synaptipy_plugin_{path.stem}":
+            self.status_bar.showMessage(f"Loaded {path.name} in the Analyser.", 8000)
+        else:
+            self.status_bar.showMessage(f"Installed {path.name}. Check the plugin reload report for details.", 8000)
 
     @QtCore.Slot(bool)
     def _on_plugins_toggled(self, enabled: bool) -> bool:

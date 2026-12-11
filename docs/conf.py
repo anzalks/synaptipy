@@ -232,6 +232,7 @@ linkcheck_ignore = [
     r"https://pubs\.acs\.org/",  # ACS - blocks crawlers with 403
     r"https://direct\.mit\.edu/",  # MIT Press - blocks crawlers with 403
     r"https://journals\.physiology\.org/",  # APS - blocks crawlers with 403
+    r"https://www\.physiology\.org/",  # APS (new redirect host) - blocks crawlers with 403
     r"https://elifesciences\.org/",  # eLife - blocks crawlers with 406
     r"https://physoc\.onlinelibrary\.wiley\.com/",  # Wiley/J.Physiol - blocks crawlers with 403
     r"https://www\.jneurosci\.org/",  # JNeurosci - blocks crawlers with 403
@@ -250,6 +251,7 @@ linkcheck_ignore = [
     r"https://doi\.org/10\.3389/fninf\.2014\.00010",  # Frontiers - read timeout to crawlers
     r"https://doi\.org/10\.1146/annurev\.",  # Annual Reviews - 403 to crawlers
     r"https://doi\.org/10\.1049/pi-3\.1949\.0101",  # IET Digital Library - 403 to crawlers
+    r"https://doi\.org/10\.1152/",  # APS (www.physiology.org) - 403 to crawlers
 ]
 # Allow redirects without treating them as broken (DOI resolvers always redirect)
 linkcheck_allowed_redirects = {

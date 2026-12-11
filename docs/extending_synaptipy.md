@@ -9,6 +9,8 @@ the GUI Analyser and headless batch engine.
 
 ## Table of Contents
 
+[Draft plugins with a local assistant](#draft-plugins-with-a-local-assistant)
+
 1. [Overview - How the Plugin System Works](#1-overview-how-the-plugin-system-works)
 2. [Getting Started - Your First Plugin in 5 Minutes](#2-getting-started-your-first-plugin-in-5-minutes)
 3. [The Plugin File - Anatomy of a Custom Analysis](#3-the-plugin-file-anatomy-of-a-custom-analysis)
@@ -167,6 +169,71 @@ channel name. `supported_channel_units` prevents a unit-specific plugin (such as
 a picocoulomb charge integral) from executing on an incompatible channel.
 
 ---
+
+## Draft plugins with a local assistant
+
+Install Synaptipy with the MCP extra in a Python 3.13 environment on the
+workstation. Use the same Synaptipy version in the desktop app and MCP server.
+
+```bash
+python -m pip install "synaptipy[mcp]"
+synaptipy-mcp --prepare-validator
+```
+
+The second command requires a running local Docker engine in Linux container
+mode. Run it again after upgrading Synaptipy. The image uses the installed
+Synaptipy code and resolves its scientific dependencies for Linux. Validation
+uses a fresh container with no network or workstation mounts. Drafts and reports
+are stored in `~/.synaptipy/plugin_drafts/`. A passing report records results
+from the supplied synthetic cases. Review the measurement definition and source
+before approving installation.
+
+Replace the example command in the configurations below with the absolute path
+to `synaptipy-mcp` (`Scripts/synaptipy-mcp.exe` in a Windows virtual environment).
+
+Use this JSON entry in Claude Desktop under **Settings > Developer > Edit Config**
+or in the Gemini CLI settings file at `~/.gemini/settings.json`. Merge it into the
+existing `mcpServers` object if one is present.
+[Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop) ·
+[Gemini CLI MCP setup](https://geminicli.com/docs/tools/mcp-server/)
+
+```{literalinclude} ../src/synaptipy/templates/mcp/claude-gemini.json
+:language: json
+```
+
+In ChatGPT desktop, add a STDIO server under **Settings > MCP servers**, or use
+the TOML entry below in `~/.codex/config.toml` for Codex CLI.
+[ChatGPT and Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+
+```{literalinclude} ../src/synaptipy/templates/mcp/codex.toml
+:language: toml
+```
+
+Restart the client and confirm the server is listed. Use `/mcp` in ChatGPT
+desktop, `codex mcp list` in the Codex CLI, or `/mcp list` in a trusted Gemini
+CLI workspace.
+
+The local release uses standard I/O. Connecting from a browser would require
+a reachable, authenticated MCP endpoint and delivery of the reviewed draft to
+the workstation. [ChatGPT connection guide](https://developers.openai.com/plugins/build/app-quickstart)
+
+Try this prompt in the connected assistant.
+
+> Use the Synaptipy tools to draft a plugin that subtracts the mean voltage in
+> a baseline window from the mean voltage in a response window. Use mV and
+> sweep-relative seconds. Make both windows draggable with `baseline_start`,
+> `baseline_end`, `response_start`, and `response_end`. Test a −65 mV baseline
+> and a −59 mV response with an expected +6 mV, then move the response window
+> onto the baseline and expect 0 mV. Validate the draft and show me the actual
+> registry and batch measurements and the result of the ΔF/F unit check.
+
+In Synaptipy, open **Help > Review Plugin Drafts** and select the draft named
+by the assistant. Review the definition, Python source, and validation report,
+then select **Install Reviewed Revision**. The plugin file goes into
+`~/.synaptipy/plugins/` and the Analyser refreshes through the normal plugin reload
+path. Custom Plugins must be enabled in Preferences. Check the installed
+analysis on a voltage trace by dragging the response window onto the baseline
+and observing the updated controls and 0 mV result.
 
 ## 2. Getting Started - Your First Plugin in 5 Minutes
 

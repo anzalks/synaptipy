@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "synaptipy": {
+      "command": "/absolute/path/to/synaptipy-mcp",
+      "args": []
+    }
+  }
+}

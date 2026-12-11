@@ -1,3 +1,5 @@
+import copy
+
 import pytest
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
@@ -8,14 +10,22 @@ from synaptipy.core.analysis.registry import AnalysisRegistry
 @pytest.fixture(autouse=True)
 def clear_registry():
     saved_registry = dict(AnalysisRegistry._registry)
-    saved_metadata = dict(AnalysisRegistry._metadata)
+    saved_metadata = copy.deepcopy(AnalysisRegistry._metadata)
+    saved_original = copy.deepcopy(AnalysisRegistry._original_metadata)
+    saved_core = set(AnalysisRegistry._core_analyses)
     AnalysisRegistry._registry.clear()
     AnalysisRegistry._metadata.clear()
+    AnalysisRegistry._original_metadata.clear()
+    AnalysisRegistry._core_analyses.clear()
     yield
     AnalysisRegistry._registry.clear()
     AnalysisRegistry._metadata.clear()
+    AnalysisRegistry._original_metadata.clear()
+    AnalysisRegistry._core_analyses.clear()
     AnalysisRegistry._registry.update(saved_registry)
     AnalysisRegistry._metadata.update(saved_metadata)
+    AnalysisRegistry._original_metadata.update(saved_original)
+    AnalysisRegistry._core_analyses.update(saved_core)
 
 
 def test_register_with_metadata():
@@ -166,12 +176,17 @@ def test_registry_only_import_does_not_populate():
 
     import synaptipy.core.analysis.registry as reg_mod
 
-    importlib.reload(reg_mod)
+    orig_cls = reg_mod.AnalysisRegistry
+    try:
+        importlib.reload(reg_mod)
+        registered = reg_mod.AnalysisRegistry.list_registered()
+    finally:
+        # Restore the canonical AnalysisRegistry class reference on the module so
+        # subsequent tests that dynamically load plugins register into the same
+        # singleton class imported across the application.
+        reg_mod.AnalysisRegistry = orig_cls
 
-    registered = AnalysisRegistry.list_registered()
     # Registry class itself never registers anything; only analysis modules do.
-    # Any entries here were added by other tests that run before this fixture
-    # clears — but the autouse fixture guarantees a clean slate.
     builtin_overlap = set(registered) & EXPECTED_BUILTIN_ANALYSES
     assert not builtin_overlap, (
         f"Expected empty registry after registry-only import, "

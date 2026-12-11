@@ -1,0 +1,3 @@
+[mcp_servers.synaptipy]
+command = "/absolute/path/to/synaptipy-mcp"
+tool_timeout_sec = 60

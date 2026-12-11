@@ -67,10 +67,12 @@ Changelog = "https://github.com/anzalks/synaptipy/blob/main/CHANGELOG.md"
 Source = "https://github.com/anzalks/synaptipy"
 
 [project.optional-dependencies]
+mcp = ["mcp>=1.12,<2"]
 formats = [
     "pyabf>=2.3.8",
 ]
 dev = [
+    "synaptipy[mcp]",
     "pytest>=7.0.0",
     "pytest-qt>=4.0.0",
     "pytest-mock",
@@ -100,6 +102,7 @@ docs = [
 [project.scripts]
 synaptipy = "synaptipy.__main__:main"
 synaptipy-batch = "synaptipy.application.cli.main:main"
+synaptipy-mcp = "synaptipy.application.plugin_drafts.server:main"
 
 [tool.setuptools]
 # Package only the explicitly listed run-time assets below.  Leaving this at

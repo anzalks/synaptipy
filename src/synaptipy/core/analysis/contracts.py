@@ -13,6 +13,38 @@ from typing import Any, Dict, List, Mapping
 
 ANALYSIS_RESULT_SCHEMA_VERSION = 1
 
+# Aligned metric aliases recognized by the Analyser per-event table.
+PER_EVENT_COLUMN_SPECS = (
+    ("Peak Time (s)", ("peak_times", "event_times", "spike_times", "_event_times", "_peak_times")),
+    ("Peak", ("event_peaks", "spike_voltages", "_event_peaks", "_peak_amps")),
+    ("Baseline", ("event_baselines", "_local_baselines")),
+    (
+        "Amplitude",
+        (
+            "event_local_amplitudes",
+            "event_amplitudes",
+            "spike_amplitudes",
+            "response_amplitudes",
+            "amplitudes",
+            "_local_amplitudes",
+        ),
+    ),
+    ("Fitted Amp", ("event_fitted_amplitudes",)),
+    ("Summated Peak", ("event_raw_summated_peaks",)),
+    ("Peeled Peak (Rest)", ("event_peeled_rest_peaks",)),
+    ("Summated Time (s)", ("event_raw_summated_times_s",)),
+    ("Stim->Peak (ms)", ("event_stim_to_peak_ms",)),
+    ("Onset->Peak (ms)", ("event_onset_to_peak_ms",)),
+    ("Rise 10-90 (ms)", ("event_rise_times_ms",)),
+    ("Tau Rise (ms)", ("event_tau_rise_ms",)),
+    ("Decay 90-10 (ms)", ("event_decay_times_ms",)),
+    ("Tau Decay (ms)", ("event_tau_decay_ms",)),
+    ("Tau Fast (ms)", ("event_tau_fast_ms",)),
+    ("Tau Slow (ms)", ("event_tau_slow_ms",)),
+    ("FWHM (ms)", ("event_fwhm_ms",)),
+    ("AUC", ("event_aucs", "event_charges")),
+)
+
 
 @dataclass
 class AnalysisResult:

@@ -127,6 +127,8 @@ icon_path = os.path.join("src", "synaptipy", "resources", "icons", f"logo{icon_e
 # packages present in the CI build environment while keeping full scipy/numpy
 # scientific subpackages bundled for custom user plugins (~/.synaptipy/plugins).
 _EXCLUDED_MODULES = [
+    # The standalone desktop reviews local drafts. The pip MCP extra provides the server.
+    "mcp",
     "tkinter",
     "_tkinter",
     "pytest",
