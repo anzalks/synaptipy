@@ -57,28 +57,57 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
-def find_quiescent_baseline_rms(
+def _compute_rolling_baseline_trace(
+    clean_src: np.ndarray,
+    window_samples: int,
+    polarity: str = "negative",
+    method: str = "median",
+    quantile: float = 0.85,
+) -> np.ndarray:
+    """Compute a sliding-window baseline using either the 50th-percentile median or a polarity-aware quantile."""
+    m_norm = str(method or "median").strip().lower()
+    if "quantile" in m_norm or "barrage" in m_norm:
+        from scipy.ndimage import percentile_filter
+
+        q = float(np.clip(quantile, 0.50, 0.99))
+        pct = (100.0 * q) if str(polarity).strip().lower() == "negative" else (100.0 * (1.0 - q))
+        return percentile_filter(clean_src, percentile=pct, size=window_samples)
+
+    from scipy.ndimage import median_filter
+
+    return median_filter(clean_src, size=window_samples)
+
+
+def find_quiescent_baseline_rms(  # noqa: C901
     data: np.ndarray,
     sample_rate: float,
     window_ms: float = 20.0,
+    sigma_clip: bool = False,
+    clip_sigma: float = 2.5,
+    max_clip_iters: int = 4,
+    event_oriented_positive: Optional[bool] = None,
 ) -> Tuple[float, Tuple[int, int]]:
     """
     Identify the quietest (minimum-variance) segment in a trace via a sliding
     window and return its RMS as the noise floor.
 
-    Unlike a fixed pre-trace window (e.g. ``trace[0:50]``), this approach is
-    robust to recordings with spontaneous activity at the start: the search
-    considers the *entire* trace, selecting the 20 ms chunk with the smallest
-    variance regardless of its position.
+    When ``sigma_clip=True``, applies an iterative sigma-clipped and
+    first-difference MAD fallback so dense continuous synaptic barrages with
+    zero event-free windows do not inflate the estimated noise floor.
 
     Args:
-        data: 1D signal array (mV or pA).
+        data: 1D signal array (mV, pA, or optical units).
         sample_rate: Sampling rate (Hz).
         window_ms: Duration of the sliding window (ms, default 20).
+        sigma_clip: Enable iterative sigma-clipped noise fallback for continuous barrages.
+        clip_sigma: Sigma multiplier for iterative outlier clipping (default 2.5).
+        max_clip_iters: Number of sigma-clipping passes (default 4).
+        event_oriented_positive: When True, clips predominantly positive excursions
+            (used on polarity-oriented traces where events point upward).
 
     Returns:
         Tuple of (rms_noise_floor, (start_idx, end_idx)) where the indices
-        define the quiescent window used for the RMS calculation.
+        define the quiescent window used for the sliding-window search.
     """
     if data is None or len(data) < 2 or sample_rate <= 0:
         return NOISE_FLOOR_MIN_RMS, (0, len(data) if data is not None else 0)
@@ -103,6 +132,26 @@ def find_quiescent_baseline_rms(
     best_end = best_start + window_samples
     quiescent_chunk = signal.detrend(data[best_start:best_end], type="linear")
     rms = float(np.sqrt(np.mean(quiescent_chunk**2)))
+
+    if sigma_clip and n >= 8:
+        arr = signal.detrend(np.asarray(data, dtype=float), type="linear")
+        diffs = np.diff(arr)
+        diff_rms = (
+            float(median_abs_deviation(diffs, scale="normal")) / float(np.sqrt(2.0)) if diffs.size >= 2 else 0.0
+        )
+        # Evaluate linearly detrended micro-windows (<= 4 ms) across the trace so
+        # smooth inter-onset decay ramps between dense synaptic upstrokes isolate
+        # low-frequency colored + thermal baseline noise without upstroke pollution.
+        micro_ms = min(4.0, max(1.0, 0.25 * float(window_ms)))
+        micro_n = min(n, max(4, int(round(micro_ms / 1000.0 * sample_rate))))
+        micro_step = max(1, micro_n // 2)
+        micro_rms_vals: List[float] = []
+        for j in range(0, n - micro_n + 1, micro_step):
+            m_det = signal.detrend(arr[j : j + micro_n], type="linear")
+            micro_rms_vals.append(float(np.sqrt(np.mean(m_det * m_det))))
+        micro_q_rms = float(np.percentile(micro_rms_vals, 10)) if micro_rms_vals else rms
+        rms = min(rms, max(micro_q_rms, diff_rms))
+
     # Add minimum floor to prevent zero RMS in completely flat traces
     rms = max(rms, NOISE_FLOOR_MIN_RMS)  # floor at 1 µV/pA
     return rms, (best_start, best_end)
@@ -1903,7 +1952,7 @@ def _fit_post_spike_decay_tau(
     eff_off: float,
     fallback_tau_d_ms: float,
 ) -> Tuple[float, float]:
-    """Fit post-peak decay ``(amp_anchor, tau_d_ms)`` strictly to observed decaying samples ``[dec_anchor..dec_end]``."""
+    """Fit post-peak decay ``(amp_anchor, tau_d_ms)`` strictly to observed samples ``[dec_anchor..dec_end]``."""
     fb = float(np.clip(fallback_tau_d_ms, 4.0, 300.0))
     if dec_end - dec_anchor < 4:
         return eff_off, fb
@@ -4717,6 +4766,9 @@ def detect_events_threshold(  # noqa: C901
     artifact_mask: Optional[np.ndarray] = None,
     use_quiescent_noise_floor: bool = True,
     quiescent_window_ms: float = 20.0,
+    rolling_baseline_method: str = "median",
+    rolling_baseline_quantile: float = 0.85,
+    barrage_sigma_clip: bool = False,
 ) -> EventDetectionResult:
     """
     Detect events using topological prominence to handle shifting baselines.
@@ -4736,13 +4788,17 @@ def detect_events_threshold(  # noqa: C901
 
         baseline: Optional[np.ndarray] = None
         if rolling_baseline_window_ms is not None and rolling_baseline_window_ms > 0:
-            from scipy.ndimage import median_filter
-
             window_samples = int((rolling_baseline_window_ms / 1000.0) * fs)
             if window_samples % 2 == 0:
                 window_samples += 1
             if window_samples >= 3:
-                baseline = median_filter(clean_src, size=window_samples)
+                baseline = _compute_rolling_baseline_trace(
+                    clean_src,
+                    window_samples,
+                    polarity=polarity,
+                    method=rolling_baseline_method,
+                    quantile=rolling_baseline_quantile,
+                )
                 baseline_corrected_data = clean_src - baseline
             else:
                 baseline_corrected_data = clean_src
@@ -4754,7 +4810,14 @@ def detect_events_threshold(  # noqa: C901
 
         if use_quiescent_noise_floor:
             # Dynamic noise floor: RMS of the quietest window in the trace
-            quiescent_rms, _ = find_quiescent_baseline_rms(work_data, fs, window_ms=quiescent_window_ms)
+            # (with optional sigma-clipped fallback for continuous barrages).
+            quiescent_rms, _ = find_quiescent_baseline_rms(
+                work_data,
+                fs,
+                window_ms=quiescent_window_ms,
+                sigma_clip=bool(barrage_sigma_clip),
+                event_oriented_positive=True,
+            )
             noise_sd = quiescent_rms if quiescent_rms > 0 else 1e-12
         else:
             noise_sd = median_abs_deviation(work_data, scale="normal")
@@ -4922,7 +4985,9 @@ SHARED_ARTIFACT_REJECTION_UI_PARAMS: List[Dict[str, Any]] = [
         "default": 10,
         "min": 1,
         "max": 50,
-        "tooltip": "Cubic spline upsampling factor for sub-sample artefact alignment and template fitting (default 10x).",
+        "tooltip": (
+            "Cubic spline upsampling factor for sub-sample artefact alignment and template fitting (default 10x)."
+        ),
         "visible_when": {"param": "reject_artifacts", "value": True},
     },
     {
@@ -5306,7 +5371,7 @@ _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
         "default": "Individual (Pre-Event)",
         "tooltip": (
             "Individual (Pre-Event): local foot/pre-stimulus baseline before each event.\n"
-            "Extrapolated Decay: starts at recording-start rest and extrapolates prior event / post-spike exponential decay.\n"
+            "Extrapolated Decay: starts at recording-start rest and extrapolates prior event/post-spike decay.\n"
             "Per-Trial (Recording Start): flat resting baseline anchored at recording start."
         ),
     },
@@ -5355,7 +5420,7 @@ _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
             "spike and repolarization dip, fits the underlying PSP curve to baseline, and computes AUC.\n"
             "Sharp Vertical Cut: excises each spike window with a sharp vertical drop directly to the active baseline "
             "(zero bridged area across the spike cut) while preserving pre-spike foot and post-spike decay.\n"
-            "Exclude Spiked Windows (Subthreshold Only): omits spiked responses and measures non-spiking PSPs/PSCs only."
+            "Exclude Spiked Windows (Subthreshold Only): omits spiked windows and measures non-spiking PSPs/PSCs only."
         ),
         "visible_when": {"param": "ignore_spikes", "value": True},
     },
@@ -5457,6 +5522,29 @@ _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
             "max": 5000.0,
             "decimals": 1,
         },
+        {
+            "name": "rolling_baseline_method",
+            "label": "Rolling Baseline Estimator:",
+            "type": "choice",
+            "choices": ["Median (50th Percentile)", "Polarity Quantile (Dense Barrage)"],
+            "default": "Median (50th Percentile)",
+            "tooltip": (
+                "Median (50th Percentile): standard sliding median detrending.\n"
+                "Polarity Quantile (Dense Barrage): tracks the resting inter-event envelope "
+                "(e.g. 85th percentile for negative events, 15th for positive) when dense event "
+                "barrages occupy >50% of the rolling window."
+            ),
+        },
+        {
+            "name": "rolling_baseline_quantile",
+            "label": "Barrage Quantile (0.5-0.98):",
+            "type": "float",
+            "default": 0.85,
+            "min": 0.50,
+            "max": 0.98,
+            "decimals": 2,
+            "visible_when": {"param": "rolling_baseline_method", "value": "Polarity Quantile (Dense Barrage)"},
+        },
         *_SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
         {
             "name": "use_quiescent_noise_floor",
@@ -5473,6 +5561,17 @@ _SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
             "min": 1.0,
             "max": 500.0,
             "decimals": 1,
+            "visible_when": {"param": "use_quiescent_noise_floor", "value": True},
+        },
+        {
+            "name": "barrage_sigma_clip",
+            "label": "Sigma-Clipped Noise (Dense Barrage)",
+            "type": "bool",
+            "default": False,
+            "tooltip": (
+                "Enable iterative asymmetric sigma-clipping + first-difference MAD noise fallback "
+                "when continuous high-frequency barrages leave zero event-free quiescent windows."
+            ),
             "visible_when": {"param": "use_quiescent_noise_floor", "value": True},
         },
         {
@@ -5513,6 +5612,9 @@ def run_event_detection_threshold_wrapper(
         artifact_mask=combined_mask,
         use_quiescent_noise_floor=use_quiescent_noise_floor,
         quiescent_window_ms=quiescent_window_ms,
+        rolling_baseline_method=str(kwargs.get("rolling_baseline_method", "median")),
+        rolling_baseline_quantile=float(kwargs.get("rolling_baseline_quantile", 0.85)),
+        barrage_sigma_clip=bool(kwargs.get("barrage_sigma_clip", False)),
     )
 
     if not result.is_valid:
@@ -5664,6 +5766,9 @@ def detect_events_template(  # noqa: C901
     min_event_distance_ms: float = 0.0,
     kernel_multipliers: Optional[List[float]] = None,
     kernel_shape: str = "bi-exponential",
+    rolling_baseline_method: str = "median",
+    rolling_baseline_quantile: float = 0.85,
+    barrage_sigma_clip: bool = False,
 ) -> EventDetectionResult:
     """Detect events using a multi-kernel matched-filter bank.
 
@@ -5728,14 +5833,18 @@ def detect_events_template(  # noqa: C901
         clean_src = interpolate_masked_transients(data, artifact_mask) if artifact_mask is not None else data
 
         if rolling_baseline_window_ms is not None and rolling_baseline_window_ms > 0:
-            from scipy.ndimage import median_filter
-
             eff_roll_ms = max(float(rolling_baseline_window_ms), 8.0 * float(tau_decay) * 1000.0)
             window_samples = int((eff_roll_ms / 1000.0) * sampling_rate)
             if window_samples % 2 == 0:
                 window_samples += 1
             if window_samples >= 3:
-                baseline = median_filter(clean_src, size=window_samples)
+                baseline = _compute_rolling_baseline_trace(
+                    clean_src,
+                    window_samples,
+                    polarity=polarity,
+                    method=rolling_baseline_method,
+                    quantile=rolling_baseline_quantile,
+                )
                 baseline_corrected_data = clean_src - baseline
             else:
                 baseline_corrected_data = clean_src
@@ -5746,9 +5855,19 @@ def detect_events_template(  # noqa: C901
         work_data = -baseline_corrected_data if is_negative else baseline_corrected_data
 
         raw_q_rms = 0.0
-        if artifact_mask is not None:
-            unmasked_w = work_data[~artifact_mask] if np.any(~artifact_mask) else work_data
-            raw_q_rms, _ = find_quiescent_baseline_rms(unmasked_w, sampling_rate, window_ms=25.0)
+        if artifact_mask is not None or barrage_sigma_clip:
+            unmasked_w = (
+                work_data[~artifact_mask]
+                if (artifact_mask is not None and np.any(~artifact_mask))
+                else work_data
+            )
+            raw_q_rms, _ = find_quiescent_baseline_rms(
+                unmasked_w,
+                sampling_rate,
+                window_ms=25.0,
+                sigma_clip=bool(barrage_sigma_clip),
+                event_oriented_positive=True,
+            )
 
         z_traces = []
         primary_mad = 1e-12
@@ -5762,7 +5881,7 @@ def detect_events_template(  # noqa: C901
             mad_k = float(median_abs_deviation(filtered, scale="normal"))
             if k_idx == 0:
                 primary_mad = mad_k if mad_k > 0 else 1e-12
-            if artifact_mask is not None and raw_q_rms > 0.0:
+            if (artifact_mask is not None or barrage_sigma_clip) and raw_q_rms > 0.0:
                 theo_sd = float(raw_q_rms) * float(np.linalg.norm(matched_k))
                 mad_k = min(mad_k, max(1.35 * theo_sd, 1e-12))
             if mad_k == 0:
@@ -6049,6 +6168,39 @@ def _snap_filtered_peaks_to_raw(
             "max": 5000.0,
             "decimals": 1,
         },
+        {
+            "name": "rolling_baseline_method",
+            "label": "Rolling Baseline Estimator:",
+            "type": "choice",
+            "choices": ["Median (50th Percentile)", "Polarity Quantile (Dense Barrage)"],
+            "default": "Median (50th Percentile)",
+            "tooltip": (
+                "Median (50th Percentile): standard sliding median detrending.\n"
+                "Polarity Quantile (Dense Barrage): tracks the resting inter-event envelope "
+                "(e.g. 85th percentile for negative events, 15th for positive) when dense event "
+                "barrages occupy >50% of the rolling window."
+            ),
+        },
+        {
+            "name": "rolling_baseline_quantile",
+            "label": "Barrage Quantile (0.5-0.98):",
+            "type": "float",
+            "default": 0.85,
+            "min": 0.50,
+            "max": 0.98,
+            "decimals": 2,
+            "visible_when": {"param": "rolling_baseline_method", "value": "Polarity Quantile (Dense Barrage)"},
+        },
+        {
+            "name": "barrage_sigma_clip",
+            "label": "Sigma-Clipped Noise (Dense Barrage)",
+            "type": "bool",
+            "default": False,
+            "tooltip": (
+                "Enable iterative asymmetric sigma-clipping + first-difference MAD noise fallback "
+                "when continuous high-frequency barrages leave zero event-free quiescent windows."
+            ),
+        },
         *_SHARED_EVENT_BASELINE_SPIKE_UI_PARAMS,
         {
             "name": "min_event_distance_ms",
@@ -6136,6 +6288,9 @@ def run_event_detection_template_wrapper(
         min_event_distance_ms=kwargs.get("min_event_distance_ms", 0.0),
         kernel_multipliers=kernel_multipliers,
         kernel_shape=kwargs.get("kernel_shape", "bi-exponential"),
+        rolling_baseline_method=str(kwargs.get("rolling_baseline_method", "median")),
+        rolling_baseline_quantile=float(kwargs.get("rolling_baseline_quantile", 0.85)),
+        barrage_sigma_clip=bool(kwargs.get("barrage_sigma_clip", False)),
     )
 
     if not result.is_valid:

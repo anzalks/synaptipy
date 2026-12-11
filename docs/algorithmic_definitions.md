@@ -14,24 +14,30 @@ against the following experimental conditions:
 
 | Parameter | Validated Range |
 |-----------|----------------|
-| Preparation | Acute brain slices, dissociated cultures |
-| Species | Rodent (mouse, rat) |
-| Cell types | Cortical/hippocampal pyramidal neurons, interneurons |
+| Preparation | Acute brain slices, dissociated cultures, *in vitro* cellular recordings |
+| Species | Mammalian (mouse, rat); configurable for invertebrate and ectothermic preparations |
+| Cell types | Cortical/hippocampal pyramidal neurons, fast-spiking and regular-spiking interneurons |
 | Recording mode | Whole-cell patch-clamp (current-clamp, voltage-clamp) |
-| Temperature | Room temperature (20-25 degC) |
-| Sampling rate | 10-50 kHz |
+| Temperature | Physiological mammalian bath temperature (32-37 degC; benchmarked at 34 +/- 1 degC); adjustable for room-temperature (18-25 degC) and invertebrate recordings |
+| Sampling rate | 10-200 kHz (intracellular electrophysiology); < 100 Hz supported for 1-D optical/generic time series |
 | Holding potential | -60 to -80 mV (current-clamp) |
 
-**Users working outside these conditions** (e.g., invertebrate preparations,
-cardiac myocytes, in vivo recordings, or temperatures > 30 degC) should
-adjust threshold parameters according to their preparation's electrophysiological
-characteristics. In particular:
+**Users working with room-temperature, invertebrate, or non-standard preparations**
+(e.g., *Drosophila*, *C. elegans*, *Aplysia*, crustacean STG, unheated slices at
+18-25 degC, or cardiac myocytes) can adjust kinetic windows directly in the GUI
+or batch JSON configuration:
 
-- Fast-spiking interneurons may require raising `DVDT_ARTIFACT_CEILING_VS` above
-  300 V/s (cortical fast-spiking cells can exceed 400 V/s at 34 degC)
-- Slow-spiking cells (e.g., dopaminergic neurons) may need lower `dvdt_threshold`
+- Room-temperature (18-25 degC) and invertebrate recordings exhibit slower ion-channel
+  kinetics ($Q_{10} \approx 2\text{-}3\times$ per 10 degC) and may benefit from
+  widening `fahp_start_ms`/`fahp_end_ms` (default 1.0-5.0 ms) and
+  `mahp_start_ms`/`mahp_end_ms` (default 10.0-50.0 ms) or lowering `dvdt_threshold`
+  (default 20 V/s) and `dvdt_artifact_ceiling_vs` (default 1000 V/s)
+- Slow-spiking cells (e.g., dopaminergic neurons) may use lower `dvdt_threshold`
   (10 V/s) and wider AHP windows
-- High-temperature recordings accelerate kinetics by $Q_{10} \approx 2\text{-}3\times$
+- Uniformly sampled 1-D optical or generic time series (`dF/F`, `ΔF/F`, `%`, `a.u.`)
+  imported from `.csv`, `.tsv`, or NWB `ophys` `RoiResponseSeries` / `TimeSeries`
+  containers are accepted at frame rates below 100 Hz (whereas electrical `mV`/`pA`
+  channels enforce the `< 100 Hz` kHz-unit safety check unless explicitly overridden)
 
 ---
 
@@ -377,8 +383,8 @@ $$
 ### 6.2 Action potential onset / threshold (`calculate_spike_features`)
 
 *(Default threshold $\theta_{dV/dt} = 20\,\text{V/s}$, Bean, 2007; 9.9 kHz Bessel
-convention, Gouwens et al., 2019; artifact ceiling
-`DVDT_ARTIFACT_CEILING_VS = 300 V/s`, Naundorf et al., 2006; minimum rising phase
+convention, Gouwens et al., 2019; window-edge artifact ceiling
+`DVDT_ARTIFACT_CEILING_VS = 1000 V/s`; minimum rising phase
 `MIN_RISING_PHASE_MS = 0.2 ms`.)*
 
 1. **9.9 kHz 4th-order Bessel pre-filter:** When $9900\,\text{Hz} < f_{\text{Nyquist}}$,
@@ -397,9 +403,10 @@ convention, Gouwens et al., 2019; artifact ceiling
    and both `ap_threshold` and `ap_delay` are refined by **sub-sample linear
    interpolation** between $k_{\text{thresh}} - 1$ and $k_{\text{thresh}}$ at
    $\frac{dV}{dt} = 1000\,\theta_{dV/dt}$ when bracketed.
-3. **Boundary artifact QC (`at_edge`):** When $k_{\text{thresh}} = 0$ (crossing
-   pinned at the start edge of the lookback window) **and** either
-   $\max \frac{dV}{dt} > 300\,\text{V/s}$ or $(i_{\text{peak}} - i_{\text{thresh}})\Delta t < 0.2\,\text{ms}$,
+3. **Boundary artifact QC (`at_edge`):** When the threshold crossing is pinned at
+   the start edge of the lookback window **and** either
+   $\max \frac{dV}{dt} > \texttt{dvdt\_artifact\_ceiling\_vs}$ (default $1000\,\text{V/s}$)
+   or $(i_{\text{peak}} - i_{\text{thresh}})\Delta t < 0.2\,\text{ms}$,
    `ap_threshold` is set to `NaN`.
 
 ### 6.3 Amplitude
@@ -458,7 +465,8 @@ spike before the next spike peak ($N_{\text{AHP},i} = \min(N_{\text{AHP}},\; i_{
    `trough_v` ($V_{\text{AHP,min}}$) and `ahp_time` lie directly on the recorded
    waveform.
 2. **Component AHP depths (`fahp_depth`, `mahp_depth`):** Separate raw-voltage
-   minima over `[1 ms, 5 ms)` and `[10 ms, 50 ms)` post-peak yield
+   minima over `[fahp_start_ms, fahp_end_ms)` (default `[1.0 ms, 5.0 ms)`) and
+   `[mahp_start_ms, mahp_end_ms)` (default `[10.0 ms, 50.0 ms)`) post-peak yield
    `fahp_depth` and `mahp_depth` relative to $V_{\text{threshold}}$ (Section 15.3).
 3. **AHP duration (`ahp_duration_half`):** Time (ms) from the post-peak downward
    crossing below $V_{\text{threshold}}$ to post-trough recovery back to
@@ -536,13 +544,23 @@ scalar features per action potential.
 
 ### 7.1 Adaptive prominence threshold detection (`event_detection_threshold`)
 
-1. **Rolling median baseline subtraction:** Subtracts a running median of odd
-   window length $\lfloor \texttt{rolling\_baseline\_window\_ms} \cdot 10^{-3} f_s \rfloor$
-   (default `100.0 ms`) when $\ge 3$ samples.
-2. **Noise floor estimation (`use_quiescent_noise_floor=True` default):**
+1. **Rolling baseline subtraction (`rolling_baseline_method`):** Subtracts a
+   sliding baseline of odd window length
+   $\lfloor \texttt{rolling\_baseline\_window\_ms} \cdot 10^{-3} f_s \rfloor$
+   (default `100.0 ms`) when $\ge 3$ samples. By default
+   (`"Median (50th Percentile)"`), the 50th-percentile running median is used.
+   For dense synaptic barrages whose overlapping decays occupy $> 50\%$ of the
+   window, selecting `"Polarity Quantile (Dense Barrage)"` (`rolling_baseline_quantile`
+   $q \in [0.50, 0.98]$, default `0.85`) evaluates the polarity-aware resting
+   envelope (`100 * q`th percentile for negative events, `100 * (1 - q)`th
+   percentile for positive events) via `scipy.ndimage.percentile_filter`.
+2. **Noise floor estimation (`use_quiescent_noise_floor=True` default, optional `barrage_sigma_clip`):**
    - When `use_quiescent_noise_floor=True` (default), $\hat{\sigma}$ is computed
      by `find_quiescent_baseline_rms` over `quiescent_window_ms` (default `20.0 ms`;
-     see Section 7.2.1 and Section 15.7).
+     see Section 7.2.1 and Section 15.7). Enabling `barrage_sigma_clip=True`
+     activates a 10th-percentile linearly detrended micro-window ($\le 4\,\text{ms}$)
+     and first-difference MAD ($\text{MAD}(\Delta x)/\sqrt{2}$) fallback when
+     continuous high-frequency barrages leave zero event-free `20 ms` windows.
    - When `use_quiescent_noise_floor=False`, $\hat{\sigma}$ falls back to the
      Gaussian-consistent Median Absolute Deviation (Hampel, 1974;
      Rousseeuw & Croux, 1993): $\hat{\sigma} = 1.4826 \times \text{MAD}$.
@@ -641,7 +659,13 @@ where $\tilde{x}$ is the linearly detrended chunk
 (`scipy.signal.detrend(chunk, type="linear")`). Detrending removes slow
 electrode drift before computing variance, while minimum-variance selection
 across the full trace automatically avoids spontaneous bursts regardless of when
-they occur.
+they occur. When `sigma_clip=True` (`barrage_sigma_clip`), Synaptipy bounds
+$\hat{\sigma}_{\text{noise}}$ against the 10th percentile of linearly detrended
+micro-windows ($\min(4\,\text{ms}, W/4)$, isolating smooth inter-onset decay
+segments between synaptic upstrokes) and the Donoho-Johnstone first-difference
+estimator $1.4826 \cdot \operatorname{MAD}(\Delta \tilde{x}) / \sqrt{2}$ so
+continuous synaptic barrages lacking any event-free `20 ms` interval do not
+inflate the detection prominence floor.
 
 ### 7.3 Local Pre-Event Baseline (Dynamic Amplitude for Summating Events)
 
@@ -1066,8 +1090,9 @@ assumptions against total capacitive charge transfer.
 
 ### 15.2 AP Threshold: Backward $dV/dt$ Crossing on Bessel-Filtered Voltage
 
-*(Default threshold $\theta_{dV/dt} = 20\,\text{V/s}$, Bean, 2007; artifact ceiling
-`300 V/s`, Naundorf et al., 2006.)*
+*(Default threshold $\theta_{dV/dt} = 20\,\text{V/s}$, Bean, 2007; configurable
+window-edge artifact ceiling `dvdt_artifact_ceiling_vs`, default `1000 V/s`,
+above physiological mammalian cortical upstrokes, Gouwens et al., 2019.)*
 
 Synaptipy filters the trace with a 4th-order 9.9 kHz zero-phase Bessel low-pass
 filter (when $9.9\,\text{kHz} < f_{\text{Nyquist}}$), computes
@@ -1447,7 +1472,8 @@ appended after the five core pillars in alphabetical order.
 - **Naundorf, B., Wolf, F., & Volgushev, M. (2006).** Unique features of action
   potential initiation in cortical neurons. *Nature*, 440(7087), 1060-1063.
   [doi:10.1038/nature04610](https://doi.org/10.1038/nature04610)
-  - **Used in:** Artifact ceiling (`DVDT_ARTIFACT_CEILING_VS = 300.0 V/s`,
+  - **Used in:** Rapid cortical action potential onset dynamics and window-edge
+    artifact ceiling rationale (`DVDT_ARTIFACT_CEILING_VS = 1000.0 V/s`,
     Section 6.2).
 
 - **Sekerli, M., Del Negro, C. A., Lee, R. H., & Butera, R. J. (2004).**

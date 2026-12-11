@@ -135,9 +135,17 @@ class NeoAdapter:
         "microvolts": "uV",
         "microvolt": "uV",
         "uv": "uV",
+        "nanovolts": "nV",
+        "nanovolt": "nV",
+        "nv": "nV",
         "amperes": "A",
         "ampere": "A",
+        "amps": "A",
+        "amp": "A",
         "a": "A",
+        "milliamperes": "mA",
+        "milliampere": "mA",
+        "ma": "mA",
         "picoamperes": "pA",
         "picoampere": "pA",
         "pa": "pA",
@@ -148,6 +156,56 @@ class NeoAdapter:
         "microampere": "uA",
         "ua": "uA",
     }
+
+    _OPTICAL_AND_GENERIC_UNIT_MAP: Dict[str, str] = {
+        "df/f": "dF/F",
+        "df_f": "dF/F",
+        "dff": "dF/F",
+        "deltaf/f": "dF/F",
+        "df/f0": "dF/F0",
+        "deltaf/f0": "dF/F0",
+        "Δf/f": "ΔF/F",
+        "Δf/f0": "ΔF/F0",
+        "δf/f": "ΔF/F",
+        "δf/f0": "ΔF/F0",
+        "%": "%",
+        "percent": "%",
+        "pct": "%",
+        "%df/f": "% dF/F",
+        "% df/f": "% dF/F",
+        "a.u.": "a.u.",
+        "au": "a.u.",
+        "arb. units": "a.u.",
+        "arbitrary units": "a.u.",
+        "arbitrary_units": "a.u.",
+        "fluorescence": "a.u.",
+    }
+
+    @classmethod
+    def _is_electrical_unit(cls, units_str: Optional[str]) -> bool:
+        """Return True when *units_str* represents an electrical voltage or current unit."""
+        if not units_str:
+            return False
+        cleaned = str(units_str).strip().lower()
+        if cleaned.startswith("1.0 "):
+            cleaned = cleaned[4:].strip()
+        return cleaned in cls._NWB_UNIT_MAP
+
+    @classmethod
+    def _normalize_signal_unit_label(cls, raw_unit: object, default: str = "a.u.") -> str:
+        """Normalize electrical, optical (dF/F, ΔF/F, %), or generic (a.u.) unit strings."""
+        if raw_unit is None:
+            return default
+        unit_str = raw_unit.decode("utf-8", "ignore") if isinstance(raw_unit, bytes) else str(raw_unit)
+        unit_str = unit_str.strip()
+        if not unit_str:
+            return default
+        low = unit_str.lower()
+        if low in cls._NWB_UNIT_MAP:
+            return cls._NWB_UNIT_MAP[low]
+        if low in cls._OPTICAL_AND_GENERIC_UNIT_MAP:
+            return cls._OPTICAL_AND_GENERIC_UNIT_MAP[low]
+        return unit_str
 
     @staticmethod
     def _safe_close_reader(reader: object) -> None:
@@ -813,6 +871,384 @@ class NeoAdapter:
 
         return block, _NwbFakeReader()
 
+    @staticmethod
+    def _split_tabular_line(line: str, delimiter: Optional[str]) -> List[str]:
+        """Split one non-comment tabular row according to *delimiter* (None = whitespace)."""
+        if delimiter is None:
+            return [tok.strip() for tok in line.strip().split() if tok.strip()]
+        return [tok.strip().strip('"').strip("'") for tok in line.split(delimiter)]
+
+    @classmethod
+    def _parse_column_header_unit(cls, raw_header: str, fallback_unit: str) -> Tuple[str, str]:
+        """Extract ``(channel_name, normalized_unit)`` from headers such as ``'ROI_1 (dF/F)'`` or ``'Vm [mV]'``."""
+        text = raw_header.strip()
+        match = re.match(r"^(.*?)\s*[\(\[]([^\)\]]+)[\)\]]\s*$", text)
+        if match:
+            base_name = match.group(1).strip() or text
+            unit_part = cls._normalize_signal_unit_label(match.group(2), fallback_unit)
+            return base_name, unit_part
+        suffix_match = re.match(r"^(.*?)_(mV|V|uV|pA|nA|uA|A|dF/F|dff)$", text, flags=re.IGNORECASE)
+        if suffix_match and suffix_match.group(1).strip():
+            return suffix_match.group(1).strip(), cls._normalize_signal_unit_label(suffix_match.group(2), fallback_unit)
+        return (text or "ch"), fallback_unit
+
+    def _tabular_text_to_neo_block(  # noqa: C901
+        self, filepath: Path
+    ) -> Optional[Tuple[neo.Block, object]]:
+        """Parse a uniform 1-D tabular ``.csv`` / ``.tsv`` (or headered ``.asc`` / ``.txt``) file into a ``neo.Block``.
+
+        Supports comment metadata lines (``# sampling_rate=20``, ``# units=dF/F``),
+        optional column header rows with embedded units (``time_s, ROI_1 (dF/F), ROI_2 (%)``),
+        optional multi-sweep ``sweep`` / ``trial`` grouping columns, and uniform sampling validation.
+        Returns ``None`` only for headerless single-column ``.asc`` / ``.txt`` files without ``#`` metadata
+        so Neo's ``AsciiSignalIO`` fallback remains intact.
+        """
+        import quantities as pq
+
+        ext = filepath.suffix.lower()
+        raw_text = filepath.read_text(encoding="utf-8-sig", errors="replace")
+        comment_meta: Dict[str, str] = {}
+        data_lines: List[str] = []
+        for raw_line in raw_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#"):
+                body = stripped.lstrip("#").strip()
+                for sep in ("=", ":"):
+                    if sep in body:
+                        k_raw, v_raw = body.split(sep, 1)
+                        comment_meta[k_raw.strip().lower()] = v_raw.strip()
+                        break
+                continue
+            data_lines.append(stripped)
+
+        if not data_lines:
+            raise FileReadError(f"Tabular trace file '{filepath.name}' contains no data rows.")
+
+        first_line = data_lines[0]
+        if ext == ".tsv" or "\t" in first_line:
+            delimiter: Optional[str] = "\t"
+        elif "," in first_line:
+            delimiter = ","
+        elif ";" in first_line:
+            delimiter = ";"
+        elif ext == ".csv":
+            delimiter = ","
+        else:
+            delimiter = None
+
+        first_tokens = self._split_tabular_line(first_line, delimiter)
+        has_header = False
+        for tok in first_tokens:
+            try:
+                float(tok)
+            except ValueError:
+                has_header = True
+                break
+
+        if ext in (".asc", ".txt") and not has_header and not comment_meta and len(first_tokens) <= 1:
+            return None
+
+        headers = first_tokens if has_header else [f"col_{i}" for i in range(len(first_tokens))]
+        numeric_lines = data_lines[1:] if has_header else data_lines
+        if not numeric_lines:
+            raise FileReadError(f"Tabular trace file '{filepath.name}' has a header row but no numeric samples.")
+
+        n_cols = len(headers)
+        rows_list: List[List[float]] = []
+        for line_idx, line_str in enumerate(numeric_lines):
+            toks = self._split_tabular_line(line_str, delimiter)
+            if len(toks) != n_cols:
+                raise FileReadError(
+                    f"Inconsistent column count in '{filepath.name}' at data row {line_idx + 1} "
+                    f"(expected {n_cols}, got {len(toks)})."
+                )
+            try:
+                rows_list.append([float(x) for x in toks])
+            except ValueError as exc:
+                msg = f"Non-numeric value in '{filepath.name}' at data row {line_idx + 1}: {exc}"
+                raise FileReadError(msg) from exc
+
+        mat = np.asarray(rows_list, dtype=np.float64)
+        if mat.ndim != 2 or mat.shape[0] < 2:
+            raise FileReadError(f"Tabular trace file '{filepath.name}' requires at least 2 sample rows.")
+
+        meta_fs: Optional[float] = None
+        for fs_key in ("sampling_rate", "sampling_rate_hz", "fs", "rate", "rate_hz"):
+            if fs_key in comment_meta:
+                meta_fs = float(comment_meta[fs_key])
+                break
+        if meta_fs is None:
+            for khz_key in ("sampling_rate_khz", "fs_khz"):
+                if khz_key in comment_meta:
+                    meta_fs = float(comment_meta[khz_key]) * 1000.0
+                    break
+        if meta_fs is None:
+            if "dt_ms" in comment_meta and float(comment_meta["dt_ms"]) > 0:
+                meta_fs = 1000.0 / float(comment_meta["dt_ms"])
+            elif "dt" in comment_meta and float(comment_meta["dt"]) > 0:
+                meta_fs = 1.0 / float(comment_meta["dt"])
+            elif "dt_s" in comment_meta and float(comment_meta["dt_s"]) > 0:
+                meta_fs = 1.0 / float(comment_meta["dt_s"])
+
+        meta_t_start = float(comment_meta.get("t_start", comment_meta.get("t_start_s", "0.0")) or 0.0)
+        raw_units_meta = comment_meta.get("units", comment_meta.get("unit", ""))
+        unit_list_meta = [u.strip() for u in raw_units_meta.split(",") if u.strip()] if raw_units_meta else []
+
+        sweep_col: Optional[int] = None
+        time_col: Optional[int] = None
+        time_scale = 1.0
+        if has_header:
+            for idx_c, h_raw in enumerate(headers):
+                h_clean = h_raw.strip().lower()
+                if sweep_col is None and h_clean in (
+                    "sweep",
+                    "trial",
+                    "trial_index",
+                    "sweep_index",
+                    "episode",
+                    "segment",
+                ):
+                    sweep_col = idx_c
+                    continue
+                if time_col is None:
+                    if h_clean in ("time_ms", "t_ms", "time (ms)", "time [ms]", "t (ms)", "t [ms]"):
+                        time_col = idx_c
+                        time_scale = 1e-3
+                    elif h_clean in (
+                        "time",
+                        "time_s",
+                        "time_sec",
+                        "time (s)",
+                        "time [s]",
+                        "t",
+                        "t_s",
+                        "t (s)",
+                        "t [s]",
+                        "timestamp",
+                        "timestamps",
+                    ):
+                        time_col = idx_c
+                        time_scale = 1.0
+        elif meta_fs is None and n_cols >= 2:
+            col0 = mat[:, 0]
+            diffs0 = np.diff(col0)
+            med_dt0 = float(np.median(diffs0))
+            if med_dt0 > 0 and float(np.max(np.abs(diffs0 - med_dt0))) <= max(0.02 * med_dt0, 1e-9):
+                time_col = 0
+                time_scale = 1.0
+
+        sig_cols = [c for c in range(n_cols) if c not in (sweep_col, time_col)]
+        if not sig_cols:
+            raise FileReadError(f"Tabular trace file '{filepath.name}' contains no signal columns.")
+
+        if time_col is None and meta_fs is None:
+            raise FileReadError(
+                f"Tabular trace '{filepath.name}' requires either a uniform time column or "
+                f"a '# sampling_rate=<Hz>' header comment."
+            )
+
+        if sweep_col is not None:
+            sweep_ids_raw = mat[:, sweep_col]
+            seen_sweeps: List[float] = []
+            for val in sweep_ids_raw.tolist():
+                if val not in seen_sweeps:
+                    seen_sweeps.append(val)
+            sweep_slices = [mat[sweep_ids_raw == sw_val] for sw_val in seen_sweeps]
+        else:
+            sweep_slices = [mat]
+
+        ch_specs: List[Tuple[int, str, str, str]] = []
+        for sig_ord, col_i in enumerate(sig_cols):
+            fallback_u = (
+                unit_list_meta[sig_ord]
+                if sig_ord < len(unit_list_meta)
+                else (unit_list_meta[0] if len(unit_list_meta) == 1 else "a.u.")
+            )
+            fallback_u = self._normalize_signal_unit_label(fallback_u, "a.u.")
+            if has_header:
+                ch_name, ch_unit = self._parse_column_header_unit(headers[col_i], fallback_u)
+            else:
+                ch_name, ch_unit = f"ch_{sig_ord}", fallback_u
+            ch_specs.append((col_i, str(sig_ord), ch_name, ch_unit))
+
+        pq_unit_lookup = {
+            "V": pq.V,
+            "mV": pq.mV,
+            "uV": pq.uV,
+            "A": pq.A,
+            "mA": pq.mA,
+            "uA": pq.uA,
+            "nA": pq.nA,
+            "pA": pq.pA,
+        }
+
+        block = neo.Block(name=filepath.stem)
+        for sw_idx, sw_mat in enumerate(sweep_slices):
+            if sw_mat.shape[0] < 2:
+                raise FileReadError(f"Sweep {sw_idx} in '{filepath.name}' has fewer than 2 samples.")
+            if time_col is not None:
+                t_vec = sw_mat[:, time_col] * time_scale
+                dts = np.diff(t_vec)
+                med_dt = float(np.median(dts))
+                if med_dt <= 0 or float(np.max(np.abs(dts - med_dt))) > max(0.02 * med_dt, 1e-9):
+                    raise FileReadError(
+                        f"Tabular trace '{filepath.name}' (sweep {sw_idx}) has non-uniform or non-monotonic timestamps."
+                    )
+                fs_hz = round(1.0 / med_dt, 6)
+                t0_s = float(t_vec[0])
+            else:
+                fs_hz = float(meta_fs)  # type: ignore[arg-type]
+                t0_s = meta_t_start
+
+            seg = neo.Segment(name=f"sweep_{sw_idx}", index=sw_idx)
+            for col_i, ch_id, ch_name, ch_unit in ch_specs:
+                col_vals = np.asarray(sw_mat[:, col_i], dtype=np.float64)
+                pq_u = pq_unit_lookup.get(ch_unit, pq.dimensionless)
+                sig = neo.AnalogSignal(
+                    col_vals * pq_u,
+                    sampling_rate=fs_hz * pq.Hz,
+                    t_start=t0_s * pq.s,
+                    name=ch_name,
+                )
+                ann_kw: Dict[str, object] = {"channel_id": ch_id, "channel_names": [ch_name], "channel_ids": [ch_id]}
+                if pq_u == pq.dimensionless:
+                    ann_kw["raw_unit"] = ch_unit
+                sig.annotate(**ann_kw)
+                seg.analogsignals.append(sig)
+            block.segments.append(seg)
+
+        block.create_relationship()
+        header_channels = [{"id": ch_id, "name": ch_name} for _, ch_id, ch_name, _ in ch_specs]
+
+        class _TabularFakeReader:
+            header: Dict = {"signal_channels": header_channels}
+
+        return block, _TabularFakeReader()
+
+    def _augment_nwb_optical_and_generic_series(  # noqa: C901
+        self,
+        filepath: Path,
+        block: neo.Block,
+        reader: object,
+    ) -> None:
+        """Preserve non-electrical NWB ``TimeSeries`` units and load 1-D/ROI ``ophys`` traces skipped by ``NWBIO``."""
+        try:
+            import h5py
+            import quantities as pq
+        except ImportError:
+            return
+
+        try:
+            with h5py.File(str(filepath), "r") as f:
+                acq_grp = f.get("acquisition")
+                loaded_names = set()
+                for seg in block.segments:
+                    for sig in seg.analogsignals:
+                        s_name = self._decode_annotation_text(getattr(sig, "name", ""))
+                        if s_name:
+                            loaded_names.add(s_name)
+                        if acq_grp is not None and s_name in acq_grp and "data" in acq_grp[s_name]:
+                            raw_u = acq_grp[s_name]["data"].attrs.get("unit")
+                            norm_u = self._normalize_signal_unit_label(raw_u, "")
+                            if norm_u and not self._is_electrical_unit(norm_u):
+                                sig.annotate(raw_unit=norm_u)
+
+                proc_grp = f.get("processing")
+                if proc_grp is None:
+                    return
+
+                candidate_series: List[Tuple[str, object]] = []
+
+                def _collect_series(h5_group: object, prefix: str = "") -> None:
+                    if not isinstance(h5_group, h5py.Group):
+                        return
+                    nd_type = self._decode_annotation_text(
+                        h5_group.attrs.get("neurodata_type", h5_group.attrs.get("NWBDataInterface", ""))
+                    )
+                    if "data" in h5_group and isinstance(h5_group["data"], h5py.Dataset):
+                        ds_shape = h5_group["data"].shape
+                        if len(ds_shape) in (1, 2) and nd_type in (
+                            "RoiResponseSeries",
+                            "TimeSeries",
+                            "FiberPhotometryResponseSeries",
+                            "",
+                        ):
+                            candidate_series.append((prefix or h5_group.name.rsplit("/", 1)[-1], h5_group))
+                        return
+                    for sub_name, sub_obj in h5_group.items():
+                        if isinstance(sub_obj, h5py.Group):
+                            _collect_series(sub_obj, sub_name)
+
+                for mod_name, mod_grp in proc_grp.items():
+                    if mod_name in ("analysis", "preprocessing"):
+                        continue
+                    _collect_series(mod_grp)
+
+                if not candidate_series:
+                    return
+
+                if not block.segments:
+                    block.segments.append(neo.Segment(name="segment_0", index=0))
+                seg0 = block.segments[0]
+                next_id = sum(
+                    (int(s.shape[1]) if len(getattr(s, "shape", ())) > 1 else 1) for s in seg0.analogsignals
+                )
+                hdr_list = (
+                    list(reader.header.get("signal_channels", []))
+                    if hasattr(reader, "header") and isinstance(getattr(reader, "header", None), dict)
+                    else None
+                )
+
+                for series_name, s_grp in candidate_series:
+                    if series_name in loaded_names:
+                        continue
+                    fs_val: Optional[float] = None
+                    t0_val = 0.0
+                    if "starting_time" in s_grp and "rate" in s_grp["starting_time"].attrs:
+                        fs_val = float(s_grp["starting_time"].attrs["rate"])
+                        t0_val = float(s_grp["starting_time"][()])
+                    elif "timestamps" in s_grp:
+                        ts_arr = np.asarray(s_grp["timestamps"][:], dtype=np.float64).ravel()
+                        if ts_arr.size >= 2:
+                            dts = np.diff(ts_arr)
+                            med_dt = float(np.median(dts))
+                            if med_dt > 0 and float(np.max(np.abs(dts - med_dt))) <= max(0.02 * med_dt, 1e-9):
+                                fs_val = 1.0 / med_dt
+                                t0_val = float(ts_arr[0])
+                    if fs_val is None or fs_val <= 0:
+                        continue
+
+                    raw_arr = np.asarray(s_grp["data"][:], dtype=np.float64)
+                    if raw_arr.ndim == 1:
+                        raw_arr = raw_arr[:, None]
+                    if raw_arr.ndim != 2 or raw_arr.shape[0] < 2:
+                        continue
+                    n_rois = int(raw_arr.shape[1])
+                    unit_lbl = self._normalize_signal_unit_label(s_grp["data"].attrs.get("unit"), "dF/F")
+                    ch_names = [series_name] if n_rois == 1 else [f"{series_name}_ROI_{j}" for j in range(n_rois)]
+                    ch_ids = [str(next_id + j) for j in range(n_rois)]
+                    next_id += n_rois
+
+                    sig = neo.AnalogSignal(
+                        raw_arr * pq.dimensionless,
+                        sampling_rate=fs_val * pq.Hz,
+                        t_start=t0_val * pq.s,
+                        name=series_name,
+                    )
+                    sig.annotate(channel_names=ch_names, channel_ids=ch_ids, raw_unit=unit_lbl)
+                    seg0.analogsignals.append(sig)
+                    loaded_names.add(series_name)
+                    if hdr_list is not None:
+                        for cid, cname in zip(ch_ids, ch_names):
+                            hdr_list.append({"id": cid, "name": cname})
+
+                if hdr_list is not None and hasattr(reader, "header") and isinstance(reader.header, dict):
+                    reader.header["signal_channels"] = hdr_list
+        except Exception as exc:
+            log.debug("NWB optical/generic augmentation skipped for '%s': %s", filepath.name, exc)
+
     def read_recording(  # noqa: C901
         self,
         filepath: Path,
@@ -820,6 +1256,7 @@ class NeoAdapter:
         channel_whitelist: Optional[List[str]] = None,
         force_kHz_to_Hz: bool = False,
         protocol: Optional[str] = None,
+        allow_low_sampling_rate: bool = False,
     ) -> Recording:
         """
         Reads any neo-supported electrophysiology file and translates it into a
@@ -840,134 +1277,161 @@ class NeoAdapter:
 
         io_class = self._get_neo_io_class(filepath)
         _pyabf_rescue: bool = False
+        _tabular_rescue: bool = False
         reader = None
-        try:
-            reader = io_class(filename=str(filepath))
+        if filepath.suffix.lower() in (".csv", ".tsv", ".asc", ".txt") and io_class is getattr(
+            nIO, "AsciiSignalIO", None
+        ):
+            tabular_parsed = self._tabular_text_to_neo_block(filepath)
+            if tabular_parsed is not None:
+                block, reader = tabular_parsed
+                lazy = False
+                _tabular_rescue = True
 
-            if protocol is not None:
-                # Read all blocks and find the one matching the protocol
-                try:
-                    blocks = reader.read(lazy=lazy, signal_group_mode="split-all")
-                except TypeError:
-                    blocks = reader.read(lazy=lazy)
-                block = next((b for b in blocks if b.name == protocol), None)
-                if block is None:
-                    raise ValueError(f"Protocol '{protocol}' not found in file {filepath.name}")
-            else:
-                try:
-                    block = reader.read_block(lazy=lazy, signal_group_mode="split-all")
-                except TypeError as te:
-                    if "signal_group_mode" in str(te):
-                        log.debug("Reader does not support signal_group_mode, retrying without it.")
-                        block = reader.read_block(lazy=lazy)
-                    else:
-                        raise
+        if not _tabular_rescue:
+            try:
+                reader = io_class(filename=str(filepath))
 
-            log.debug(f"Successfully read neo Block using {io_class.__name__}.")
-        except Exception as e:
-            self._safe_close_reader(reader)
-            reader = None
-            # For .abf files we have a pyabf rescue path.
-            # For old .nwb files we have a h5py rescue path.
-            _is_abf = filepath.suffix.lower() == ".abf"
-            _is_nwb = filepath.suffix.lower() == ".nwb"
-
-            if _is_abf:
-                log.debug(
-                    "neo AxonIO could not read '%s' (Lazy: %s): %s - will attempt pyabf rescue.",
-                    filepath.name,
-                    lazy,
-                    e,
-                )
-            elif _is_nwb and "Missing NWB version" in str(e):
-                log.debug(
-                    "neo NWBIO rejected old NWBv1 '%s' - will attempt h5py rescue.",
-                    filepath.name,
-                )
-            else:
-                log.error(
-                    f"Failed to read block from {filepath} (Lazy: {lazy}): {e}",
-                    exc_info=True,
-                )
-            # For .abf files: try pyabf rescue FIRST before any lazy fallback.
-            # neo's lazy=True succeeds (no data loaded) even when read_block(lazy=False)
-            # fails with an IndexError inside signal chunking.  The resulting
-            # AnalogSignalProxy objects are unusable and cause downstream errors.
-            # Bypassing straight to pyabf avoids that dead-end path entirely.
-            if _is_abf:
-                try:
-                    block, reader = self._pyabf_to_neo_block(filepath)
-                    lazy = False
-                    _pyabf_rescue = True
-                    log.info("pyabf rescue succeeded for '%s'.", filepath.name)
-                except ImportError:
-                    log.warning(
-                        "ABF file '%s' could not be read by Neo and optional 'pyabf' is not installed.",
-                        filepath.name,
-                    )
+                if protocol is not None:
+                    # Read all blocks and find the one matching the protocol
                     try:
-                        from PySide6 import QtCore, QtWidgets
-
-                        app = QtWidgets.QApplication.instance()
-                        is_live_gui = (
-                            app is not None
-                            and QtCore.QThread.currentThread() == app.thread()
-                            and app.platformName().lower() not in ("offscreen", "minimal")
-                            and any(w.isVisible() for w in app.topLevelWidgets())
-                        )
-                        if is_live_gui:
-
-                            def _show_pyabf_warning():
-                                QtWidgets.QMessageBox.warning(
-                                    None,
-                                    "Missing pyabf Dependency",
-                                    "ABF file could not be read by Neo and the optional pyabf "
-                                    "rescue loader is not installed.\n\n"
-                                    "Please run 'pip install pyabf' to enable this file.",
-                                )
-
-                            QtCore.QTimer.singleShot(0, _show_pyabf_warning)
-                    except Exception:
-                        pass
-                    raise FileReadError("ABF rescue failed: pyabf not installed.")
-                except Exception as pyabf_err:
-                    log.error("pyabf rescue also failed for '%s': %s", filepath.name, pyabf_err)
-                    # fall through to the generic lazy fallback below
-
-            elif _is_nwb and "Missing NWB version" in str(e):
-                try:
-                    block, reader = self._allen_nwb_rescue(filepath, protocol=protocol)
-                    lazy = False
-                    _pyabf_rescue = True  # We reuse this flag to skip standard fallback and tag synthetic
-                    log.info("NWB h5py rescue succeeded for '%s'.", filepath.name)
-                except ImportError:
-                    raise FileReadError("NWB rescue failed: h5py not installed.")
-                except Exception as nwb_err:
-                    log.error("NWB h5py rescue failed for '%s': %s", filepath.name, nwb_err)
-                    # fall through to the generic lazy fallback below
-
-            if not _pyabf_rescue:
-                if not lazy:
-                    log.debug("Attempting lazy load fallback due to failure...")
-                    try:
-                        reader = io_class(filename=str(filepath))  # Re-instantiate
-                        try:
-                            block = reader.read_block(lazy=True, signal_group_mode="split-all")
-                        except TypeError as te_lazy:
-                            if "signal_group_mode" in str(te_lazy):
-                                block = reader.read_block(lazy=True)
-                            else:
-                                raise
-                        log.debug("Lazy load fallback succeeded.")
-                        # If we fallback, we must treat this as lazy=True for the rest of function
-                        lazy = True
-                    except Exception as e_lazy:
-                        self._safe_close_reader(reader)
-                        reader = None
-                        log.error(f"Lazy fallback also failed: {e_lazy}")
-                        raise FileReadError(f"Could not read file (even lazily): {e}") from e_lazy
+                        blocks = reader.read(lazy=lazy, signal_group_mode="split-all")
+                    except TypeError:
+                        blocks = reader.read(lazy=lazy)
+                    block = next((b for b in blocks if b.name == protocol), None)
+                    if block is None:
+                        raise ValueError(f"Protocol '{protocol}' not found in file {filepath.name}")
                 else:
-                    raise FileReadError(f"Could not read file: {e}")
+                    try:
+                        block = reader.read_block(lazy=lazy, signal_group_mode="split-all")
+                    except TypeError as te:
+                        if "signal_group_mode" in str(te):
+                            log.debug("Reader does not support signal_group_mode, retrying without it.")
+                            block = reader.read_block(lazy=lazy)
+                        else:
+                            raise
+
+                if filepath.suffix.lower() == ".nwb":
+                    self._augment_nwb_optical_and_generic_series(filepath, block, reader)
+
+                log.debug(f"Successfully read neo Block using {io_class.__name__}.")
+            except Exception as e:
+                self._safe_close_reader(reader)
+                reader = None
+                # For .abf files we have a pyabf rescue path.
+                # For old .nwb files we have a h5py rescue path.
+                _is_abf = filepath.suffix.lower() == ".abf"
+                _is_nwb = filepath.suffix.lower() == ".nwb"
+
+                if _is_abf:
+                    log.debug(
+                        "neo AxonIO could not read '%s' (Lazy: %s): %s - will attempt pyabf rescue.",
+                        filepath.name,
+                        lazy,
+                        e,
+                    )
+                elif _is_nwb:
+                    log.debug(
+                        "neo NWBIO did not directly load '%s' (%s) - will attempt NWB rescue.",
+                        filepath.name,
+                        e,
+                    )
+                else:
+                    log.error(
+                        f"Failed to read block from {filepath} (Lazy: {lazy}): {e}",
+                        exc_info=True,
+                    )
+                # For .abf files: try pyabf rescue FIRST before any lazy fallback.
+                # neo's lazy=True succeeds (no data loaded) even when read_block(lazy=False)
+                # fails with an IndexError inside signal chunking.  The resulting
+                # AnalogSignalProxy objects are unusable and cause downstream errors.
+                # Bypassing straight to pyabf avoids that dead-end path entirely.
+                if _is_abf:
+                    try:
+                        block, reader = self._pyabf_to_neo_block(filepath)
+                        lazy = False
+                        _pyabf_rescue = True
+                        log.info("pyabf rescue succeeded for '%s'.", filepath.name)
+                    except ImportError:
+                        log.warning(
+                            "ABF file '%s' could not be read by Neo and optional 'pyabf' is not installed.",
+                            filepath.name,
+                        )
+                        try:
+                            from PySide6 import QtCore, QtWidgets
+
+                            app = QtWidgets.QApplication.instance()
+                            is_live_gui = (
+                                app is not None
+                                and QtCore.QThread.currentThread() == app.thread()
+                                and app.platformName().lower() not in ("offscreen", "minimal")
+                                and any(w.isVisible() for w in app.topLevelWidgets())
+                            )
+                            if is_live_gui:
+
+                                def _show_pyabf_warning():
+                                    QtWidgets.QMessageBox.warning(
+                                        None,
+                                        "Missing pyabf Dependency",
+                                        "ABF file could not be read by Neo and the optional pyabf "
+                                        "rescue loader is not installed.\n\n"
+                                        "Please run 'pip install pyabf' to enable this file.",
+                                    )
+
+                                QtCore.QTimer.singleShot(0, _show_pyabf_warning)
+                        except Exception:
+                            pass
+                        raise FileReadError("ABF rescue failed: pyabf not installed.")
+                    except Exception as pyabf_err:
+                        log.error("pyabf rescue also failed for '%s': %s", filepath.name, pyabf_err)
+                        # fall through to the generic lazy fallback below
+
+                elif _is_nwb and "Missing NWB version" in str(e):
+                    try:
+                        block, reader = self._allen_nwb_rescue(filepath, protocol=protocol)
+                        lazy = False
+                        _pyabf_rescue = True  # We reuse this flag to skip standard fallback and tag synthetic
+                        log.info("NWB h5py rescue succeeded for '%s'.", filepath.name)
+                    except ImportError:
+                        raise FileReadError("NWB rescue failed: h5py not installed.")
+                    except Exception as nwb_err:
+                        log.error("NWB h5py rescue failed for '%s': %s", filepath.name, nwb_err)
+                        # fall through to the generic lazy fallback below
+                elif _is_nwb:
+                    ophys_blk = neo.Block(name=filepath.stem)
+
+                    class _OphysFakeReader:
+                        header: Dict = {"signal_channels": []}
+
+                    ophys_rdr = _OphysFakeReader()
+                    self._augment_nwb_optical_and_generic_series(filepath, ophys_blk, ophys_rdr)
+                    if ophys_blk.segments and ophys_blk.segments[0].analogsignals:
+                        block, reader = ophys_blk, ophys_rdr
+                        lazy = False
+                        _pyabf_rescue = True
+
+                if not _pyabf_rescue:
+                    if not lazy:
+                        log.debug("Attempting lazy load fallback due to failure...")
+                        try:
+                            reader = io_class(filename=str(filepath))  # Re-instantiate
+                            try:
+                                block = reader.read_block(lazy=True, signal_group_mode="split-all")
+                            except TypeError as te_lazy:
+                                if "signal_group_mode" in str(te_lazy):
+                                    block = reader.read_block(lazy=True)
+                                else:
+                                    raise
+                            log.debug("Lazy load fallback succeeded.")
+                            # If we fallback, we must treat this as lazy=True for the rest of function
+                            lazy = True
+                        except Exception as e_lazy:
+                            self._safe_close_reader(reader)
+                            reader = None
+                            log.error(f"Lazy fallback also failed: {e_lazy}")
+                            raise FileReadError(f"Could not read file (even lazily): {e}") from e_lazy
+                    else:
+                        raise FileReadError(f"Could not read file: {e}")
 
         recording = Recording(source_file=filepath)
         if protocol is not None:
@@ -998,7 +1462,14 @@ class NeoAdapter:
             log.debug(f"Processing segment {seg_idx} with {len(segment.analogsignals)} analogsignals")
             # Pass handle_map to extract logic
             self._process_segment_signals(
-                segment, seg_idx, channel_metadata_map, lazy, channel_whitelist, handle_map, force_kHz_to_Hz
+                segment,
+                seg_idx,
+                channel_metadata_map,
+                lazy,
+                channel_whitelist,
+                handle_map,
+                force_kHz_to_Hz,
+                allow_low_sampling_rate=allow_low_sampling_rate,
             )
 
         # Configure SourceHandle with the learned map
@@ -1196,6 +1667,7 @@ class NeoAdapter:
         channel_whitelist: Optional[List[str]],
         handle_map: Optional[Dict[str, Dict[str, int]]] = None,
         force_kHz_to_Hz: bool = False,
+        allow_low_sampling_rate: bool = False,
     ):
         """Stage 2: Process signals in a segment and update the metadata map."""
         num_seg_signals = len(segment.analogsignals)
@@ -1258,6 +1730,10 @@ class NeoAdapter:
                     handle_map[anasig_id] = {"signal_index": anasig_idx, "channel_offset": col_idx}
 
                 # Extract Data/Ref
+                ann_sig = getattr(anasig, "annotations", None) or {}
+                raw_custom_unit = (
+                    self._decode_annotation_text(ann_sig.get("raw_unit")) if "raw_unit" in ann_sig else ""
+                )
                 if lazy:
                     if "num_trials" not in channel_metadata_map[map_key]:
                         channel_metadata_map[map_key]["num_trials"] = 0
@@ -1271,6 +1747,8 @@ class NeoAdapter:
                                 break
                             except Exception:
                                 continue
+                        if "_rescaled_unit" not in channel_metadata_map[map_key] and raw_custom_unit:
+                            channel_metadata_map[map_key]["_rescaled_unit"] = raw_custom_unit
                 else:
                     col_sig = anasig if is_single_col else anasig[:, col_idx]
                     rescaled_unit: Optional[str] = None
@@ -1286,14 +1764,18 @@ class NeoAdapter:
                             rescaled_unit = "pA"
                             log.info(f"Channel {anasig_id}: rescaled to pA via Neo rescale()")
                         except ValueError:
-                            # Unitless or unknown dimensionality - keep raw magnitude.
+                            # Unitless, optical (dF/F, %, a.u.), or unknown dimensionality - keep raw magnitude.
                             signal_data = np.array(col_sig.magnitude).ravel()
+                            if raw_custom_unit:
+                                rescaled_unit = raw_custom_unit
                             log.debug(
-                                f"Channel {anasig_id}: incompatible units "
-                                f"({anasig.units}); using raw magnitude without rescaling."
+                                f"Channel {anasig_id}: non-electrical units "
+                                f"({raw_custom_unit or anasig.units}); using raw magnitude without rescaling."
                             )
                     except Exception as e:
                         signal_data = np.array(col_sig.magnitude).ravel()
+                        if raw_custom_unit:
+                            rescaled_unit = raw_custom_unit
                         log.debug(f"Could not rescale channel {anasig_id}: {e}")
 
                     if rescaled_unit is not None:
@@ -1317,7 +1799,7 @@ class NeoAdapter:
 
                         signal_units = channel_metadata_map[map_key].get(
                             "_rescaled_unit",
-                            str(anasig.units.dimensionality),
+                            raw_custom_unit or str(anasig.units.dimensionality),
                         )
                         if force_kHz_to_Hz:
                             fs = raw_fs * 1000.0
@@ -1336,9 +1818,10 @@ class NeoAdapter:
                             }
                         )
 
-                        validate_sampling_rate(fs)
+                        is_elec = self._is_electrical_unit(signal_units)
+                        validate_sampling_rate(fs, warn_low_rate=is_elec and not allow_low_sampling_rate)
 
-                        if not force_kHz_to_Hz and fs < 100.0:
+                        if not force_kHz_to_Hz and not allow_low_sampling_rate and fs < 100.0 and is_elec:
                             raise UnitError(
                                 f"Critical Safety: Sampling Rate {fs}Hz is dangerously low (<100Hz). "
                                 f"Check if units are in kHz."

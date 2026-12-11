@@ -355,7 +355,7 @@ def resolve_protocols(
     for assignment in segments:
         missing: List[str] = []
         explicit = not assignment.assignment_id.startswith("implicit-signal-only-")
-        if assignment.protocol_family not in requirement.families:
+        if requirement.families != ("signal_only",) and assignment.protocol_family not in requirement.families:
             missing.append(f"requires protocol family: {', '.join(requirement.families)}")
         if requirement.requires_command and not (
             assignment.source == ProtocolSource.RECORDED

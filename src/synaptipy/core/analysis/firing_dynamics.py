@@ -816,7 +816,7 @@ def run_train_dynamics_wrapper(  # noqa: C901
     data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
 ) -> Dict[str, Any]:
     """Wrapper for Spike Train Dynamics."""
-    from synaptipy.core.analysis.single_spike import calculate_spike_features
+    from synaptipy.core.analysis.single_spike import _extract_ahp_window_kwargs, calculate_spike_features
 
     ap_threshold = kwargs.get("spike_threshold", -20.0)
     ap_times = kwargs.get("action_potential_times", None)
@@ -880,7 +880,9 @@ def run_train_dynamics_wrapper(  # noqa: C901
     spike_broadening_index = float(np.nan)
     if spike_indices is not None and len(spike_indices) >= 3:
         try:
-            features_list = calculate_spike_features(data, time, spike_indices)
+            features_list = calculate_spike_features(
+                data, time, spike_indices, **_extract_ahp_window_kwargs(kwargs)
+            )
             widths = [getattr(f, "half_width", None) for f in features_list]
             valid_widths = [w for w in widths if w is not None and not np.isnan(w)]
             if len(valid_widths) >= 3:

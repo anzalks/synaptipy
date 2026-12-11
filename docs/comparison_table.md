@@ -7,12 +7,12 @@ software to demonstrate its contribution and positioning within the ecosystem.
 
 | Feature | Synaptipy | Stimfit[^1] | EasyElectrophysiology[^2] | pyABF[^5] | Clampfit[^3] | AxoGraph[^4] |
 |---------|-----------|---------|----------------------|-------|----------|----------|
-| **License** | AGPL-3.0 | GPL-2.0 | GPL-3.0 | MIT | Commercial | Commercial |
+| **License** | AGPL-3.0 | GPL-2.0 | Commercial GUI / GPL-2.0 core | MIT | Commercial | Commercial |
 | **Language** | Python | C++/Python | Python | Python | C++ | C++ |
-| **GUI** | Yes (Qt6) | Yes (wxWidgets) | Yes (Qt5) | No | Yes | Yes |
-| **Headless/batch** | Yes | Partial | No | Yes | No | No |
-| **Plugin system** | Yes | Yes | No | No | No | No |
-| **Cross-platform** | Win/Mac/Linux | Win/Mac/Linux | Win/Mac/Linux | Any | Windows | Mac |
+| **GUI** | Yes (Qt6) | Yes (wxWidgets) | Yes (Qt) | No | Yes | Yes |
+| **Headless/batch** | Yes (GUI + headless CLI/API) | Scriptable (`stfio`) | In-GUI Batch Mode | Scripted | In-GUI macro/batch | No |
+| **Plugin system** | Yes (`@AnalysisRegistry`) | Script shell (`stfio`) | Source-editable core | No | Formula/macro | No |
+| **Cross-platform** | Win/Mac/Linux | Win/Mac/Linux | Win/Mac installers (Python core cross-platform) | Any | Windows | Mac |
 
 ## File Format Support
 
@@ -47,7 +47,7 @@ software to demonstrate its contribution and positioning within the ecosystem.
 | Paired-pulse ratio | Yes (N-pulse, iterative decay subtraction) | No | Yes | No |
 | Stimulus train (STP) | Yes | No | No | No |
 | Cross-file averaging | Yes | No | No | No |
-| Batch processing | Yes (pipeline) | No | No | Scripted |
+| Batch processing | Yes (GUI + headless pipeline) | Scriptable (`stfio`) | Yes (sequential in-GUI Batch Mode) | Scripted |
 
 ## Reproducibility & Data Standards
 
@@ -79,8 +79,8 @@ software to demonstrate its contribution and positioning within the ecosystem.
 
 ## Sources
 
-All competitor feature claims are drawn from published documentation or
-peer-reviewed descriptions listed below. Last verified: June 2026.
+All capability entries for alternative packages are drawn from published documentation or
+peer-reviewed descriptions listed below. Last verified: December 2026.
 
 [^1]: Guzman SN et al. (2014). Stimfit: quantifying electrophysiological
 data with Python. *Frontiers in Neuroinformatics* 8:16.

@@ -61,6 +61,19 @@ decorating it with `@AnalysisRegistry.register(...)` (or
 decorator stores the callable together with its UI parameter definitions, plot
 overlays, protocol declarations, and display label.
 
+### Division of Responsibilities: What You Write vs. What Synaptipy Handles
+
+Adding a laboratory-specific measurement requires writing **only two things**:
+1. **Pure NumPy/SciPy calculation logic** accepting `(data, time, sampling_rate, **params)` (1-D pre-conditioned `float64` arrays by default, or per-trial array lists when `expects_list=True`) and returning a serializable dictionary.
+2. **A short declarative header** in `@AnalysisRegistry.register(...)` specifying `ui_params=[...]` (parameter names, defaults, and ranges) and `plots=[...]` (mapping returned keys to markers, lines, shaded regions, or draggable windows).
+
+Everything else is handled automatically by Synaptipy without Qt, plotting, I/O, or multiprocessing code in the plugin:
+- **Multi-format I/O, unit conversion, and trial curation:** Native `.abf`, `.wcp`, NWB v1 (with protocol splitting), NWB v2, and Neo readers deliver unit-standardised `mV`/`pA` and `s` arrays with trials excluded in the **Explorer** tab already filtered out.
+- **Upstream signal conditioning:** LJP correction, P/N leak subtraction, baseline zeroing, stimulus-artifact blanking or template subtraction, and digital filters run upstream identically in interactive and batch modes.
+- **Bidirectional GUI controls and live main-canvas overlays:** `MetadataDrivenAnalysisTab` builds `PySide6` widgets (including clamp-mode defaults and `visible_when` rules) and binds `PyQtGraph` sweep overlays (such as two-way draggable `interactive_region` windows, `fill_between` AUC shading, fitted curves, and event markers) directly onto the main sweep canvas.
+- **JSON pipeline serialization and parallel batch execution:** GUI parameter settings serialize to `pipeline.json` and execute unchanged in `BatchAnalysisEngine` across files and sweeps within the configured RAM limit, with deterministic per-`(recording, sweep)` seed propagation when configured.
+- **Tabular and NWB 2.x archival export:** Returned scalar metrics populate `.csv`/`.xlsx` summary tables and standardized NWB 2.x `DynamicTable` containers automatically.
+
 At startup (or during an in-process hot-reload), Synaptipy:
 
 1. Loads all **built-in** analyses and preprocessors from `src/synaptipy/core/analysis/`

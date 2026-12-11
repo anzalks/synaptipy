@@ -19,7 +19,7 @@ import numpy as np
 
 # Ensure pynwb is installed: pip install pynwb
 try:  # noqa: C901
-    from pynwb import NWBHDF5IO, NWBFile
+    from pynwb import NWBHDF5IO, NWBFile, TimeSeries
     from pynwb.icephys import (
         CurrentClampSeries,
         CurrentClampStimulusSeries,
@@ -54,6 +54,12 @@ except ImportError:
             raise ImportError("pynwb is required for NWB export. Install with: pip install pynwb")
 
     class NWBFile:  # type: ignore[no-redef]
+        """Sentinel: pynwb not installed."""
+
+        def __init__(self, *args, **kwargs):
+            raise ImportError("pynwb is required for NWB export. Install with: pip install pynwb")
+
+    class TimeSeries:  # type: ignore[no-redef]
         """Sentinel: pynwb not installed."""
 
         def __init__(self, *args, **kwargs):
@@ -173,6 +179,27 @@ _NWB_NON_METRIC_KEYS = frozenset(
         "secondary_channel",
         "error",
         "debug_trace",
+    }
+)
+
+
+_OPTICAL_EXPORT_UNITS = frozenset(
+    {
+        "df/f",
+        "Δf/f",
+        "δf/f",
+        "df/f0",
+        "Δf/f0",
+        "δf/f0",
+        "deltaf/f",
+        "deltaf/f0",
+        "%",
+        "% df/f",
+        "%df/f",
+        "a.u.",
+        "au",
+        "dimensionless",
+        "fluorescence",
     }
 )
 
@@ -299,6 +326,187 @@ class NWBExporter:
         return float(getattr(channel, "t_start", 0.0) or 0.0)
 
     @staticmethod
+    def _build_stim_from_protocol_map(  # noqa: C901
+        recording: Any,
+        channel: Any,
+        trial_idx: int,
+        n_samples: int,
+        channel_rate: float,
+        t_start: float,
+    ) -> Optional[Tuple[np.ndarray, str]]:
+        """Synthesize a stimulus waveform from user/session ``ProtocolMap`` assignments for *trial_idx*."""
+        if n_samples <= 0 or channel_rate <= 0:
+            return None
+        proto_map = getattr(recording, "protocol_map", None)
+        if proto_map is None and hasattr(recording, "metadata") and isinstance(recording.metadata, dict):
+            raw_pm = recording.metadata.get("protocol_map")
+            if isinstance(raw_pm, dict):
+                try:
+                    from ...core.protocols import ProtocolMap
+
+                    proto_map = ProtocolMap.from_dict(raw_pm)
+                except Exception:
+                    proto_map = None
+        if proto_map is None or not hasattr(proto_map, "assignments_for_trial"):
+            return None
+
+        assignments = proto_map.assignments_for_trial(trial_idx, include_annotations=True)
+        if not assignments:
+            return None
+
+        resp_units = str(getattr(channel, "units", "") or "").strip().lower()
+        default_units = "mV" if resp_units in ("pa", "picoampere", "picoamperes", "na", "ua", "a", "amperes") else "pA"
+        waveform = np.zeros(n_samples, dtype=np.float64)
+        stim_units = default_units
+        populated = False
+
+        for assignment in assignments:
+            a_id = str(getattr(assignment, "assignment_id", "") or "")
+            if a_id.startswith("implicit-signal-only-"):
+                continue
+            params = getattr(assignment, "parameters", None)
+            if not isinstance(params, dict):
+                continue
+            if params.get("auto_detected") and "stimulus_times" not in params and "step_amplitude" not in params:
+                continue
+
+            family = str(getattr(assignment, "protocol_family", "") or "").strip().lower()
+            explicit_u = params.get("stimulus_units") or params.get("units")
+            if explicit_u:
+                stim_units = str(explicit_u)
+            elif any(k in params for k in ("amplitude_mv", "voltage_mv", "holding_mv")):
+                stim_units = "mV"
+            elif any(k in params for k in ("amplitude_pa", "current_pa", "holding_pa")):
+                stim_units = "pA"
+
+            holding = float(
+                params.get(
+                    "holding_level",
+                    params.get("baseline_level", params.get("holding_pa", params.get("holding_mv", 0.0))),
+                )
+                or 0.0
+            )
+            if holding != 0.0 and not populated:
+                waveform.fill(holding)
+
+            trial_indices = tuple(getattr(assignment, "trial_indices", ()) or ())
+            trial_pos = trial_indices.index(trial_idx) if trial_idx in trial_indices else trial_idx
+
+            t_seg0 = getattr(assignment, "start_time", None)
+            if t_seg0 is None:
+                t_seg0 = params.get("stim_start_s", params.get("start_time"))
+            t_seg1 = getattr(assignment, "end_time", None)
+            if t_seg1 is None:
+                t_seg1 = params.get("stim_end_s", params.get("end_time"))
+
+            i0 = 0 if t_seg0 is None else max(0, min(n_samples, int(round((float(t_seg0) - t_start) * channel_rate))))
+            i1 = (
+                n_samples
+                if t_seg1 is None
+                else max(i0, min(n_samples, int(round((float(t_seg1) - t_start) * channel_rate))))
+            )
+
+            # Case A: Step or linear ramp assignment
+            has_step_key = any(
+                k in params
+                for k in (
+                    "step_amplitude",
+                    "amplitude",
+                    "amplitude_pa",
+                    "amplitude_mv",
+                    "current_pa",
+                    "voltage_mv",
+                    "step_levels",
+                    "trial_amplitudes",
+                    "ramp_end_level",
+                )
+            )
+            if family in ("current_step", "voltage_step", "step", "ramp") or (
+                has_step_key and family not in ("single_stim", "paired_pulse", "stimulus_train", "optogenetic")
+            ):
+                amp: Optional[float] = None
+                for tbl_key in ("trial_amplitudes", "step_levels"):
+                    tbl = params.get(tbl_key)
+                    if isinstance(tbl, dict):
+                        if trial_idx in tbl:
+                            amp = float(tbl[trial_idx])
+                        elif str(trial_idx) in tbl:
+                            amp = float(tbl[str(trial_idx)])
+                    elif isinstance(tbl, (list, tuple)) and 0 <= trial_pos < len(tbl):
+                        amp = float(tbl[trial_pos])
+                if amp is None:
+                    raw_base = None
+                    for k_amp in (
+                        "step_amplitude",
+                        "amplitude_pa",
+                        "amplitude_mv",
+                        "current_pa",
+                        "voltage_mv",
+                        "amplitude",
+                    ):
+                        if k_amp in params and params[k_amp] is not None:
+                            raw_base = float(params[k_amp])
+                            break
+                    if raw_base is not None:
+                        inc = float(params.get("step_increment", params.get("level_increment", 0.0)) or 0.0)
+                        amp = raw_base + trial_pos * inc
+
+                if i1 > i0:
+                    is_ramp = (
+                        family == "ramp"
+                        or str(params.get("waveform", "")).lower() == "ramp"
+                        or "ramp_end_level" in params
+                    )
+                    if is_ramp:
+                        r_start = float(params.get("ramp_start_level", holding))
+                        r_end = float(params.get("ramp_end_level", holding + (amp or 0.0)))
+                        waveform[i0:i1] = np.linspace(r_start, r_end, i1 - i0, dtype=np.float64)
+                        populated = True
+                    elif amp is not None:
+                        waveform[i0:i1] = holding + amp
+                        populated = True
+                continue
+
+            # Case B: Discrete pulse / paired-pulse / stimulus-train / optogenetic timings
+            onsets: List[float] = []
+            raw_times = params.get("stimulus_times", params.get("stim_onsets_s"))
+            if isinstance(raw_times, (list, tuple, np.ndarray)) and len(raw_times) > 0:
+                onsets = [float(x) for x in raw_times]
+            elif family == "paired_pulse" or "isi_ms" in params or "isi_s" in params:
+                t_first = float(t_seg0 if t_seg0 is not None else params.get("first_onset_s", 0.0))
+                isi_s = (
+                    float(params["isi_s"])
+                    if "isi_s" in params
+                    else float(params.get("isi_ms", 50.0)) / 1000.0
+                )
+                onsets = [t_first, t_first + max(0.0, isi_s)]
+            elif family == "stimulus_train" or ("stim_frequency_hz" in params and "n_pulses" in params):
+                t_first = float(t_seg0 if t_seg0 is not None else params.get("first_onset_s", 0.0))
+                freq = float(params.get("stim_frequency_hz", 10.0))
+                n_p = int(params.get("n_pulses", 1))
+                if freq > 0 and n_p > 0:
+                    onsets = [t_first + k / freq for k in range(n_p)]
+            elif family in ("single_stim", "optogenetic") and t_seg0 is not None:
+                onsets = [float(t_seg0)]
+
+            if onsets:
+                pulse_amp = float(params.get("pulse_amplitude", params.get("amplitude", 1.0)) or 1.0)
+                pulse_dur_s = float(params.get("pulse_duration_ms", 1.0) or 1.0) / 1000.0
+                if t_seg1 is not None and len(onsets) == 1 and float(t_seg1) > onsets[0]:
+                    pulse_dur_s = float(t_seg1) - onsets[0]
+                width_n = max(1, int(round(pulse_dur_s * channel_rate)))
+                for onset_s in onsets:
+                    p0 = int(round((onset_s - t_start) * channel_rate))
+                    p1 = min(n_samples, max(p0 + 1, p0 + width_n))
+                    if 0 <= p0 < n_samples:
+                        waveform[p0:p1] = holding + pulse_amp
+                        populated = True
+
+        if populated and np.any(waveform != 0.0):
+            return waveform, stim_units
+        return None
+
+    @staticmethod
     def _resolve_stimulus_series(
         channel: Any,
         trial_idx: int,
@@ -373,6 +581,31 @@ class NWBExporter:
                 if stim is not None:
                     return stim, ""
 
+        # ------ Attempt 2b: synthetic from ProtocolMap metadata ------
+        pm_synth = NWBExporter._build_stim_from_protocol_map(
+            recording,
+            channel,
+            trial_idx,
+            n_samples,
+            channel_rate,
+            t_start,
+        )
+        if pm_synth is not None:
+            pm_wave, pm_units = pm_synth
+            stim = NWBExporter._make_stim_series(
+                pm_wave,
+                pm_units,
+                stim_name_base + "_protocol",
+                "Synthetic stimulus array reconstructed from ProtocolMap metadata.",
+                ic_electrode,
+                channel_rate,
+                t_start,
+                trial_idx,
+                nwbfile,
+            )
+            if stim is not None:
+                return stim, ""
+
         # ------ Attempt 3: no stimulus available ------
         warning = "WARNING: No stimulus waveform captured during acquisition; command waveform is unavailable."
         return None, warning
@@ -438,6 +671,74 @@ class NWBExporter:
             sp_dt.add_row(**r_kw)
         pm.add(sp_dt)
         log.debug("NWB ProcessingModule: added separated spike table '%s' (%d rows)", sp_tbl_name, n_sp)
+
+    @staticmethod
+    def _extract_unit_entries_from_rows(rows: List[Any]) -> List[Tuple[str, str, int, np.ndarray]]:
+        """Extract ``(channel_name, analysis_name, trial_index, sorted_spike_times)`` tuples from *rows*."""
+        unit_entries: List[Tuple[str, str, int, np.ndarray]] = []
+        for row_idx, row in enumerate(rows):
+            if not isinstance(row, dict):
+                continue
+            raw = row.get("_raw_arrays") if isinstance(row.get("_raw_arrays"), dict) else {}
+            metrics_d = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
+            chan_label = str(row.get("channel_name") or row.get("channel") or "ch")
+            analysis_label = str(
+                row.get("analysis") or row.get("analysis_type") or row.get("analysis_name") or "spike_detection"
+            )
+            raw_trial = row.get("trial_index", row.get("sweep", -1))
+            try:
+                trial_idx = int(raw_trial) if raw_trial is not None else -1
+            except (TypeError, ValueError):
+                trial_idx = row_idx
+
+            primary_sp = raw.get("spike_times") if raw.get("spike_times") is not None else metrics_d.get("spike_times")
+            for sp_raw, src_label in (
+                (primary_sp, analysis_label),
+                (raw.get("separated_spike_times"), f"{analysis_label}_separated_spikes"),
+            ):
+                if sp_raw is None:
+                    continue
+                sp_arr = np.asarray(sp_raw, dtype=np.float64).ravel()
+                sp_arr = sp_arr[np.isfinite(sp_arr)]
+                if sp_arr.size > 0:
+                    unit_entries.append((chan_label, src_label, trial_idx, np.sort(sp_arr)))
+        return unit_entries
+
+    @staticmethod
+    def _populate_units_table(
+        nwbfile: Any,
+        rows: List[Any],
+    ) -> None:
+        """Populate top-level ``nwbfile.units`` whenever *rows* contain detected or separated spike timestamps."""
+        unit_entries = NWBExporter._extract_unit_entries_from_rows(rows)
+        if not unit_entries:
+            return
+
+        try:
+            existing_cols = set(getattr(nwbfile.units, "colnames", ()) or ()) if nwbfile.units is not None else set()
+            if "channel_name" not in existing_cols:
+                nwbfile.add_unit_column(
+                    name="channel_name", description="Source recording channel name or identifier."
+                )
+            if "analysis_name" not in existing_cols:
+                nwbfile.add_unit_column(
+                    name="analysis_name", description="SynaptiPy analysis module that detected the spike times."
+                )
+            if "trial_index" not in existing_cols:
+                nwbfile.add_unit_column(
+                    name="trial_index",
+                    description="Zero-based trial/sweep index (-1 when aggregated across the recording).",
+                )
+            for ch_lbl, an_lbl, tr_i, sp_t in unit_entries:
+                nwbfile.add_unit(
+                    spike_times=sp_t,
+                    channel_name=ch_lbl,
+                    analysis_name=an_lbl,
+                    trial_index=int(tr_i),
+                )
+            log.debug("NWB Units table: populated %d unit row(s).", len(unit_entries))
+        except Exception as exc_u:
+            log.warning("NWB Units table population failed (non-fatal): %s", exc_u)
 
     def export(  # noqa: C901
         self,
@@ -562,20 +863,31 @@ class NWBExporter:
 
             # Recording temperature for FAIR / Q10 compliance.
             # Precedence: explicit session_metadata > recording attribute > recording.metadata dict.
-            rec_temp = (
+            # Do not fabricate a room-temperature value when temperature was not specified.
+            raw_rec_temp = (
                 session_metadata.get("recording_temperature")
-                or getattr(recording, "recording_temperature", None)
-                or recording.metadata.get("recording_temperature")
-                or 22.0
+                if session_metadata.get("recording_temperature") is not None
+                else (
+                    getattr(recording, "recording_temperature", None)
+                    if getattr(recording, "recording_temperature", None) is not None
+                    else recording.metadata.get("recording_temperature")
+                )
             )
-            try:
-                rec_temp = float(rec_temp)
-            except (TypeError, ValueError):
-                rec_temp = 22.0
-            notes_list.append(
-                f"Recording temperature: {rec_temp:.1f} degC "
-                "(account for Q10 kinetic scaling when comparing across preparations)"
-            )
+            rec_temp_val: Optional[float] = None
+            if raw_rec_temp is not None:
+                try:
+                    parsed_t = float(raw_rec_temp)
+                    if np.isfinite(parsed_t):
+                        rec_temp_val = parsed_t
+                except (TypeError, ValueError):
+                    rec_temp_val = None
+            if rec_temp_val is not None:
+                notes_list.append(
+                    f"Recording temperature: {rec_temp_val:.1f} degC "
+                    "(account for Q10 kinetic scaling when comparing across preparations)"
+                )
+            else:
+                notes_list.append("Recording temperature: not specified")
 
             ljp_mv = session_metadata.get(
                 "liquid_junction_potential_mv",
@@ -631,6 +943,7 @@ class NWBExporter:
 
             # --- Add Channels ---
             num_channels_processed = 0
+            sequential_recording_rows: List[int] = []
             if not recording.channels:
                 log.warning("Recording contains no channels to export.")
 
@@ -642,47 +955,50 @@ class NWBExporter:
                     continue
 
                 log.debug(f"Processing channel '{channel.name}' (ID: {chan_id})")
-
-                # --- Create/Get IntracellularElectrode ---
-                electrode_name = f"electrode_{chan_id}"
+                raw_chan_unit = str(getattr(channel, "units", "unknown") or "unknown").strip()
+                is_optical_channel = raw_chan_unit.lower() in _OPTICAL_EXPORT_UNITS
+                ic_electrode = None
+                if not is_optical_channel:
+                    # --- Create/Get IntracellularElectrode ---
+                    electrode_name = f"electrode_{chan_id}"
 
                 # Check for specific channel overrides (if any in future) -> currently use defaults from dialog
                 # unless channel object has specific metadata populated
-                ic_desc = getattr(channel, "electrode_description", None) or elec_desc_def
-                ic_loc = getattr(channel, "electrode_location", None) or elec_loc_def
-                ic_filt = getattr(channel, "electrode_filtering", None) or elec_filt_def
+                    ic_desc = getattr(channel, "electrode_description", None) or elec_desc_def
+                    ic_loc = getattr(channel, "electrode_location", None) or elec_loc_def
+                    ic_filt = getattr(channel, "electrode_filtering", None) or elec_filt_def
 
-                # Extract electrode resistance and seal from channel metadata
-                # These are stored as strings (e.g., "10 MOhm", "5 GOhm") in data_model
-                ic_resistance = getattr(channel, "electrode_resistance", None)
-                ic_seal = getattr(channel, "electrode_seal", None)
+                    # Extract electrode resistance and seal from channel metadata
+                    # These are stored as strings (e.g., "10 MOhm", "5 GOhm") in data_model
+                    ic_resistance = getattr(channel, "electrode_resistance", None)
+                    ic_seal = getattr(channel, "electrode_seal", None)
 
-                # Since we iterate, check if electrode exists (though unique per channel usually)
-                if electrode_name in nwbfile.icephys_electrodes:
-                    ic_electrode = nwbfile.icephys_electrodes[electrode_name]
-                else:
-                    try:
-                        # Build electrode parameters dict
-                        electrode_params = {
-                            "name": electrode_name,
-                            "description": str(ic_desc),
-                            "device": device,
-                            "location": str(ic_loc),
-                            "filtering": str(ic_filt),
-                        }
+                    # Since we iterate, check if electrode exists (though unique per channel usually)
+                    if electrode_name in nwbfile.icephys_electrodes:
+                        ic_electrode = nwbfile.icephys_electrodes[electrode_name]
+                    else:
+                        try:
+                            # Build electrode parameters dict
+                            electrode_params = {
+                                "name": electrode_name,
+                                "description": str(ic_desc),
+                                "device": device,
+                                "location": str(ic_loc),
+                                "filtering": str(ic_filt),
+                            }
 
-                        # Add optional resistance and seal if available
-                        if ic_resistance is not None:
-                            electrode_params["resistance"] = str(ic_resistance)
-                        if ic_seal is not None:
-                            electrode_params["seal"] = str(ic_seal)
+                            # Add optional resistance and seal if available
+                            if ic_resistance is not None:
+                                electrode_params["resistance"] = str(ic_resistance)
+                            if ic_seal is not None:
+                                electrode_params["seal"] = str(ic_seal)
 
-                        ic_electrode = nwbfile.create_icephys_electrode(**electrode_params)
-                    except Exception as e_elec:
-                        log.error(f"Failed to create electrode '{electrode_name}': {e_elec}")
-                        continue
+                            ic_electrode = nwbfile.create_icephys_electrode(**electrode_params)
+                        except Exception as e_elec:
+                            log.error(f"Failed to create electrode '{electrode_name}': {e_elec}")
+                            continue
 
-                # --- Create PatchClampSeries ---
+                # --- Create TimeSeries / PatchClampSeries ---
                 for trial_idx in range(n_trials):
                     trial_data = (
                         channel.get_data(trial_idx)
@@ -694,6 +1010,24 @@ class NWBExporter:
 
                     ts_name = f"{channel.name}_trial_{trial_idx:03d}"
                     ts_desc = f"Raw data for channel '{channel.name}', trial {trial_idx + 1}"
+                    channel_rate = getattr(channel, "sampling_rate", recording.sampling_rate)
+                    trial_t_start = NWBExporter._resolve_trial_t_start(channel, trial_idx)
+
+                    if is_optical_channel:
+                        try:
+                            opt_ts = TimeSeries(
+                                name=ts_name,
+                                description=ts_desc,
+                                data=trial_data.copy().astype(np.float64),
+                                unit=raw_chan_unit or "a.u.",
+                                rate=float(channel_rate) if channel_rate else 1.0,
+                                starting_time=trial_t_start,
+                                conversion=1.0,
+                            )
+                            nwbfile.add_acquisition(opt_ts)
+                        except Exception as e_opt:
+                            log.error(f"Failed to add optical/generic series '{ts_name}': {e_opt}")
+                        continue
 
                     # Units & Verification
                     # If units imply voltage -> CurrentClampSeries (measures V)
@@ -752,9 +1086,6 @@ class NWBExporter:
                             channel.name,
                         )
 
-                    channel_rate = getattr(channel, "sampling_rate", recording.sampling_rate)
-                    trial_t_start = NWBExporter._resolve_trial_t_start(channel, trial_idx)
-
                     # --- Stimulus Series (3-step fallback) ---
                     stim_series, stim_note = NWBExporter._resolve_stimulus_series(
                         channel,
@@ -807,7 +1138,7 @@ class NWBExporter:
                             # as a sequential recording for FAIR sweep linkage.
                             try:
                                 sim_row = nwbfile.add_icephys_simultaneous_recording(recordings=[icr_row])
-                                nwbfile.add_icephys_sequential_recording(
+                                seq_row = nwbfile.add_icephys_sequential_recording(
                                     simultaneous_recordings=[sim_row],
                                     stimulus_type=(
                                         "current_clamp"
@@ -815,6 +1146,7 @@ class NWBExporter:
                                         else ("voltage_clamp" if SeriesClass is VoltageClampSeries else "unknown")
                                     ),
                                 )
+                                sequential_recording_rows.append(int(seq_row))
                             except Exception as e_grp:
                                 log.debug(
                                     "Sweep grouping failed for '%s' trial %d: %s",
@@ -834,12 +1166,23 @@ class NWBExporter:
 
                 num_channels_processed += 1
 
+            if sequential_recording_rows:
+                try:
+                    rep_row = nwbfile.add_icephys_repetition(sequential_recordings=sequential_recording_rows)
+                    nwbfile.add_icephys_experimental_condition(repetitions=[int(rep_row)])
+                except Exception as e_rep:
+                    log.debug("NWB icephys repetition/condition grouping skipped: %s", e_rep)
+
             if num_channels_processed == 0:
                 log.warning("No valid channels exported.")
 
-            # --- Analysis Embedding (ProcessingModule) ---
+            # --- Top-Level Units Table & Analysis Embedding (ProcessingModule) ---
             # Ingest pre-computed ``_raw_arrays`` from batch-engine results.
-            # No analysis is re-run; only discrete-event arrays are written.
+            # No analysis is re-run; spike timestamps populate ``nwbfile.units``
+            # while discrete-event and scalar tables are written to ``/processing/analysis``.
+            if analysis_results is not None:
+                _rows_for_units = analysis_results if isinstance(analysis_results, list) else [analysis_results]
+                NWBExporter._populate_units_table(nwbfile, _rows_for_units)
             if analysis_results is not None and HDMF_AVAILABLE:
                 rows = analysis_results if isinstance(analysis_results, list) else [analysis_results]
                 try:
@@ -880,6 +1223,8 @@ class NWBExporter:
 
                         times_arr = np.asarray(event_times, dtype=np.float64)
                         n_ev_rows = len(times_arr)
+                        if n_ev_rows == 0:
+                            continue
                         dt = DynamicTable(
                             name=tbl_name,
                             description=(f"Discrete events for channel={chan_label}, " f"analysis={analysis_label}."),

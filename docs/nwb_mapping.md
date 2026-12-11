@@ -6,14 +6,19 @@ exporting via the Exporter tab or the `NWBExporter` API
 (`src/synaptipy/infrastructure/exporters/nwb_exporter.py`).
 
 :::{important}
-The NWB exporter writes pre-scaled SI voltage and current traces, electrode and
-device metadata, required MINDS/DANDI subject and session records, session
-provenance notes (temperature, liquid junction potential, digital filter
-parameters), stimulus waveforms (3-step fallback including ABF step and linear
-ramp reconstruction), NWB 2.x intracellular sweep grouping tables, and embedded
-analysis and preprocessing `DynamicTable` containers under `/processing`.
-See [Container Mapping](#container-mapping) and
-[Limitations and Future Work](#limitations-and-future-work) for details.
+The NWB exporter writes pre-scaled SI voltage and current traces (and native
+`TimeSeries` containers for 1-D optical/generic units such as `dF/F`, `ΔF/F`,
+`%`, and `a.u.`), electrode and device metadata, required MINDS/DANDI subject
+and session records, session provenance notes (temperature, liquid junction
+potential, digital filter parameters), stimulus waveforms (multi-step fallback
+covering digitized command channels, ABF `EpochSections` step/ramp
+reconstruction, and `ProtocolMap` step/ramp/pulse synthesis), the full NWB 2.x
+intracellular sweep-grouping hierarchy through `RepetitionsTable` and
+`ExperimentalConditionsTable`, top-level `nwbfile.units` spike tables, and
+embedded analysis and preprocessing `DynamicTable` containers under
+`/processing`. See [Container Mapping](#container-mapping) and
+[Design Scope and Excluded Payloads](#design-scope-and-excluded-payloads) for
+details.
 :::
 
 ---
@@ -27,14 +32,19 @@ See [Container Mapping](#container-mapping) and
 | Per-channel electrode | `IntracellularElectrode` | One per channel (`electrode_<chan_id>`); linked to `Device` |
 | Voltage trace (CC mode) | `CurrentClampSeries` | Selected when channel units are `uV`, `mV`, or `V` |
 | Current trace (VC mode) | `VoltageClampSeries` | Selected when channel units are `pA`, `nA`, `uA`, or `A` |
+| Optical / generic 1-D trace | `TimeSeries` | Selected when channel units are `dF/F`, `ΔF/F`, `%`, `a.u.`, or `dimensionless` (no intracellular electrode created) |
 | Unknown clamp mode | `PatchClampSeries` | Fallback when channel units are unrecognised |
 | Animal metadata | `Subject` | Required `subject_id` (`ValueError` if missing); `species` defaults to `"unknown species"` |
 | Command waveform (raw) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 1: digitized command array from `channel.current_data_trials` |
-| Command waveform (synthetic) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 2: step (`nEpochType == 1`) and linear ramp (`nEpochType == 2`) waveforms reconstructed from ABF `EpochSections` metadata |
+| Command waveform (ABF epochs) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 2a: step (`nEpochType == 1`) and linear ramp (`nEpochType == 2`) waveforms reconstructed from ABF `EpochSections` metadata |
+| Command waveform (`ProtocolMap`) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 2b: step, linear ramp, paired-pulse, and stimulus-train waveforms synthesized from `recording.protocol_map` assignments |
 | Missing command waveform | *(none)* | Attempt 3: `stimulus=None`; warning appended to response series `description` |
 | Sweep-level linkage | `IntracellularRecordingsTable` | Response + stimulus series linked per trial |
 | Simultaneous recording group | `SimultaneousRecordingsTable` | One row per `(electrode, trial)` pair |
 | Sequential recording group | `SequentialRecordingsTable` | Groups trials by `stimulus_type` (`current_clamp`, `voltage_clamp`, or `unknown`) |
+| Protocol repetition group | `RepetitionsTable` | Links exported sequential recordings via `nwbfile.add_icephys_repetition` |
+| Experimental condition group | `ExperimentalConditionsTable` | Top-level intracellular sweep hierarchy row via `nwbfile.add_icephys_experimental_condition` |
+| Detected spike timestamps | `nwbfile.units` (`Units`) | Top-level NWB `Units` table (`spike_times`, `channel_name`, `analysis_name`, `trial_index`) populated for `spike_detection` and separated spikes |
 | Embedded scalar metrics | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `scalar_metrics` table with columns `channel`, `analysis`, `metric`, `value` |
 | Discrete event arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (`time_s`, `entity_type`, amplitude, kinetics, AUC) and `{channel}_{analysis}_spikes` tables (separated spike timestamps, peaks, takeoffs, shoulder boundaries, durations) from `_raw_arrays` |
 | Preprocessing audit trail | `/processing/preprocessing` (`ProcessingModule` -> `DynamicTable`) | `preprocessing_steps` table (`timestamp`, `operation`, `parameters`) |
@@ -55,6 +65,7 @@ to determine the appropriate NWB series class:
 | `nA`, `nanoampere`, `nanoamperes` | Voltage-clamp | `VoltageClampSeries` |
 | `uA`, `microampere`, `microamperes` | Voltage-clamp | `VoltageClampSeries` |
 | `A`, `ampere`, `amperes` | Voltage-clamp | `VoltageClampSeries` |
+| `dF/F`, `ΔF/F`, `%`, `a.u.`, `dimensionless` | Optical / generic 1-D time series | `TimeSeries` |
 | Other / unknown | Unknown | `PatchClampSeries` (generic parent) |
 
 ---
@@ -130,7 +141,7 @@ acquisition and preprocessing provenance lines:
 
 - `Original file: <source_file_name>`
 - `Imported protocol label: <imported_protocol_label>` (when present on `Recording`)
-- `Recording temperature: <temp> degC (account for Q10 kinetic scaling when comparing across preparations)` (resolved from `session_metadata["recording_temperature"]`, `recording.recording_temperature`, or `recording.metadata["recording_temperature"]`, defaulting to `22.0` degC)
+- `Recording temperature: <temp> degC (account for Q10 kinetic scaling when comparing across preparations)` (resolved from `session_metadata["recording_temperature"]`, `recording.recording_temperature`, or `recording.metadata["recording_temperature"]`; recorded as `Recording temperature: not specified` when omitted rather than fabricating a fallback value)
 - `Liquid junction potential (mV): <ljp_mv>` (when `liquid_junction_potential_mv` is present in `session_metadata` or `recording.metadata`)
 - `Digital filter provenance: <filter_params>` (when `session_metadata["filter_params"]` is supplied)
 
@@ -161,34 +172,46 @@ series follow the naming conventions:
 
 ```text
 {channel_name}_trial_{index:03d}
-{channel_name}_stim_trial_{index:03d}        # raw digitized command
-{channel_name}_stim_trial_{index:03d}_synth  # reconstructed from ABF epochs
+{channel_name}_stim_trial_{index:03d}           # raw digitized command
+{channel_name}_stim_trial_{index:03d}_synth     # reconstructed from ABF epochs
+{channel_name}_stim_trial_{index:03d}_protocol  # reconstructed from ProtocolMap
 ```
 
-Stimulus resolution uses a 3-step per-trial fallback:
+Stimulus resolution uses a multi-step per-trial fallback:
 
 1. **Attempt 1 (raw command)**: Digitized command waveform from
    `channel.current_data_trials[trial_idx]`.
-2. **Attempt 2 (ABF epoch synthesis)**: Reconstructs both **step**
+2. **Attempt 2a (ABF epoch synthesis)**: Reconstructs both **step**
    (`nEpochType == 1`) and **linear ramp** (`nEpochType == 2`, via
    `numpy.linspace` from the preceding epoch level to the target level,
    incorporating per-sweep level increments `fEpochLevelInc`, duration
    increments `lEpochDurationInc`, `abf_holding_level`, and
    `abf_pre_epoch_samples`) command waveforms from
-   `recording.metadata["abf_epochs"]`. The series description records
-   `"Synthetic stimulus array reconstructed from protocol metadata."`
-3. **Attempt 3 (unavailable)**: Sets `stimulus=None` and appends
+   `recording.metadata["abf_epochs"]`.
+3. **Attempt 2b (`ProtocolMap` synthesis)**: For non-ABF or signal-only formats
+   carrying explicit `ProtocolAssignment` entries in `recording.protocol_map`
+   (or `recording.metadata["protocol_map"]`), reconstructs step families
+   (`step_amplitude` + per-sweep `step_increment` or `trial_amplitudes`),
+   linear ramps (`protocol_family="ramp"` or `ramp_end_level`), and discrete
+   pulse/paired-pulse/train waveforms (`stimulus_times`, `isi_ms`, or
+   `stim_frequency_hz` + `n_pulses`) converted to SI units (`amperes` or
+   `volts`).
+4. **Attempt 3 (unavailable)**: Sets `stimulus=None` and appends
    `"WARNING: No stimulus waveform captured during acquisition; command waveform is unavailable."`
    to the response series description.
 
-Each trial is linked through the NWB 2.x intracellular electrophysiology table
-hierarchy:
+Each intracellular trial is linked through the complete five-level NWB 2.x
+intracellular electrophysiology table hierarchy:
 
 - **`IntracellularRecordingsTable`** - one row per trial binding the response
   series, electrode, and (when available) stimulus series.
 - **`SimultaneousRecordingsTable`** - one row per `(electrode, trial)` pair.
 - **`SequentialRecordingsTable`** - groups simultaneous recordings with
   `stimulus_type` (`"current_clamp"`, `"voltage_clamp"`, or `"unknown"`).
+- **`RepetitionsTable`** (`nwbfile.icephys_repetitions`) - groups sequential
+  recording indices across the exported protocol sequence.
+- **`ExperimentalConditionsTable`** (`nwbfile.icephys_experimental_conditions`) -
+  links the repetition rows at the top of the intracellular sweep hierarchy.
 
 ---
 
@@ -240,20 +263,18 @@ mode and logs any DANDI-compliance warnings without aborting the export.
 
 ---
 
-## Limitations and Future Work
+## Design Scope and Excluded Payloads
 
-1. **Non-ABF synthetic stimulus reconstruction** - Formats other than ABF that
-   lack a digitized command channel fall through to Attempt 3 (`stimulus=None`
-   with an explicit warning in the response description).
-2. **Continuous fit curves and `Units` table** - `/processing/analysis` embeds
-   all finite scalar metrics in `scalar_metrics` and discrete event arrays from
-   `_raw_arrays["event_times"]` as `DynamicTable` objects; continuous 10-50 kHz
-   fitted overlay curves (such as `_fit_values`) are excluded to avoid file
-   bloat, and migration of spike times to the top-level `pynwb.misc.Units`
-   table is planned for a future release.
-3. **`RepetitionsTable` / `ExperimentalConditionsTable`** - Higher-level NWB
-   icephys grouping tables above `SequentialRecordingsTable` are not yet
-   populated.
+1. **Unmapped non-ABF recordings without stimulus metadata** - Non-ABF files
+   that have neither a digitized command channel nor an explicit `ProtocolMap`
+   assignment fall through to Attempt 3 (`stimulus=None` with an explicit
+   warning in the response description) rather than guessing stimulus amplitudes.
+2. **Continuous high-rate fit curves** - Top-level `nwbfile.units` embeds all
+   detected and separated spike timestamps, and `/processing/analysis` embeds
+   all finite scalar metrics in `scalar_metrics` plus discrete event tables from
+   `_raw_arrays`; continuous 10-50 kHz fitted overlay waveforms (such as
+   `_fit_values`) are intentionally excluded to avoid multi-megabyte HDF5 file
+   bloat.
 
 ---
 
@@ -272,7 +293,7 @@ are passed via `analysis_results`.
 | 4 | Intrinsic Properties | Sag Ratio (Ih) | `sag_ratio_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`sag_ratio`, `sag_percentage`, `v_peak`, `v_ss`, `v_baseline`, `rebound_depolarization`) |
 | 5 | Intrinsic Properties | I-V Curve | `iv_curve_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`rin_aggregate_mohm`, `iv_intercept`, `iv_r_squared`, `rectification_index`) |
 | 6 | Intrinsic Properties | Capacitance | `capacitance_analysis` | `CurrentClampSeries` (CC) / `VoltageClampSeries` (VC) | `scalar_metrics` `DynamicTable` (`capacitance_pf`, `rs_cc_mohm` or `series_resistance_mohm`) |
-| 7 | Spike Analysis | Spike Detection | `spike_detection` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`spike_count`, `mean_freq_hz`, 18 AP feature means/SDs) |
+| 7 | Spike Analysis | Spike Detection | `spike_detection` | `CurrentClampSeries` | `nwbfile.units` (`spike_times`) + `scalar_metrics` `DynamicTable` (`spike_count`, `mean_freq_hz`, 18 AP feature means/SDs) |
 | 8 | Spike Analysis | Phase Plane | `phase_plane_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`threshold_v`, `threshold_mean`, `max_dvdt`, `trace_max_dvdt`) |
 | 9 | Excitability | Excitability (F-I Curve) | `excitability_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`rheobase_pa`, `fi_slope`, `fi_r_squared`, `fi_p_value`, `max_freq_hz`) |
 | 10 | Excitability | Burst Analysis | `burst_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`burst_count`, `spikes_per_burst_avg`, `burst_duration_avg`, `burst_freq_hz`) |
@@ -307,7 +328,7 @@ exporter.export(
         "device_name": "MultiClamp 700B",
         "device_description": "Axon MultiClamp 700B patch-clamp amplifier",
         "experimenter": "J. Smith",
-        "recording_temperature": 23.5,
+        "recording_temperature": 34.0,
         "liquid_junction_potential_mv": 14.2,
     },
     analysis_results=batch_rows,  # optional list of dicts from BatchAnalysisEngine

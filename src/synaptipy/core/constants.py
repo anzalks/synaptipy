@@ -25,7 +25,7 @@ Usage::
 # Sub-nanosecond: below any physiological timescale (smallest AP ~100 us)
 EPSILON_TIME_S = 1e-9
 
-# Sub-microvolt: below thermal noise floor (~1 uV RMS at room temperature)
+# Sub-microvolt: below thermal noise floor (~1 uV RMS in patch-clamp headstages)
 EPSILON_VOLTAGE_MV = 1e-6
 
 # Sub-femtoampere: below Johnson noise floor in patch-clamp amplifiers
@@ -54,11 +54,11 @@ EPSILON_ISI_SUM_SQ = 1e-15
 # Cortical pyramidal neurons: AP onset ~10-30 V/s; 20 V/s is a robust default.
 DVDT_THRESHOLD_VS = 20.0  # V/s
 
-# Artifact ceiling: maximum physiological dV/dt for fastest cortical APs.
-# Naundorf, Wolf & Volgushev (2006) "Unique features of action potential
-# initiation in cortical neurons" Nature 440(7087):1060-1063 (doi:10.1038/nature04610).
-# Fastest cortical APs show ~250-300 V/s rising rates; above this is artifact.
-DVDT_ARTIFACT_CEILING_VS = 300.0  # V/s
+# Window-edge artifact ceiling: rising-rate ceiling above physiological mammalian
+# cortical action potentials (including fast-spiking Pvalb interneurons at 32-37 C,
+# which reach ~400-800 V/s; Gouwens et al., 2019; Bean, 2007). Window-edge crossings
+# exceeding 1000 V/s reflect unblanked electrical or capacitive stimulus transients.
+DVDT_ARTIFACT_CEILING_VS = 1000.0  # V/s
 
 # Minimum rising phase duration for a physiological action potential.
 # APs shorter than 0.2 ms threshold-to-peak indicate capacitive artifact
@@ -70,11 +70,12 @@ MIN_RISING_PHASE_MS = 0.2  # ms
 # ===========================================================================
 # AHP WINDOWS
 # ===========================================================================
-# After-hyperpolarisation component windows for mammalian cortical neurons
-# at room temperature (20-25 C).
+# Standard mammalian cortical/hippocampal afterhyperpolarisation component windows
+# at physiological slice temperatures (31-37 C; user-adjustable for room-temperature
+# or invertebrate preparations).
 #
 # Storm (1987) "Action potential repolarization and a fast
-# after-hyperpolarization in rat hippocampal pyramidal cells"
+# after-hyperpolarization in rat hippocampal pyramidal cells" (31-33 C)
 # J Physiol 385:733-759 (doi:10.1113/jphysiol.1987.sp016517).
 #
 # Sah & Faber (2002) "Channels underlying neuronal calcium-activated

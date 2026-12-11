@@ -45,7 +45,12 @@ from scipy.signal import savgol_filter
 
 from synaptipy.core.analysis.passive_properties import apply_ljp_correction
 from synaptipy.core.analysis.registry import AnalysisRegistry
-from synaptipy.core.constants import DVDT_ARTIFACT_CEILING_VS, MIN_RISING_PHASE_MS
+from synaptipy.core.constants import (
+    DVDT_ARTIFACT_CEILING_VS,
+    FAHP_WINDOW_MS,
+    MAHP_WINDOW_MS,
+    MIN_RISING_PHASE_MS,
+)
 from synaptipy.core.results import SingleSpikeResult, SpikeTrainResult
 
 log = logging.getLogger(__name__)
@@ -240,8 +245,9 @@ def calculate_spike_features(  # noqa: C901
     dvdt_threshold: float = 20.0,
     ahp_window_sec: float = 0.05,
     onset_lookback: float = 0.01,
-    fahp_window_ms: Tuple[float, float] = (1.0, 5.0),
-    mahp_window_ms: Tuple[float, float] = (10.0, 50.0),
+    fahp_window_ms: Tuple[float, float] = FAHP_WINDOW_MS,
+    mahp_window_ms: Tuple[float, float] = MAHP_WINDOW_MS,
+    dvdt_artifact_ceiling_vs: float = DVDT_ARTIFACT_CEILING_VS,
 ) -> List[Dict[str, Any]]:
     """
     Calculate detailed features for each detected spike (vectorised NumPy).
@@ -267,6 +273,10 @@ def calculate_spike_features(  # noqa: C901
         onset_lookback: Lookback window before each spike peak (s).
         fahp_window_ms: (start, end) of fast-AHP window after peak (ms).
         mahp_window_ms: (start, end) of medium-AHP window after peak (ms).
+        dvdt_artifact_ceiling_vs: Edge-onset rising-rate ceiling (V/s) above which
+            a window-edge threshold crossing is flagged as an electrical artifact
+            (default 1000.0 V/s for physiological mammalian recordings; lower if
+            needed for slower room-temperature or invertebrate preparations).
 
     Returns:
         A list of SingleSpikeResult objects.
@@ -366,15 +376,14 @@ def calculate_spike_features(  # noqa: C901
                     ap_delays[i] = float(time[idx0]) + frac * float(time[idx1] - time[idx0])
                     ap_thresholds[i] = float(data[idx0]) + frac * float(data[idx1] - data[idx0])
 
-    # Biological QC on detected thresholds: flag as NaN when the
-    # per-spike peak rising rate exceeds 300 V/s (artifact ceiling) or the
+    # Biological QC on detected thresholds: flag as NaN when a window-edge
+    # crossing exceeds dvdt_artifact_ceiling_vs (default 1000 V/s) or the
     # threshold-to-peak rising phase is shorter than 0.2 ms (MIN_RISING_PHASE_MS).
+    ceiling_mvs = max(0.0, float(dvdt_artifact_ceiling_vs)) * 1000.0
     onset_max_dvdt = np.max(onset_dvdt_windows, axis=1)
     rising_phase_s = ap_delays * 0.0 + (spike_indices - thresh_indices) * dt
-    at_edge = first_crossing_rel_idx == 0
-    artifact_flag = at_edge & (
-        (onset_max_dvdt > DVDT_ARTIFACT_CEILING_VS * 1000.0) | (rising_phase_s < MIN_RISING_PHASE_MS / 1000.0)
-    )
+    at_edge = (~has_crossing) | (first_crossing_rel_idx <= 1)
+    artifact_flag = at_edge & ((onset_max_dvdt > ceiling_mvs) | (rising_phase_s < MIN_RISING_PHASE_MS / 1000.0))
     ap_thresholds = np.where(artifact_flag, np.nan, ap_thresholds)
 
     peak_vals = data[spike_indices]
@@ -939,13 +948,27 @@ def detect_threshold_kink(
 # ---------------------------------------------------------------------------
 
 
-def _extract_ahp_window_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Tuple[float, float]]:
-    """Extract validated (start_ms, end_ms) tuples for fAHP and mAHP windows."""
-    extra: Dict[str, Tuple[float, float]] = {}
-    for key in ("fahp_window_ms", "mahp_window_ms"):
-        raw = kwargs.get(key)
+def _extract_ahp_window_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract validated fAHP/mAHP window tuples and dV/dt artifact ceiling from *kwargs*."""
+    extra: Dict[str, Any] = {}
+    for tuple_key, start_key, end_key, default_win in (
+        ("fahp_window_ms", "fahp_start_ms", "fahp_end_ms", FAHP_WINDOW_MS),
+        ("mahp_window_ms", "mahp_start_ms", "mahp_end_ms", MAHP_WINDOW_MS),
+    ):
+        raw = kwargs.get(tuple_key)
         if isinstance(raw, (tuple, list)) and len(raw) == 2:
-            extra[key] = (float(raw[0]), float(raw[1]))
+            w0, w1 = float(raw[0]), float(raw[1])
+            if w1 < w0:
+                w0, w1 = w1, w0
+            extra[tuple_key] = (max(0.0, w0), max(max(0.0, w0) + 1e-3, w1))
+        elif start_key in kwargs or end_key in kwargs:
+            w0 = float(kwargs.get(start_key, default_win[0]))
+            w1 = float(kwargs.get(end_key, default_win[1]))
+            if w1 < w0:
+                w0, w1 = w1, w0
+            extra[tuple_key] = (max(0.0, w0), max(max(0.0, w0) + 1e-3, w1))
+    if "dvdt_artifact_ceiling_vs" in kwargs and kwargs["dvdt_artifact_ceiling_vs"] is not None:
+        extra["dvdt_artifact_ceiling_vs"] = max(1.0, float(kwargs["dvdt_artifact_ceiling_vs"]))
     return extra
 
 
@@ -1006,6 +1029,62 @@ def _extract_ahp_window_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Tuple[float,
             "min": 0.0,
             "max": 0.1,
             "decimals": 3,
+        },
+        {
+            "name": "fahp_start_ms",
+            "label": "fAHP Start (ms):",
+            "type": "float",
+            "default": FAHP_WINDOW_MS[0],
+            "min": 0.0,
+            "max": 100.0,
+            "decimals": 2,
+            "tooltip": (
+                "Post-peak start of fast AHP search window (default 1.0 ms mammalian standard; "
+                "widen for room-temperature or invertebrate recordings)."
+            ),
+        },
+        {
+            "name": "fahp_end_ms",
+            "label": "fAHP End (ms):",
+            "type": "float",
+            "default": FAHP_WINDOW_MS[1],
+            "min": 0.05,
+            "max": 200.0,
+            "decimals": 2,
+            "tooltip": "Post-peak end of fast AHP search window (default 5.0 ms mammalian standard).",
+        },
+        {
+            "name": "mahp_start_ms",
+            "label": "mAHP Start (ms):",
+            "type": "float",
+            "default": MAHP_WINDOW_MS[0],
+            "min": 0.0,
+            "max": 500.0,
+            "decimals": 1,
+            "tooltip": "Post-peak start of medium AHP search window (default 10.0 ms mammalian standard).",
+        },
+        {
+            "name": "mahp_end_ms",
+            "label": "mAHP End (ms):",
+            "type": "float",
+            "default": MAHP_WINDOW_MS[1],
+            "min": 0.5,
+            "max": 2000.0,
+            "decimals": 1,
+            "tooltip": "Post-peak end of medium AHP search window (default 50.0 ms mammalian standard).",
+        },
+        {
+            "name": "dvdt_artifact_ceiling_vs",
+            "label": "dV/dt Ceiling (V/s):",
+            "type": "float",
+            "default": DVDT_ARTIFACT_CEILING_VS,
+            "min": 10.0,
+            "max": 1e5,
+            "decimals": 1,
+            "tooltip": (
+                "Edge-onset rising-rate artifact ceiling in V/s (default 1000 V/s above physiological "
+                "mammalian upstrokes; lower for slower room-temperature or invertebrate preparations)."
+            ),
         },
         {
             "name": "ljp_correction_mv",

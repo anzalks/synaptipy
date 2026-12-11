@@ -42,12 +42,13 @@ def _get_scipy():
 log = logging.getLogger(__name__)
 
 
-def validate_sampling_rate(fs: float) -> bool:
+def validate_sampling_rate(fs: float, warn_low_rate: bool = True) -> bool:
     """
     Validate sampling rate and warn if suspiciously low.
 
     Args:
         fs: Sampling rate in Hz.
+        warn_low_rate: Emit the <100 Hz kHz-vs-Hz warning (default True for electrical channels).
 
     Returns:
         True if valid (positive), False otherwise.
@@ -55,7 +56,7 @@ def validate_sampling_rate(fs: float) -> bool:
     if fs <= 0:
         log.error("Sampling rate must be positive, got %s", fs)
         return False
-    if fs < 100:
+    if warn_low_rate and fs < 100:
         log.warning("Sampling rate is suspiciously low (<100 Hz). Are you using kHz instead of Hz?")
     return True
 
@@ -933,11 +934,13 @@ def multi_harmonic_notch(
 # ---------------------------------------------------------------------------
 
 VALIDATED_CONDITIONS = {
-    "sampling_rate_hz": (10_000, 50_000),
-    "temperature_c": (20, 25),
+    "sampling_rate_hz": (10_000, 200_000),
+    "temperature_c": (18, 37),
+    "physiological_temperature_c": (32, 37),
+    "room_temperature_c": (18, 25),
     "min_duration_s": 0.1,
     "cell_types": ["cortical pyramidal", "hippocampal pyramidal", "interneurons"],
-    "species": ["mouse", "rat"],
+    "species": ["mouse", "rat", "invertebrate (with adjusted kinetic windows)"],
     "recording_mode": ["whole-cell current-clamp", "whole-cell voltage-clamp"],
 }
 
@@ -948,16 +951,18 @@ def validate_recording_conditions(
     duration_s: Optional[float] = None,
 ) -> List[str]:
     """
-    Check recording parameters against Synaptipy's validated operating ranges.
+    Check recording parameters against Synaptipy's standard electrophysiological operating ranges.
 
-    Returns a list of warning messages for conditions outside validated ranges.
-    Warnings do not prevent analysis but inform the user that default parameters
+    Returns a list of warning messages for conditions outside standard ranges.
+    Warnings do not prevent analysis but inform the user when kinetic parameters
     may need adjustment.
 
-    Validated ranges (rodent cortical neurons, room temperature):
-    - Sampling rate: 10-50 kHz
-    - Temperature: 20-25 C (room temperature)
-    - Duration: > 100 ms (minimum for meaningful passive property analysis)
+    Standard operating ranges:
+
+    - Sampling rate: 10-200 kHz for intracellular electrophysiology
+    - Temperature: 32-37 C physiological mammalian standard (e.g. 34 +/- 1 C slice ACSF),
+      and 18-25 C room-temperature option (e.g. invertebrate or unheated slice recordings)
+    - Duration: >= 100 ms (minimum for passive membrane time-constant estimation)
     """
     log = logging.getLogger(__name__)
     warnings: List[str] = []
@@ -965,35 +970,34 @@ def validate_recording_conditions(
     if sampling_rate < 10_000:
         msg = (
             f"Sampling rate ({sampling_rate/1000:.1f} kHz) is below 10 kHz. "
-            "The 0.1 ms Rs artifact window requires >=10 kHz for reliable estimation. "
+            "Fast AP kinetics and Rs blanking typically require >=10 kHz in patch-clamp recordings. "
             "Consider increasing rs_artifact_blanking_ms."
         )
         warnings.append(msg)
         log.warning(msg)
-    elif sampling_rate > 50_000:
+    elif sampling_rate > 250_000:
         msg = (
-            f"Sampling rate ({sampling_rate/1000:.1f} kHz) exceeds 50 kHz. "
-            "Defaults are validated for 10-50 kHz. High rates may require "
-            "adjusted smoothing windows."
+            f"Sampling rate ({sampling_rate/1000:.1f} kHz) exceeds 250 kHz. "
+            "Standard intracellular acquisition spans 10-200 kHz. Very high rates may benefit "
+            "from derivative pre-filtering."
         )
         warnings.append(msg)
         log.warning(msg)
 
     if temperature_c is not None:
-        if temperature_c > 30:
+        if temperature_c > 38:
             msg = (
-                f"Temperature ({temperature_c} C) exceeds room temperature range. "
-                "Kinetics are ~2-3x faster per 10 C (Q10). Consider: "
-                "narrower AHP windows, lower refractory period, "
-                "higher dvdt thresholds."
+                f"Temperature ({temperature_c} C) exceeds physiological mammalian range (>38 C). "
+                "Kinetics scale ~2-3x per 10 C (Q10). Verify bath temperature metadata and "
+                "consider narrower AHP windows or lower refractory periods."
             )
             warnings.append(msg)
             log.warning(msg)
         elif temperature_c < 18:
             msg = (
-                f"Temperature ({temperature_c} C) is below typical range. "
-                "Kinetics are slowed. Consider: wider AHP windows, "
-                "longer refractory period."
+                f"Temperature ({temperature_c} C) is below typical range (<18 C). "
+                "For cold-adapted invertebrate or ectothermic preparations, consider wider "
+                "AHP windows and longer refractory periods."
             )
             warnings.append(msg)
             log.warning(msg)

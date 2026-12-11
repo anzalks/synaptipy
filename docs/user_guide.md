@@ -174,29 +174,41 @@ removed.
 
 ### Supported File Formats
 
-File I/O is handled through the [Neo](https://neo.readthedocs.io/en/latest/) library
-(Garcia et al., 2014, *Front. Neuroinformatics*, [doi:10.3389/fninf.2014.00010](https://doi.org/10.3389/fninf.2014.00010)).
-Synaptipy loads any recording format for which Neo provides a reader - this includes
-whole-cell patch-clamp and intracellular recordings as well as extracellular, sharp-electrode,
-and multi-channel data, provided the file format is supported. Confirmed formats include:
+File I/O combines native rescue/tabular loaders with the
+[Neo](https://neo.readthedocs.io/en/latest/) library (Garcia et al., 2014,
+*Front. Neuroinformatics*, [doi:10.3389/fninf.2014.00010](https://doi.org/10.3389/fninf.2014.00010)).
+Synaptipy exposes explicit verification tiers via `format_support(extension)`
+(`src/synaptipy/infrastructure/file_readers/format_support.py`), separating
+end-to-end validated formats (tested across file import, signal conditioning,
+`BatchAnalysisEngine`, and CSV/NWB 2.x export) from additional formats delegated
+to Neo readers:
 
-| Format | Extension(s) | Acquisition System |
-|---|---|---|
-| Axon Binary Format | `.abf` | Axon / Molecular Devices |
-| WinWCP | `.wcp` | Strathclyde Electrophysiology Software |
-| CED / Spike2 | `.smr`, `.smrx` | Cambridge Electronic Design |
-| Igor Pro | `.ibw`, `.pxp` | WaveMetrics |
-| Intan | `.rhd`, `.rhs` | Intan Technologies |
-| Neurodata Without Borders | `.nwb` | NWB standard |
-| BrainVision | `.vhdr` | Brain Products |
-| European Data Format | `.edf` | EDF/EDF+ |
-| Plexon | `.plx`, `.pl2` | Plexon |
-| Open Ephys | `.continuous`, `.oebin` | Open Ephys |
-| Tucker Davis Technologies | `.tev`, `.tbk` | TDT |
-| Neuralynx | `.ncs`, `.nse`, `.nev` | Neuralynx |
-| NeuroExplorer | `.nex` | NeuroExplorer |
-| MATLAB | `.mat` | - |
-| ASCII / CSV | `.txt`, `.csv`, `.tsv` | - |
+| Format | Extension(s) | Verification Tier | Notes |
+|---|---|---|---|
+| Axon Binary Format | `.abf` | **Validated** | `AxonIO` + `pyABF` rescue + command/epoch extraction |
+| Neurodata Without Borders | `.nwb` | **Validated** | `NWBIO` + NWBv1 HDF5 rescue + `ophys` `RoiResponseSeries` / `TimeSeries` + NWB 2.x export |
+| Strathclyde WinWCP / WinEDR | `.wcp`, `.edr` | **Validated** | `WinWcpIO` (with truncated-segment header patch) and `WinEdrIO` |
+| Tabular / ASCII 1-D Traces | `.csv`, `.tsv`, `.asc`, `.txt` | **Validated** | Multi-sweep electrical (`mV`, `pA`) and low-rate optical (`dF/F`, `ΔF/F`, `%`, `a.u.`) 1-D traces |
+| BrainVision | `.vhdr` | **Validated** | `BrainVisionIO` (`.vhdr` / `.vmrk` / `.eeg`) |
+| Neo MATLAB & Pickle Archives | `.mat`, `.pkl`, `.pickle` | **Validated** | `NeoMatlabIO` and `PickleIO` multi-sweep blocks |
+| CED / Spike2 | `.smr`, `.smrx` | Experimental (Neo) | Delegated to `Spike2IO` / `CedIO` |
+| Igor Pro | `.ibw`, `.pxp` | Experimental (Neo) | Delegated to `IgorIO` |
+| Intan | `.rhd`, `.rhs` | Experimental (Neo) | Delegated to `IntanIO` |
+| European Data Format | `.edf` | Experimental (Neo) | Delegated to `EDFIO` |
+| Plexon | `.plx`, `.pl2` | Experimental (Neo) | Delegated to `PlexonIO` / `Plexon2IO` |
+| Open Ephys | `.continuous`, `.oebin` | Experimental (Neo) | Delegated to `OpenEphysIO` / `OpenEphysBinaryIO` |
+| Tucker Davis Technologies | `.tev`, `.tbk` | Experimental (Neo) | Delegated to `TdtIO` |
+| Neuralynx | `.ncs`, `.nse`, `.nev` | Experimental (Neo) | Delegated to `NeuralynxIO` |
+| NeuroExplorer | `.nex` | Experimental (Neo) | Delegated to `NeuroExplorerIO` |
+
+> **1-D Optical and Low-Rate Time Series (`< 100 Hz`):** Pre-extracted 1-D ROI
+> fluorescence and photometry traces (`dF/F`, `ΔF/F`, `%`, `a.u.`) stored in
+> `.csv`/`.tsv` files (with a uniform `time_s`/`time_ms` column or
+> `# sampling_rate=<Hz>` comment header and optional `sweep` column) or NWB 2.x
+> `ophys` (`RoiResponseSeries` / `TimeSeries`) containers load natively at
+> imaging frame rates (`1-100 Hz`) without triggering the `< 100 Hz` electrical
+> kHz-vs-Hz safety check. Raw 2-D/3-D pixel movie stacks (`.tif`, `TwoPhotonSeries`)
+> require upstream ROI extraction (e.g., Suite2p, CaImAn, or Fiji) prior to import.
 
 For the full list of Neo-supported formats, see the
 [Neo I/O documentation](https://neo.readthedocs.io/en/latest/iolist.html).
@@ -401,6 +413,8 @@ measurements.
    and `event_count`
 7. Click "Add to Session" to store for later export
 
+> **Note (Cell-Attached / Loose-Patch Sweeps):** Cell-attached or loose-patch recordings (`pA` capacitive transients or `mV` sweeps) opened in supported file formats can be curated and analysed in **Evoked** (`Events (Threshold)` with positive or negative polarity) or the `opto_jitter` plugin to quantify stimulus-aligned threshold crossings, response probability, failure counts, latency, and trial-to-trial jitter. Whole-cell intracellular membrane features (resting membrane potential, `20 V/s` intracellular voltage threshold, intracellular AP amplitude, and AHP depth) do not apply to intact-patch capacitive transients, and Synaptipy's validation benchmarks focus on intracellular whole-cell recordings.
+
 #### Paired-Pulse Ratio
 
 1. Load a paired-stimulus or multi-pulse train recording
@@ -418,6 +432,8 @@ measurements.
    `amplitude_corrected_pN`), ratios normalised to R1 (`ratio_pN`), cumulative
    residuals (`residual_pN`), and decay time constants (`decay_tau_ms_pN`)
 7. Click "Add to Session" to store for later export
+
+> **Note (Cell-Attached / Loose-Patch Sweeps):** Cell-attached or loose-patch recordings (`pA` capacitive transients or `mV` sweeps) opened in supported file formats can be curated and analysed in **Evoked** (`Events (Threshold)` with positive or negative polarity) or the `opto_jitter` plugin to quantify stimulus-aligned threshold crossings, response probability, failure counts, latency, and trial-to-trial jitter. Whole-cell intracellular membrane features (resting membrane potential, `20 V/s` intracellular voltage threshold, intracellular AP amplitude, and AHP depth) do not apply to intact-patch capacitive transients, and Synaptipy's validation benchmarks focus on intracellular whole-cell recordings.
 
 #### Stimulus Train (STP)
 
@@ -1126,16 +1142,17 @@ $dV/dt$ in the `onset_lookback` window (default `0.01 s`) for the last sample
 below `dvdt_threshold` (default `20.0 V/s`), and applies sub-sample linear
 interpolation at $\theta_{dV/dt}$ to determine action potential onset. `ap_threshold` is flagged as
 `NaN` when the detected crossing lands at the start boundary of the lookback
-window (`at_edge`, `first_crossing_rel_idx == 0`) **and** either:
-- Peak rising velocity in the lookback window exceeds `DVDT_ARTIFACT_CEILING_VS`
-  (`> 300 V/s`), indicating an unblanked electrical or photoelectric transient, or
+window (`at_edge`) **and** either:
+- Peak rising velocity in the lookback window exceeds `dvdt_artifact_ceiling_vs`
+  (default `> 1000 V/s`, `DVDT_ARTIFACT_CEILING_VS`), indicating an unblanked
+  electrical or photoelectric stimulus transient, or
 - The rising phase from threshold to peak is shorter than `MIN_RISING_PHASE_MS`
   (`< 0.2 ms`), indicating a capacitive artifact or truncated spike onset at the
   edge of the window.
 - Increase `onset_lookback` if slow pre-potentials push the upstroke beyond the
   lookback boundary, blank stimulus artifacts before spike detection, or adjust
-  `dvdt_threshold` to match your preparation (e.g. `10 V/s` for slow-spiking
-  neurons or higher ceilings for 34 degC fast-spiking interneurons).
+  `dvdt_threshold` and AHP sub-windows to match your preparation (e.g. `10 V/s`
+  and wider AHP windows for room-temperature or invertebrate neurons).
 
 **"Synaptic charge (AUC) is negative or much larger than expected"**
 

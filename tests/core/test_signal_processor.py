@@ -187,10 +187,13 @@ class TestValidateRecordingConditions:
     """Tests for validate_recording_conditions (lines 858-922)."""
 
     def test_valid_conditions_no_warnings(self):
-        warnings = signal_processor.validate_recording_conditions(
+        # Both physiological mammalian (34 C, 200 kHz) and room-temperature/invertebrate (22 C, 20 kHz) pass cleanly
+        assert signal_processor.validate_recording_conditions(
+            sampling_rate=200_000, temperature_c=34, duration_s=0.5
+        ) == []
+        assert signal_processor.validate_recording_conditions(
             sampling_rate=20_000, temperature_c=22, duration_s=0.5
-        )
-        assert warnings == []
+        ) == []
 
     def test_low_sampling_rate_warns(self):
         warnings = signal_processor.validate_recording_conditions(sampling_rate=5_000)
@@ -198,13 +201,13 @@ class TestValidateRecordingConditions:
         assert "below 10 kHz" in warnings[0]
 
     def test_high_sampling_rate_warns(self):
-        warnings = signal_processor.validate_recording_conditions(sampling_rate=100_000)
+        warnings = signal_processor.validate_recording_conditions(sampling_rate=300_000)
         assert len(warnings) == 1
-        assert "exceeds 50 kHz" in warnings[0]
+        assert "exceeds 250 kHz" in warnings[0]
 
-    def test_temperature_above_30_warns(self):
-        warnings = signal_processor.validate_recording_conditions(sampling_rate=20_000, temperature_c=35)
-        assert any("exceeds room temperature" in w for w in warnings)
+    def test_temperature_above_physiological_range_warns(self):
+        warnings = signal_processor.validate_recording_conditions(sampling_rate=20_000, temperature_c=40)
+        assert any("exceeds physiological mammalian range" in w for w in warnings)
 
     def test_temperature_below_18_warns(self):
         warnings = signal_processor.validate_recording_conditions(sampling_rate=20_000, temperature_c=15)
@@ -224,7 +227,7 @@ class TestValidateRecordingConditions:
 
     def test_multiple_warnings_accumulated(self):
         warnings = signal_processor.validate_recording_conditions(
-            sampling_rate=5_000, temperature_c=35, duration_s=0.05
+            sampling_rate=5_000, temperature_c=40, duration_s=0.05
         )
         assert len(warnings) == 3
 

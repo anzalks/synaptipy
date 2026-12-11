@@ -18,7 +18,26 @@ class FormatSupport:
 
 _VALIDATED = {
     "abf": "Validated with AxonIO, pyABF rescue, protocol extraction, batch analysis, and export tests.",
-    "nwb": "Validated with NWBIO, HDF5 rescue, NWB validation, batch analysis, and export tests.",
+    "nwb": (
+        "Validated with NWBIO, NWBv1 HDF5 rescue, ophys RoiResponseSeries/TimeSeries extraction, "
+        "NWB schema validation, batch analysis, and export tests."
+    ),
+    "wcp": "Validated with WinWcpIO, truncated-header/multi-equals patch, batch analysis, and CSV/NWB export tests.",
+    "edr": "Validated with WinEdrIO continuous recording fixtures, batch analysis, and CSV/NWB export tests.",
+    "mat": "Validated with NeoMatlabIO multi-sweep recordings, batch analysis, and CSV/NWB export tests.",
+    "pkl": "Validated with PickleIO multi-sweep Neo blocks, batch analysis, and CSV/NWB export tests.",
+    "pickle": "Validated with PickleIO multi-sweep Neo blocks, batch analysis, and CSV/NWB export tests.",
+    "vhdr": "Validated with BrainVisionIO (.vhdr/.vmrk/.eeg) fixtures, batch analysis, and CSV/NWB export tests.",
+    "csv": (
+        "Validated with tabular 1-D electrical and low-rate optical (dF/F, %, a.u.) multi-sweep fixtures, "
+        "batch analysis, and CSV/NWB export tests."
+    ),
+    "tsv": (
+        "Validated with tabular 1-D electrical and low-rate optical (dF/F, %, a.u.) multi-sweep fixtures, "
+        "batch analysis, and CSV/NWB export tests."
+    ),
+    "asc": "Validated with tabular ASCII and AsciiSignalIO 1-D trace fixtures, batch analysis, and export tests.",
+    "txt": "Validated with tabular ASCII and AsciiSignalIO 1-D trace fixtures, batch analysis, and export tests.",
 }
 
 
