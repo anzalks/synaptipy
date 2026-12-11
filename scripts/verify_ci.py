@@ -171,6 +171,8 @@ def _emoji_scan_path_is_excluded(path: str) -> bool:
             ".verify_venv_temp",
             "lib/python",
             "docs/",
+            "paper/",
+            "graphify-out/",
         ]
     )
 

@@ -6,11 +6,18 @@ after cloning the repository.
 """
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
+import pytest
+
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_PAPER_OPT_IN = pytest.mark.skipif(
+    os.environ.get("SYNAPTIPY_CHECK_PAPER") != "1",
+    reason="Manuscript checks in paper/ are decoupled from software CI; set SYNAPTIPY_CHECK_PAPER=1 to run.",
+)
 
 
 def _read(path: str) -> str:
@@ -28,7 +35,7 @@ def test_package_metadata_uses_canonical_lowercase_package() -> None:
 
 
 def test_python_sources_do_not_import_capitalized_package_name() -> None:
-    roots = ["src", "tests", "scripts", "examples", "validation", "paper/scripts"]
+    roots = ["src", "tests", "scripts", "examples", "validation"]
     forbidden = re.compile(
         r"(?m)^\s*(from|import)\s+Synaptipy\b"
         r"|\bSynaptipy\.(application|core|infrastructure|shared|templates)\b"
@@ -48,6 +55,7 @@ def test_python_sources_do_not_import_capitalized_package_name() -> None:
     assert not offenders, "Capitalized package imports found: " + ", ".join(sorted(offenders))
 
 
+@_PAPER_OPT_IN
 def test_paper_orchestrator_references_existing_scripts() -> None:
     script = PROJECT_ROOT / "paper" / "scripts" / "paper_figures" / "generate_paper_figures.py"
     text = script.read_text(encoding="utf-8")
@@ -69,6 +77,7 @@ def test_paper_orchestrator_references_existing_scripts() -> None:
     assert not missing, "Missing paper reproduction files: " + ", ".join(missing)
 
 
+@_PAPER_OPT_IN
 def test_paper_validation_cohort_is_manifest_driven() -> None:
     manifest = json.loads(_read("paper/data_manifest.json"))
     cells = manifest.get("cells", [])
@@ -92,6 +101,7 @@ def test_basic_example_uses_current_public_api() -> None:
     assert not offenders, "Stale basic_usage.py API patterns: " + ", ".join(offenders)
 
 
+@_PAPER_OPT_IN
 def test_paper_requirements_are_pinned() -> None:
     requirements = PROJECT_ROOT / "paper" / "envs" / "requirements_paper.txt"
     floating = []
@@ -105,15 +115,15 @@ def test_paper_requirements_are_pinned() -> None:
     assert not floating, "Unpinned paper requirements: " + ", ".join(floating)
 
 
-def test_dockerfile_copies_validation_and_paper_inputs() -> None:
+def test_dockerfile_copies_validation_and_example_inputs() -> None:
     dockerfile = _read("Dockerfile")
     for expected in [
         "COPY tests/ tests/",
         "COPY validation/ validation/",
         "COPY examples/ examples/",
-        "COPY paper/ paper/",
     ]:
         assert expected in dockerfile
+    assert "COPY paper/" not in dockerfile
 
 
 def test_no_literal_workspace_root_artifacts_are_tracked() -> None:

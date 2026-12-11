@@ -2,6 +2,7 @@
 
 import importlib.util
 import math
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -324,6 +325,10 @@ def test_batch_engine_preprocessing_to_analysis_parity(tmp_path: Path) -> None:
     assert math.isclose(float(df["rmp_mv"].iloc[0]), 0.0, abs_tol=1e-5)
 
 
+@pytest.mark.skipif(
+    os.environ.get("SYNAPTIPY_CHECK_PAPER") != "1",
+    reason="Manuscript script checks in paper/ are decoupled from software CI; set SYNAPTIPY_CHECK_PAPER=1 to run.",
+)
 def test_paper_tables_sustained_step_ignores_pre_sweep_test_pulse() -> None:
     """Verify detect_sustained_step skips brief pre-sweep test pulses and finds the 1.0 s Long Square step."""
     script_path = Path(__file__).resolve().parents[2] / "paper" / "scripts" / "generate_paper_tables.py"
@@ -558,6 +563,10 @@ def test_dsp_bessel_mag_gaussian_hp_comb_dc_and_drift_qc() -> None:
     assert any("baseline drift" in w.lower() for w in qc["warnings"])
 
 
+@pytest.mark.skipif(
+    os.environ.get("SYNAPTIPY_CHECK_PAPER") != "1",
+    reason="Manuscript script checks in paper/ are decoupled from software CI; set SYNAPTIPY_CHECK_PAPER=1 to run.",
+)
 def test_hierarchical_repeated_measures_table_stats() -> None:
     """Verify cell-clustered inference (r_cell, p_cell) and Bland-Altman (2007) repeated-measures LoA."""
     import importlib.util

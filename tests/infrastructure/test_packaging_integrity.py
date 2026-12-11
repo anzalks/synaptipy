@@ -317,8 +317,7 @@ class TestPackagingConfigurations:
         assert "verify_ci.check_no_emojis()" in test_yml
         assert "python scripts/check_published_docs.py" in test_yml
         assert "python validation/validate_algorithms.py" in test_yml
-        assert "python paper/scripts/paper_figures/generate_paper_figures.py --check-only" in test_yml
-        assert "python paper/scripts/generate_paper_tables.py --check-only" in test_yml
+        assert "paper/scripts/" not in test_yml
         assert 'python-version: ["3.13"]' in release_yml
         assert 'python-version: "3.13"' in installer_yml
 

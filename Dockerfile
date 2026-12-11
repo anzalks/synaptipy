@@ -21,7 +21,6 @@ COPY src/ src/
 COPY tests/ tests/
 COPY validation/ validation/
 COPY examples/ examples/
-COPY paper/ paper/
 RUN pip install --no-cache-dir ".[dev]"
 
 # Default to offscreen rendering for headless environments

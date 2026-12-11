@@ -36,9 +36,8 @@ docker run synaptipy
 docker run --entrypoint python synaptipy validation/validate_algorithms.py
 ```
 
-The Docker image copies `src/`, `tests/`, `validation/`, `examples/`, and
-`paper/` so test and validation commands operate on the exact tree used by
-reviewers.
+The Docker image copies `src/`, `tests/`, `validation/`, and `examples/` so
+test and validation commands operate on the exact software tree.
 
 ## Headless CLI Batch Execution
 

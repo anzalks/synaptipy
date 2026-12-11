@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import struct
 import uuid
 from datetime import datetime, timezone
@@ -30,15 +31,18 @@ EXTERNAL_MANIFEST_PATH = REPO_ROOT / "paper" / "external_format_manifest.json"
 
 
 def _load_external_manifest_entries():
-    if not EXTERNAL_MANIFEST_PATH.is_file():
+    if os.environ.get("SYNAPTIPY_CHECK_PAPER") != "1" or not EXTERNAL_MANIFEST_PATH.is_file():
         return []
-    data = json.loads(EXTERNAL_MANIFEST_PATH.read_text(encoding="utf-8"))
-    cache_dir = REPO_ROOT / data["cache_directory"]
-    out = []
-    for entry in data.get("files", []):
-        for proto in entry.get("protocols", [None]):
-            out.append((cache_dir, entry, proto))
-    return out
+    try:
+        data = json.loads(EXTERNAL_MANIFEST_PATH.read_text(encoding="utf-8"))
+        cache_dir = REPO_ROOT / data["cache_directory"]
+        out = []
+        for entry in data.get("files", []):
+            for proto in entry.get("protocols", [None]):
+                out.append((cache_dir, entry, proto))
+        return out
+    except (OSError, ValueError, KeyError):
+        return []
 
 
 _EXTERNAL_ENTRIES = _load_external_manifest_entries()
