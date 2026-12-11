@@ -297,6 +297,10 @@ class TestPackagingConfigurations:
         assert "finished with non-success conclusion" in release_yml
         assert "Synaptipy-macOS-arm64.dmg" in release_yml
         assert "Synaptipy-macOS-x86_64.dmg" in release_yml
+        assert "continue-on-error" not in release_yml
+        assert "continue-on-error" not in test_yml
+        assert "fail_on_unmatched_files: true" in release_yml
+        assert "github.event.pull_request.head.repo.full_name == github.repository" in test_yml
 
         # Auto-tag creates annotated tags matching scripts/bump_version.py
         assert 'git tag -a "${TAG}"' in test_yml

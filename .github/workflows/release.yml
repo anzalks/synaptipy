@@ -279,7 +279,6 @@ jobs:
       always() &&
       needs.build.result == 'success' &&
       (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)))
-    continue-on-error: true
     environment:
       name: testpypi
       url: https://test.pypi.org/p/synaptipy
@@ -375,7 +374,14 @@ jobs:
     if: >-
       always() &&
       needs.build.result == 'success' &&
-      (needs.pypi-publish.result == 'success' || needs.pypi-publish.result == 'skipped') &&
+      (
+        needs.pypi-publish.result == 'success' ||
+        (
+          needs.pypi-publish.result == 'skipped' &&
+          github.event_name == 'workflow_dispatch' &&
+          !(github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)
+        )
+      ) &&
       !(github.event_name == 'workflow_dispatch' && (github.event.inputs.pypi_only == 'true' || github.event.inputs.pypi_only == true))
     permissions:
       actions: read
@@ -518,7 +524,7 @@ jobs:
             installer-artifacts/**/*.AppImage
             installer-artifacts/**/*.exe
             installer-artifacts/**/*.dmg
-          fail_on_unmatched_files: false
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
