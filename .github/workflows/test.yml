@@ -51,6 +51,11 @@ jobs:
           flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
           flake8 src/ tests/
 
+      - name: Check zero-emoji policy and published documentation hygiene
+        run: |
+          python -c "import sys; sys.path.insert(0, 'scripts'); import verify_ci; sys.exit(0 if verify_ci.check_no_emojis() else 1)"
+          python scripts/check_published_docs.py
+
   test:
     name: Test and Lint
     runs-on: ${{ matrix.os }}
@@ -110,6 +115,13 @@ jobs:
       run: |
         synaptipy-mcp --prepare-validator
         python -m pytest -q --timeout=90 tests/application/test_plugin_drafts.py
+
+    - name: Run standalone algorithmic validation and paper manifest checks
+      if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
+      run: |
+        python validation/validate_algorithms.py
+        python paper/scripts/paper_figures/generate_paper_figures.py --check-only
+        python paper/scripts/generate_paper_tables.py --check-only
 
     - name: Run tests (parallel core + offscreen GUI/integration)
       if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
@@ -293,7 +305,7 @@ jobs:
   # are not available on the project's stated minimum version.
   # ---------------------------------------------------------------------------
   minimum-viable:
-    name: Minimum-viable (Python 3.13, lower-bound deps)
+    name: Minimum-viable (Python 3.11, lower-bound deps)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     defaults:
@@ -302,10 +314,10 @@ jobs:
     steps:
     - uses: actions/checkout@v5
 
-    - name: Set up Python 3.13
+    - name: Set up Python 3.11
       uses: actions/setup-python@v6
       with:
-        python-version: "3.13"
+        python-version: "3.11"
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v7
@@ -335,8 +347,8 @@ jobs:
           "pyqtgraph==0.14.0" \
           "pyside6==6.11.3" \
           "pandas==2.3.0" \
-          flake8 pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist
-        uv pip install --system --python "$PY_EXE" -e .
+          flake8 pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist \
+          -e .
 
     - name: Lint (syntax + undefined names only)
       run: |
@@ -347,6 +359,8 @@ jobs:
         python -m pytest -n auto --no-cov -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
         QT_QPA_PLATFORM=offscreen xvfb-run python -m pytest -p faulthandler \
           tests/core/test_error_handler.py \
+          tests/application/test_plugin_drafts.py \
+          tests/gui/test_plugin_draft_windows.py \
           tests/gui/test_e2e_gui.py::TestMainWindowInitialisation \
           --timeout=90 -q --tb=short --no-cov
 
@@ -453,6 +467,8 @@ jobs:
         python -m pytest -n auto --no-cov -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
         QT_QPA_PLATFORM=offscreen xvfb-run python -m pytest -p faulthandler \
           tests/core/test_error_handler.py \
+          tests/application/test_plugin_drafts.py \
+          tests/gui/test_plugin_draft_windows.py \
           tests/gui/test_e2e_gui.py::TestMainWindowInitialisation \
           --timeout=90 -q --tb=short --no-cov
 

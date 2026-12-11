@@ -396,16 +396,16 @@ a 180-second timeout.
 
 Additional release-safety jobs run automatically in CI:
 
-- **`minimum-viable`**: Python 3.13 with lower-bound dependency versions
-  (`numpy==2.1.0`, `scipy==1.14.1`, `matplotlib==3.10.0`, `neo==0.14.0`,
-  `pyqtgraph==0.14.0`, `PySide6==6.11.3`).
+- **`minimum-viable`**: Python 3.11 (oldest supported Python) with lower-bound
+  dependency versions (`numpy==2.1.0`, `scipy==1.14.1`, `matplotlib==3.10.0`,
+  `neo==0.14.0`, `pyqtgraph==0.14.0`, `PySide6==6.11.3`, `pandas==2.3.0`).
 - **`latest-dependencies`**: Python 3.13 with all upgradable dependencies at
   their latest compatible releases (`PySide6` remains pinned to `6.11.3`).
 - **`hidpi`** and **`notebooks`**: High-DPI Qt/pyqtgraph verification and
   executable tutorial notebook checks.
 - **`wheel-install`**: Builds the wheel and verifies installation in a clean
-  virtual environment, including compiled offline documentation checks via
-  `scripts/build_offline_help.py` and `scripts/check_published_docs.py`.
+  virtual environment plus `synaptipy[mcp]` STDIO server verification across
+  Python 3.11, 3.12, and 3.13.
 - **`security`**: Audits packaged sources for security issues.
 
 ### Golden Master Tests
