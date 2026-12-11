@@ -89,6 +89,9 @@ def pytest_configure(config):
     """
     if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
         gc.disable()
+        from synaptipy.shared.plot_factory import install_offscreen_pyqtgraph_safeguards
+
+        install_offscreen_pyqtgraph_safeguards()
 
     _isolate_qsettings()
 

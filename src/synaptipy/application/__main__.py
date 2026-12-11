@@ -470,6 +470,18 @@ def _terminate_offscreen_smoke_process(exit_code: int) -> None:
         os._exit(int(exit_code))
 
 
+def _apply_offscreen_runtime_guards() -> None:
+    """Disable cyclic GC and guard PlotItem QWidgetAction menus in offscreen mode."""
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        return
+    import gc
+
+    from synaptipy.shared.plot_factory import install_offscreen_pyqtgraph_safeguards
+
+    gc.disable()
+    install_offscreen_pyqtgraph_safeguards()
+
+
 def run_gui():
     """
     Set up and run the Synaptipy GUI application with welcome screen.
@@ -489,6 +501,7 @@ def run_gui():
     if dev_mode:
         log.info("Running in DEVELOPMENT mode with verbose logging")
 
+    _apply_offscreen_runtime_guards()
     app = _create_qapplication()
     QtCore.QLocale.setDefault(QtCore.QLocale(QtCore.QLocale.English, QtCore.QLocale.UnitedStates))
     log.debug("Forced application locale to English/US (dot decimal separator)")

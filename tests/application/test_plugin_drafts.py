@@ -133,7 +133,7 @@ def test_stdio_mcp_exposes_context_and_draft_tools(tmp_path):
     pytest.importorskip("mcp")
     import anyio
     from mcp import ClientSession, StdioServerParameters
-    from mcp.client.stdio import stdio_client
+    from mcp.client.stdio import get_default_environment, stdio_client
 
     async def check():
         # Run the actual stdio server with its review directory pointed at test storage.
@@ -145,7 +145,11 @@ def test_stdio_mcp_exposes_context_and_draft_tools(tmp_path):
         params = StdioServerParameters(
             command=sys.executable,
             args=["-c", launch, str(tmp_path)],
-            env={"PYTHONPATH": str(Path(synaptipy.__file__).resolve().parent.parent)},
+            env={
+                **get_default_environment(),
+                "PYTHONPATH": str(Path(synaptipy.__file__).resolve().parent.parent),
+                "PYTHONUTF8": "1",
+            },
         )
         with anyio.fail_after(60):
             async with stdio_client(params) as (read, write), ClientSession(read, write) as session:

@@ -239,6 +239,7 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         ("yGridCheck", "toggled", "updateGrid"),
         ("gridAlphaSlider", "valueChanged", "updateGrid"),
         ("fftCheck", "toggled", "updateSpectrumMode"),
+        ("subtractMeanCheck", "toggled", "updateSubtractMeanMode"),
         ("logXCheck", "toggled", "updateLogMode"),
         ("logYCheck", "toggled", "updateLogMode"),
         ("derivativeCheck", "toggled", "updateDerivativeMode"),

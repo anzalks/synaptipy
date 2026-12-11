@@ -9,16 +9,77 @@ Author: Anzal K Shahul
 Email: anzal.ks@gmail.com
 """
 
+import importlib
 import logging
+import os
 from typing import Any, Optional
 
 import pyqtgraph as pg
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtGui, QtWidgets
 
 from .plot_customization import get_plot_customization_manager
 from .viewbox import SynaptipyViewBox
 
 log = logging.getLogger(__name__)
+
+
+def install_offscreen_pyqtgraph_safeguards() -> None:
+    """Prevent Qt6 QOffscreenIntegration QWidgetAction/QMenu crashes inside PlotItem.__init__.
+
+    In ``pyqtgraph`` 0.14.x, ``ViewBox.__init__`` skips ``ViewBoxMenu`` when
+    ``enableMenu=False``, whereas ``PlotItem.__init__`` unconditionally creates
+    ``QtWidgets.QMenu`` submenus populated with ``QtWidgets.QWidgetAction``
+    widgets even when ``enableMenu=False``.  Under ``QT_QPA_PLATFORM=offscreen``
+    on macOS and Windows (PySide6 6.11.x), tearing down and recreating
+    ``QWidgetAction`` default widgets inside offscreen popup ``QMenu`` instances
+    segfaults inside ``sm.addAction(act)`` (``PlotItem.py`` line 237).
+
+    Substituting a plain ``QtGui.QAction`` stand-in inside ``PlotItem.__init__``
+    when ``QT_QPA_PLATFORM == "offscreen"`` keeps ``self.ctrl`` and
+    ``self.stateGroup`` functional while avoiding offscreen ``QWidgetAction``
+    registration.
+    """
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        return
+
+    plotitem_mod = importlib.import_module("pyqtgraph.graphicsItems.PlotItem.PlotItem")
+    plot_cls = plotitem_mod.PlotItem
+    if getattr(plot_cls.__init__, "_synaptipy_offscreen_guarded", False):
+        return
+
+    orig_init = plot_cls.__init__
+    pg_qtwidgets = plotitem_mod.QtWidgets
+
+    class _OffscreenNoopWidgetAction(QtGui.QAction):
+        """Headless QAction stand-in retaining Ui_Form group boxes without QWidgetAction."""
+
+        def __init__(self, parent=None):
+            super().__init__(parent)
+            self._retained_widget = None
+
+        def setDefaultWidget(self, widget):
+            self._retained_widget = widget
+            if widget is not None:
+                widget.setParent(None)
+
+    def _guarded_plotitem_init(self, *args, **kwargs):
+        if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+            return orig_init(self, *args, **kwargs)
+        if len(args) < 7:
+            kwargs.setdefault("enableMenu", False)
+        saved_qwidget_action = pg_qtwidgets.QWidgetAction
+        pg_qtwidgets.QWidgetAction = _OffscreenNoopWidgetAction
+        try:
+            return orig_init(self, *args, **kwargs)
+        finally:
+            if saved_qwidget_action is not _OffscreenNoopWidgetAction:
+                pg_qtwidgets.QWidgetAction = saved_qwidget_action
+
+    _guarded_plotitem_init._synaptipy_offscreen_guarded = True  # type: ignore[attr-defined]
+    plot_cls.__init__ = _guarded_plotitem_init
+
+
+install_offscreen_pyqtgraph_safeguards()
 
 
 class SynaptipyPlotFactory:
