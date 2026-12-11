@@ -653,9 +653,7 @@ def heka_to_neo_block(  # noqa: C901
     first_sw = selected.sweeps[0]
     n_adc = len(first_sw.traces)
     stim_spec: Optional[HekaStimSeries] = (
-        parsed.stim_list[selected.flat_series_index]
-        if selected.flat_series_index < len(parsed.stim_list)
-        else None
+        parsed.stim_list[selected.flat_series_index] if selected.flat_series_index < len(parsed.stim_list) else None
     )
 
     block = neo.Block(name=selected.protocol_name or Path(filepath).stem)
@@ -825,9 +823,7 @@ def write_heka_dat2_bundle(
         pul.extend(struct.pack("<i", len(sweeps)))
 
         y_unit = str(ser.get("y_unit", "V")).encode("ascii")[:7]
-        tr_lbl = str(
-            ser.get("trace_label", "Vmon-1" if y_unit.startswith(b"V") else "Imon-1")
-        ).encode("utf-8")[:31]
+        tr_lbl = str(ser.get("trace_label", "Vmon-1" if y_unit.startswith(b"V") else "Imon-1")).encode("utf-8")[:31]
         dt_s = 1.0 / float(ser.get("sampling_rate", 20000.0))
 
         for sw_i, (abs_off, n_pts, scaler) in enumerate(trace_Layout[ser_i]):

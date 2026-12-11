@@ -23,7 +23,6 @@ from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
 from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
 from synaptipy.shared.error_handling import FileReadError, UnitError
 
-
 # ---------------------------------------------------------------------------
 # Fix #1: Unit-aware <100 Hz check, optical units, NWB ophys, and CSV/TSV
 # ---------------------------------------------------------------------------

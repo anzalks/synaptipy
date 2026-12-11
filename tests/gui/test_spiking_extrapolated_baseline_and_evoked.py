@@ -235,7 +235,7 @@ def test_10hz_2s_spiking_trace_ignore_spikes_and_3_baseline_modes(qapp):
     assert sm["resting_baseline"] == pytest.approx(v_rest_true, abs=0.6)
     assert sm["spikes_ignored_count"] >= 5
 
-    # No detected peaks may sit on suprathreshold spikes or stuck at monotonic decay boundaries (0.2, 0.4, 0.7, 1.5, 1.9)
+    # No detected peaks may sit on suprathreshold spikes or at monotonic decay boundaries (0.2, 0.4, 0.7, 1.5, 1.9)
     detected_times = np.asarray(sm["event_times"], dtype=float)
     detected_peaks = np.asarray(sm["event_peaks"], dtype=float)
     assert np.all(detected_peaks < -20.0)
@@ -285,7 +285,7 @@ def test_10hz_2s_spiking_trace_ignore_spikes_and_3_baseline_modes(qapp):
         spike_cutoff=-20.0,
     ).as_dict()["metrics"]
     assert np.allclose(stp_pertrial["event_baselines"], stp_pertrial["resting_baseline"], atol=1e-6)
-    # Because EPSP #3 rides on a depolarized post-spike tail, Per-Trial amplitude from V_rest is larger than Extrapolated
+    # Because EPSP #3 rides on a depolarized post-spike tail, Per-Trial amplitude exceeds Extrapolated
     assert stp_pertrial["event_local_amplitudes"][idx_epsp3] > sm["event_local_amplitudes"][idx_epsp3] + 1.0
 
     # 1B. Reconstruct Expected PSP (Fit to Baseline) + Auto (Derivative Knee) (default mode!):
@@ -1198,7 +1198,7 @@ def _make_trial_1_spiking_train_with_drift_and_post_spike_epsps(fs: float = 2000
     _add_inflected_epsp(0.604, 0.625, 13.0, 0.024)
     _add_ap_with_skirt(0.6120, peak_add_mv=59.0)
 
-    # 3. 0.870 s subthreshold -> 0.903 s Spike 3 -> 0.950 s subthreshold -> 0.975 s Spike 4 (+ 1.008 s wobble) -> 1.050 s
+    # 3. 0.870 s subthreshold -> 0.903 s Spike 3 -> 0.950 s subthreshold -> 0.975 s Spike 4 (+ wobble) -> 1.050 s
     _add_inflected_epsp(0.859, 0.870, 12.0, 0.024)
     _add_inflected_epsp(0.896, 0.903, 12.2, 0.025)
     _add_ap_with_skirt(0.9020)
@@ -1959,7 +1959,7 @@ def test_edge_cases_nan_nonzero_tstart_cc_ipsps_template_reset_and_export_roundt
         v_ipsp[ap_m] += 10.0 + 60.0 * np.sin(np.pi * (dt_sp[ap_m] / 0.0022)) ** 1.3
         tail_m = dt_sp >= 0.0022
         v_ipsp[tail_m] += 10.0 * np.exp(-(dt_sp[tail_m] - 0.0022) / 0.028)
-    # Add 2 genuine hyperpolarizing IPSPs (-6.5 mV downward from -58 mV to -64.5 mV) at 0.420 s and 0.635 s (post-spike!)
+    # Add 2 genuine hyperpolarizing IPSPs (-6.5 mV downward from -58 to -64.5 mV) at 0.420 s and 0.635 s (post-spike)
     for ip_on, ip_pk in ((0.408, 0.420), (0.623, 0.635)):
         rd_i = ip_pk - ip_on
         mr_i = (t >= ip_on) & (t < ip_pk)

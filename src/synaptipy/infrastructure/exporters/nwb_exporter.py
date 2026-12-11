@@ -474,11 +474,7 @@ class NWBExporter:
                 onsets = [float(x) for x in raw_times]
             elif family == "paired_pulse" or "isi_ms" in params or "isi_s" in params:
                 t_first = float(t_seg0 if t_seg0 is not None else params.get("first_onset_s", 0.0))
-                isi_s = (
-                    float(params["isi_s"])
-                    if "isi_s" in params
-                    else float(params.get("isi_ms", 50.0)) / 1000.0
-                )
+                isi_s = float(params["isi_s"]) if "isi_s" in params else float(params.get("isi_ms", 50.0)) / 1000.0
                 onsets = [t_first, t_first + max(0.0, isi_s)]
             elif family == "stimulus_train" or ("stim_frequency_hz" in params and "n_pulses" in params):
                 t_first = float(t_seg0 if t_seg0 is not None else params.get("first_onset_s", 0.0))
@@ -717,9 +713,7 @@ class NWBExporter:
         try:
             existing_cols = set(getattr(nwbfile.units, "colnames", ()) or ()) if nwbfile.units is not None else set()
             if "channel_name" not in existing_cols:
-                nwbfile.add_unit_column(
-                    name="channel_name", description="Source recording channel name or identifier."
-                )
+                nwbfile.add_unit_column(name="channel_name", description="Source recording channel name or identifier.")
             if "analysis_name" not in existing_cols:
                 nwbfile.add_unit_column(
                     name="analysis_name", description="SynaptiPy analysis module that detected the spike times."
@@ -962,8 +956,8 @@ class NWBExporter:
                     # --- Create/Get IntracellularElectrode ---
                     electrode_name = f"electrode_{chan_id}"
 
-                # Check for specific channel overrides (if any in future) -> currently use defaults from dialog
-                # unless channel object has specific metadata populated
+                    # Check for specific channel overrides (if any in future) -> currently use defaults from dialog
+                    # unless channel object has specific metadata populated
                     ic_desc = getattr(channel, "electrode_description", None) or elec_desc_def
                     ic_loc = getattr(channel, "electrode_location", None) or elec_loc_def
                     ic_filt = getattr(channel, "electrode_filtering", None) or elec_filt_def

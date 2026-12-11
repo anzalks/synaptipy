@@ -188,12 +188,13 @@ class TestValidateRecordingConditions:
 
     def test_valid_conditions_no_warnings(self):
         # Both physiological mammalian (34 C, 200 kHz) and room-temperature/invertebrate (22 C, 20 kHz) pass cleanly
-        assert signal_processor.validate_recording_conditions(
-            sampling_rate=200_000, temperature_c=34, duration_s=0.5
-        ) == []
-        assert signal_processor.validate_recording_conditions(
-            sampling_rate=20_000, temperature_c=22, duration_s=0.5
-        ) == []
+        assert (
+            signal_processor.validate_recording_conditions(sampling_rate=200_000, temperature_c=34, duration_s=0.5)
+            == []
+        )
+        assert (
+            signal_processor.validate_recording_conditions(sampling_rate=20_000, temperature_c=22, duration_s=0.5) == []
+        )
 
     def test_low_sampling_rate_warns(self):
         warnings = signal_processor.validate_recording_conditions(sampling_rate=5_000)

@@ -965,7 +965,7 @@ def _build_native_fast_core_mask(
     up: int,
     n_native: int,
 ) -> np.ndarray:
-    """Project pre-synaptic artefact windows ``[peak - pre_peak : peak - pre_peak + event_onset - 2]`` to native grid."""
+    """Project pre-synaptic artefact windows ``[peak - pre_peak : peak - pre_peak + event_onset - 2]`` to native."""
     mask_native = np.zeros(n_native, dtype=bool)
     core_end_1 = max(int(art_min_1), int(event_onset_1) - 2)
     for p_up in peak_locs:

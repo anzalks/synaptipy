@@ -902,9 +902,7 @@ class NeoAdapter:
             return suffix_match.group(1).strip(), cls._normalize_signal_unit_label(suffix_match.group(2), fallback_unit)
         return (text or "ch"), fallback_unit
 
-    def _tabular_text_to_neo_block(  # noqa: C901
-        self, filepath: Path
-    ) -> Optional[Tuple[neo.Block, object]]:
+    def _tabular_text_to_neo_block(self, filepath: Path) -> Optional[Tuple[neo.Block, object]]:  # noqa: C901
         """Parse a uniform 1-D tabular ``.csv`` / ``.tsv`` (or headered ``.asc`` / ``.txt``) file into a ``neo.Block``.
 
         Supports comment metadata lines (``# sampling_rate=20``, ``# units=dF/F``),
@@ -1202,9 +1200,7 @@ class NeoAdapter:
                 if not block.segments:
                     block.segments.append(neo.Segment(name="segment_0", index=0))
                 seg0 = block.segments[0]
-                next_id = sum(
-                    (int(s.shape[1]) if len(getattr(s, "shape", ())) > 1 else 1) for s in seg0.analogsignals
-                )
+                next_id = sum((int(s.shape[1]) if len(getattr(s, "shape", ())) > 1 else 1) for s in seg0.analogsignals)
                 hdr_list = (
                     list(reader.header.get("signal_channels", []))
                     if hasattr(reader, "header") and isinstance(getattr(reader, "header", None), dict)
@@ -1286,9 +1282,6 @@ class NeoAdapter:
         else:
             filepath = Path(filepath)
 
-        if not filepath.is_file():
-            raise SynaptipyFileNotFoundError(f"File not found: {filepath}")
-
         _pyabf_rescue: bool = False
         _tabular_rescue: bool = False
         _heka_native: bool = False
@@ -1333,17 +1326,20 @@ class NeoAdapter:
                     try:
                         block = reader.read_block(lazy=lazy, signal_group_mode="split-all")
                     except TypeError as te:
-                        log.debug(
-                            "Reader %s rejected signal_group_mode='split-all' (%s); retrying default grouping.",
-                            io_class.__name__,  # type: ignore[union-attr]
-                            te,
-                        )
-                        block = reader.read_block(lazy=lazy)
+                        if "signal_group_mode" in str(te) or "list indices must be integers or slices" in str(te):
+                            log.debug(
+                                "Reader %s rejected signal_group_mode='split-all' (%s); retrying default grouping.",
+                                getattr(io_class, "__name__", str(io_class)),
+                                te,
+                            )
+                            block = reader.read_block(lazy=lazy)
+                        else:
+                            raise
 
                 if filepath.suffix.lower() == ".nwb":
                     self._augment_nwb_optical_and_generic_series(filepath, block, reader)
 
-                log.debug(f"Successfully read neo Block using {io_class.__name__}.")
+                log.debug("Successfully read neo Block using %s.", getattr(io_class, "__name__", str(io_class)))
             except Exception as e:
                 self._safe_close_reader(reader)
                 reader = None
@@ -1770,9 +1766,7 @@ class NeoAdapter:
 
                 # Extract Data/Ref
                 ann_sig = getattr(anasig, "annotations", None) or {}
-                raw_custom_unit = (
-                    self._decode_annotation_text(ann_sig.get("raw_unit")) if "raw_unit" in ann_sig else ""
-                )
+                raw_custom_unit = self._decode_annotation_text(ann_sig.get("raw_unit")) if "raw_unit" in ann_sig else ""
                 if lazy:
                     if "num_trials" not in channel_metadata_map[map_key]:
                         channel_metadata_map[map_key]["num_trials"] = 0

@@ -935,7 +935,9 @@ _SHARED_EVOKED_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
         "max": 1e9,
         "decimals": 2,
         "default_by_clamp_mode": {"current_clamp": -20.0, "voltage_clamp": -1000.0},
-        "tooltip": "Voltage ceiling (e.g. -20 mV in CC) or excursion threshold (e.g. -1000 pA in VC) treated as a spike.",
+        "tooltip": (
+            "Voltage ceiling (e.g. -20 mV in CC) or excursion threshold (e.g. -1000 pA in VC) treated as a spike."
+        ),
         "visible_when": {"param": "ignore_spikes", "value": True},
     },
     {
@@ -1917,7 +1919,9 @@ def _apply_evoked_artifact_conditioning(
             "default": 1,
             "min": 1,
             "max": 500,
-            "tooltip": "Number of stimulus pulses (1 for single evoked stimulus; >=2 generates a train at Stim Frequency).",
+            "tooltip": (
+                "Number of stimulus pulses (1 for single evoked stimulus; >=2 generates a train at Stim Frequency)."
+            ),
             "visible_when": {"param": "use_ttl", "value": False},
         },
         {

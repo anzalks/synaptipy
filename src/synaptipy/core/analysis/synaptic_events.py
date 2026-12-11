@@ -136,9 +136,7 @@ def find_quiescent_baseline_rms(  # noqa: C901
     if sigma_clip and n >= 8:
         arr = signal.detrend(np.asarray(data, dtype=float), type="linear")
         diffs = np.diff(arr)
-        diff_rms = (
-            float(median_abs_deviation(diffs, scale="normal")) / float(np.sqrt(2.0)) if diffs.size >= 2 else 0.0
-        )
+        diff_rms = float(median_abs_deviation(diffs, scale="normal")) / float(np.sqrt(2.0)) if diffs.size >= 2 else 0.0
         # Evaluate linearly detrended micro-windows (<= 4 ms) across the trace so
         # smooth inter-onset decay ramps between dense synaptic upstrokes isolate
         # low-frequency colored + thermal baseline noise without upstroke pollution.
@@ -5857,9 +5855,7 @@ def detect_events_template(  # noqa: C901
         raw_q_rms = 0.0
         if artifact_mask is not None or barrage_sigma_clip:
             unmasked_w = (
-                work_data[~artifact_mask]
-                if (artifact_mask is not None and np.any(~artifact_mask))
-                else work_data
+                work_data[~artifact_mask] if (artifact_mask is not None and np.any(~artifact_mask)) else work_data
             )
             raw_q_rms, _ = find_quiescent_baseline_rms(
                 unmasked_w,

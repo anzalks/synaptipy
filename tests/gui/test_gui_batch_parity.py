@@ -174,7 +174,9 @@ def _run_gui_and_batch(
     meta = AnalysisRegistry.get_metadata(analysis_name)
     batch_cfg = meta.get("batch_config") if isinstance(meta.get("batch_config"), dict) else {}
     is_multi = bool(
-        meta.get("requires_multi_trial", False) or meta.get("expects_list", False) or batch_cfg.get("expects_list", False)
+        meta.get("requires_multi_trial", False)
+        or meta.get("expects_list", False)
+        or batch_cfg.get("expects_list", False)
     )
     batch_params = dict(params)
     if is_multi:
@@ -248,7 +250,13 @@ ALL_BUILTIN_ANALYSIS_CASES = [
     ("spike_detection", "step", 3, {"threshold": -20.0, "dvdt_threshold": 20.0}, None),
     ("phase_plane_analysis", "step", 3, {"spike_threshold": -20.0, "dvdt_threshold": 20.0}, None),
     ("train_dynamics", "step", 3, {"spike_threshold": -20.0}, None),
-    ("burst_analysis", "step", 3, {"threshold": -20.0, "max_isi_start": 0.03, "max_isi_end": 0.04, "min_spikes": 3}, None),
+    (
+        "burst_analysis",
+        "step",
+        3,
+        {"threshold": -20.0, "max_isi_start": 0.03, "max_isi_end": 0.04, "min_spikes": 3},
+        None,
+    ),
     ("excitability_analysis", "step", 0, {"threshold": -20.0, "start_current": -50.0, "step_current": 50.0}, None),
     (
         "iv_curve_analysis",
@@ -278,8 +286,20 @@ ALL_BUILTIN_ANALYSIS_CASES = [
         },
         "1",
     ),
-    ("paired_pulse_ratio", "evoked", 0, {"use_ttl": True, "ttl_threshold": 2.5, "n_pulses": 2, "polarity": "Positive"}, "1"),
-    ("stimulus_train_stp", "evoked", 0, {"use_ttl": True, "ttl_threshold": 2.5, "n_pulses": 5, "polarity": "Positive"}, "1"),
+    (
+        "paired_pulse_ratio",
+        "evoked",
+        0,
+        {"use_ttl": True, "ttl_threshold": 2.5, "n_pulses": 2, "polarity": "Positive"},
+        "1",
+    ),
+    (
+        "stimulus_train_stp",
+        "evoked",
+        0,
+        {"use_ttl": True, "ttl_threshold": 2.5, "n_pulses": 5, "polarity": "Positive"},
+        "1",
+    ),
 ]
 
 
@@ -301,7 +321,7 @@ def test_all_registered_builtin_analyses_are_covered_in_parity_list():
 
 @pytest.mark.parametrize("analysis_name,rec_kind,trial_idx,overrides,sec_ch", ALL_BUILTIN_ANALYSIS_CASES)
 def test_builtin_analysis_gui_vs_batch_scalar_parity(qtbot, analysis_name, rec_kind, trial_idx, overrides, sec_ch):
-    """Every built-in analysis module emits identical scalar metrics in MetadataDrivenAnalysisTab and BatchAnalysisEngine."""
+    """Every built-in analysis module emits identical scalar metrics across GUI and BatchAnalysisEngine."""
     if rec_kind == "step":
         rec = _make_spiking_step_recording()
     elif rec_kind == "vc":
@@ -330,14 +350,16 @@ def test_builtin_analysis_gui_vs_batch_scalar_parity(qtbot, analysis_name, rec_k
 
 
 def test_custom_expects_list_plugin_parity_without_requires_multi_trial(qtbot):
-    """A custom plugin declaring only expects_list=True (per plugin_template.py) receives trial lists in both GUI and Batch."""
+    """A custom plugin declaring only expects_list=True receives trial lists in both GUI and Batch."""
     plugin_name = "_test_custom_expects_list_parity"
 
     @AnalysisRegistry.register(
         plugin_name,
         label="Custom Multi-Sweep RMS",
         expects_list=True,
-        ui_params=[{"name": "scale_factor", "label": "Scale:", "type": "float", "default": 2.0, "min": 0.1, "max": 10.0}],
+        ui_params=[
+            {"name": "scale_factor", "label": "Scale:", "type": "float", "default": 2.0, "min": 0.1, "max": 10.0}
+        ],
     )
     def _custom_multi_sweep_rms(data, time, sampling_rate, scale_factor=2.0, **kwargs):
         assert isinstance(data, list), f"Expected list of sweep arrays, got {type(data)}"
@@ -403,7 +425,7 @@ def test_channel_units_and_ljp_parity_across_microvolt_and_current_channels(qtbo
 
 @pytest.mark.skipif(not (DATA_DIR / "2023_04_11_0021.abf").exists(), reason="Example ABF file not available")
 def test_real_abf_preprocessing_plus_spike_detection_gui_vs_batch_parity(qtbot):
-    """Real cortical ABF recording (Trial 18) with lowpass preprocessing yields identical spike metrics in GUI and Batch."""
+    """Real cortical ABF recording (Trial 18) with lowpass preprocessing matches between GUI and Batch."""
     from synaptipy.infrastructure.file_readers import NeoAdapter
 
     abf_path = DATA_DIR / "2023_04_11_0021.abf"
