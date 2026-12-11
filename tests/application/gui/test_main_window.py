@@ -181,8 +181,8 @@ def test_background_file_loading(main_window, mock_recording):
     assert not main_window._pending_load_requests
 
 
-def test_background_loading_error_handling(main_window, qtbot):
-    """Test that loading errors are properly handled."""
+def test_background_loading_error_handling(main_window):
+    """Test that loading errors are properly handled without spinning QEventLoop.exec()."""
     error_message = "Test error message"
 
     with patch("PySide6.QtWidgets.QMessageBox.critical") as message_box_spy:
@@ -190,14 +190,12 @@ def test_background_loading_error_handling(main_window, qtbot):
         main_window._latest_load_request = 1
         main_window._pending_load_requests[key] = [{"id": 1, "file_list": [Path("test.abf")], "current_index": 0}]
 
-        # Act: Trigger the data_error signal
-        with qtbot.waitSignal(main_window.data_loader.data_error, timeout=1000):
-            main_window.data_loader.data_error.emit(Path("test.abf"), error_message)
+        # Call the slot directly (same-reason guard as test_background_file_loading)
+        main_window._on_data_error(Path("test.abf"), error_message)
 
-        # Assert: Check that error dialog was shown
         message_box_spy.assert_called_once()
-
         assert not main_window._pending_load_requests
+        assert "failed" in main_window.status_bar.currentMessage().lower()
 
 
 def test_stale_file_completion_is_ignored(main_window, mock_recording):
@@ -293,26 +291,18 @@ def test_plugin_rebuild_preserves_selected_core_analysis(main_window):
     assert analyser.sub_tab_widget.currentWidget().get_registry_name() == selected_name
 
 
-def test_loading_progress_updates(main_window, qtbot):
-    """Test that loading progress updates are handled correctly."""
-    # Test progress update
-    with qtbot.waitSignal(main_window.data_loader.loading_progress, timeout=1000):
-        main_window.data_loader.loading_progress.emit(50)
-
-    # Check that status bar was updated (we can't easily test the exact message
-    # without more complex mocking, but we can verify the signal was received)
-    assert True  # Signal was received without error
+def test_loading_progress_updates(main_window):
+    """Test that loading progress updates format the status bar message without QEventLoop.exec()."""
+    main_window._on_loading_started("test_file.abf")
+    main_window._on_loading_progress(50)
+    assert "Loading test_file.abf... (50%)" == main_window.status_bar.currentMessage()
 
 
-def test_loading_started_signal(main_window, qtbot):
-    """Test that loading started signal is handled correctly."""
+def test_loading_started_signal(main_window):
+    """Test that loading started updates the status bar message without QEventLoop.exec()."""
     test_file_path = "test_file.abf"
-
-    with qtbot.waitSignal(main_window.data_loader.loading_started, timeout=1000):
-        main_window.data_loader.loading_started.emit(test_file_path)
-
-    # Verify the signal was received without error
-    assert True
+    main_window._on_loading_started(test_file_path)
+    assert "Loading test_file.abf..." == main_window.status_bar.currentMessage()
 
 
 # --- Data Cache Tests ---

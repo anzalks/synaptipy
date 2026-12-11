@@ -78,7 +78,30 @@ def _compute_rolling_baseline_trace(
     return median_filter(clean_src, size=window_samples)
 
 
-def find_quiescent_baseline_rms(  # noqa: C901
+def _sliding_linear_detrend_var(arr: np.ndarray, window_len: int, step: int) -> np.ndarray:
+    """Compute exact OLS linear-detrended variance across strided windows in vectorized C."""
+    src = np.asarray(arr, dtype=float)
+    n = len(src)
+    if n < window_len or window_len < 2:
+        return np.zeros(1, dtype=float)
+    windows = np.lib.stride_tricks.sliding_window_view(src, window_len)[:: max(1, step)]
+    x = np.arange(window_len, dtype=float) - 0.5 * float(window_len - 1)
+    x_norm = float(np.linalg.norm(x))
+    u = (x / x_norm) if x_norm > 0.0 else np.zeros(window_len, dtype=float)
+    n_win = windows.shape[0]
+    out = np.empty(n_win, dtype=float)
+    inv_m = 1.0 / float(window_len)
+    blk = 8192
+    for k0 in range(0, n_win, blk):
+        w_blk = windows[k0 : k0 + blk]
+        centered = w_blk - np.mean(w_blk, axis=1, keepdims=True)
+        tot_ss = np.einsum("ij,ij->i", centered, centered)
+        slope_proj = centered @ u
+        out[k0 : k0 + blk] = np.maximum(0.0, (tot_ss - slope_proj * slope_proj) * inv_m)
+    return out
+
+
+def find_quiescent_baseline_rms(
     data: np.ndarray,
     sample_rate: float,
     window_ms: float = 20.0,
@@ -116,19 +139,8 @@ def find_quiescent_baseline_rms(  # noqa: C901
     window_samples = min(n, max(2, int(window_ms / 1000.0 * sample_rate)))
     step_samples = max(1, window_samples // 2)
 
-    min_var = np.inf
-    best_start = 0
-
-    for i in range(0, n - window_samples + 1, step_samples):
-        chunk = data[i : i + window_samples]
-        # Detrend each chunk to remove slow drift before computing variance so
-        # that only high-frequency thermal noise is assessed.
-        chunk_detrended = signal.detrend(chunk, type="linear")
-        var = float(np.var(chunk_detrended))
-        if var < min_var:
-            min_var = var
-            best_start = i
-
+    vars_main = _sliding_linear_detrend_var(data, window_samples, step_samples)
+    best_start = int(np.argmin(vars_main)) * step_samples
     best_end = best_start + window_samples
     quiescent_chunk = signal.detrend(data[best_start:best_end], type="linear")
     rms = float(np.sqrt(np.mean(quiescent_chunk**2)))
@@ -143,11 +155,8 @@ def find_quiescent_baseline_rms(  # noqa: C901
         micro_ms = min(4.0, max(1.0, 0.25 * float(window_ms)))
         micro_n = min(n, max(4, int(round(micro_ms / 1000.0 * sample_rate))))
         micro_step = max(1, micro_n // 2)
-        micro_rms_vals: List[float] = []
-        for j in range(0, n - micro_n + 1, micro_step):
-            m_det = signal.detrend(arr[j : j + micro_n], type="linear")
-            micro_rms_vals.append(float(np.sqrt(np.mean(m_det * m_det))))
-        micro_q_rms = float(np.percentile(micro_rms_vals, 10)) if micro_rms_vals else rms
+        micro_vars = _sliding_linear_detrend_var(arr, micro_n, micro_step)
+        micro_q_rms = float(np.percentile(np.sqrt(micro_vars), 10)) if micro_vars.size > 0 else rms
         rms = min(rms, max(micro_q_rms, diff_rms))
 
     # Add minimum floor to prevent zero RMS in completely flat traces
@@ -318,11 +327,18 @@ def fit_biexponential_decay(  # noqa: C901
     def mono_exp(t: np.ndarray, a: float, tau: float) -> np.ndarray:
         return a * np.exp(-t / tau)
 
+    def mono_jac(t: np.ndarray, a: float, tau: float) -> np.ndarray:
+        e = np.exp(-t / tau)
+        jac = np.empty((len(t), 2), dtype=float)
+        jac[:, 0] = e
+        jac[:, 1] = (a / (tau * tau)) * t * e
+        return jac
+
     tau_mono_ms = None
     try:
         p0_mono = [peak_amp, max(0.1, t_fit[-1] / 3.0)]
         bounds_mono = ([0.0, 0.01], [peak_amp * 10, t_fit[-1] * 20 + 1.0])
-        popt_m, _ = curve_fit(mono_exp, t_fit, y_fit, p0=p0_mono, bounds=bounds_mono, maxfev=2000)
+        popt_m, _ = curve_fit(mono_exp, t_fit, y_fit, p0=p0_mono, bounds=bounds_mono, jac=mono_jac, maxfev=2000)
         tau_mono_ms = float(popt_m[1])
         result["tau_mono_ms"] = tau_mono_ms
         result["_mono_params"] = (float(popt_m[0]), tau_mono_ms)
@@ -337,13 +353,23 @@ def fit_biexponential_decay(  # noqa: C901
     def bi_exp(t: np.ndarray, a_f: float, tau_f: float, a_s: float, tau_s: float) -> np.ndarray:
         return a_f * np.exp(-t / tau_f) + a_s * np.exp(-t / tau_s)
 
+    def bi_jac(t: np.ndarray, a_f: float, tau_f: float, a_s: float, tau_s: float) -> np.ndarray:
+        ef = np.exp(-t / tau_f)
+        es = np.exp(-t / tau_s)
+        jac = np.empty((len(t), 4), dtype=float)
+        jac[:, 0] = ef
+        jac[:, 1] = (a_f / (tau_f * tau_f)) * t * ef
+        jac[:, 2] = es
+        jac[:, 3] = (a_s / (tau_s * tau_s)) * t * es
+        return jac
+
     try:
         p0_bi = [peak_amp * 0.6, tau_mono_ms * 0.4, peak_amp * 0.4, tau_mono_ms * 2.0]
         bounds_bi = (
             [0.0, 0.01, 0.0, 0.01],
             [peak_amp * 5, tau_mono_ms * 5, peak_amp * 5, tau_mono_ms * 50 + 1.0],
         )
-        popt_b, _ = curve_fit(bi_exp, t_fit, y_fit, p0=p0_bi, bounds=bounds_bi, maxfev=4000)
+        popt_b, _ = curve_fit(bi_exp, t_fit, y_fit, p0=p0_bi, bounds=bounds_bi, jac=bi_jac, maxfev=4000)
         a_f, tau_f, a_s, tau_s = popt_b
 
         if a_f > 0 and a_s > 0 and tau_f > 0 and tau_s > 0 and abs(tau_f - tau_s) > 0.01:
@@ -1683,17 +1709,21 @@ def _find_clean_decay_limit(y_pos: np.ndarray, start_idx: int, hard_hi: int, fs:
     rebound_gate = max(4.0 * (noise_rms / np.sqrt(float(k_sm))), 0.35)
     min_skip = max(2, int(round(0.0012 * max(1000.0, fs))))
 
-    run_min = float(s_y[0])
-    run_min_rel = 0
-    for j in range(1, len(s_y)):
-        vj = float(s_y[j])
-        if j >= 2 and vj <= 0.0:
-            return start_idx + j
-        if vj < run_min:
-            run_min = vj
-            run_min_rel = j
-        elif j >= min_skip and (vj - run_min) > rebound_gate:
-            return start_idx + max(1, run_min_rel)
+    n_sy = len(s_y)
+    cum_min = np.minimum.accumulate(s_y)
+    zero_hits = np.flatnonzero(s_y[2:] <= 0.0)
+    j_zero = (int(zero_hits[0]) + 2) if zero_hits.size > 0 else n_sy
+    reb_hits = (
+        np.flatnonzero((s_y[min_skip:] - cum_min[min_skip:]) > rebound_gate)
+        if n_sy > min_skip
+        else np.empty(0, dtype=int)
+    )
+    j_reb = (int(reb_hits[0]) + min_skip) if reb_hits.size > 0 else n_sy
+    if j_zero <= j_reb and j_zero < n_sy:
+        return start_idx + j_zero
+    if j_reb < n_sy:
+        run_min_rel = int(np.argmin(s_y[: j_reb + 1]))
+        return start_idx + max(1, run_min_rel)
     return hard_hi
 
 
@@ -2763,6 +2793,34 @@ def _eval_rounded_crest_kernel(dt_ms: np.ndarray, td_ms: float, tc_ms: float) ->
     return np.clip((td * np.exp(-t_pos / td) - tc * np.exp(-t_pos / tc)) / (td - tc), 0.0, 1.0)
 
 
+def _rounded_crest_jac(tm: np.ndarray, a_p: float, td_p: float, tc_p: float) -> np.ndarray:
+    """Analytical Jacobian of ``a_p * _eval_rounded_crest_kernel(tm, td_p, tc_p)``."""
+    td = max(0.15, float(td_p))
+    tc = max(0.02, float(tc_p))
+    t_pos = np.maximum(0.0, tm)
+    ed = np.exp(-t_pos / td)
+    diff = td - tc
+    jac = np.zeros((len(t_pos), 3), dtype=float)
+    if abs(diff) <= 1e-4 * max(td, 1.0):
+        raw_u = (1.0 + t_pos / td) * ed
+        jac[:, 0] = np.clip(raw_u, 0.0, 1.0)
+        mask = (raw_u > 0.0) & (raw_u < 1.0)
+        dg = 0.5 * (t_pos[mask] ** 2) / (td * td * td) * ed[mask]
+        jac[mask, 1] = a_p * dg
+        jac[mask, 2] = a_p * dg
+        return jac
+    ec = np.exp(-t_pos / tc)
+    raw_u = (td * ed - tc * ec) / diff
+    jac[:, 0] = np.clip(raw_u, 0.0, 1.0)
+    mask = (raw_u > 0.0) & (raw_u < 1.0)
+    if np.any(mask):
+        tm_m = t_pos[mask]
+        u_m = raw_u[mask]
+        jac[mask, 1] = a_p * (ed[mask] * (1.0 + tm_m / td) - u_m) / diff
+        jac[mask, 2] = a_p * (-ec[mask] * (1.0 + tm_m / tc) + u_m) / diff
+    return jac
+
+
 def _fit_rounded_crest_decay(
     t_dec_ms: np.ndarray,
     y_dec_obs: np.ndarray,
@@ -2794,7 +2852,15 @@ def _fit_rounded_crest_decay(
     ]
     try:
         popt, _ = curve_fit(
-            _model, t_dec_ms, y_obs, p0=p0, bounds=([a_lo, td_lo, 0.02], [a_hi, td_hi, tc_hi]), maxfev=700
+            _model,
+            t_dec_ms,
+            y_obs,
+            p0=p0,
+            bounds=([a_lo, td_lo, 0.02], [a_hi, td_hi, tc_hi]),
+            jac=_rounded_crest_jac,
+            ftol=1e-5,
+            xtol=1e-5,
+            maxfev=150,
         )
         a_f, td_f, tc_f = float(popt[0]), float(popt[1]), float(popt[2])
         if tc_f > td_f:
@@ -3792,8 +3858,8 @@ def characterize_detected_events(  # noqa: C901
             extend_to_baseline=extend_to_baseline,
             mono_params=mono_p,
             bi_params=bi_p,
-            y_rise_obs=y_rise,
-            y_dec_obs=y_dec,
+            y_rise_obs=(y_rise if (use_nonlinear_fits or n_ev <= 200) else None),
+            y_dec_obs=(y_dec if use_nonlinear_fits else None),
         )
         if np.isfinite(refined_td) and refined_td > 0.0:
             tau_curve = float(refined_td)
@@ -4414,16 +4480,17 @@ def _localize_candidate_peak_and_foot(
     else:
         pk_idx = c_lo + int(np.argmax(raw_or[c_lo : c_hi + 1] - bg_exc[c_lo : c_hi + 1]))
 
-    left_b = max(seg_lo, (prev_acc_pk + 1) if prev_acc_pk >= seg_lo else seg_lo, pk_idx - foot_look_n)
+    prev_floor = (prev_acc_pk + 1) if (prev_acc_pk >= seg_lo and prev_acc_pk < pk_idx) else seg_lo
+    left_b = min(pk_idx, max(seg_lo, prev_floor, pk_idx - foot_look_n))
     raw_tr = left_b + int(np.argmin(sm_or[left_b : pk_idx + 1])) if pk_idx > left_b + 2 else left_b
     has_interior_tr = False
     if kind == "raw_max" and raw_tr > seg_lo + max(3, int(round(0.0025 * fs_eff))):
         has_interior_tr = True
-        left_b = max(left_b, raw_tr - max(4, int(round(0.0040 * fs_eff))))
+        left_b = min(pk_idx, max(left_b, raw_tr - max(4, int(round(0.0040 * fs_eff)))))
     elif kind == "inflection" and c_lo > seg_lo + max(6, int(round(0.011 * fs_eff))):
         has_interior_tr = True
         raw_tr = c_lo
-        left_b = max(left_b, c_lo - max(6, int(round(0.0075 * fs_eff))))
+        left_b = min(pk_idx, max(left_b, c_lo - max(6, int(round(0.0075 * fs_eff)))))
     foot_idx = left_b + int(np.argmin(sm_or[left_b : pk_idx + 1] - bg_exc[left_b : pk_idx + 1]))
     return pk_idx, foot_idx, raw_tr, has_interior_tr
 
