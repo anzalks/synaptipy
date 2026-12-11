@@ -1,0 +1,206 @@
+{
+  "schema_version": 1,
+  "dataset_name": "SynaptiPy multi-vendor format and Neo schema compliance validation suite",
+  "cache_directory": "paper/data/external_format_cache",
+  "purpose": "End-to-end validation of SynaptiPy file parsing, Neo Block schema compliance (neo.test.iotest.common_io_test.assert_neo_object_is_compliant), BatchAnalysisEngine execution, and CSV / NWB 2.x export across public multi-vendor hardware recordings.",
+  "files": [
+    {
+      "id": "heka_miniml_vc",
+      "format": "HEKA PatchMaster (.dat, DAT2 v2x90.5)",
+      "extension": "dat",
+      "filename": "heka_miniml_A_2025-04-04_001.dat",
+      "url": "https://raw.githubusercontent.com/delvendahl/miniML/main/example_data/A_2025-04-04_001.dat",
+      "source_repo": "https://github.com/delvendahl/miniML",
+      "citation": "O'Neill et al. (2025) eLife, doi:10.7554/eLife.98485",
+      "license": "MIT",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 10613396,
+      "sha256": "ac912c63f02ff7172478bb5dfe1337c49d5b999bf38b4573f94d135ebd6b6236"
+    },
+    {
+      "id": "heka_patchview_cc_fp",
+      "format": "HEKA PatchMaster (.dat, DAT2 v2x90.3, single-series + .pgf current steps)",
+      "extension": "dat",
+      "filename": "heka_patchview_test_singleFP.dat",
+      "url": "https://raw.githubusercontent.com/ZeitgeberH/patchview/master/tests/data/test_singleFP.dat",
+      "source_repo": "https://github.com/ZeitgeberH/patchview",
+      "citation": "Hu and Jiang (2022) JOSS 7:4706, doi:10.21105/joss.04706",
+      "license": "BSD-3-Clause",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 2553264,
+      "sha256": "7452ecc85904f4f035ff16fba0c2b5cd068b29a832644c4c3009701f23db981e"
+    },
+    {
+      "id": "heka_patchview_multiseries",
+      "format": "HEKA PatchMaster (.dat, DAT2 v2x90.3, 4-series CC + VC bundle)",
+      "extension": "dat",
+      "filename": "heka_patchview_test_FP_Spon.dat",
+      "url": "https://raw.githubusercontent.com/ZeitgeberH/patchview/master/tests/data/test_FP_Spon.dat",
+      "source_repo": "https://github.com/ZeitgeberH/patchview",
+      "citation": "Hu and Jiang (2022) JOSS 7:4706, doi:10.21105/joss.04706",
+      "license": "BSD-3-Clause",
+      "protocols": [
+        "cell 2 fp (S1)",
+        "EPSC"
+      ],
+      "size_bytes": 15749004,
+      "sha256": "bb7dc99b8204dd2f20b17a68b174ddfd1b9e7e249188d9ba98258ba3004707e5"
+    },
+    {
+      "id": "neo_axon_abf2",
+      "format": "Axon Binary Format (.abf)",
+      "extension": "abf",
+      "filename": "neo_axon_File_axon_1.abf",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/axon/File_axon_1.abf",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 3830272,
+      "sha256": "8e4225e7b914067266954fe3a6af4c36d0c593cd6e34e4a215b6617b3783c5bc"
+    },
+    {
+      "id": "neo_winwcp",
+      "format": "Strathclyde WinWCP (.wcp)",
+      "extension": "wcp",
+      "filename": "neo_winwcp_File_winwcp_1.wcp",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/winwcp/File_winwcp_1.wcp",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10; Dempster (1997) J Physiol 504:P57",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 3212288,
+      "sha256": "65fcbd528f52d8b83f4d47589f34085a1ecff23b1bebd4d00cffad4d95c184e5"
+    },
+    {
+      "id": "neo_winedr",
+      "format": "Strathclyde WinEDR (.edr)",
+      "extension": "edr",
+      "filename": "neo_winedr_File_WinEDR_1.EDR",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/winedr/File_WinEDR_1.EDR",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10; Dempster (1997) J Physiol 504:P57",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 2033664,
+      "sha256": "1a547be68d22aa68ba1a1fea3dfc1dd67ba1f27c74457678686325cbaae03d77"
+    },
+    {
+      "id": "neo_axograph_axgx",
+      "format": "AxoGraph X (.axgx)",
+      "extension": "axgx",
+      "filename": "neo_axograph_AxoGraph_X_File.axgx",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/axograph/AxoGraph_X_File.axgx",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 15271,
+      "sha256": "b8924122d2a595bfd18c790de9164fa39121700b35a3774c89747974ab3b7981"
+    },
+    {
+      "id": "neo_axograph_axgd",
+      "format": "AxoGraph Digitized (.axgd)",
+      "extension": "axgd",
+      "filename": "neo_axograph_File_axograph.axgd",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/axograph/File_axograph.axgd",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 3132250,
+      "sha256": "7f85a9c9b0a9adbf44d31907efa7ce999f2214e3eac421d492fbb0d1cbe473e0"
+    },
+    {
+      "id": "neo_ced_spike2",
+      "format": "CED Spike2 (.smr)",
+      "extension": "smr",
+      "filename": "neo_spike2_File_spike2_1.smr",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/spike2/File_spike2_1.smr",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "size_bytes": 226304,
+      "sha256": "017329f9921c7e4b135af011dc99fcefd9af34918994a44656c8b99c8106ca09"
+    },
+    {
+      "id": "neo_intan_rhd",
+      "format": "Intan RHD2000 (.rhd)",
+      "extension": "rhd",
+      "filename": "neo_intan_rhd_test_1.rhd",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/intan/intan_rhd_test_1.rhd",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "max_channels": 2,
+      "size_bytes": 12202226,
+      "sha256": "e87a8ca12cfe63fdeb73d02ff407cb1837a3a6d26a24c0dfd257c98e9533cef7"
+    },
+    {
+      "id": "neo_intan_rhs",
+      "format": "Intan RHS2000 (.rhs)",
+      "extension": "rhs",
+      "filename": "neo_intan_rhs_test_1.rhs",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/intan/intan_rhs_test_1.rhs",
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "max_channels": 2,
+      "size_bytes": 9224504,
+      "sha256": "2098f76866d3aae7994bddba75591683b1f23e06fdc9fb3c3408e84214d6089d"
+    },
+    {
+      "id": "neo_brainvision_vhdr",
+      "format": "BrainVision (.vhdr / .vmrk / .eeg)",
+      "extension": "vhdr",
+      "filename": "File_brainvision_1.vhdr",
+      "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/brainvision/File_brainvision_1.vhdr",
+      "companion_files": [
+        {
+          "filename": "File_brainvision_1.vmrk",
+          "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/brainvision/File_brainvision_1.vmrk",
+          "size_bytes": 705,
+          "sha256": "87d15b916004734720135ffc88198ce3e8ea64a3617cdd0850fc5246a572fc83"
+        },
+        {
+          "filename": "File_brainvision_1.eeg",
+          "url": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data/raw/master/brainvision/File_brainvision_1.eeg",
+          "size_bytes": 3072000,
+          "sha256": "d4a6b6b3c2475e390c1f8a1cd6ded224f759b2b69aa95d2cc4de0f05aaa55c4e"
+        }
+      ],
+      "source_repo": "https://gin.g-node.org/NeuralEnsemble/ephy_testing_data",
+      "citation": "Garcia et al. (2014) Front Neuroinform 8:10, doi:10.3389/fninf.2014.00010",
+      "license": "CC-BY-4.0 (G-Node GIN open testing archive)",
+      "protocols": [
+        null
+      ],
+      "max_channels": 2,
+      "size_bytes": 3987,
+      "sha256": "0a677c865b172e2ab7f27f986fc1a5f7a7c487caa75e6c2a93c42d56a0d0e902"
+    }
+  ]
+}

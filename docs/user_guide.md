@@ -174,27 +174,31 @@ removed.
 
 ### Supported File Formats
 
-File I/O combines native rescue/tabular loaders with the
+File I/O combines native rescue, HEKA PatchMaster, and tabular loaders with the
 [Neo](https://neo.readthedocs.io/en/latest/) library (Garcia et al., 2014,
 *Front. Neuroinformatics*, [doi:10.3389/fninf.2014.00010](https://doi.org/10.3389/fninf.2014.00010)).
 Synaptipy exposes explicit verification tiers via `format_support(extension)`
 (`src/synaptipy/infrastructure/file_readers/format_support.py`), separating
-end-to-end validated formats (tested across file import, signal conditioning,
-`BatchAnalysisEngine`, and CSV/NWB 2.x export) from additional formats delegated
-to Neo readers:
+end-to-end validated formats (verified with `neo.test.iotest` schema compliance,
+`BatchAnalysisEngine`, and CSV/NWB 2.x export across public multi-vendor hardware
+recordings from `NeuralEnsemble/ephy_testing_data`, `miniML`, `PatchView`, and
+the Allen Cell Types Database; see `paper/scripts/verify_external_formats.py`)
+from additional formats delegated to Neo readers:
 
 | Format | Extension(s) | Verification Tier | Notes |
 |---|---|---|---|
-| Axon Binary Format | `.abf` | **Validated** | `AxonIO` + `pyABF` rescue + command/epoch extraction |
-| Neurodata Without Borders | `.nwb` | **Validated** | `NWBIO` + NWBv1 HDF5 rescue + `ophys` `RoiResponseSeries` / `TimeSeries` + NWB 2.x export |
-| Strathclyde WinWCP / WinEDR | `.wcp`, `.edr` | **Validated** | `WinWcpIO` (with truncated-segment header patch) and `WinEdrIO` |
-| Tabular / ASCII 1-D Traces | `.csv`, `.tsv`, `.asc`, `.txt` | **Validated** | Multi-sweep electrical (`mV`, `pA`) and low-rate optical (`dF/F`, `ΔF/F`, `%`, `a.u.`) 1-D traces |
-| BrainVision | `.vhdr` | **Validated** | `BrainVisionIO` (`.vhdr` / `.vmrk` / `.eeg`) |
-| Neo MATLAB & Pickle Archives | `.mat`, `.pkl`, `.pickle` | **Validated** | `NeoMatlabIO` and `PickleIO` multi-sweep blocks |
-| CED / Spike2 | `.smr`, `.smrx` | Experimental (Neo) | Delegated to `Spike2IO` / `CedIO` |
-| Igor Pro | `.ibw`, `.pxp` | Experimental (Neo) | Delegated to `IgorIO` |
-| Intan | `.rhd`, `.rhs` | Experimental (Neo) | Delegated to `IntanIO` |
-| European Data Format | `.edf` | Experimental (Neo) | Delegated to `EDFIO` |
+| Axon Binary Format | `.abf` | **Validated (Hardware)** | `AxonIO` + `pyABF` rescue + command/epoch extraction (`ephy_testing_data` & demo ABF) |
+| Neurodata Without Borders | `.nwb` | **Validated (Hardware)** | `NWBIO` + NWBv1 HDF5 rescue + `ophys` `RoiResponseSeries` / `TimeSeries` + NWB 2.x export |
+| HEKA PatchMaster | `.dat`, `.pul` | **Validated (Hardware)** | Native `DAT2`/`DAT1` multi-series protocol splitting + `.pgf` command & temperature extraction (`miniML` & `PatchView` datasets) |
+| Strathclyde WinWCP / WinEDR | `.wcp`, `.edr` | **Validated (Hardware)** | `WinWcpIO` and `WinEdrIO` (`ephy_testing_data` & demo WCP) |
+| AxoGraph | `.axgx`, `.axgd` | **Validated (Hardware)** | `AxographIO` single- and multi-sweep recordings (`ephy_testing_data`) |
+| CED / Spike2 | `.smr` | **Validated (Hardware)** | `Spike2IO` (`ephy_testing_data`; `.smrx` delegated to `CedIO`) |
+| Intan | `.rhd`, `.rhs` | **Validated (Hardware)** | `IntanIO` RHD2000 / RHS2000 recordings (`ephy_testing_data`) |
+| BrainVision | `.vhdr` | **Validated (Hardware)** | `BrainVisionIO` (`.vhdr` / `.vmrk` / `.eeg`; `ephy_testing_data`) |
+| Tabular / ASCII 1-D Traces | `.csv`, `.tsv`, `.asc`, `.txt` | **Validated (Fixtures)** | Multi-sweep electrical (`mV`, `pA`) and low-rate optical (`dF/F`, `ΔF/F`, `%`, `a.u.`) 1-D traces |
+| Neo MATLAB & Pickle Archives | `.mat`, `.pkl`, `.pickle` | **Validated (Fixtures)** | `NeoMatlabIO` and `PickleIO` multi-sweep blocks |
+| Igor Pro | `.ibw`, `.pxp` | Experimental (Neo) | Delegated to `IgorIO` (requires `igor2`) |
+| European Data Format | `.edf` | Experimental (Neo) | Delegated to `EDFIO` (requires `pyedflib`) |
 | Plexon | `.plx`, `.pl2` | Experimental (Neo) | Delegated to `PlexonIO` / `Plexon2IO` |
 | Open Ephys | `.continuous`, `.oebin` | Experimental (Neo) | Delegated to `OpenEphysIO` / `OpenEphysBinaryIO` |
 | Tucker Davis Technologies | `.tev`, `.tbk` | Experimental (Neo) | Delegated to `TdtIO` |

@@ -18,15 +18,17 @@ software to demonstrate its contribution and positioning within the ecosystem.
 
 | Format | Synaptipy | Stimfit | EasyElectrophysiology | pyABF | Clampfit |
 |--------|-----------|---------|----------------------|-------|----------|
-| Axon ABF 1/2 | Yes (via Neo) | Yes | Yes | Yes | Yes |
-| WinWCP | Yes (via Neo) | Yes | Yes | No | No |
-| CED/Spike2 | Yes (via Neo) | Yes | No | No | No |
-| Igor IBW/PXP | Yes (via Neo) | No | No | No | No |
+| Axon ABF 1/2 | Yes (via Neo + pyABF rescue) | Yes | Yes | Yes | Yes |
+| WinWCP / WinEDR | Yes (via Neo) | Yes (.wcp) | Yes (.wcp) | No | No |
+| HEKA PatchMaster (.dat) | Yes (native bundle reader) | Yes | Yes | No | No |
+| AxoGraph (.axgx/.axgd) | Yes (via Neo) | Yes | Yes | No | No |
+| CED/Spike2 (.smr) | Yes (via Neo) | No | Yes | No | No |
+| Igor IBW/PXP | Yes (via Neo + `igor2`) | Yes (.ibw) | Yes (.ibw) | No | No |
 | Intan RHD/RHS | Yes (via Neo) | No | No | No | No |
-| NWB 2.x | Read+Write | No | No | No | No |
-| Open Ephys | Yes (via Neo) | No | No | No | No |
-| HEKA | Yes (via Neo) | Yes | No | No | No |
-| **Total formats** | **30+** | ~10 | ~5 | 1 | ~3 |
+| NWB 2.x (+ NWB v1) | Read+Write | No | No | No | No |
+| Tabular / Optical 1-D (.csv/.tsv) | Yes (native) | No | Yes (.csv) | No | No |
+| Open Ephys | Experimental (via Neo) | No | No | No | No |
+| **Total formats** | **19 validated + 30+ via Neo** | ~10 | ~7 | 1 | ~2 |
 
 ## Analysis Capabilities
 

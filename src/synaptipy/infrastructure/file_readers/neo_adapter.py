@@ -37,6 +37,11 @@ from synaptipy.core.data_model import Channel, Recording
 from synaptipy.core.protocols import ProtocolAssignment, ProtocolSource
 from synaptipy.core.signal_processor import validate_sampling_rate
 from synaptipy.infrastructure.file_readers.format_support import FormatSupport, format_support
+from synaptipy.infrastructure.file_readers.heka_reader import (
+    heka_to_neo_block,
+    is_heka_patchmaster_file,
+    list_heka_protocols,
+)
 
 # Import from our package structure
 from synaptipy.infrastructure.file_readers.neo_source_handle import NeoSourceHandle
@@ -106,6 +111,7 @@ IODict = {
     "StimfitIO": ["abf", "dat", "axgx", "axgd", "cfs"],
     "TdtIO": ["tbk", "tdx", "tev", "tin", "tnt", "tsq", "sev", "txt"],
     "TiffIO": ["tiff"],
+    "WinEdrIO": ["edr"],
     "WinWcpIO": ["wcp"],
 }
 
@@ -315,6 +321,7 @@ class NeoAdapter:
             filters.append(filter_entry)
             all_exts_wildcard.update(wildcard_exts)
 
+        filters.append("HEKA PatchMaster Files (*.dat *.pul)")
         filters.append("All Files (*)")
         log.debug(f"Generated filter string using IODict: {' ;; '.join(filters)}")
         return ";;".join(filters)
@@ -324,7 +331,7 @@ class NeoAdapter:
         Returns a list of all supported file extensions (e.g. ['abf', 'dat', ...]).
         Used for filtering file views.
         """
-        all_exts = set()
+        all_exts = {"pul"}
         for exts in IODict.values():
             for ext in exts:
                 if ext and isinstance(ext, str):
@@ -726,6 +733,9 @@ class NeoAdapter:
         protocols = []
 
         try:
+            if is_heka_patchmaster_file(filepath):
+                return list_heka_protocols(filepath)
+
             # Check for NWBv1 first as PyNWB crashes on it
             if filepath.suffix.lower() == ".nwb":
                 import h5py
@@ -1246,6 +1256,7 @@ class NeoAdapter:
 
                 if hdr_list is not None and hasattr(reader, "header") and isinstance(reader.header, dict):
                     reader.header["signal_channels"] = hdr_list
+                block.create_relationship()
         except Exception as exc:
             log.debug("NWB optical/generic augmentation skipped for '%s': %s", filepath.name, exc)
 
@@ -1275,12 +1286,29 @@ class NeoAdapter:
         else:
             filepath = Path(filepath)
 
-        io_class = self._get_neo_io_class(filepath)
+        if not filepath.is_file():
+            raise SynaptipyFileNotFoundError(f"File not found: {filepath}")
+
         _pyabf_rescue: bool = False
         _tabular_rescue: bool = False
+        _heka_native: bool = False
         reader = None
-        if filepath.suffix.lower() in (".csv", ".tsv", ".asc", ".txt") and io_class is getattr(
-            nIO, "AsciiSignalIO", None
+
+        if is_heka_patchmaster_file(filepath):
+            try:
+                block, reader = heka_to_neo_block(filepath, protocol=protocol)
+                lazy = False
+                _heka_native = True
+                if protocol is None and getattr(block, "name", None):
+                    protocol = str(block.name)
+            except Exception as heka_err:
+                raise FileReadError(f"Failed to read HEKA PatchMaster file '{filepath.name}': {heka_err}") from heka_err
+
+        io_class = None if _heka_native else self._get_neo_io_class(filepath)
+        if (
+            not _heka_native
+            and filepath.suffix.lower() in (".csv", ".tsv", ".asc", ".txt")
+            and io_class is getattr(nIO, "AsciiSignalIO", None)
         ):
             tabular_parsed = self._tabular_text_to_neo_block(filepath)
             if tabular_parsed is not None:
@@ -1288,9 +1316,9 @@ class NeoAdapter:
                 lazy = False
                 _tabular_rescue = True
 
-        if not _tabular_rescue:
+        if not _tabular_rescue and not _heka_native:
             try:
-                reader = io_class(filename=str(filepath))
+                reader = io_class(filename=str(filepath))  # type: ignore[misc]
 
                 if protocol is not None:
                     # Read all blocks and find the one matching the protocol
@@ -1305,11 +1333,12 @@ class NeoAdapter:
                     try:
                         block = reader.read_block(lazy=lazy, signal_group_mode="split-all")
                     except TypeError as te:
-                        if "signal_group_mode" in str(te):
-                            log.debug("Reader does not support signal_group_mode, retrying without it.")
-                            block = reader.read_block(lazy=lazy)
-                        else:
-                            raise
+                        log.debug(
+                            "Reader %s rejected signal_group_mode='split-all' (%s); retrying default grouping.",
+                            io_class.__name__,  # type: ignore[union-attr]
+                            te,
+                        )
+                        block = reader.read_block(lazy=lazy)
 
                 if filepath.suffix.lower() == ".nwb":
                     self._augment_nwb_optical_and_generic_series(filepath, block, reader)
@@ -1417,11 +1446,8 @@ class NeoAdapter:
                             reader = io_class(filename=str(filepath))  # Re-instantiate
                             try:
                                 block = reader.read_block(lazy=True, signal_group_mode="split-all")
-                            except TypeError as te_lazy:
-                                if "signal_group_mode" in str(te_lazy):
-                                    block = reader.read_block(lazy=True)
-                                else:
-                                    raise
+                            except TypeError:
+                                block = reader.read_block(lazy=True)
                             log.debug("Lazy load fallback succeeded.")
                             # If we fallback, we must treat this as lazy=True for the rest of function
                             lazy = True
@@ -1439,6 +1465,14 @@ class NeoAdapter:
 
         if _pyabf_rescue:
             recording.metadata["pyabf_synthetic_rescue"] = True
+        if _heka_native:
+            blk_ann = getattr(block, "annotations", None) or {}
+            for meta_k in ("heka_version", "heka_group", "heka_series"):
+                if meta_k in blk_ann:
+                    recording.metadata[meta_k] = blk_ann[meta_k]
+            if "recording_temperature" in blk_ann and blk_ann["recording_temperature"] is not None:
+                recording.recording_temperature = float(blk_ann["recording_temperature"])
+                recording.metadata["recording_temperature"] = float(blk_ann["recording_temperature"])
         if hasattr(block, "rec_datetime") and block.rec_datetime:
             recording.session_start_time_dt = block.rec_datetime
             log.debug(f"Extracted session start time: {recording.session_start_time_dt}")
@@ -1478,12 +1512,17 @@ class NeoAdapter:
         # Stage 3: Create Channel objects
         created_channels = self._build_channels(channel_metadata_map, lazy, recording)
 
-        # Stage 4: Populate command/stimulus waveforms for ABF files.
+        # Stage 4: Populate command/stimulus waveforms for ABF files (and HEKA .pgf companion channel).
         # read_raw_protocol() is called here (after channel creation) so that
         # channel.current_data_trials is filled for the NWB exporter Attempt-1
         # stimulus path.  Recording.metadata["abf_epochs"] is also populated for
         # the NWB Attempt-2 synthetic stimulus fallback.
         self._populate_command_signals(reader, created_channels, recording, lazy)
+        if _heka_native and len(created_channels) == 2 and created_channels[1].name == "Stimulus":
+            primary_ch, stim_ch = created_channels[0], created_channels[1]
+            if not primary_ch.current_data_trials and stim_ch.data_trials:
+                primary_ch.current_data_trials = list(stim_ch.data_trials)
+                primary_ch.current_units = stim_ch.units
 
         if created_channels:
             # Link channels to parent recording for lazy loading access

@@ -78,5 +78,6 @@ coverage.xml
 
 # Validation data cache
 paper/data/allen_cache/
+paper/data/external_format_cache/
 paper/analysis_results/
 paper/raw_nwb_plots/

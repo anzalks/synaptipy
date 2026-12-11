@@ -17,27 +17,73 @@ class FormatSupport:
 
 
 _VALIDATED = {
-    "abf": "Validated with AxonIO, pyABF rescue, protocol extraction, batch analysis, and export tests.",
-    "nwb": (
-        "Validated with NWBIO, NWBv1 HDF5 rescue, ophys RoiResponseSeries/TimeSeries extraction, "
-        "NWB schema validation, batch analysis, and export tests."
+    "abf": (
+        "Validated on experimental ABF recordings and NeuralEnsemble/ephy_testing_data with AxonIO, "
+        "pyABF rescue, Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
     ),
-    "wcp": "Validated with WinWcpIO, truncated-header/multi-equals patch, batch analysis, and CSV/NWB export tests.",
-    "edr": "Validated with WinEdrIO continuous recording fixtures, batch analysis, and CSV/NWB export tests.",
-    "mat": "Validated with NeoMatlabIO multi-sweep recordings, batch analysis, and CSV/NWB export tests.",
-    "pkl": "Validated with PickleIO multi-sweep Neo blocks, batch analysis, and CSV/NWB export tests.",
-    "pickle": "Validated with PickleIO multi-sweep Neo blocks, batch analysis, and CSV/NWB export tests.",
-    "vhdr": "Validated with BrainVisionIO (.vhdr/.vmrk/.eeg) fixtures, batch analysis, and CSV/NWB export tests.",
+    "nwb": (
+        "Validated on Allen Cell Types Database NWB v1 and NWB v2 recordings with NWBIO, HDF5 rescue, "
+        "ophys RoiResponseSeries/TimeSeries extraction, Neo schema compliance, and NWB 2.x validation."
+    ),
+    "dat": (
+        "Validated for HEKA PatchMaster DAT2/DAT1 bundles (multi-series protocol splitting and .pgf stimulus "
+        "extraction) on public miniML and PatchView recordings; non-HEKA flat binary .dat files delegate to Neo."
+    ),
+    "pul": (
+        "Validated for unbundled HEKA PatchMaster .pul/.dat trees with Neo schema compliance, "
+        "batch analysis, and CSV/NWB 2.x export."
+    ),
+    "wcp": (
+        "Validated on experimental WinWCP recordings and NeuralEnsemble/ephy_testing_data with WinWcpIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "edr": (
+        "Validated on NeuralEnsemble/ephy_testing_data WinEDR recordings and fixtures with WinEdrIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "axgx": (
+        "Validated on NeuralEnsemble/ephy_testing_data AxoGraph X recordings with AxographIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "axgd": (
+        "Validated on NeuralEnsemble/ephy_testing_data AxoGraph Digitized multi-sweep recordings with AxographIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "smr": (
+        "Validated on NeuralEnsemble/ephy_testing_data CED Spike2 recordings with Spike2IO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "rhd": (
+        "Validated on NeuralEnsemble/ephy_testing_data Intan RHD2000 recordings with IntanIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "rhs": (
+        "Validated on NeuralEnsemble/ephy_testing_data Intan RHS2000 recordings with IntanIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "vhdr": (
+        "Validated on NeuralEnsemble/ephy_testing_data BrainVision (.vhdr/.vmrk/.eeg) recordings with BrainVisionIO, "
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
+    ),
+    "mat": "Validated with NeoMatlabIO multi-sweep recordings, Neo schema compliance, batch analysis, and NWB export.",
+    "pkl": "Validated with PickleIO multi-sweep Neo blocks, Neo schema compliance, batch analysis, and NWB export.",
+    "pickle": "Validated with PickleIO multi-sweep Neo blocks, Neo schema compliance, batch analysis, and NWB export.",
     "csv": (
         "Validated with tabular 1-D electrical and low-rate optical (dF/F, %, a.u.) multi-sweep fixtures, "
-        "batch analysis, and CSV/NWB export tests."
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
     ),
     "tsv": (
         "Validated with tabular 1-D electrical and low-rate optical (dF/F, %, a.u.) multi-sweep fixtures, "
-        "batch analysis, and CSV/NWB export tests."
+        "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
     ),
-    "asc": "Validated with tabular ASCII and AsciiSignalIO 1-D trace fixtures, batch analysis, and export tests.",
-    "txt": "Validated with tabular ASCII and AsciiSignalIO 1-D trace fixtures, batch analysis, and export tests.",
+    "asc": (
+        "Validated with tabular ASCII and AsciiSignalIO 1-D trace fixtures, Neo schema compliance, "
+        "batch analysis, and CSV/NWB 2.x export."
+    ),
+    "txt": (
+        "Validated with tabular ASCII and AsciiSignalIO 1-D trace fixtures, Neo schema compliance, "
+        "batch analysis, and CSV/NWB 2.x export."
+    ),
 }
 
 
