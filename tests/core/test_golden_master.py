@@ -723,3 +723,398 @@ class TestGoldenMasterExtendedSynthetic:
 
             # max dV/dt (upstroke rate) — Reference: 366.667 V/s
             assert pytest.approx(feat.max_dvdt, rel=1e-3) == 366.6666666666667
+
+
+# ---------------------------------------------------------------------------
+# Comprehensive Golden-Master Coverage: remaining core analyses, DSP filters,
+# AnalyzePPR artifact subtraction, spiked/peeled evoked modes, dense barrages,
+# optical/tabular + HEKA PatchMaster I/O, and registry completeness invariant.
+# ---------------------------------------------------------------------------
+
+GOLDEN_COVERED_CORE_LEAF_ANALYSES = {
+    "rmp_analysis",
+    "rin_analysis",
+    "tau_analysis",
+    "sag_ratio_analysis",
+    "capacitance_analysis",
+    "iv_curve_analysis",
+    "spike_detection",
+    "phase_plane_analysis",
+    "excitability_analysis",
+    "burst_analysis",
+    "train_dynamics",
+    "event_detection_threshold",
+    "event_detection_deconvolution",
+    "optogenetic_sync",
+    "paired_pulse_ratio",
+    "stimulus_train_stp",
+}
+
+CORE_MODULE_AGGREGATOR_TABS = {
+    "passive_properties",
+    "single_spike",
+    "firing_dynamics",
+    "synaptic_events",
+    "evoked_responses",
+}
+
+
+def _make_five_pulse_20hz_stp_trace(sampling_rate: float = 10_000.0):
+    """Deterministic 5-pulse 20 Hz facilitating EPSP train (4, 5, 6, 7, 8 mV on -65 mV rest)."""
+    t = np.arange(0.0, 0.50, 1.0 / sampling_rate)
+    v = np.full_like(t, -65.0)
+    for idx_p, amp in enumerate((4.0, 5.0, 6.0, 7.0, 8.0)):
+        onset = 0.050 + idx_p * 0.050 + 0.002
+        msk = t >= onset
+        dt = t[msk] - onset
+        psp = np.exp(-dt / 0.030) - np.exp(-dt / 0.002)
+        v[msk] += amp * (psp / np.max(psp))
+    return v, t, sampling_rate
+
+
+class TestGoldenMasterFullSuiteCoverage:
+    """Deterministic golden snapshots across all remaining core pipelines and I/O paths."""
+
+    def test_every_registered_core_analysis_has_golden_master_coverage(self):
+        """Meta-invariant: adding a new built-in core analysis requires a Golden Master test."""
+        import synaptipy.core.analysis  # noqa: F401
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        core_registered = {
+            name
+            for name in AnalysisRegistry.list_analysis()
+            if getattr(AnalysisRegistry.get_function(name), "__module__", "").startswith("synaptipy.core.analysis.")
+        }
+        leaf_analyses = core_registered - CORE_MODULE_AGGREGATOR_TABS
+        uncovered = leaf_analyses - GOLDEN_COVERED_CORE_LEAF_ANALYSES
+        assert not uncovered, f"Core analyses missing Golden Master coverage: {sorted(uncovered)}"
+
+    def test_phase_plane_burst_and_train_dynamics_golden_values(self):
+        """Phase-plane kinetics, burst grouping, and ISI regularity metrics (CV/CV2/LV/adaptation)."""
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        # 1. Smooth half-cosine action potential at 40 kHz
+        fs_ap = 40_000.0
+        t_ap = np.arange(0.0, 0.05, 1.0 / fs_ap)
+        v_ap = np.full_like(t_ap, -70.0)
+        for i, tt in enumerate(t_ap):
+            dt = (tt - 0.010) * 1000.0
+            if 0.0 <= dt < 0.35:
+                v_ap[i] = -70.0 + 110.0 * (0.5 * (1.0 - np.cos(np.pi * dt / 0.35)))
+            elif 0.35 <= dt < 1.15:
+                v_ap[i] = -70.0 + 110.0 * (0.5 * (1.0 + np.cos(np.pi * (dt - 0.35) / 0.80)))
+            elif 1.15 <= dt < 15.0:
+                v_ap[i] = -70.0 - 8.0 * np.exp(-(dt - 1.15) / 4.0) * np.sin(np.pi * min(1.0, (dt - 1.15) / 1.5))
+
+        pp = AnalysisRegistry.execute("phase_plane_analysis", v_ap, t_ap, fs_ap, threshold=-20.0, dvdt_threshold=20.0)
+        assert pytest.approx(pp.metrics["threshold_v"], rel=1e-5) == -70.0
+        assert pytest.approx(pp.metrics["max_dvdt"], rel=1e-4) == 489.44054612896076
+
+        # 2. Deterministic 2-burst adapting spike train (7 spikes total: 4 + 3)
+        fs_tr = 10_000.0
+        t_tr = np.arange(0.0, 1.0, 1.0 / fs_tr)
+        v_tr = np.full_like(t_tr, -65.0)
+        for st in (0.100, 0.108, 0.118, 0.130, 0.500, 0.509, 0.521):
+            idx = int(round(st * fs_tr))
+            v_tr[idx - 3 : idx + 4] = np.array([-45.0, -25.0, 10.0, 35.0, 5.0, -35.0, -68.0])
+
+        burst = AnalysisRegistry.execute(
+            "burst_analysis",
+            v_tr,
+            t_tr,
+            fs_tr,
+            threshold=-20.0,
+            max_isi_start_ms=15.0,
+            max_isi_end_ms=20.0,
+            min_spikes=3,
+        )
+        assert burst.metrics["burst_count"] == 2
+        assert pytest.approx(burst.metrics["spikes_per_burst_avg"], rel=1e-6) == 3.5
+        assert pytest.approx(burst.metrics["burst_duration_avg"], rel=1e-4) == 0.0255
+
+        td = AnalysisRegistry.execute("train_dynamics", v_tr, t_tr, fs_tr, threshold=-20.0, refractory_ms=2.0)
+        assert td.metrics["spike_count"] == 7
+        assert pytest.approx(td.metrics["mean_isi_s"], rel=1e-6) == 0.07016666666666667
+        assert pytest.approx(td.metrics["cv"], rel=1e-5) == 1.9111282332269166
+        assert pytest.approx(td.metrics["cv2"], rel=1e-5) == 0.8938226864210094
+        assert pytest.approx(td.metrics["lv"], rel=1e-5) == 1.0959479586300052
+        assert pytest.approx(td.metrics["adaptation_index"], rel=1e-5) == 0.06590870468807727
+
+    def test_deconvolution_and_dense_synaptic_barrage_quantile_baseline(self):
+        """Wiener deconvolution kinetics and polarity-quantile + sigma-clip dense barrage baseline."""
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        fs = 10_000.0
+        t = np.arange(0.0, 1.0, 1.0 / fs)
+        d = np.zeros_like(t)
+        kt = np.arange(0.0, 0.06, 1.0 / fs)
+        kern = -(np.exp(-kt / 0.008) - np.exp(-kt / 0.001))
+        kern = kern / np.max(np.abs(kern)) * 15.0
+        for onset in (0.15, 0.35, 0.55, 0.75):
+            idx = int(onset * fs)
+            d[idx : idx + kern.size] += kern
+
+        deconv = AnalysisRegistry.execute(
+            "event_detection_deconvolution",
+            d,
+            t,
+            fs,
+            direction="negative",
+            tau_rise_ms=1.0,
+            tau_decay_ms=8.0,
+            threshold_sd=4.0,
+        )
+        assert deconv.metrics["event_count"] == 4
+        assert pytest.approx(deconv.metrics["mean_local_amplitude"], rel=1e-3) == 8.518475705481624
+        assert pytest.approx(deconv.metrics["tau_mono_ms"], rel=1e-3) == 3.815936107951558
+        assert pytest.approx(deconv.metrics["mean_auc"], rel=1e-3) == 46.30924825840325
+
+        # Continuous 28.6 Hz overlapping inward EPSC barrage on -70 mV resting potential
+        t_bar = np.arange(0.0, 2.0, 1.0 / fs)
+        rng = np.random.default_rng(2026)
+        d_bar = -70.0 + 0.35 * rng.standard_normal(t_bar.size)
+        kt_b = np.arange(0.0, 0.08, 1.0 / fs)
+        k_bar = -(np.exp(-kt_b / 0.018) - np.exp(-kt_b / 0.0015))
+        k_bar = k_bar / np.max(np.abs(k_bar)) * 18.0
+        for on in np.arange(0.03, 1.95, 0.035):
+            idx = int(on * fs)
+            end = min(d_bar.size, idx + k_bar.size)
+            d_bar[idx:end] += k_bar[: end - idx]
+
+        bar = AnalysisRegistry.execute(
+            "event_detection_threshold",
+            d_bar,
+            t_bar,
+            fs,
+            threshold=6.0,
+            direction="negative",
+            refractory_period=0.02,
+            use_rolling_baseline=True,
+            rolling_baseline_window_ms=120.0,
+            rolling_baseline_method="Polarity Quantile (Dense Barrage)",
+            rolling_baseline_quantile=0.88,
+            use_quiescent_noise_floor=True,
+            barrage_sigma_clip=True,
+        )
+        assert bar.metrics["event_count"] == 55
+        assert pytest.approx(bar.metrics["resting_baseline"], abs=0.05) == -70.00902641975301
+        assert pytest.approx(bar.metrics["mean_auc"], rel=1e-3) == 7.88104119634487
+
+    def test_ppr_residual_tail_stp_extrapolated_decay_and_evoked_spiked_modes(self):
+        """PPR tail subtraction, 20 Hz STP peeling, and all 4 Evoked spiked-response modes."""
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        fs = 10_000.0
+        # 1. Paired-pulse ratio with overlapping exponential tail (ground truth P1=10, P2=15 -> PPR=1.5)
+        t_ppr = np.arange(0.0, 0.30, 1.0 / fs)
+        v_ppr = np.full_like(t_ppr, -65.0)
+        ttl_ppr = np.zeros_like(t_ppr)
+        for onset, amp in ((0.050, 10.0), (0.080, 15.0)):
+            s_i = int(onset * fs)
+            ttl_ppr[s_i : s_i + 10] = 5.0
+            ev_on = onset + 0.002
+            msk = t_ppr >= ev_on
+            dt = t_ppr[msk] - ev_on
+            psp = np.exp(-dt / 0.025) - np.exp(-dt / 0.002)
+            v_ppr[msk] += amp * (psp / np.max(psp))
+
+        ppr = AnalysisRegistry.execute(
+            "paired_pulse_ratio",
+            v_ppr,
+            t_ppr,
+            fs,
+            ttl_data=ttl_ppr,
+            use_ttl=True,
+            polarity="positive",
+            response_window_ms=25.0,
+        )
+        assert pytest.approx(ppr.metrics["amplitude_corrected_p1"], rel=1e-5) == 10.0
+        assert pytest.approx(ppr.metrics["amplitude_raw_p2"], rel=1e-4) == 13.372559290166613
+        assert pytest.approx(ppr.metrics["amplitude_corrected_p2"], rel=1e-3) == 14.86719487453734
+        assert pytest.approx(ppr.metrics["ratio_p2"], rel=1e-3) == 1.486719487453734
+
+        # 2. 5-pulse 20 Hz facilitating STP train (4, 5, 6, 7, 8 mV -> ratios 1.25, 1.50, 1.75, 2.00)
+        v_stp, t_stp, _ = _make_five_pulse_20hz_stp_trace(fs)
+        stp = AnalysisRegistry.execute(
+            "stimulus_train_stp",
+            v_stp,
+            t_stp,
+            fs,
+            use_ttl=False,
+            stim_start_s=0.050,
+            stim_frequency_hz=20.0,
+            n_pulses=5,
+            polarity="positive",
+            response_window_ms=45.0,
+            baseline_mode="Extrapolated Decay",
+        )
+        assert stp.metrics["valid_pulse_count"] == 5
+        assert stp.metrics["stp_type"] == "facilitation"
+        assert pytest.approx(stp.metrics["R2/R1"], rel=1e-4) == 1.2500019154837716
+        assert pytest.approx(stp.metrics["R3/R1"], rel=1e-4) == 1.5000023950234223
+        assert pytest.approx(stp.metrics["R4/R1"], rel=1e-4) == 1.7500028740619697
+        assert pytest.approx(stp.metrics["R5/R1"], rel=1e-4) == 2.0000033531004
+        assert pytest.approx(stp.metrics["steady_state_ratio"], rel=1e-4) == 1.7500028740619307
+        assert pytest.approx(stp.metrics["mean_auc"], rel=1e-3) == 216.519317127089
+
+        # 3. Evoked response with suprathreshold action potential riding on pulse 2
+        v_evk = v_stp.copy()
+        sp_i = int(0.106 * fs)
+        v_evk[sp_i : sp_i + 8] = np.array([-35.0, 5.0, 32.0, 12.0, -22.0, -48.0, -56.0, -58.0])
+        common_evk = dict(
+            use_ttl=False,
+            stim_start_s=0.050,
+            stim_frequency_hz=20.0,
+            n_pulses=5,
+            event_detection_type="Events (Threshold)",
+            event_threshold=1.5,
+            event_direction="positive",
+            response_window_ms=45.0,
+            baseline_mode="Extrapolated Decay",
+            ignore_spikes=True,
+            spike_cutoff=-20.0,
+        )
+        excl = AnalysisRegistry.execute(
+            "optogenetic_sync",
+            v_evk,
+            t_stp,
+            fs,
+            spiked_event_mode="Exclude Spiked Windows (Subthreshold Only)",
+            **common_evk,
+        )
+        assert excl.metrics["event_count"] == 4
+        assert excl.metrics["separated_spike_count"] == 1
+        assert pytest.approx(excl.metrics["response_probability"], rel=1e-6) == 0.8
+        assert pytest.approx(excl.metrics["mean_local_amplitude"], rel=1e-3) == 6.256483548807855
+
+        tail_sub = AnalysisRegistry.execute(
+            "optogenetic_sync",
+            v_evk,
+            t_stp,
+            fs,
+            spiked_event_mode="Spike Tail Subtracted (Fit to Baseline)",
+            **common_evk,
+        )
+        assert tail_sub.metrics["event_count"] == 5
+        assert pytest.approx(tail_sub.metrics["mean_local_amplitude"], rel=1e-3) == 6.001442979055364
+        assert pytest.approx(tail_sub.metrics["blanked_spike_auc"], rel=1e-3) == 30.322041111913958
+
+        vcut = AnalysisRegistry.execute(
+            "optogenetic_sync",
+            v_evk,
+            t_stp,
+            fs,
+            spiked_event_mode="Sharp Vertical Cut",
+            **common_evk,
+        )
+        assert vcut.metrics["event_count"] == 5
+        assert pytest.approx(vcut.metrics["mean_local_amplitude"], rel=1e-3) == 6.2000458966810506
+        assert pytest.approx(vcut.metrics["blanked_spike_auc"], rel=1e-3) == 50.41117708116278
+
+    def test_dsp_filter_topologies_comb_hum_and_analyseppr_artifact_subtraction(self):
+        """Butterworth/-3 dB Bessel/Gaussian cutoff gains, DC-safe comb filter, and AnalyzePPR solver."""
+        from synaptipy.core.artifact_subtraction import subtract_stimulus_artifacts_analyseppr
+        from synaptipy.core.signal_processor import comb_filter, lowpass_filter
+
+        fs = 10_000.0
+        t = np.arange(0.0, 1.0, 1.0 / fs)
+        sine_fc = np.sin(2.0 * np.pi * 100.0 * t)
+        ref_rms = float(np.sqrt(np.mean(sine_fc[2000:8000] ** 2)))
+
+        # Two-pass sosfiltfilt at fc = 100 Hz: (-3 dB)^2 = 0.5 amplitude ratio for Butterworth & normalized Bessel
+        bw = lowpass_filter(sine_fc, cutoff=100.0, fs=fs, order=4, filter_type="butterworth")
+        bs = lowpass_filter(sine_fc, cutoff=100.0, fs=fs, order=4, filter_type="bessel")
+        gs = lowpass_filter(sine_fc, cutoff=100.0, fs=fs, order=4, filter_type="gaussian")
+        assert pytest.approx(float(np.sqrt(np.mean(bw[2000:8000] ** 2))) / ref_rms, rel=1e-5) == 0.5
+        assert pytest.approx(float(np.sqrt(np.mean(bs[2000:8000] ** 2))) / ref_rms, rel=1e-5) == 0.5
+        assert pytest.approx(float(np.sqrt(np.mean(gs[2000:8000] ** 2))) / ref_rms, rel=1e-4) == 0.7071934620533419
+
+        # 50 Hz harmonic comb filter preserves DC resting potential (-65 mV) and 10 Hz physiological wave
+        clean_10hz = -65.0 + np.sin(2.0 * np.pi * 10.0 * t)
+        hum = clean_10hz + 0.5 * np.sin(2.0 * np.pi * 50.0 * t) + 0.3 * np.sin(2.0 * np.pi * 150.0 * t)
+        dehummed = comb_filter(hum, freq=50.0, Q=30.0, fs=fs)
+        assert pytest.approx(float(np.mean(dehummed[2000:8000])), abs=1e-3) == -65.0
+        residual_rms = float(np.sqrt(np.mean((dehummed[2000:8000] - clean_10hz[2000:8000]) ** 2)))
+        assert pytest.approx(residual_rms, rel=1e-3) == 0.020751060544518963
+
+        # AnalyzePPR multi-sweep ensemble variance-knee artifact subtraction recovers -80 pA EPSC peak
+        t_art = np.arange(0.0, 0.10, 1.0 / 20_000.0)
+        sweeps_art = []
+        for amp in (80.0, 120.0, 160.0, 200.0):
+            dt_art = np.maximum(0.0, t_art - 0.020)
+            art = np.where(t_art >= 0.020, -45.0 * np.exp(-dt_art / 0.002) - 12.0 * np.exp(-dt_art / 0.012), 0.0)
+            art[(t_art >= 0.020) & (t_art < 0.0203)] += 250.0
+            dt_ev = np.maximum(0.0, t_art - 0.0225)
+            epsc_raw = np.where(t_art >= 0.0225, np.exp(-dt_ev / 0.005) - np.exp(-dt_ev / 0.0007), 0.0)
+            sweeps_art.append(art - amp * (epsc_raw / np.max(epsc_raw)))
+        mat_art = np.vstack(sweeps_art)
+        art_res = subtract_stimulus_artifacts_analyseppr(
+            mat_art[0],
+            t_art,
+            sampling_rate=20_000.0,
+            stim_onsets_s=[0.020],
+            ensemble_traces=mat_art,
+        )
+        assert art_res["applied"] is True
+        assert pytest.approx(float(np.min(art_res["corrected_data"])), rel=1e-3) == -79.993953
+
+    def test_low_rate_optical_csv_and_heka_dat2_golden_batch_parity(self, tmp_path):
+        """10 Hz ΔF/F CSV and native HEKA DAT2 multi-series reader match golden values through BatchAnalysisEngine."""
+        from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+        from synaptipy.core.protocols import ProtocolAssignment
+        from synaptipy.infrastructure.file_readers.heka_reader import write_heka_dat2_bundle
+        from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
+
+        adapter = NeoAdapter()
+
+        # 1. Low-rate 10 Hz ΔF/F tabular optical trace
+        p_csv = tmp_path / "golden_gcamp.csv"
+        t_opt = np.arange(200) / 10.0
+        dt_opt = np.maximum(0.0, t_opt - 4.0)
+        raw_ca = np.where(t_opt >= 4.0, np.exp(-dt_opt / 1.5) - np.exp(-dt_opt / 0.25), 0.0)
+        y_opt = 1.5 * (raw_ca / np.max(raw_ca))
+        p_csv.write_text(
+            "time_s,GCaMP (ΔF/F)\n" + "\n".join(f"{tt:.3f},{yy:.6f}" for tt, yy in zip(t_opt, y_opt)) + "\n",
+            encoding="utf-8",
+        )
+        rec_opt = adapter.read_recording(p_csv)
+        rec_opt.protocol_map.add(ProtocolAssignment("signal_only", (0,)))
+        opt_params = {"threshold": 0.3, "direction": "positive", "refractory_period": 0.5, "amplitude_window_ms": 3000}
+        rows_opt = BatchAnalysisEngine(max_workers=1).run_batch(
+            [rec_opt],
+            [{"analysis": "event_detection_threshold", "scope": "first_trial", "params": opt_params}],
+        )
+        row0 = rows_opt.to_dict("records")[0]
+        assert row0["event_count"] == 1
+        assert pytest.approx(row0["tau_mono_ms"], rel=1e-3) == 510.999842379217
+        assert pytest.approx(row0["mean_auc"], rel=1e-3) == 24.71669587810439
+
+        # 2. Pure-Python HEKA PatchMaster DAT2 bundle (-65 mV rest, 20 ms membrane tau step at 35 °C)
+        p_heka = tmp_path / "golden_heka.dat"
+        t_hk = np.arange(5000) / 10_000.0
+        v_hk = np.full(5000, -65.0)
+        msk_hk = (t_hk >= 0.10) & (t_hk < 0.40)
+        v_hk[msk_hk] = -65.0 - 4.0 * (1.0 - np.exp(-(t_hk[msk_hk] - 0.10) / 0.020))
+        write_heka_dat2_bundle(
+            p_heka,
+            series_specs=[{"label": "CC_Step", "y_unit": "V", "sampling_rate": 10_000.0, "sweeps": [v_hk * 1e-3]}],
+            temperature_c=35.0,
+        )
+        rec_hk = adapter.read_recording(f"{p_heka}::CC_Step")
+        assert pytest.approx(rec_hk.recording_temperature, rel=1e-6) == 35.0
+        ch_hk = next(iter(rec_hk.channels.values()))
+        rmp_hk = AnalysisRegistry.execute(
+            "rmp_analysis", ch_hk.get_data(0), ch_hk.get_relative_time_vector(0), 10_000.0, baseline_end=0.09
+        )
+        tau_hk = AnalysisRegistry.execute(
+            "tau_analysis",
+            ch_hk.get_data(0),
+            ch_hk.get_relative_time_vector(0),
+            10_000.0,
+            stim_start_time=0.10,
+            stim_end_time=0.40,
+            fit_duration=0.08,
+        )
+        assert pytest.approx(rmp_hk.metrics["rmp_mv"], abs=1e-3) == -65.0
+        assert pytest.approx(tau_hk.metrics["tau_ms"], rel=1e-2) == 20.0

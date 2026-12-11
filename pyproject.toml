@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,8 +10,9 @@ authors = [
     {name = "Anzal K. Shahul", email = "anzal.ks@gmail.com"}
 ]
 readme = "README.md"
-license = {text = "AGPL-3.0-or-later"}
-requires-python = ">=3.13,<3.14"
+license = "AGPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.11,<3.14"
 keywords = [
     "electrophysiology", "patch-clamp", "neuroscience", "visualization",
     "ephys", "neo", "nwb", "signal-processing", "batch-processing",
@@ -19,10 +20,11 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Bio-Informatics",
     "Topic :: Scientific/Engineering :: Visualization",
@@ -30,18 +32,18 @@ classifiers = [
 dependencies = [
     "numpy>=2.1.0,<3.0.0",
     "scipy>=1.14.1,<2.0.0",
-    "pandas>=2.3.0",
+    "pandas>=2.3.0,<4.0.0",
     "matplotlib>=3.10.0,<4.0.0",
     "pyqtgraph>=0.14.0,<1.0.0",
-    # PySide6: pinned to 6.11.3 on ALL platforms for Python 3.13 support.
+    # PySide6: pinned to 6.11.3 (cp310-abi3 wheels for Python 3.11-3.13) on ALL platforms.
     # - Includes fixes for QTBUG-130070 (6.8.0), PYSIDE-3115 (6.9.1), and
     #   PYSIDE-3469 (6.11.0-6.11.2 stale QLayoutItem pointers).
     # - Paired with fresh GraphicsLayoutWidget swaps in SynaptipyPlotCanvas.
     "PySide6==6.11.3",
     "neo>=0.14.0,<1.0.0",
-    "pynwb>=3.1.0",
-    "h5py>=3.14.0",
-    "hdmf>=4.1.0",
+    "pynwb>=3.1.0,<5.0.0",
+    "h5py>=3.14.0,<4.0.0",
+    "hdmf>=4.1.0,<7.0.0",
     "quantities>=0.16.1",
     "jsonschema>=4.25.0",
     "ruamel-yaml>=0.18.0",
@@ -157,7 +159,7 @@ markers = [
 
 [tool.black]
 line-length = 120
-target-version = ["py313"]
+target-version = ["py311", "py312", "py313"]
 extend-exclude = "graphify-out"
 
 [tool.isort]

@@ -61,7 +61,7 @@ This document describes installation, configuration, and operation of Synaptipy 
 - GPU: Optional - Experimental opt-in OpenGL hardware acceleration is available in **Edit > Preferences** under the **Performance** tab (`Enable Hardware Acceleration (OpenGL) - Experimental`, disabled by default; requires application restart); a discrete GPU improves rendering throughput on high-density traces
 
 **Software Requirements:**
-- Python 3.13 (`>=3.13,<3.14`)
+- Python 3.13 recommended (`>=3.11,<3.14` supported for `pip` and `synaptipy[mcp]`)
 - Anaconda or Miniconda (recommended) or pip
 
 ### Dependencies

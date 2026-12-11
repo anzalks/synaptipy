@@ -1,4 +1,4 @@
-FROM python:3.13-slim
+FROM python:3.13-slim-trixie
 
 LABEL maintainer="Anzal K Shahul <anzal.ks@gmail.com>"
 LABEL description="Synaptipy: Reproducible electrophysiology analysis environment"
@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxkbcommon0 \
     libdbus-1-3 \
     libfontconfig1 \
+    libglib2.0-0t64 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

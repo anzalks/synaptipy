@@ -172,7 +172,7 @@ a picocoulomb charge integral) from executing on an incompatible channel.
 
 ## Draft plugins with a local assistant
 
-Install Synaptipy with the MCP extra in a Python 3.13 environment on the
+Install Synaptipy with the MCP extra in a Python 3.11–3.13 environment on the
 workstation. Use the same Synaptipy version in the desktop app and MCP server.
 
 ```bash

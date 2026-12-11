@@ -254,19 +254,23 @@ jobs:
         /tmp/synaptipy-wheel-test/bin/python -m pip install dist/*.whl
         /tmp/synaptipy-wheel-test/bin/python -c "import synaptipy; print(synaptipy.__version__)"
 
-    - name: Check the wheel-installed MCP server
+    - name: Check the wheel-installed MCP server across Python 3.11, 3.12, and 3.13
       run: |
         wheels=(dist/*.whl)
-        /tmp/synaptipy-wheel-test/bin/python -m pip install "${wheels[0]}[mcp]"
-        /tmp/synaptipy-wheel-test/bin/synaptipy-mcp --version
-        /tmp/synaptipy-wheel-test/bin/python -I - <<'PYTHON'
+        for PY_VER in 3.11 3.12 3.13; do
+          VENV_DIR="/tmp/synaptipy-mcp-${PY_VER}"
+          uv venv --python "$PY_VER" "$VENV_DIR"
+          uv pip install --python "$VENV_DIR/bin/python" "${wheels[0]}[mcp]"
+          "$VENV_DIR/bin/synaptipy-mcp" --version
+          "$VENV_DIR/bin/python" -I - "$VENV_DIR/bin/synaptipy-mcp" <<'PYTHON'
+        import sys
         import anyio
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.stdio import stdio_client
         from synaptipy import __version__
 
         async def check():
-            launch = StdioServerParameters(command="/tmp/synaptipy-wheel-test/bin/synaptipy-mcp")
+            launch = StdioServerParameters(command=sys.argv[1])
             with anyio.fail_after(20):
                 async with stdio_client(launch) as (read, write), ClientSession(read, write) as session:
                     await session.initialize()
@@ -281,6 +285,7 @@ jobs:
 
         anyio.run(check)
         PYTHON
+        done
 
   # ---------------------------------------------------------------------------
   # Minimum-viable slot: oldest supported Python + pinned lower-bound versions.

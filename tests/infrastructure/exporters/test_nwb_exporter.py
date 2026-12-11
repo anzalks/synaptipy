@@ -184,7 +184,7 @@ def test_nwb_schema_validation_passes(
 
     # Re-open the file and run pynwb schema validation
     with NWBHDF5IO(str(output_file), "r") as io:
-        errors = nwb_validate(io)
+        errors = nwb_validate(io=io)
 
     assert errors == [] or errors is None, f"PyNWB schema validation reported {len(errors)} error(s):\n" + "\n".join(
         str(e) for e in errors

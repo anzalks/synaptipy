@@ -191,16 +191,43 @@ class TestPackagingConfigurations:
         assert 'datas += [("examples/plugins", "synaptipy/examples/plugins")]' not in spec
 
     def test_mcp_server_is_a_wheel_extra_with_bundled_client_configs(self):
-        """Keep the MCP server available independently of the desktop runtime."""
+        """Keep the MCP server available independently of the desktop runtime on Python 3.11-3.13."""
         import json
         import tomllib
 
-        project = tomllib.loads(_read("pyproject.toml"))["project"]
+        pyproject_data = tomllib.loads(_read("pyproject.toml"))
+        build_requires = pyproject_data["build-system"]["requires"]
+        assert any(req.startswith("setuptools>=77.0.3") for req in build_requires)
+
+        project = pyproject_data["project"]
+        assert project["license"] == "AGPL-3.0-or-later"
+        assert project["license-files"] == ["LICENSE"]
+        assert not any(c.startswith("License ::") for c in project["classifiers"])
+        assert project["requires-python"] == ">=3.11,<3.14"
+        for py_ver in ("3.11", "3.12", "3.13"):
+            assert f"Programming Language :: Python :: {py_ver}" in project["classifiers"]
         assert project["scripts"]["synaptipy-mcp"] == "synaptipy.application.plugin_drafts.server:main"
         assert not any(dependency.startswith("mcp") for dependency in project["dependencies"])
         assert any(dependency.startswith("mcp") for dependency in project["optional-dependencies"]["mcp"])
         assert "synaptipy[mcp]" in project["optional-dependencies"]["dev"]
+
+        # Core scientific & format dependencies must declare upper-bound major caps for LTS safety
+        for capped_pkg in (
+            "numpy",
+            "scipy",
+            "pandas",
+            "matplotlib",
+            "pyqtgraph",
+            "neo",
+            "pynwb",
+            "h5py",
+            "hdmf",
+        ):
+            matching = [d for d in project["dependencies"] if d.lower().startswith(capped_pkg)]
+            assert matching and "<" in matching[0], f"{capped_pkg} missing major upper bound in pyproject.toml"
+
         resources = "src/synaptipy/templates/mcp"
+        assert "FROM python:3.13-slim-trixie" in _read(f"{resources}/Dockerfile")
         desktop = json.loads(_read(f"{resources}/claude-gemini.json"))
         codex = tomllib.loads(_read(f"{resources}/codex.toml"))
         assert desktop["mcpServers"]["synaptipy"]["command"].endswith("/synaptipy-mcp")
@@ -274,17 +301,18 @@ class TestPackagingConfigurations:
         # Auto-tag creates annotated tags matching scripts/bump_version.py
         assert 'git tag -a "${TAG}"' in test_yml
 
-        # Python 3.13-only standardization across pyproject, environment, and CI
+        # Canonical Python 3.13 desktop/CI/container target + Python 3.11-3.13 pip/MCP compatibility
         pyproject = _read("pyproject.toml")
         env_yml = _read("environment.yml")
         dockerfile = _read("Dockerfile")
         rtd_yml = _read(".readthedocs.yaml")
-        assert 'requires-python = ">=3.13,<3.14"' in pyproject
+        assert 'requires-python = ">=3.11,<3.14"' in pyproject
         assert '"PySide6==6.11.3"' in pyproject
         assert "python=3.13" in env_yml
-        assert "FROM python:3.13-slim" in dockerfile
+        assert "FROM python:3.13-slim-trixie" in dockerfile
         assert 'python: "3.13"' in rtd_yml
         assert 'python-version: ["3.13"]' in test_yml
+        assert "for PY_VER in 3.11 3.12 3.13; do" in test_yml
         assert 'python-version: ["3.13"]' in release_yml
         assert 'python-version: "3.13"' in installer_yml
 

@@ -7,7 +7,7 @@
 [![PyPI Downloads](https://img.shields.io/pepy/dt/synaptipy?label=pypi%20downloads&color=blue)](https://pepy.tech/projects/synaptipy)
 [![App Downloads](https://img.shields.io/github/downloads/anzalks/synaptipy/total?label=app%20downloads&color=orange)](https://github.com/anzalks/synaptipy/releases)
 [![Release](https://flat.badgen.net/github/tag/anzalks/synaptipy?color=orange&label=release)](https://github.com/anzalks/synaptipy/releases)
-[![Python](https://img.shields.io/badge/python-3.13-blue?logo=python&logoColor=white)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.11--3.13-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/anzalks/synaptipy/blob/main/LICENSE)
 [![Documentation Status](https://app.readthedocs.org/projects/synaptipy/badge/?version=latest)](https://synaptipy.readthedocs.io/en/latest/)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey)](https://github.com/anzalks/synaptipy)
@@ -238,7 +238,7 @@ Synaptipy follows a separation-of-concerns design with three layers:
 
 | Component | Technology | Version |
 |---|---|---|
-| Language | Python | 3.13 (`>=3.13,<3.14`) |
+| Language | Python | 3.13 recommended (`>=3.11,<3.14`) |
 | GUI Framework | PySide6 | 6.11.3 (pinned) |
 | Plotting Engine | PyQtGraph | 0.14.0+ |
 | Electrophysiology I/O | Neo | 0.14.0+ |

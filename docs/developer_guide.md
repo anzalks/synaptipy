@@ -20,7 +20,7 @@ This guide is intended for developers who want to understand, modify, or contrib
 
 ### Prerequisites
 
-- Python 3.13 (`requires-python = ">=3.13,<3.14"`)
+- Python 3.13 recommended (`requires-python = ">=3.11,<3.14"` for wheel and `synaptipy[mcp]` compatibility across Python 3.11–3.13)
 - Git
 - pip or conda package manager
 
