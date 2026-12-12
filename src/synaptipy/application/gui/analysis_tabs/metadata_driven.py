@@ -97,6 +97,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self._popup_plots_by_method: Dict[str, Any] = {}
         self._method_param_cache: Dict[str, Dict[str, Any]] = {}
         self._active_method_label: Optional[str] = None
+        self._cached_ion_activation_fit: Optional[Tuple[float, float]] = None
         self._ctrl_click_connected: bool = False
         self._last_message_state: tuple = ([], [])
 
@@ -420,9 +421,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             ("response_start", "response_end"),
             ("response_start_s", "response_end_s"),
             ("response_peak_start_s", "response_peak_end_s"),
-            ("response_steady_start_s", "response_steady_end_s"),
+            ("response_steady_start_s", "response_steady_start_s"),
             ("peak_window_start", "peak_window_end"),
             ("ss_window_start", "ss_window_end"),
+            ("prepulse_start_s", "prepulse_end_s"),
+            ("test_start_s", "test_end_s"),
+            ("tail_start_s", "tail_end_s"),
+            ("ramp_start_s", "ramp_end_s"),
         ]
         ui_param_names = {p.get("name") for p in self.metadata.get("ui_params", [])}
         has_regions = any(s in ui_param_names and e in ui_param_names for s, e in region_param_names)
@@ -542,6 +547,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                         break
 
         self._update_parameter_visibility()
+        self._sync_cached_activation_to_inactivation_widgets()
         if self._current_plot_data and self._analysis_debounce_timer and not self.metadata.get("run_button"):
             self._analysis_debounce_timer.start(self._debounce_delay_ms)
 
@@ -748,6 +754,10 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         bind_region_tracked("response_start", "response_end", (255, 0, 0))
         bind_region_tracked("peak_window_start", "peak_window_end", (255, 165, 0))
         bind_region_tracked("ss_window_start", "ss_window_end", (0, 200, 80))
+        bind_region_tracked("prepulse_start_s", "prepulse_end_s", (128, 0, 192))
+        bind_region_tracked("test_start_s", "test_end_s", (255, 0, 0))
+        bind_region_tracked("tail_start_s", "tail_end_s", (255, 140, 0))
+        bind_region_tracked("ramp_start_s", "ramp_end_s", (220, 40, 40))
 
         if self._region_mode_combo is not None and hasattr(self, "permanent_params_layout"):
             try:
@@ -1212,6 +1222,10 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         # Re-evaluate visibility in case a choice/bool param controls others
         if hasattr(self, "param_generator"):
             self._update_parameter_visibility()
+            sender = self.sender()
+            widgets = getattr(self.param_generator, "widgets", {})
+            if sender in (widgets.get("show_window_current"), widgets.get("use_cached_activation")):
+                self._sync_cached_activation_to_inactivation_widgets()
         if self._analysis_debounce_timer and not self.metadata.get("run_button"):
             self._analysis_debounce_timer.start(self._debounce_delay_ms)
 
@@ -1237,6 +1251,17 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 params["current_amplitude"] = 0.0
             else:
                 params["voltage_step"] = 0.0
+
+        if (
+            self.analysis_name == "ion_inactivation"
+            and params.get("use_cached_activation", False)
+            and self._cached_ion_activation_fit is not None
+        ):
+            vh_c, sk_c = self._cached_ion_activation_fit
+            if abs(float(params.get("act_v_half_mv", 0.0)) - round(vh_c, 2)) <= 0.015:
+                params["act_v_half_mv"] = vh_c
+            if abs(float(params.get("act_k_mv", 0.0)) - round(sk_c, 2)) <= 0.015:
+                params["act_k_mv"] = sk_c
 
         return params
 
@@ -1549,7 +1574,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                         # Apply any global preprocessing if active
                         if hasattr(self, "_active_preprocessing_settings") and self._active_preprocessing_settings:
                             if hasattr(self, "pipeline"):
-                                processed = self.pipeline.process(trial_data, fs, trial_time)
+                                processed = self.pipeline.process(trial_data, fs, trial_time, trial_index=i)
                                 if processed is not None:
                                     trial_data = processed
                         applied_mask = None
@@ -1579,9 +1604,19 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                     and len(sec_data_list) == len(data_list)
                 ):
                     params[self._secondary_channel_param_name] = sec_data_list
+                    try:
+                        if any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in inspect.signature(func).parameters.values()
+                        ):
+                            params["_secondary_units"] = getattr(sec_channel, "units", None)
+                    except (TypeError, ValueError):
+                        pass
+
+                self._inject_multi_trial_ion_context(func, params, channel, trial_iter, win_start, win_end, has_win)
 
                 # Call the function with lists
                 results = AnalysisRegistry.execute(self.analysis_name, data_list, time_list, fs, **params)
+                self._cache_activation_fit_if_applicable(results)
             else:
                 # Standard single-trial execution
                 voltage = data["data"]
@@ -2065,8 +2100,9 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         }
         exporter = CSVExporter()
         wrote_ev = exporter.export_events([row_payload], Path(dest_path))
+        wrote_cv = exporter.export_curves([row_payload], Path(dest_path))
         wrote_tr = exporter.export_cleaned_event_trace(row_payload, Path(dest_path))
-        return {"events_or_spikes": wrote_ev, "cleaned_trace": wrote_tr}
+        return {"events_or_spikes": bool(wrote_ev or wrote_cv), "cleaned_trace": wrote_tr}
 
     def _on_save_separated_events_clicked(self) -> None:
         """Prompt user for a CSV base filename and export separated events, spikes, and cleaned traces."""
@@ -3301,8 +3337,195 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self._popup_plots_by_method[popup_key] = (popup_win, plot_widget, curves)
         return popup_win, plot_widget, curves
 
+    def _sync_cached_activation_to_inactivation_widgets(self) -> None:
+        """Populate Inactivation's Activation Boltzmann spinboxes from cached GUI Activation fit when enabled."""
+        if self.analysis_name != "ion_inactivation" or not self._cached_ion_activation_fit:
+            return
+        widgets = getattr(self.param_generator, "widgets", {}) if hasattr(self, "param_generator") else {}
+        use_cb = widgets.get("use_cached_activation")
+        if isinstance(use_cb, QtWidgets.QCheckBox) and not use_cb.isChecked():
+            return
+        vh, sk = self._cached_ion_activation_fit
+        for key, val in (("act_v_half_mv", vh), ("act_k_mv", sk)):
+            w = widgets.get(key)
+            if isinstance(w, QtWidgets.QDoubleSpinBox):
+                b = w.blockSignals(True)
+                w.setValue(float(val))
+                w.blockSignals(b)
+
+    def _cache_activation_fit_if_applicable(self, results: Any) -> None:
+        """Cache valid Boltzmann (V_0.5, k) from ``ion_activation`` for cross-file Window Current overlay."""
+        if self.analysis_name != "ion_activation" or results is None:
+            return
+        res_d = results.as_dict() if hasattr(results, "as_dict") else (results if isinstance(results, dict) else {})
+        metrics = res_d.get("metrics", res_d) if isinstance(res_d, dict) else {}
+        vh = metrics.get("v_half_mv")
+        sk = metrics.get("slope_k_mv")
+        if vh is not None and sk is not None and np.isfinite(float(vh)) and np.isfinite(float(sk)) and float(sk) > 0:
+            self._cached_ion_activation_fit = (float(vh), float(sk))
+
+    def _inject_multi_trial_ion_context(
+        self,
+        func: Any,
+        params: Dict[str, Any],
+        channel: Any,
+        trial_iter: List[int],
+        win_start: Any,
+        win_end: Any,
+        has_win: bool,
+    ) -> None:
+        """Inject DAC command waveforms, per-trial timestamps, epoch metadata, and Session LJP into ``**kwargs``."""
+        try:
+            sig = inspect.signature(func)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                return
+        except (TypeError, ValueError):
+            return
+
+        raw_cmd = getattr(channel, "current_data_trials", None) or []
+        if raw_cmd and "_command_trials" not in params:
+            cmd_list = []
+            for idx_t in trial_iter:
+                if 0 <= idx_t < len(raw_cmd) and raw_cmd[idx_t] is not None:
+                    c_arr = np.asarray(raw_cmd[idx_t], dtype=np.float64)
+                    t_vec = channel.get_relative_time_vector(idx_t)
+                    if has_win and t_vec is not None and len(c_arr) == len(t_vec):
+                        w_mask = (t_vec >= float(win_start)) & (t_vec <= float(win_end))
+                        if np.sum(w_mask) >= 2:
+                            c_arr = c_arr[w_mask]
+                    cmd_list.append(c_arr)
+            if len(cmd_list) == len(trial_iter):
+                params["_command_trials"] = cmd_list
+                params["_command_units"] = getattr(channel, "current_units", None)
+
+        raw_ts = getattr(channel, "t_starts", None) or []
+        if raw_ts and "_trial_t_starts_s" not in params:
+            ts_sel = [float(raw_ts[i]) for i in trial_iter if 0 <= i < len(raw_ts) and raw_ts[i] is not None]
+            if len(ts_sel) == len(trial_iter):
+                params["_trial_t_starts_s"] = ts_sel
+
+        rec = self._selected_item_recording
+        if rec is not None:
+            rec_meta = getattr(rec, "metadata", None)
+            if isinstance(rec_meta, dict) and "abf_epochs" in rec_meta:
+                params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
+                params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
+                params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
+            proto_map = getattr(rec, "protocol_map", None)
+            if proto_map is not None:
+                params.setdefault("_protocol_map", proto_map)
+
+        try:
+            from synaptipy.application.session_manager import SessionManager
+
+            params.setdefault("_session_ljp_mv", float(SessionManager().liquid_junction_potential_mv))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _clear_popup_curves(curves: Dict[str, Any], popup_plot: Optional[pg.PlotItem] = None) -> None:
+        """Reset all data curves, fills, vlines, and text items inside an existing popup entry."""
+        for k, item in list(curves.items()):
+            if k == "stat_text" and hasattr(item, "setText"):
+                item.setText("")
+            elif k.startswith(("extra_", "vline_", "fill_")) and popup_plot is not None:
+                try:
+                    popup_plot.removeItem(item)
+                except Exception:
+                    pass
+                curves.pop(k, None)
+            elif hasattr(item, "setData"):
+                item.setData([], [])
+
+    def _resolve_popup_axis_labels(self, cfg: Dict[str, Any], result: Dict[str, Any]) -> Tuple[str, str]:
+        """Determine X and Y axis labels for ``popup_xy``, respecting dynamic keys and ``preserve_axis_units``."""
+        dyn_x = self._val(result, cfg.get("x_label_key")) if cfg.get("x_label_key") else None
+        dyn_y = self._val(result, cfg.get("y_label_key")) if cfg.get("y_label_key") else None
+        unit = "mV"
+        quantity = "Voltage"
+        if self._current_plot_data:
+            unit = self._current_plot_data.get("units", "mV")
+            if unit.lower() in ["pa", "na", "ua", "a"]:
+                quantity = "Current"
+            elif unit.lower() in ["mv", "v"]:
+                quantity = "Voltage"
+            else:
+                quantity = self._current_plot_data.get("channel_name", "Signal")
+
+        x_label = str(dyn_x) if dyn_x else cfg.get("x_label", f"{quantity} ({unit})")
+        y_label = str(dyn_y) if dyn_y else cfg.get("y_label", "Y")
+        if not cfg.get("preserve_axis_units", False) and not dyn_x and not dyn_y:
+            if "(mV)" in x_label and unit != "mV":
+                x_label = x_label.replace("(mV)", f"({unit})").replace("Voltage", quantity).replace("RMP", "Baseline")
+            if "(mV)" in y_label and unit != "mV":
+                y_label = y_label.replace("(mV)", f"({unit})").replace("Voltage", quantity).replace("RMP", "Baseline")
+        return x_label, y_label
+
+    def _render_popup_extra_overlays(
+        self, cfg: Dict[str, Any], result: Dict[str, Any], popup_plot: pg.PlotItem, curves: Dict[str, Any]
+    ) -> None:
+        """Render optional ``fill_between``, ``extra_series``, and ``vlines`` inside ``popup_xy``."""
+        for k in [key for key in list(curves.keys()) if key.startswith(("extra_", "vline_", "fill_"))]:
+            try:
+                popup_plot.removeItem(curves.pop(k))
+            except Exception:
+                curves.pop(k, None)
+
+        fill_cfg = cfg.get("fill_between")
+        if isinstance(fill_cfg, dict):
+            fx = self._val(result, fill_cfg.get("x"))
+            fy1 = self._val(result, fill_cfg.get("y1"))
+            fy2_raw = fill_cfg.get("y2", 0.0)
+            if fx is not None and fy1 is not None and len(fx) >= 2 and len(fx) == len(fy1):
+                fx_a = np.asarray(fx, dtype=float)
+                fy1_a = np.asarray(fy1, dtype=float)
+                if isinstance(fy2_raw, (int, float)):
+                    fy2_a = np.full_like(fy1_a, float(fy2_raw))
+                else:
+                    fy2_val = self._val(result, fy2_raw)
+                    fy2_a = np.asarray(fy2_val, dtype=float) if fy2_val is not None else np.zeros_like(fy1_a)
+                c1 = pg.PlotDataItem(fx_a, fy1_a)
+                c2 = pg.PlotDataItem(fx_a, fy2_a)
+                rgba = tuple(fill_cfg.get("color", (255, 165, 0, 75)))
+                fill_item = pg.FillBetweenItem(c1, c2, brush=pg.mkBrush(*rgba))
+                fill_item.setZValue(5)
+                popup_plot.addItem(fill_item)
+                curves["fill_0"] = fill_item
+
+        for idx_s, s_cfg in enumerate(cfg.get("extra_series") or []):
+            if not isinstance(s_cfg, dict):
+                continue
+            sx = self._val(result, s_cfg.get("x"))
+            sy = self._val(result, s_cfg.get("y"))
+            if sx is None or sy is None or len(sx) == 0 or len(sx) != len(sy):
+                continue
+            pen_style = QtCore.Qt.PenStyle.DashLine if s_cfg.get("style") == "dash" else QtCore.Qt.PenStyle.SolidLine
+            col = s_cfg.get("color", "#2ca02c")
+            sym = s_cfg.get("symbol")
+            item = popup_plot.plot(
+                np.asarray(sx, dtype=float),
+                np.asarray(sy, dtype=float),
+                pen=pg.mkPen(col, width=float(s_cfg.get("width", 1.8)), style=pen_style),
+                symbol=sym,
+                symbolSize=7 if sym else 0,
+                symbolBrush=pg.mkBrush(col) if sym else None,
+                name=s_cfg.get("label"),
+            )
+            curves[f"extra_{idx_s}"] = item
+
+        for idx_v, v_key in enumerate(cfg.get("vlines") or []):
+            v_val = self._val(result, v_key) if isinstance(v_key, str) else v_key
+            if v_val is not None and np.isfinite(float(v_val)):
+                vline = pg.InfiniteLine(
+                    pos=float(v_val),
+                    angle=90,
+                    pen=pg.mkPen("#d62728", width=1.2, style=QtCore.Qt.PenStyle.DashLine),
+                )
+                popup_plot.addItem(vline)
+                curves[f"vline_{idx_v}"] = vline
+
     def _viz_popup_xy(self, cfg, result):  # noqa: C901
-        """Show scatter + optional regression line in a dedicated per-method popup."""
+        """Show scatter/line/histogram + optional linear or nonlinear fit curve in a dedicated per-method popup."""
         x_key = cfg.get("x")
         y_key = cfg.get("y")
         title = cfg.get("title", "Popup Plot")
@@ -3323,85 +3546,100 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             ]
 
         if not valid:
-            # Clear stale data if popup already exists for this method
             existing = self._popup_plots_by_method.get(popup_key)
             if existing is not None:
-                _, _, curves = existing
-                if "scatter" in curves:
-                    curves["scatter"].setData([], [])
-                if "fit" in curves:
-                    curves["fit"].setData([], [])
-                if "stat_text" in curves:
-                    curves["stat_text"].setText("")
+                p_plot = existing[1]
+                self._clear_popup_curves(existing[2], p_plot)
             return
 
         px = [float(x_data[i]) for i in valid]
         py = [float(y_data[i]) for i in valid]
-
-        unit = "mV"
-        quantity = "Voltage"
-        if self._current_plot_data:
-            unit = self._current_plot_data.get("units", "mV")
-            if unit.lower() in ["pa", "na", "ua", "a"]:
-                quantity = "Current"
-            elif unit.lower() in ["mv", "v"]:
-                quantity = "Voltage"
-            else:
-                quantity = self._current_plot_data.get("channel_name", "Signal")
-
-        x_label = cfg.get("x_label", f"{quantity} ({unit})")
-        y_label = cfg.get("y_label", "Y")
-
-        if "(mV)" in x_label and unit != "mV":
-            x_label = x_label.replace("(mV)", f"({unit})").replace("Voltage", quantity).replace("RMP", "Baseline")
-        if "(mV)" in y_label and unit != "mV":
-            y_label = y_label.replace("(mV)", f"({unit})").replace("Voltage", quantity).replace("RMP", "Baseline")
+        x_label, y_label = self._resolve_popup_axis_labels(cfg, result)
 
         _, popup_plot, curves = self._get_or_create_method_popup(popup_key, title, x_label, y_label)
+        popup_plot.setLabel("bottom", x_label)
+        popup_plot.setLabel("left", y_label)
         self._popup_plot = popup_plot
         self._popup_curves = curves
 
+        dyn_style = self._val(result, cfg.get("plot_style_key")) if cfg.get("plot_style_key") else None
+        plot_style = str(dyn_style or cfg.get("plot_style", "scatter")).strip().lower()
+        if "scatter" in curves and curves.get("_plot_style") != plot_style:
+            try:
+                popup_plot.removeItem(curves.pop("scatter"))
+            except Exception:
+                curves.pop("scatter", None)
         if "scatter" not in curves:
-            curves["scatter"] = popup_plot.plot(
-                pen=pg.mkPen((31, 119, 180, 140), width=1.2),
-                symbol="o",
-                symbolSize=9,
-                symbolPen=pg.mkPen("#1a1a1a", width=0.8),
-                symbolBrush=pg.mkBrush("#1f77b4"),
-                name="Measured",
-            )
+            curves["_plot_style"] = plot_style
+            if plot_style == "line":
+                curves["scatter"] = popup_plot.plot(
+                    pen=pg.mkPen("#1a1a1a", width=1.6),
+                    name=cfg.get("series_label", "Measured"),
+                )
+            elif plot_style == "histogram":
+                curves["scatter"] = popup_plot.plot(
+                    pen=pg.mkPen("#1f77b4", width=1.6),
+                    fillLevel=0.0,
+                    brush=pg.mkBrush(31, 119, 180, 70),
+                    name=cfg.get("series_label", "Histogram"),
+                )
+            else:
+                curves["scatter"] = popup_plot.plot(
+                    pen=pg.mkPen((31, 119, 180, 140), width=1.2),
+                    symbol=cfg.get("symbol", "o"),
+                    symbolSize=8,
+                    symbolPen=pg.mkPen("#1a1a1a", width=0.8),
+                    symbolBrush=pg.mkBrush("#1f77b4"),
+                    name=cfg.get("series_label", "Measured"),
+                )
+            fit_pen_style = QtCore.Qt.PenStyle.SolidLine if cfg.get("fit_x") else QtCore.Qt.PenStyle.DashLine
             curves["fit"] = popup_plot.plot(
-                pen=pg.mkPen("#d62728", width=2.2, style=QtCore.Qt.PenStyle.DashLine),
-                name="Linear Fit",
+                pen=pg.mkPen("#d62728", width=2.2, style=fit_pen_style),
+                name=cfg.get("fit_label", "Fit"),
             )
 
         curves["scatter"].setData(px, py)
+        self._render_popup_extra_overlays(cfg, result, popup_plot, curves)
 
-        slope_key = cfg.get("slope_key")
-        intercept_key = cfg.get("intercept_key")
-        slope = self._val(result, slope_key)
-        intercept = self._val(result, intercept_key)
+        fit_x = self._val(result, cfg.get("fit_x")) if cfg.get("fit_x") else None
+        fit_y = self._val(result, cfg.get("fit_y")) if cfg.get("fit_y") else None
+        has_nonlinear_fit = fit_x is not None and fit_y is not None and len(fit_x) >= 2 and len(fit_x) == len(fit_y)
 
-        if (
-            slope is not None
+        slope = self._val(result, cfg.get("slope_key"))
+        intercept = self._val(result, cfg.get("intercept_key"))
+        has_linear_fit = (
+            not has_nonlinear_fit
+            and slope is not None
             and intercept is not None
             and np.isfinite(float(slope))
             and np.isfinite(float(intercept))
-            and px
-        ):
+            and bool(px)
+        )
+
+        if has_nonlinear_fit:
+            curves["fit"].setData(np.asarray(fit_x, dtype=float), np.asarray(fit_y, dtype=float))
+        elif has_linear_fit:
             scale = float(cfg.get("x_scale", 1.0))
             y_min = float(slope) * (min(px) * scale) + float(intercept)
             y_max = float(slope) * (max(px) * scale) + float(intercept)
             curves["fit"].setData([min(px), max(px)], [y_min, y_max])
+        else:
+            curves["fit"].setData([], [])
 
-            r2 = None
+        stat_txt_raw = self._val(result, cfg.get("stat_text_key")) if cfg.get("stat_text_key") else None
+        stats_lines: List[str] = []
+        if stat_txt_raw and str(stat_txt_raw).strip():
+            stats_lines = [line for line in str(stat_txt_raw).splitlines() if line.strip()]
+        elif has_linear_fit:
+            stats_lines = [f"Slope = {float(slope):.3g}"]
             for rk in (cfg.get("r2_key"), "r_squared", "iv_r_squared", "fi_r_squared"):
                 if rk:
                     cand = self._val(result, rk)
                     if cand is not None and np.isfinite(float(cand)):
-                        r2 = float(cand)
+                        stats_lines.insert(0, f"R^2 = {float(cand):.3f}")
                         break
 
+        if stats_lines:
             if "stat_text" not in curves:
                 from synaptipy.shared.draggable_text_item import DraggableTextItem
 
@@ -3409,9 +3647,6 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 text_item.setZValue(95)
                 popup_plot.addItem(text_item)
                 curves["stat_text"] = text_item
-            stats_lines = [f"Slope = {float(slope):.3g}"]
-            if r2 is not None:
-                stats_lines.insert(0, f"R^2 = {r2:.3f}")
             curves["stat_text"].setText("\n".join(stats_lines))
             x_span = max(px) - min(px) or 1.0
             y_span = max(py) - min(py) or 1.0
@@ -3420,10 +3655,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 curves["stat_text"].set_default_pos(def_x, def_y)
             else:
                 curves["stat_text"].setPos(def_x, def_y)
-        else:
-            curves["fit"].setData([], [])
-            if "stat_text" in curves:
-                curves["stat_text"].setText("")
+        elif "stat_text" in curves:
+            curves["stat_text"].setText("")
         popup_plot.autoRange()
 
     @staticmethod

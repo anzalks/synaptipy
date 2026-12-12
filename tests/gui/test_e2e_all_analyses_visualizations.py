@@ -39,6 +39,19 @@ _PA_ANALYSES = {
     "miniml_events",
     "event_detection_threshold",
     "event_detection_deconvolution",
+    "ion_activation",
+    "ion_inactivation",
+    "ion_dynamic_kinetics",
+    "ion_voltage_ramp",
+    "ion_unitary_pharmacology",
+}
+
+_ION_CHANNEL_ANALYSES = {
+    "ion_activation",
+    "ion_inactivation",
+    "ion_dynamic_kinetics",
+    "ion_voltage_ramp",
+    "ion_unitary_pharmacology",
 }
 
 _SPIKE_TRIAL_ANALYSES = {
@@ -65,6 +78,11 @@ _EXPECTED_CORE_ANALYSES = {
     "optogenetic_sync",
     "paired_pulse_ratio",
     "stimulus_train_stp",
+    "ion_activation",
+    "ion_inactivation",
+    "ion_dynamic_kinetics",
+    "ion_voltage_ramp",
+    "ion_unitary_pharmacology",
 }
 
 
@@ -178,7 +196,7 @@ def _build_physiological_recording(tmp_path: Path) -> Recording:
     for st in stim_times:
         i0 = int(st * fs)
         ttl[i0 : min(n, i0 + int(0.002 * fs))] = 5.0
-    ttl_trials = [ttl.copy() for _ in range(4)]
+    ttl_trials = [ttl.copy() for _ in range(6)]
 
     step_mask = (t >= 0.10) & (t < 0.60)
     t_step = t[step_mask] - 0.10
@@ -209,9 +227,11 @@ def _build_physiological_recording(tmp_path: Path) -> Recording:
         v3[m] += amp * (np.exp(-rel / 0.012) - np.exp(-rel / 0.0015))
 
     im_trials = []
-    for tr_idx in range(4):
+    v_steps_e2e = (-90.0, -60.0, -40.0, -25.0, -10.0, 10.0)
+    for tr_idx, v_s in enumerate(v_steps_e2e):
         im = np.full(n, -40.0, dtype=float)
-        im[step_mask] = -40.0 - 50.0 - 350.0 * np.exp(-t_step / 0.0012)
+        g_s = 12.0 / (1.0 + np.exp((-30.0 - v_s) / 7.0))
+        im[step_mask] = -40.0 - 50.0 + g_s * (v_s - 55.0) - 350.0 * np.exp(-t_step / 0.0012)
         epsc_specs = [
             (0.045, -28.0),
             (0.075, -32.0),
@@ -235,7 +255,7 @@ def _build_physiological_recording(tmp_path: Path) -> Recording:
     rec.duration = 1.0
     rec.t_start = 0.0
 
-    ch_vm = Channel("0", "Vm", "mV", fs, [v0, v1, v2, v3])
+    ch_vm = Channel("0", "Vm", "mV", fs, [v0, v1, v2, v3, v2.copy(), v3.copy()])
     ch_vm.t_start = 0.0
     ch_im = Channel("1", "Im", "pA", fs, im_trials)
     ch_im.t_start = 0.0
@@ -380,7 +400,10 @@ def _run_single_method_on_tab(tab: object, m_label: str, qapp: object) -> str:
     a_name = getattr(tab, "analysis_name", m_label)
     _select_combo_by_data(tab.signal_channel_combobox, "1" if a_name in _PA_ANALYSES else "0")
     _select_combo_by_data(tab.data_source_combobox, 2 if a_name in _SPIKE_TRIAL_ANALYSES else "average")
-    _select_combo_by_data(getattr(tab, "_secondary_channel_combobox", None), "2")
+    _select_combo_by_data(
+        getattr(tab, "_secondary_channel_combobox", None),
+        None if a_name in _ION_CHANNEL_ANALYSES else "2",
+    )
 
     widgets = _enable_optional_overlay_params(tab, a_name)
     tab._trigger_analysis()

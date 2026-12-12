@@ -23,6 +23,7 @@ This document describes installation, configuration, and operation of Synaptipy 
   - [Baseline/RMP Analysis](#baselinermp-analysis)
   - [Evoked Responses](#evoked-responses)
   - [Sag Ratio (Ih) Analysis](#sag-ratio-ih-analysis)
+  - [Ion Channels Analysis](#ion-channels-analysis)
   - [Additional Analysis Modules](#additional-analysis-modules)
   - [Protocol Maps and Compatible Averaging](#protocol-maps-and-compatible-averaging)
   - [Visual Validation Overlays](#visual-validation-overlays)
@@ -315,11 +316,11 @@ screen. The default widths are 320 px (left), 800 px (centre), and 360 px
 
 ## Using the Analyser Tab
 
-The Analyser tab provides 16 built-in analysis routines organised into five
+The Analyser tab provides 21 built-in analysis routines organised into six
 module tabs. Each sub-tab is auto-generated from registry metadata and provides
 parameter widgets, an interactive plot, a results table, and plot overlays.
 
-The five Analyser pillars are:
+The six Analyser modules are:
 
 | Pillar | Registry name | What it covers |
 |---|---|---|
@@ -328,13 +329,22 @@ The five Analyser pillars are:
 | **Excitability** | `firing_dynamics` | F-I curve, Burst analysis, Spike Train Dynamics |
 | **Synaptic Events** | `synaptic_events` | Event detection (amplitude, template) |
 | **Evoked Responses** | `evoked_responses` | Evoked, Paired-Pulse Ratio, Stimulus Train (STP) |
+| **Ion Channels** | `ion_channels` | Step Activation (I-V & G-V), Steady-State Inactivation & Window Current, Dynamic Kinetics (Tails, Recovery, Use-Dependence), Voltage Ramp, Unitary & Pharmacology (Diary/Hill, Non-Stationary Noise, Single-Channel Patch) |
 
 All analysis sub-tabs share the following interface behaviours:
 
-- **Preprocessing indicator** - A coloured banner appears at the top of the
-  Analyser whenever preprocessing (baseline subtraction, digital filtering) is
-  active. The banner lists each active step so the operator is always aware that
-  the analysed signal differs from the raw acquisition.
+- **Preprocessing indicator and Reference / Blocker subtraction** - A coloured
+  banner appears at the top of the Analyser whenever global preprocessing
+  (baseline subtraction, digital filtering, or pharmacological reference/blocker
+  trace subtraction) is active. Selecting a loaded blocker recording in the
+  **Reference / Blocker Subtraction** preprocessing group subtracts either
+  matching sweeps (`Sweep-by-sweep (k vs k)`) or the blocker ensemble average
+  (`Subtract Reference Mean`) live across all Analyser tabs and records the
+  partner file in NWB `/processing/preprocessing`. In headless batch runs,
+  `reference_subtraction` pairs control and blocker recordings either by
+  filename token replacement (e.g. `_ctrl` -> `_ttx`, automatically excluding
+  matched partner files from duplicate standalone rows) or via a two-column
+  `control_file,reference_file` CSV manifest.
 - **Session count badge** - The "Add to Session" and "View Session" buttons
   display a count of accumulated results (e.g. "Add to Session (5)"). This
   provides an at-a-glance indication of session progress without opening the
@@ -485,6 +495,61 @@ measurements.
 7. The plot shows horizontal lines at `v_baseline` (blue), `v_peak` (magenta),
    and `v_ss` (red)
 
+### Ion Channels Analysis
+
+The **Ion Channels** tab (`ion_channels`) groups five voltage-clamp methods
+behind a compact **Method** selector, opening separate floating popup plots for
+each derived biophysical curve while keeping inactive sub-mode controls hidden:
+
+1. **Activation (I-V & G-V)** (`ion_activation`) - Resolves per-sweep command
+   potentials automatically from an optional secondary voltage channel, embedded
+   DAC/ABF epochs, or manual `Start V` / `Step V` settings. Supports optional
+   subthreshold linear ohmic (`leak_mode="linear_subthreshold"`, reporting
+   `r_leak_gohm`) or `P/N` leak subtraction, session liquid junction potential
+   offset, optional `Cm (pF)` density scaling (`pA/pF`, `nS/pF`), and optional
+   residual series-resistance voltage-drop correction (`apply_rs_correction`,
+   warning when $|I \cdot R_{s,\text{uncomp}}| > 5\,\text{mV}$). Fits Single
+   Boltzmann, Double Boltzmann, or Boltzmann-GHK models and optionally extracts
+   per-step activation/inactivation time constants (`fit_step_kinetics`).
+2. **Inactivation (h_inf & Window)** (`ion_inactivation`) - Measures conditioning
+   prepulse voltages and normalized test-pulse availability $h(V_{\text{pre}})$
+   with a non-inactivating pedestal (`non_inactivating_pct`). Enabling **Overlay
+   Window Current** (`show_window_current`) pairs the latest cached GUI
+   Activation Boltzmann fit (or cell-matched Activation row in
+   `BatchAnalysisEngine`) to plot $m_{\infty}(V)$, $h_{\infty}(V)$, and shaded
+   window open probability $m_{\infty}(V)\cdot h_{\infty}(V)$, reporting
+   `window_peak_v_mv`, `window_peak_prob`, and `window_area_mv`.
+3. **Dynamic Kinetics** (`ion_dynamic_kinetics`) - Switches via **Kinetic
+   Protocol** (`protocol_mode`) between:
+   - `tail_currents`: back-extrapolated instantaneous tail current at step
+     offset for constant-$V_{\text{tail}}$ activation $G\text{-}V$ or
+     variable-$V_{\text{tail}}$ deactivation $\tau_{\text{deact}}(V)$ and
+     empirical tail $E_{\text{rev}}$;
+   - `recovery_inactivation`: two-pulse variable-$\Delta t$ fractional recovery
+     $I_2/I_1(\Delta t)$ with automatic Pulse-2 edge tracking from command epochs
+     and mono- or bi-exponential $\tau_{\text{rec}}$ fitting;
+   - `use_dependence`: intra-sweep or cross-sweep repetitive pulse trains
+     reporting $I_n/I_1$ vs. pulse index and cumulative attenuation.
+4. **Voltage Ramp (Continuous I-V & G-V)** (`ion_voltage_ramp`) - Maps
+   `[Ramp Start, Ramp End]` sample-by-sample against $V_{\text{cmd}}(t)$ with
+   step-transition artifact blanking, optional linear subthreshold leak
+   subtraction, zero-crossing $E_{\text{rev}}$, deadband-masked continuous
+   $G(V)$, and optional Boltzmann fitting.
+5. **Unitary & Pharmacology** (`ion_unitary_pharmacology`) - Switches via
+   **Analysis Sub-Mode** (`sub_mode`) between:
+   - `wash_in_diary_hill`: response amplitude and holding-current time-course
+     diary against hardware sweep timestamps `t_starts`, plus 4-parameter Hill
+     $\text{IC}_{50}$ / $n_H$ fitting when `dose_epochs` (`uM:sweeps`) are
+     specified;
+   - `nonstationary_noise`: pairwise-difference ensemble variance-mean binomial
+     parabola fitting for unitary current $i$ (`pA`), chord conductance $\gamma$
+     (`pS`), channel count $N$, and $P_{o,\max}$;
+   - `single_channel_patch`: 200-bin All-Points Gaussian Mixture EM, 50%
+     threshold idealization with Colquhoun-Sigworth filter dead-time resolution
+     ($t_d = 0.179 / f_c$) overlaid directly on the trace canvas, $NP_o$, and
+     Sigworth-Sine $\sqrt{\text{count}}$ vs. $\log_{10}(\Delta t)$ dwell-time
+     histograms.
+
 ### Additional Analysis Modules
 
 The following analysis modules are also available in the Analyser tab.
@@ -524,9 +589,10 @@ an analysis or make a recording protocol-compatible.
 ![Protocol Map dialog with reviewed manual provenance](tutorial/screenshots/explorer_protocol_map.png)
 
 1. Select one or more trials and open **Protocol Map...**.
-2. Add a protocol family, such as **current step**, **single stim**,
-   **paired pulse**, **stimulus train**, or **signal only**. Trial numbers in
-   this dialog are one-based; ranges such as `1, 3-5` are accepted.
+2. Add a protocol family, such as **current step**, **voltage step**,
+   **voltage ramp**, **single stim**, **paired pulse**, **stimulus train**, or
+   **signal only**. Trial numbers in this dialog are one-based; ranges such as
+   `1, 3-5` are accepted.
 3. Optionally limit the assignment to a start/end time range. Analysis segments
    cannot overlap within a trial; overlapping annotations are allowed as context.
 4. If a **Detected evidence** item is present, select it to copy the recorded
@@ -610,8 +676,9 @@ The NWB exporter writes:
   **`SequentialRecordingsTable`** for NWB 2.x intracellular sweep grouping
 - **`/processing/analysis`** (`ProcessingModule`) containing the
   `scalar_metrics` `DynamicTable` (`channel`, `analysis`, `metric`, `value`)
-  and per-channel discrete-event `DynamicTable` objects (`time_s`, `amplitude`)
-  from `_raw_arrays`
+  and per-channel discrete-event (`time_s`, `amplitude`), voltage-clamp curve,
+  variance-mean, or single-channel dwell-time `DynamicTable` objects from
+  `_raw_arrays`
 - **`/processing/preprocessing`** (`ProcessingModule`) containing the
   `preprocessing_steps` `DynamicTable` (`timestamp`, `operation`, `parameters`)
 

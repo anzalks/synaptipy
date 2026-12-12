@@ -31,6 +31,34 @@ _ANALYSIS_CITATIONS: List[tuple] = [
     (("paired_pulse", "paired-pulse", "ppr"), "Kim & Alger, 2001; Zucker & Regehr, 2002; Thanawala & Regehr, 2013"),
     (("stimulus_train", "stimulus train", "stp"), "Zucker & Regehr, 2002; Wesseling & Lo, 2002; Regehr, 2012"),
     (
+        ("ion_activation", "activation (i-v", "boltzmann_ghk"),
+        "Hodgkin & Huxley, 1952; Goldman, 1943; Hodgkin & Katz, 1949; Hille, 2001",
+    ),
+    (
+        ("ion_inactivation", "inactivation (h_inf", "window current"),
+        "Hodgkin & Huxley, 1952; Armstrong & Bezanilla, 1974; Hille, 2001",
+    ),
+    (
+        ("ion_dynamic_kinetics", "dynamic kinetics", "tail_currents", "recovery_inactivation", "use_dependence"),
+        "Hodgkin & Huxley, 1952; Armstrong & Bezanilla, 1974; Hille, 2001",
+    ),
+    (
+        ("ion_voltage_ramp", "voltage ramp"),
+        "Hodgkin & Huxley, 1952; Hille, 2001",
+    ),
+    (
+        ("ion_unitary_pharmacology", "unitary", "nonstationary_noise", "single_channel", "wash_in"),
+        "Sigworth & Sine, 1987; Heinemann & Conti, 1992; Colquhoun & Sigworth, 1995; Hille, 2001",
+    ),
+    (
+        ("ion_channels", "ion channel"),
+        "Hodgkin & Huxley, 1952; Sigworth & Sine, 1987; Heinemann & Conti, 1992; Hille, 2001",
+    ),
+    (
+        ("reference_subtraction", "blocker subtraction"),
+        "Armstrong & Bezanilla, 1974; Hille, 2001",
+    ),
+    (
         ("filter", "lowpass", "highpass", "bandpass"),
         "Colquhoun & Sigworth, 1995; Gustafsson, 1996; Widmann et al., 2015",
     ),

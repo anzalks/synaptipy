@@ -69,8 +69,27 @@ class SignalProcessingPipeline:
         self._steps = [s.copy() for s in steps]
         log.debug(f"Pipeline steps set to: {self._steps}")
 
+    @staticmethod
+    def _apply_reference_step(result: np.ndarray, step: Dict[str, Any], trial_index: int) -> np.ndarray:
+        """Subtract a paired reference/blocker recording sweep-by-sweep or by reference mean."""
+        method = str(step.get("method") or step.get("mode") or "sweep_by_sweep").strip().lower()
+        if method in ("none", "off", ""):
+            return result
+        ref_trials = step.get("_reference_trials")
+        if ref_trials is None:
+            ref_trials = step.get("reference_trials")
+        if not ref_trials:
+            return result
+        from synaptipy.core.analysis.preprocessing import subtract_reference_trace
+
+        return subtract_reference_trace(result, ref_trials, trial_index=trial_index, mode=method)
+
     def process(  # noqa: C901
-        self, data: np.ndarray, fs: float, time_vector: Optional[np.ndarray] = None
+        self,
+        data: np.ndarray,
+        fs: float,
+        time_vector: Optional[np.ndarray] = None,
+        trial_index: int = 0,
     ) -> np.ndarray:
         """
         Apply all steps in order to the data.
@@ -94,7 +113,10 @@ class SignalProcessingPipeline:
             try:
                 op_type = step.get("type")
 
-                if op_type == "baseline":
+                if op_type == "reference":
+                    result = self._apply_reference_step(result, step, trial_index)
+
+                elif op_type == "baseline":
                     method = step.get("method", "mode")
                     start_t = step.get("start_t")
                     end_t = step.get("end_t")

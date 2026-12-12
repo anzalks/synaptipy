@@ -8,7 +8,9 @@ and registers with ``@AnalysisRegistry.register_processor`` (``type="preprocessi
 so GUI preprocessing pipelines execute identically in headless batch runs.
 """
 
-from typing import Any
+import csv
+from pathlib import Path
+from typing import Any, Dict, Optional, Sequence, Set
 
 import numpy as np
 
@@ -201,3 +203,192 @@ def run_detrend_processor(data: np.ndarray, time: np.ndarray, sampling_rate: flo
     if method == "constant":
         return signal_processor.subtract_baseline_mean(data)
     return signal_processor.subtract_baseline_linear(data)
+
+
+def subtract_reference_trace(
+    data: np.ndarray,
+    reference_trials: Sequence[np.ndarray],
+    trial_index: int = 0,
+    mode: str = "sweep_by_sweep",
+) -> np.ndarray:
+    """Subtract a paired reference/blocker recording from *data* (`Control - Reference`)."""
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.size == 0 or not reference_trials:
+        return arr
+
+    valid_refs = [np.asarray(tr, dtype=np.float64).ravel() for tr in reference_trials if tr is not None and len(tr) > 0]
+    if not valid_refs:
+        return arr
+
+    norm_mode = str(mode or "sweep_by_sweep").strip().lower()
+    if norm_mode in ("reference_mean", "mean", "subtract_reference_mean"):
+        min_len = min(len(tr) for tr in valid_refs)
+        ref_wave = np.mean(np.vstack([tr[:min_len] for tr in valid_refs]), axis=0)
+    else:
+        idx = int(trial_index) if 0 <= int(trial_index) < len(valid_refs) else (len(valid_refs) - 1)
+        ref_wave = valid_refs[max(0, idx)]
+
+    if ref_wave.size == arr.size:
+        return arr - ref_wave
+    common = min(arr.size, ref_wave.size)
+    out = arr.copy()
+    out[:common] = out[:common] - ref_wave[:common]
+    return out
+
+
+def _load_pair_manifest_map(manifest_csv: str, base_dir: Optional[Path] = None) -> Dict[str, Path]:
+    """Parse a 2-column CSV (`control_file,reference_file`) into a lookup dictionary."""
+    mapping: Dict[str, Path] = {}
+    csv_path = Path(manifest_csv).expanduser()
+    if not csv_path.is_file():
+        return mapping
+    anchor = base_dir or csv_path.parent
+    with csv_path.open("r", encoding="utf-8", newline="") as handle:
+        reader = csv.reader(handle)
+        for row in reader:
+            if len(row) < 2:
+                continue
+            ctrl_raw, ref_raw = row[0].strip(), row[1].strip()
+            if not ctrl_raw or not ref_raw:
+                continue
+            if ctrl_raw.lower() in ("control", "control_file") and ref_raw.lower() in ("reference", "reference_file"):
+                continue
+            ref_p = Path(ref_raw).expanduser()
+            if not ref_p.is_absolute():
+                cand = (csv_path.parent / ref_p).resolve()
+                ref_p = cand if cand.exists() else (anchor / ref_p).resolve()
+            ctrl_p = Path(ctrl_raw).expanduser()
+            mapping[ctrl_p.name.lower()] = ref_p
+            mapping[str(ctrl_p).lower()] = ref_p
+            if not ctrl_p.is_absolute():
+                mapping[str((csv_path.parent / ctrl_p).resolve()).lower()] = ref_p
+    return mapping
+
+
+def _resolve_from_candidates(
+    target_name: str, folder: Path, candidate_files: Optional[Sequence[Path]]
+) -> Optional[Path]:
+    """Locate *target_name* directly in *folder* or within *candidate_files* (case-insensitive)."""
+    direct = folder / target_name
+    if direct.is_file():
+        return direct.resolve()
+    target_low = target_name.lower()
+    if candidate_files:
+        for cand in candidate_files:
+            cand_p = Path(cand)
+            if cand_p.name.lower() == target_low and cand_p.is_file():
+                return cand_p.resolve()
+    if folder.is_dir():
+        for child in folder.iterdir():
+            if child.name.lower() == target_low and child.is_file():
+                return child.resolve()
+    return None
+
+
+def resolve_reference_file_path(
+    control_path: Path,
+    candidate_files: Optional[Sequence[Path]] = None,
+    *,
+    control_token: str = "_ctrl",
+    reference_token: str = "_blocker",
+    pair_manifest_csv: str = "",
+    explicit_reference_file: str = "",
+) -> Optional[Path]:
+    """Resolve the paired blocker/reference file for *control_path* via manifest, explicit path, or token rule."""
+    ctrl_p = Path(control_path)
+    if pair_manifest_csv and str(pair_manifest_csv).strip():
+        manifest_map = _load_pair_manifest_map(str(pair_manifest_csv).strip(), base_dir=ctrl_p.parent)
+        for key in (str(ctrl_p.resolve()).lower() if ctrl_p.exists() else "", str(ctrl_p).lower(), ctrl_p.name.lower()):
+            if key and key in manifest_map and manifest_map[key].is_file():
+                return manifest_map[key].resolve()
+
+    if explicit_reference_file and str(explicit_reference_file).strip():
+        exp_p = Path(str(explicit_reference_file).strip()).expanduser()
+        if exp_p.is_file():
+            resolved = exp_p.resolve()
+            if not ctrl_p.exists() or resolved != ctrl_p.resolve():
+                return resolved
+
+    c_tok = str(control_token or "").strip()
+    r_tok = str(reference_token or "").strip()
+    if c_tok and r_tok and c_tok.lower() != r_tok.lower():
+        idx = ctrl_p.name.lower().rfind(c_tok.lower())
+        if idx >= 0:
+            partner_name = ctrl_p.name[:idx] + r_tok + ctrl_p.name[idx + len(c_tok) :]
+            return _resolve_from_candidates(partner_name, ctrl_p.parent, candidate_files)
+    return None
+
+
+def find_standalone_reference_partners(
+    files: Sequence[Any],
+    pipeline_config: Sequence[Dict[str, Any]],
+) -> Set[Path]:
+    """Return resolved file paths that act purely as reference/blocker partners in a batch run."""
+    ref_tasks = [t for t in pipeline_config if t.get("analysis") == "reference_subtraction"]
+    if not ref_tasks:
+        return set()
+    path_items = [Path(f) for f in files if isinstance(f, (str, Path))]
+    if len(path_items) < 2:
+        return set()
+
+    partners: Set[Path] = set()
+    for task in ref_tasks:
+        params = task.get("params") or {}
+        c_tok = str(params.get("control_token", "_ctrl") or "")
+        r_tok = str(params.get("reference_token", "_blocker") or "")
+        manifest = str(params.get("pair_manifest_csv", "") or "")
+        for p in path_items:
+            partner = resolve_reference_file_path(
+                p,
+                path_items,
+                control_token=c_tok,
+                reference_token=r_tok,
+                pair_manifest_csv=manifest,
+                explicit_reference_file="",
+            )
+            if partner is not None and (not p.exists() or partner != p.resolve()):
+                partners.add(partner)
+    return partners
+
+
+@AnalysisRegistry.register_processor(
+    "reference_subtraction",
+    label="Reference / Blocker Subtraction",
+    ui_params=[
+        {
+            "name": "method",
+            "label": "Subtraction Mode:",
+            "type": "choice",
+            "options": ["sweep_by_sweep", "reference_mean"],
+            "default": "sweep_by_sweep",
+        },
+        {
+            "name": "control_token",
+            "label": "Control Filename Token:",
+            "type": "str",
+            "default": "_ctrl",
+        },
+        {
+            "name": "reference_token",
+            "label": "Blocker Filename Token:",
+            "type": "str",
+            "default": "_blocker",
+        },
+        {
+            "name": "pair_manifest_csv",
+            "label": "Pair Manifest CSV (optional):",
+            "type": "filepath",
+            "default": "",
+        },
+    ],
+)
+def run_reference_subtraction_processor(
+    data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs: Any
+) -> np.ndarray:
+    """Subtract a paired blocker/reference recording (`Control - Blocker`) per sweep or by mean."""
+    ref_trials = kwargs.get("_reference_trials")
+    if not ref_trials:
+        return data
+    mode = str(kwargs.get("method", kwargs.get("mode", "sweep_by_sweep")))
+    trial_idx = int(kwargs.get("_trial_index", 0) or 0)
+    return subtract_reference_trace(data, ref_trials, trial_index=trial_idx, mode=mode)

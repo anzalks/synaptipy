@@ -1423,31 +1423,228 @@ and `characterize_detected_events`):
   repolarizations back toward $V_{\text{rest}}$ are clamped at the pre-spike floor so passive spike recovery is never
   misclassified as an IPSP.
 
-### Step E - Signal Filtering
+### Step E - Signal Filtering and Reference / Blocker Trace Subtraction
 
-Applies any filter steps in `filter_steps` via `SignalProcessingPipeline`.
-Running DSP filters last prevents step transients from leak subtraction or
-stimulus artifacts from smearing into biological waveforms.
+Applies any filter steps in `filter_steps` and optional cross-recording
+pharmacological subtraction (`reference_subtraction`) via
+`SignalProcessingPipeline`. Running DSP filters after artifact blanking prevents
+step transients from leak subtraction or stimulus artifacts from smearing into
+biological waveforms. When a paired blocker or reference recording is active in
+the global preprocessing pipeline (selected in the GUI dropdown or paired in
+`BatchAnalysisEngine` via filename token replacement or a two-column
+`control_file,reference_file` CSV manifest), each trial $k$ is subtracted in
+one of two modes:
+
+$$
+\Delta I_k(t) =
+\begin{cases}
+I_{\text{ctrl},k}(t) - I_{\text{ref},k}(t) & \text{(}\texttt{mode="sweep\_by\_sweep"}\text{)} \\[6pt]
+I_{\text{ctrl},k}(t) - \dfrac{1}{M}\displaystyle\sum_{j=1}^{M} I_{\text{ref},j}(t) & \text{(}\texttt{mode="reference\_mean"}\text{)}
+\end{cases}
+$$
+
+after verifying matching sampling rate and sweep length. Standalone reference
+partner files matched in batch runs are automatically excluded from duplicate
+primary rows, and the active partner is recorded in
+`recording.metadata["processing_history"]` for NWB `/processing/preprocessing`
+provenance.
 
 ---
 
-## 17. 5-Pillar Analyser Architecture
+## 17. 6-Module Analyser Architecture
 
-The Synaptipy Analyser UI is structured around **five primary tabs**, each
+The Synaptipy Analyser UI is structured around **six primary tabs**, each
 corresponding to a module-level aggregator entry in `AnalysisRegistry`:
 
-| Pillar | Registry name | Label | Sub-analyses (16 total) |
-|--------|--------------|-------|-------------------------|
+| Tab | Registry name | Label | Sub-analyses (21 total) |
+|-----|--------------|-------|-------------------------|
 | 1 | `passive_properties` | Intrinsic Properties | Baseline (RMP), Input Resistance, Tau (Time Constant), Sag Ratio (Ih), I-V Curve, Capacitance |
 | 2 | `single_spike` | Spike Analysis | Spike Detection, Phase Plane |
 | 3 | `firing_dynamics` | Excitability | Excitability, Burst Analysis, Spike Train Dynamics |
 | 4 | `synaptic_events` | Synaptic Events | Event (Amplitude), Event (Template) |
 | 5 | `evoked_responses` | Evoked Responses | Evoked, Paired-Pulse Ratio, Stimulus Train (STP) |
+| 6 | `ion_channels` | Ion Channels | Activation (I-V & G-V), Inactivation (h_inf & Window), Dynamic Kinetics, Voltage Ramp (Continuous I-V & G-V), Unitary & Pharmacology |
 
-Leaf registrations (e.g. `spike_detection`, `phase_plane_analysis`) are covered
-by their parent module tab via `MetadataDrivenAnalysisTab.get_covered_analysis_names()`
-and do not appear as independent top-level tabs. Custom user plugins are
-appended after the five core pillars in alphabetical order.
+Leaf registrations (e.g. `spike_detection`, `phase_plane_analysis`,
+`ion_activation`) are covered by their parent module tab via
+`MetadataDrivenAnalysisTab.get_covered_analysis_names()` and do not appear as
+independent top-level tabs. Custom user plugins are appended after the six core
+modules in alphabetical order.
+
+---
+
+## 18. Voltage-Clamp Ion Channel Biophysics and Unitary Analysis
+
+**Package:** `core/analysis/ion_channels/` | **Parent registry name:** `ion_channels`
+
+### 18.1 Command Potential Resolution, Leak Subtraction, and Clamp Corrections
+
+Across multi-sweep voltage-clamp protocols, command potentials $V_{\text{cmd},k}$
+are resolved in three-tier priority (`v_cmd_source="auto"`): (1) a recorded
+secondary membrane-potential channel (`mV` or `V`), (2) embedded DAC command
+waveforms or reconstructed ABF `EpochSections` step/ramp epochs, and (3) manual
+step or ramp parameters (`start_v_mv`, `step_v_mv`, or
+`ramp_v_start_mv`/`ramp_v_end_mv`).
+
+1. **Subthreshold ohmic or P/N leak subtraction (`conditioning.py`):** When
+   online leak subtraction was not active during acquisition, setting
+   `leak_mode="linear_subthreshold"` fits ordinary least squares
+   $I_{\text{leak}}(V) = V / R_{\text{leak}} + I_0$ over passive sweeps inside
+   `[leak_v_min_mv, leak_v_max_mv]`, subtracts $I_{\text{leak}}(V_k)$ from all
+   sweeps, and reports seal/leak resistance $R_{\text{leak}}$ in $\text{G}\Omega$.
+   Setting `leak_mode="pn_subpulse"` scales and subtracts designated sub-pulse
+   sweeps (Armstrong & Bezanilla, 1974).
+2. **Liquid junction potential and residual $R_s$ drop (`apply_clamp_corrections`):**
+   Unshifted DAC or manual command voltages are corrected by session LJP
+   ($V_m = V_{\text{cmd}} - V_{\text{LJP}}$; skipped when $V_{\text{cmd}}$ comes
+   from a recorded voltage channel already LJP-corrected upstream). When
+   `apply_rs_correction=True`, point-by-point uncompensated series-resistance
+   voltage error is subtracted using $R_{s,\text{uncomp}} = R_s(1 - f_{\text{comp}})$:
+   $$
+   V_{\text{corr},k} = V_{m,k} - 10^{-3}\,I_k \, R_{s,\text{uncomp}}
+   \qquad (I_k \text{ in pA},\; R_s \text{ in M}\Omega)
+   $$
+   Whenever $\max_k |10^{-3}\,I_k R_{s,\text{uncomp}}| > 5.0\,\text{mV}$, the
+   result emits a non-blocking voltage-escape quality warning (Armstrong &
+   Gilly, 1992). Enabling `normalize_cm=True` divides currents (`pA`) and
+   conductances (`nS`) by cell capacitance $C_m$ (`pF`) to report current and
+   conductance densities (`pA/pF`, `nS/pF`).
+
+### 18.2 Step Activation (`ion_activation`) and Voltage Ramp (`ion_voltage_ramp`)
+
+*(Hodgkin & Huxley, 1952; Goldman, 1943; Hodgkin & Katz, 1949; Hille, 2001.)*
+
+After subtracting pre-step holding baseline and blanking capacitive transients
+for `artifact_blanking_ms` after step onset, step responses $I_k$ (`inward_peak`,
+`outward_peak`, `steady_state_mean`, or `abs_peak`) yield reversal potential
+$E_{\text{rev}}$ via ohmic-branch linear zero-crossing interpolation
+(`e_rev_mode="auto_zero_crossing"`) or a user-specified Nernst value
+(`fixed_e_rev_mv`). Points within $|V_k - E_{\text{rev}}| < \Delta V_{\text{deadband}}$
+(default `2.0 mV`) are masked before evaluating chord conductance:
+
+$$
+G(V_k) = \frac{I_k}{V_k - E_{\text{rev}}}
+$$
+
+Over `[fit_v_min_mv, fit_v_max_mv]`, `fit_model` fits one of three biophysical
+models via bounded nonlinear least squares (`scipy.optimize.curve_fit`):
+
+1. **Single Boltzmann (`single_boltzmann`):**
+   $$
+   G(V) = \frac{G_{\max}}{1 + \exp\!\bigl((V_{0.5} - V)/k\bigr)}
+   $$
+2. **Double Boltzmann (`double_boltzmann`):** Sum of two Boltzmann components
+   $(G_{\max,1}, V_{0.5,1}, k_1)$ and $(G_{\max,2}, V_{0.5,2}, k_2)$ ordered by
+   $V_{0.5,1} \le V_{0.5,2}$ for mixed low- and high-threshold conductances.
+3. **Boltzmann-GHK current equation (`boltzmann_ghk`):** Direct fit to $I(V)$
+   for strongly rectifying conductances (such as $\text{Ca}_V$ channels with
+   asymmetric intra/extracellular concentrations $[S]_i, [S]_o$ and valence $z$):
+   $$
+   I(V) = \frac{P_{\max}}{1 + \exp\!\bigl((V_{0.5} - V)/k\bigr)} \cdot
+   \frac{z^2 F^2 V}{R T} \,
+   \frac{[S]_i - [S]_o \exp(-z F V / R T)}{1 - \exp(-z F V / R T)}
+   $$
+   evaluating the L'Hopital limit $P_{\max} z F ([S]_i - [S]_o)$ as $|V| \to 0$.
+
+When `fit_step_kinetics=True`, active sweeps are fitted post-peak with mono- or
+bi-exponential inactivation decay or a full Hodgkin-Huxley $m^p h$ envelope
+$A(1 - e^{-t/\tau_m})^p (c + (1 - c)e^{-t/\tau_h})$, reporting persistent
+fraction $I_{\text{ss}}/I_{\text{peak}}$ and $\tau(V)$. `ion_voltage_ramp`
+applies the same leak, $E_{\text{rev}}$ deadband, and optional Boltzmann $G\text{-}V$
+fitting continuously across `[ramp_start_s, ramp_end_s]`.
+
+### 18.3 Steady-State Inactivation and Window Current (`ion_inactivation`)
+
+Conditioning prepulse potentials $V_{\text{pre},k}$ in `[prepulse_start_s, prepulse_end_s]`
+and normalized test-pulse peak currents $h_k = I_{\text{test},k} / I_{\max}$ in
+`[test_start_s, test_end_s]` are fitted with an optional non-inactivating
+pedestal $c \in [0, 1]$ (`non_inactivating_pct = 100 * c`):
+
+$$
+h_{\infty}(V) = c + \frac{1 - c}{1 + \exp\!\bigl((V - V_{0.5,\text{inact}})/k_{\text{inact}}\bigr)}
+$$
+
+(or a two-component sum when `fit_model="double_boltzmann"`). When
+`show_window_current=True`, activation Boltzmann parameters
+$(V_{0.5,\text{act}}, k_{\text{act}})$ (cached from `ion_activation` in the GUI,
+entered manually, or paired by cell prefix in `BatchAnalysisEngine`) define the
+persistent window open-probability envelope:
+
+$$
+P_{\text{window}}(V) = m_{\infty}(V) \cdot h_{\infty}(V),
+\qquad
+m_{\infty}(V) = \frac{1}{1 + \exp\!\bigl((V_{0.5,\text{act}} - V)/k_{\text{act}}\bigr)}
+$$
+
+reporting peak window voltage $V_{\text{win,peak}}$, maximum overlap probability
+$P_{\text{win,max}}$, and integrated window area $\int P_{\text{window}}(V)\,dV$
+(in $\text{mV}$).
+
+### 18.4 Dynamic Kinetics (`ion_dynamic_kinetics`)
+
+Controlled by `protocol_mode`:
+
+1. **Tail currents (`tail_currents`):** Mono-exponential relaxation in
+   `[tail_start_s + t_blank, tail_end_s]` is back-extrapolated to exact step
+   offset `tail_start_s` to recover instantaneous tail current $I_{\text{tail}}(0)$
+   and deactivation time constant $\tau_{\text{deact}}$. In `constant_tail_gv`
+   mode, normalized $I_{\text{tail}}(0)$ vs. prepulse $V_{\text{step}}$ is fitted
+   with a Boltzmann curve (driving-force-independent activation $G\text{-}V$);
+   in `variable_tail_deact` mode, $\tau_{\text{deact}}(V_{\text{tail}})$ and tail
+   zero-crossing $E_{\text{rev,tail}}$ are extracted.
+2. **Recovery from inactivation (`recovery_inactivation`):** Per-sweep Pulse-1
+   and variable-$\Delta t$ Pulse-2 windows are detected automatically from
+   command-epoch transitions (falling back to `initial_delta_t_ms + k * step_delta_t_ms`),
+   fitting fractional recovery $I_2 / I_1(\Delta t)$ to mono-exponential
+   $P_{\text{max}} - A e^{-\Delta t / \tau_{\text{rec}}}$ or bi-exponential
+   $P_{\text{max}} - A_f e^{-\Delta t / \tau_{\text{fast}}} - A_s e^{-\Delta t / \tau_{\text{slow}}}$.
+3. **Use-dependence (`use_dependence`):** Across intra-sweep or one-pulse-per-sweep
+   repetitive trains ($n = 1, \ldots, N$), pulse peaks normalized to pulse 1
+   ($I_n / I_1$) quantify cumulative frequency-dependent attenuation (`in_i1_final`,
+   `attenuation_pct`) and exponential train decay constant $\tau_{\text{train}}$
+   (in pulses).
+
+### 18.5 Unitary Channels and Pharmacology (`ion_unitary_pharmacology`)
+
+Controlled by `sub_mode`:
+
+1. **Wash-in diary and Hill $\text{IC}_{50}$ (`wash_in_diary_hill`):** Plots
+   response amplitude and holding baseline stability against per-sweep hardware
+   timestamps `channel.t_starts` (or `k * sweep_interval_s`). When concentration
+   epochs are supplied in `dose_epochs` (e.g. `0:1-5, 0.3:6-10, 1:11-15, 10:16-20`),
+   mean epoch amplitudes are fitted to the 4-parameter Hill-Langmuir equation:
+   $$
+   I(C) = I_{\min} + \frac{I_{\max} - I_{\min}}{1 + (C / \text{IC}_{50})^{n_H}}
+   $$
+2. **Non-stationary noise analysis (`nonstationary_noise`, Heinemann & Conti, 1992):**
+   Across $M \ge 5$ repeated sweeps, pairwise-difference ensemble variance
+   eliminates linear run-down drift:
+   $$
+   \sigma^2(t) = \frac{1}{2(M - 1)} \sum_{k=1}^{M-1} \bigl[I_{k+1}(t) - I_k(t)\bigr]^2
+   $$
+   Binning $\sigma^2(t)$ against $|\langle I(t) \rangle|$ over the monotonic
+   post-peak decay phase fits the binomial variance-mean parabola:
+   $$
+   \sigma^2(\langle I \rangle) = i\,\langle I \rangle - \frac{\langle I \rangle^2}{N} + \sigma_0^2
+   $$
+   yielding unitary current $i$ (`pA`), chord conductance
+   $\gamma = 1000\,|i| / |V - E_{\text{rev}}|$ (`pS`), functional channel count
+   $N$, and maximum open probability $P_{o,\max} = |\langle I \rangle|_{\max} / (|i| N)$.
+3. **Single-channel patch analysis (`single_channel_patch`, Sigworth & Sine, 1987; Colquhoun & Sigworth, 1995):**
+   - **All-points Gaussian mixture EM:** Fits a $K$-component ($K \in \{2, 3, 4\}$)
+     1-D Gaussian mixture by expectation-maximization on 200-bin amplitude
+     histograms to estimate closed baseline $\mu_0$, open level(s) $\mu_1, \ldots$,
+     unitary amplitude $i = \mu_1 - \mu_0$, and closed-state noise $\sigma_0$.
+   - **50% threshold idealization with filter dead-time resolution:** Assigns
+     discrete states across half-amplitude midpoints $\frac{1}{2}(\mu_m + \mu_{m+1})$
+     and merges brief sub-resolution flickers shorter than the Colquhoun-Sigworth
+     $-3\,\text{dB}$ filter dead time $t_d = \max(\texttt{dead\_time\_us}\cdot 10^{-6},\; 0.179 / f_c)$,
+     computing $NP_o = \frac{1}{L}\sum_{n=1}^{L} s_n$, opening frequency, and
+     mean open/closed durations.
+   - **Sigworth-Sine log-dwell histogram:** Bins $\log_{10}(\Delta t_{\text{ms}})$
+     with square-root ordinate $\sqrt{\text{count}}$ so exponential dwell-time
+     components peak at $\Delta t = \tau_{\text{open}}$ and $\tau_{\text{closed}}$
+     with uniform ordinate variance.
 
 ---
 
@@ -1551,6 +1748,62 @@ appended after the five core pillars in alphabetical order.
   70(5), 549-566.
   [doi:10.1085/jgp.70.5.549](https://doi.org/10.1085/jgp.70.5.549)
   - **Used in:** Section 16 Step B - companion P/N leak subtraction study.
+
+### Voltage-clamp ion channel gating and unitary fluctuations
+
+- **Goldman, D. E. (1943).** Potential, impedance, and rectification in
+  membranes. *Journal of General Physiology*, 27(1), 37-60.
+  [doi:10.1085/jgp.27.1.37](https://doi.org/10.1085/jgp.27.1.37)
+  - **Used in:** Constant-field electrodiffusion flux equation in
+    `boltzmann_ghk` current fitting (Section 18.2).
+
+- **Hodgkin, A. L., & Katz, B. (1949).** The effect of sodium ions on the
+  electrical activity of the giant axon of the squid. *Journal of Physiology*,
+  108(1), 37-77.
+  [doi:10.1113/jphysiol.1949.sp004310](https://doi.org/10.1113/jphysiol.1949.sp004310)
+  - **Used in:** Goldman-Hodgkin-Katz ionic current rectification formulation
+    (Section 18.2).
+
+- **Armstrong, C. M., & Bezanilla, F. (1974).** Charge movement associated with
+  the opening and closing of the activation gates of the Na channels.
+  *Journal of General Physiology*, 63(5), 533-552.
+  [doi:10.1085/jgp.63.5.533](https://doi.org/10.1085/jgp.63.5.533)
+  - **Used in:** Pulse-subtraction leak isolation and sodium channel gating
+    protocols (Section 18.1, Section 18.3, Section 18.4).
+
+- **Armstrong, C. M., & Gilly, W. F. (1992).** Access resistance and space clamp
+  problems associated with whole-cell patch clamping. *Methods in Enzymology*,
+  207, 100-122.
+  [doi:10.1016/0076-6879(92)07007-B](https://doi.org/10.1016/0076-6879(92)07007-B)
+  - **Used in:** Residual series-resistance voltage-drop correction and the
+    $> 5.0\,\text{mV}$ clamp-error quality warning (Section 18.1).
+
+- **Sigworth, F. J., & Sine, S. M. (1987).** Data transformations for improved
+  display and fitting of single-channel dwell time histograms. *Biophysical
+  Journal*, 52(6), 1047-1054.
+  [doi:10.1016/S0006-3495(87)83298-8](https://doi.org/10.1016/S0006-3495(87)83298-8)
+  - **Used in:** Logarithmic dwell-time binning with square-root ordinate
+    transformation in `single_channel_patch` (Section 18.5).
+
+- **Heinemann, S. H., & Conti, F. (1992).** Nonstationary noise analysis and
+  application to patch clamp recordings. *Methods in Enzymology*, 207, 131-148.
+  [doi:10.1016/0076-6879(92)07009-D](https://doi.org/10.1016/0076-6879(92)07009-D)
+  - **Used in:** Pairwise-difference ensemble variance and binomial parabola
+    fitting in `nonstationary_noise` (Section 18.5).
+
+- **Colquhoun, D., & Sigworth, F. J. (1995).** Fitting and statistical analysis
+  of single-channel records. In B. Sakmann & E. Neher (Eds.), *Single-Channel
+  Recording* (2nd ed., Ch. 19, pp. 483-587). Springer.
+  [doi:10.1007/978-1-4419-1229-9_19](https://doi.org/10.1007/978-1-4419-1229-9_19)
+  - **Used in:** 50% threshold crossing idealization and filter dead-time
+    resolution $t_d = 0.179 / f_c$ (Section 18.5) as well as $-3\,\text{dB}$
+    Gaussian/Bessel filter definitions (Section 14.1).
+
+- **Hille, B. (2001).** *Ion Channels of Excitable Membranes* (3rd ed.).
+  Sinauer Associates.
+  - **Used in:** Conductance-voltage Boltzmann formulations, window-current
+    overlap $m_{\infty}(V)h_{\infty}(V)$, tail-current protocols, and Hill
+    concentration-response definitions (Section 18).
 
 ### Signal processing and noise estimation
 

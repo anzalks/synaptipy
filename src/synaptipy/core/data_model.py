@@ -166,9 +166,10 @@ class Channel:
                     normalized_trials.append(None)
             self.data_trials = normalized_trials
 
-        # --- ADDED: Attributes for Associated Current Data ---
-        self.current_data_trials: List[np.ndarray] = []  # Populated by adapter if current signal found
-        self.current_units: Optional[str] = None  # Populated by adapter
+        # --- ADDED: Attributes for Associated Command / Current Data ---
+        self.current_data_trials: List[np.ndarray] = []  # Populated by adapter if command signal found
+        self.current_units: Optional[str] = None  # Populated by adapter ("pA" in CC, "mV" in VC)
+        self.t_starts: List[float] = []  # Optional per-trial start timestamps (seconds)
         # --- END ADDED ---
 
         # --- Thread Safety for Lazy Loading ---

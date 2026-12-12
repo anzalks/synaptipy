@@ -19,6 +19,8 @@ class ProtocolMapDialog(QtWidgets.QDialog):
     FAMILIES = (
         "signal_only",
         "current_step",
+        "voltage_step",
+        "voltage_ramp",
         "single_stim",
         "paired_pulse",
         "stimulus_train",
@@ -87,7 +89,7 @@ class ProtocolMapDialog(QtWidgets.QDialog):
         self.source.model().item(recorded_index).setEnabled(False)
         self.verified = QtWidgets.QCheckBox("Reviewed")
         self.annotation = QtWidgets.QCheckBox("Annotation (may overlap)")
-        self.manual_steps = QtWidgets.QCheckBox("Verified manual current-step table supplied")
+        self.manual_steps = QtWidgets.QCheckBox("Verified manual step / ramp table supplied")
         self.manual_timings = QtWidgets.QCheckBox("Verified manual stimulus timings supplied")
         form.addRow("Trials:", self.trials)
         form.addRow("Protocol family:", self.family)
@@ -155,9 +157,15 @@ class ProtocolMapDialog(QtWidgets.QDialog):
                 raise ValueError("Enter both start and end, or leave both at full trial.")
             evidence = self._selected_evidence()
             parameters = dict(evidence.parameters) if evidence is not None else {}
+            selected_family = self.family.currentText()
+            manual_step_dict = {}
+            if self.manual_steps.isChecked():
+                manual_step_dict["current_steps"] = "manual"
+                if selected_family in ("voltage_step", "voltage_ramp"):
+                    manual_step_dict["voltage_steps"] = "manual"
             parameters.update(
                 {
-                    **({"current_steps": "manual"} if self.manual_steps.isChecked() else {}),
+                    **manual_step_dict,
                     **({"stimulus_times": "manual"} if self.manual_timings.isChecked() else {}),
                 }
             )

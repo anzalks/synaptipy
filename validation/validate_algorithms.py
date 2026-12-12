@@ -490,6 +490,193 @@ def validate_tau(report: ValidationReport) -> None:
     )
 
 
+def validate_ion_channels(report: ValidationReport) -> None:
+    """Validate voltage-clamp ion-channel biophysical and unitary recovery (< 1% error)."""
+    from synaptipy.core.analysis.ion_channels import (
+        analyze_nonstationary_noise,
+        analyze_recovery_from_inactivation,
+        analyze_single_channel_patch,
+        analyze_steady_state_inactivation,
+        analyze_step_activation,
+    )
+    from synaptipy.core.analysis.ion_channels.models import ghk_driving_term
+
+    fs = 20000.0
+    t = np.arange(0.0, 0.16, 1.0 / fs)
+    step_mask = (t >= 0.025) & (t <= 0.12)
+
+    # 1. NaV Boltzmann step activation: G_max=40 nS, V_0.5=-28 mV, k=6.5 mV, E_rev=+60 mV
+    v_steps = np.arange(-90.0, 45.0, 10.0)
+    g_true_na = 40.0 / (1.0 + np.exp((-28.0 - v_steps) / 6.5))
+    na_sweeps = []
+    for v_s, g_s in zip(v_steps, g_true_na):
+        tr = np.zeros_like(t)
+        tr[step_mask] = g_s * (v_s - 60.0)
+        na_sweeps.append(tr)
+    res_na = analyze_step_activation(
+        na_sweeps,
+        [t] * len(na_sweeps),
+        fs,
+        measure_mode="steady_state_mean",
+        start_v_mv=-90.0,
+        step_v_mv=10.0,
+        v_cmd_source="manual",
+        e_rev_mode="fixed_nernst",
+        fixed_e_rev_mv=60.0,
+        fit_v_min_mv=-90.0,
+        fit_v_max_mv=40.0,
+    )
+    report.add(ValidationCheck("Ion NaV G_max", 40.0, float(res_na["g_max"]), 1.0, "nS"))
+    report.add(ValidationCheck("Ion NaV V_0.5", -28.0, float(res_na["v_half_mv"]), 1.0, "mV"))
+    report.add(ValidationCheck("Ion NaV slope k", 6.5, float(res_na["slope_k_mv"]), 1.0, "mV"))
+
+    # 2. KV outward step activation: G_max=25 nS, V_0.5=-12 mV, k=8.5 mV, E_rev=-85 mV
+    g_true_kv = 25.0 / (1.0 + np.exp((-12.0 - v_steps) / 8.5))
+    kv_sweeps = []
+    for v_s, g_s in zip(v_steps, g_true_kv):
+        tr = np.zeros_like(t)
+        tr[step_mask] = g_s * (v_s - (-85.0))
+        kv_sweeps.append(tr)
+    res_kv = analyze_step_activation(
+        kv_sweeps,
+        [t] * len(kv_sweeps),
+        fs,
+        measure_mode="outward_peak",
+        start_v_mv=-90.0,
+        step_v_mv=10.0,
+        v_cmd_source="manual",
+        e_rev_mode="fixed_nernst",
+        fixed_e_rev_mv=-85.0,
+        fit_v_min_mv=-90.0,
+        fit_v_max_mv=40.0,
+    )
+    report.add(ValidationCheck("Ion KV G_max", 25.0, float(res_kv["g_max"]), 1.0, "nS"))
+    report.add(ValidationCheck("Ion KV V_0.5", -12.0, float(res_kv["v_half_mv"]), 1.0, "mV"))
+
+    # 3. CaV Boltzmann-GHK current rectification: V_0.5=-15 mV, k=5.5 mV
+    ca_sweeps = []
+    for v_s in v_steps:
+        p_open = 1.0 / (1.0 + np.exp((-15.0 - v_s) / 5.5))
+        i_val = float(25.0 * p_open * ghk_driving_term(np.array([v_s]), z_ion=2, c_in_mm=0.0001, c_out_mm=2.0)[0])
+        tr = np.zeros_like(t)
+        tr[step_mask] = i_val
+        ca_sweeps.append(tr)
+    res_ca = analyze_step_activation(
+        ca_sweeps,
+        [t] * len(ca_sweeps),
+        fs,
+        measure_mode="inward_peak",
+        start_v_mv=-90.0,
+        step_v_mv=10.0,
+        v_cmd_source="manual",
+        fit_model="boltzmann_ghk",
+        ghk_valence=2,
+        ghk_c_in_mm=0.0001,
+        ghk_c_out_mm=2.0,
+        fit_v_min_mv=-90.0,
+        fit_v_max_mv=40.0,
+    )
+    report.add(ValidationCheck("Ion CaV GHK V_0.5", -15.0, float(res_ca["v_half_mv"]), 1.0, "mV"))
+    report.add(ValidationCheck("Ion CaV GHK slope k", 5.5, float(res_ca["slope_k_mv"]), 1.0, "mV"))
+
+    # 4. Steady-state inactivation h_inf with 10% pedestal: V_0.5=-55 mV, k=5.5 mV
+    t_inact = np.arange(0.0, 0.30, 1.0 / fs)
+    test_mask = (t_inact >= 0.222) & (t_inact <= 0.26)
+    v_pre = np.arange(-110.0, 10.0, 10.0)
+    inact_sweeps = []
+    for vp in v_pre:
+        h_val = 0.10 + 0.90 / (1.0 + np.exp((vp - (-55.0)) / 5.5))
+        tr = np.zeros_like(t_inact)
+        tr[test_mask] = -1200.0 * h_val
+        inact_sweeps.append(tr)
+    res_hi = analyze_steady_state_inactivation(
+        inact_sweeps,
+        [t_inact] * len(inact_sweeps),
+        fs,
+        measure_mode="inward_peak",
+        v_cmd_source="manual",
+        prepulse_start_v_mv=-110.0,
+        prepulse_step_v_mv=10.0,
+    )
+    report.add(ValidationCheck("Ion Inact V_0.5", -55.0, float(res_hi["v_half_mv"]), 1.0, "mV"))
+    report.add(ValidationCheck("Ion Inact Pedestal", 10.0, float(res_hi["non_inactivating_pct"]), 1.0, "%"))
+
+    # 5. Two-pulse recovery from inactivation: tau_rec = 12.0 ms
+    t_rec = np.arange(0.0, 0.25, 1.0 / fs)
+    rec_sweeps = []
+    for k_idx in range(10):
+        dt_ms = 2.0 + k_idx * 6.0
+        tr = np.zeros_like(t_rec)
+        p1_m = (t_rec >= 0.025) & (t_rec <= 0.075)
+        p2_s = 0.075 + dt_ms * 1e-3
+        p2_m = (t_rec >= p2_s) & (t_rec <= p2_s + 0.025)
+        tr[p1_m] = -1000.0
+        tr[p2_m] = -1000.0 * (1.0 - np.exp(-dt_ms / 12.0))
+        rec_sweeps.append(tr)
+    res_rec = analyze_recovery_from_inactivation(
+        rec_sweeps,
+        [t_rec] * len(rec_sweeps),
+        auto_track_pulses=False,
+        pulse1_start_s=0.025,
+        pulse1_duration_s=0.050,
+        pulse2_duration_s=0.025,
+        initial_delta_t_ms=2.0,
+        step_delta_t_ms=6.0,
+    )
+    report.add(ValidationCheck("Ion Recovery Tau", 12.0, float(res_rec["tau_recovery_fast_ms"]), 1.0, "ms"))
+
+    # 6. Pairwise Non-Stationary Fluctuation Analysis: i = -1.50 pA, N = 80 channels
+    rng = np.random.default_rng(42)
+    t_nsfa = np.arange(0.0, 0.14, 1.0 / fs)
+    ns_mask = (t_nsfa >= 0.025) & (t_nsfa <= 0.125)
+    po_wave = 0.88 * np.exp(-(t_nsfa[ns_mask] - 0.025) / 0.022)
+    n_ch_true = 80
+    i_unit_true = -1.50
+    nsfa_sweeps = []
+    for _ in range(240):
+        open_k = rng.binomial(n_ch_true, po_wave)
+        tr = rng.normal(0.0, 0.12, size=t_nsfa.size)
+        tr[ns_mask] += i_unit_true * open_k
+        nsfa_sweeps.append(tr)
+    res_nsfa = analyze_nonstationary_noise(
+        nsfa_sweeps,
+        [t_nsfa] * len(nsfa_sweeps),
+        artifact_blanking_ms=0.0,
+        nsfa_bins=40,
+    )
+    report.add(ValidationCheck("Ion NSFA Unitary i", -1.50, float(res_nsfa["unitary_current_pa"]), 1.0, "pA"))
+    report.add(ValidationCheck("Ion NSFA Count N", 80.0, float(res_nsfa["channel_count_n"]), 1.0, "ch"))
+
+    # 7. 2-State Markov Single-Channel Patch: unitary i = -2.00 pA, true NPo
+    t_sc = np.arange(0.0, 4.0, 1.0 / fs)
+    states_true = np.zeros(t_sc.size, dtype=int)
+    p_01 = 1.0 - np.exp(-(1.0 / fs) / 0.008)  # mean closed = 8 ms
+    p_10 = 1.0 - np.exp(-(1.0 / fs) / 0.004)  # mean open = 4 ms
+    u_rand = rng.random(t_sc.size)
+    st = 0
+    for idx_s in range(t_sc.size):
+        if st == 0 and u_rand[idx_s] < p_01:
+            st = 1
+        elif st == 1 and u_rand[idx_s] < p_10:
+            st = 0
+        states_true[idx_s] = st
+    npo_true = float(np.mean(states_true))
+    sc_trace = -2.00 * states_true.astype(float) + rng.normal(0.0, 0.12, size=t_sc.size)
+    res_sc = analyze_single_channel_patch(
+        [sc_trace],
+        [t_sc],
+        fs,
+        baseline_start_s=0.0,
+        baseline_end_s=0.0,
+        response_start_s=0.0,
+        response_end_s=4.0,
+        channel_polarity="inward",
+        filter_cutoff_hz=5000.0,
+    )
+    report.add(ValidationCheck("Ion Single-Ch i", -2.00, float(res_sc["unitary_current_pa"]), 1.0, "pA"))
+    report.add(ValidationCheck("Ion Single-Ch NPo", npo_true, float(res_sc["npo"]), 1.0, ""))
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -514,6 +701,7 @@ def run_all(save_report: bool = True) -> ValidationReport:
     validate_sag_ratio(report)
     validate_artifact_blanking(report)
     validate_tau(report)
+    validate_ion_channels(report)
 
     # Print summary
     print(report.summary_table())

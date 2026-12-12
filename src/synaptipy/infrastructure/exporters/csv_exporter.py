@@ -697,6 +697,7 @@ class CSVExporter:
                 analysis_config=analysis_config,
             )
             self.export_events(raw_input_results, output_path)
+            self.export_curves(raw_input_results, output_path)
 
             return True
 
@@ -910,6 +911,89 @@ class CSVExporter:
             return True
         except Exception as exc:
             log.error("export_separated_spikes failed: %s", exc, exc_info=True)
+            return False
+
+    @staticmethod
+    def _extract_aligned_curve_arrays(row: Dict[str, Any]) -> List[Tuple[str, np.ndarray]]:
+        """Return equal-length 1-D curve/dwell arrays from ``_raw_arrays`` when *row* is not an event/spike row."""
+        raw = row.get("_raw_arrays")
+        if not isinstance(raw, dict) and isinstance(row.get("metrics"), dict):
+            raw = row["metrics"].get("_raw_arrays")
+        if not isinstance(raw, dict) or not raw:
+            return []
+        if any(k in raw for k in ("event_times", "peak_times", "spike_times", "separated_spike_times")):
+            return []
+        arrays = [
+            (str(key), arr)
+            for key, val in raw.items()
+            if not str(key).startswith("_") and (arr := _coerce_1d_float_array(val)) is not None
+        ]
+        if not arrays:
+            return []
+        n_pts = len(arrays[0][1])
+        return [(k, a) for k, a in arrays if len(a) == n_pts]
+
+    @staticmethod
+    def _collect_curve_rows_from_result(row: Dict[str, Any], col_order: List[str]) -> List[Dict[str, Any]]:
+        """Extract aligned 1-D curve or dwell-time rows from ``_raw_arrays`` when not an event/spike table."""
+        aligned = CSVExporter._extract_aligned_curve_arrays(row)
+        if not aligned:
+            return []
+        n_pts = len(aligned[0][1])
+        for k, _ in aligned:
+            if k not in col_order:
+                col_order.append(k)
+
+        file_val = row.get("file_name") or row.get("source_file_name") or row.get("file") or ""
+        chan_val = row.get("channel_name") or row.get("channel") or row.get("channel_id") or ""
+        trial_val = row.get("trial_index", row.get("trial_index_used", ""))
+        ana_val = row.get("analysis") or row.get("analysis_type") or row.get("analysis_name") or ""
+
+        rows_out: List[Dict[str, Any]] = []
+        for idx in range(n_pts):
+            item: Dict[str, Any] = {
+                "File": file_val,
+                "Channel": chan_val,
+                "Trial": trial_val,
+                "Analysis": ana_val,
+                "Point_Index": idx,
+            }
+            for k, a in aligned:
+                item[k] = _round_sig(float(a[idx])) if np.isfinite(a[idx]) else ""
+            rows_out.append(item)
+        return rows_out
+
+    def export_curves(
+        self,
+        results: List[Dict[str, Any]],
+        output_path: Path,
+    ) -> bool:
+        """Write ``<stem>_curves.csv`` for aligned 1-D curve, diary, variance-mean, or dwell-time ``_raw_arrays``."""
+        import csv as _csv
+
+        curves_path = Path(output_path).with_name(Path(output_path).stem + "_curves.csv")
+        base_fields = ["File", "Channel", "Trial", "Analysis", "Point_Index"]
+        col_order: List[str] = []
+        curve_rows: List[Dict[str, Any]] = []
+
+        for row in results:
+            if isinstance(row, dict):
+                curve_rows.extend(self._collect_curve_rows_from_result(row, col_order))
+
+        if not curve_rows:
+            return False
+
+        fieldnames = base_fields + col_order
+        try:
+            curves_path.parent.mkdir(parents=True, exist_ok=True)
+            with open(curves_path, "w", newline="", encoding="utf-8") as fh:
+                writer = _csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerows(curve_rows)
+            log.info("export_curves: wrote %d curve/dwell rows to %s", len(curve_rows), curves_path)
+            return True
+        except Exception as exc:
+            log.error("export_curves failed: %s", exc, exc_info=True)
             return False
 
     def export_cleaned_event_trace(

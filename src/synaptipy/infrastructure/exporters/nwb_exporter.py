@@ -669,6 +669,57 @@ class NWBExporter:
         log.debug("NWB ProcessingModule: added separated spike table '%s' (%d rows)", sp_tbl_name, n_sp)
 
     @staticmethod
+    def _coerce_nwb_1d_array(val: Any) -> Optional[np.ndarray]:
+        """Convert *val* into a non-empty 1-D float64 array for NWB DynamicTable columns, or None."""
+        if not isinstance(val, (list, tuple, np.ndarray)):
+            return None
+        try:
+            arr = np.asarray(val, dtype=np.float64)
+        except (TypeError, ValueError):
+            return None
+        return arr if (arr.ndim == 1 and arr.size > 0) else None
+
+    @staticmethod
+    def _add_curve_or_dwell_table_to_pm(
+        pm: Any,
+        raw: Dict[str, Any],
+        chan_label: str,
+        analysis_label: str,
+        table_counts: Dict[str, int],
+    ) -> None:
+        """Write aligned 1-D curve, variance-mean, or single-channel dwell-time arrays into ``/processing/analysis``."""
+        arrays = [
+            (str(k), arr)
+            for k, v in raw.items()
+            if not str(k).startswith("_")
+            and k != "separated_spike_times"
+            and (arr := NWBExporter._coerce_nwb_1d_array(v)) is not None
+        ]
+        if not arrays:
+            return
+
+        n_rows = len(arrays[0][1])
+        aligned = [(k, a) for k, a in arrays if len(a) == n_rows]
+        base_name = f"{chan_label}_{analysis_label}"
+        suffix = table_counts.get(base_name, 0)
+        table_counts[base_name] = suffix + 1
+        tbl_name = f"{base_name}_{suffix}" if suffix else base_name
+
+        dt = DynamicTable(
+            name=tbl_name,
+            description=f"Derived curve or dwell-time table for channel={chan_label}, analysis={analysis_label}.",
+        )
+        for col_name, _ in aligned:
+            dt.add_column(
+                name=col_name,
+                description=f"Derived 1-D vector '{col_name}' exported by Synaptipy ({analysis_label}).",
+            )
+        for idx in range(n_rows):
+            dt.add_row(**{col_name: float(col_arr[idx]) for col_name, col_arr in aligned})
+        pm.add(dt)
+        log.debug("NWB ProcessingModule: added curve/dwell table '%s' (%d rows)", tbl_name, n_rows)
+
+    @staticmethod
     def _extract_unit_entries_from_rows(rows: List[Any]) -> List[Tuple[str, str, int, np.ndarray]]:
         """Extract ``(channel_name, analysis_name, trial_index, sorted_spike_times)`` tuples from *rows*."""
         unit_entries: List[Tuple[str, str, int, np.ndarray]] = []
@@ -1187,6 +1238,8 @@ class NWBExporter:
                     _table_counts: Dict[str, int] = {}
                     for row in rows:
                         raw = row.get("_raw_arrays") if isinstance(row, dict) else None
+                        if not isinstance(raw, dict) and isinstance(row, dict) and isinstance(row.get("metrics"), dict):
+                            raw = row["metrics"].get("_raw_arrays")
                         if not isinstance(raw, dict):
                             continue
                         chan_label = row.get("channel_name") or row.get("channel") or "ch"
@@ -1209,6 +1262,9 @@ class NWBExporter:
                         if event_amplitudes is None:
                             event_amplitudes = raw.get("spike_amplitudes")
                         if event_times is None:
+                            NWBExporter._add_curve_or_dwell_table_to_pm(
+                                pm, raw, str(chan_label), str(analysis_label), _table_counts
+                            )
                             continue
                         base_name = f"{chan_label}_{analysis_label}"
                         suffix = _table_counts.get(base_name, 0)

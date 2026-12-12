@@ -101,6 +101,56 @@ def _make_vc_capacitance_recording() -> Recording:
 
 
 @lru_cache(maxsize=1)
+def _base_ion_channel_vc_trials() -> Tuple[Tuple[np.ndarray, ...], Tuple[np.ndarray, ...]]:
+    """Synthesize an 8-sweep voltage-clamp protocol supporting activation, inactivation, tails, ramp, and diary."""
+    dur = 0.40
+    n = int(FS * dur)
+    t = np.arange(n, dtype=float) / FS
+    im_trials = []
+    vcmd_trials = []
+    v_steps = np.linspace(-90.0, 20.0, 8)
+    for k, v_s in enumerate(v_steps):
+        vc = np.full(n, -80.0)
+        step_m = (t >= 0.025) & (t < 0.125)
+        tail_m = (t >= 0.125) & (t < 0.22)
+        test_m = (t >= 0.222) & (t < 0.27)
+        ramp_m = (t >= 0.28) & (t < 0.38)
+        vc[step_m] = v_s
+        vc[tail_m] = -80.0
+        vc[test_m] = -10.0
+        vc[ramp_m] = np.linspace(-100.0, 40.0, int(np.sum(ramp_m)))
+
+        g_act = 35.0 / (1.0 + np.exp((-28.0 - v_s) / 6.5))
+        h_av = 0.08 + 0.92 / (1.0 + np.exp((v_s - (-55.0)) / 5.5))
+        im = np.full(n, -8.0, dtype=float)
+        im[step_m] += g_act * (v_s - 60.0) * np.exp(-(t[step_m] - 0.025) / 0.025)
+        im[tail_m] += -450.0 * (g_act / 35.0) * np.exp(-(t[tail_m] - 0.125) / 0.014)
+        im[test_m] += -950.0 * h_av
+        v_r = vc[ramp_m]
+        g_r = 25.0 / (1.0 + np.exp((-25.0 - v_r) / 7.0))
+        im[ramp_m] += g_r * (v_r - 55.0)
+        # Small deterministic sweep variation so diary & noise modes produce finite scalars
+        im += 0.35 * np.sin(2.0 * np.pi * (40.0 + 3.0 * k) * t)
+        im_trials.append(im)
+        vcmd_trials.append(vc)
+    return tuple(im_trials), tuple(vcmd_trials)
+
+
+def _make_ion_channel_vc_recording() -> Recording:
+    """Create an 8-sweep voltage-clamp recording with embedded mV DAC command waveforms and t_starts."""
+    im_t, vc_t = _base_ion_channel_vc_trials()
+    rec = Recording(Path("cell01_ctrl.abf"))
+    rec.sampling_rate = FS
+    rec.duration = 0.40
+    ch = Channel("0", "Im", "pA", FS, [arr.copy() for arr in im_t])
+    ch.current_data_trials = [arr.copy() for arr in vc_t]
+    ch.current_units = "mV"
+    ch.t_starts = [float(i * 5.0) for i in range(len(im_t))]
+    rec.channels = {"0": ch}
+    return rec
+
+
+@lru_cache(maxsize=1)
 def _base_evoked_ttl_traces() -> Tuple[np.ndarray, np.ndarray]:
     dur = 1.2
     n = int(FS * dur)
@@ -323,6 +373,47 @@ ALL_BUILTIN_ANALYSIS_CASES = [
         {"use_ttl": True, "ttl_threshold": 2.5, "n_pulses": 5, "polarity": "Positive"},
         "1",
     ),
+    (
+        "ion_activation",
+        "ion_vc",
+        0,
+        {"response_start_s": 0.025, "response_end_s": 0.12, "e_rev_mode": "fixed_nernst", "fixed_e_rev_mv": 60.0},
+        None,
+    ),
+    (
+        "ion_inactivation",
+        "ion_vc",
+        0,
+        {"prepulse_start_s": 0.025, "prepulse_end_s": 0.12, "test_start_s": 0.222, "test_end_s": 0.268},
+        None,
+    ),
+    (
+        "ion_dynamic_kinetics",
+        "ion_vc",
+        0,
+        {
+            "protocol_mode": "tail_currents",
+            "response_start_s": 0.025,
+            "response_end_s": 0.125,
+            "tail_start_s": 0.125,
+            "tail_end_s": 0.21,
+        },
+        None,
+    ),
+    (
+        "ion_voltage_ramp",
+        "ion_vc",
+        0,
+        {"ramp_start_s": 0.282, "ramp_end_s": 0.378, "e_rev_mode": "fixed_nernst", "fixed_e_rev_mv": 55.0},
+        None,
+    ),
+    (
+        "ion_unitary_pharmacology",
+        "ion_vc",
+        0,
+        {"sub_mode": "wash_in_diary_hill", "response_start_s": 0.025, "response_end_s": 0.12},
+        None,
+    ),
 ]
 
 
@@ -349,6 +440,8 @@ def test_builtin_analysis_gui_vs_batch_scalar_parity(qtbot, analysis_name, rec_k
         rec = _make_spiking_step_recording()
     elif rec_kind == "vc":
         rec = _make_vc_capacitance_recording()
+    elif rec_kind == "ion_vc":
+        rec = _make_ion_channel_vc_recording()
     else:
         rec = _make_evoked_ttl_recording()
 
@@ -520,3 +613,94 @@ def test_gui_preferences_and_batch_dialog_share_sweep_parallel_settings(qtbot):
         pref_dlg._apply_settings()
     finally:
         sm.performance_settings = orig_perf
+
+
+def test_global_blocker_subtraction_and_cached_window_current_gui_batch_parity(qtbot, tmp_path):
+    """Global Reference / Blocker subtraction and Activation->Inactivation Window Current match GUI vs Batch."""
+    ctrl_rec = _make_ion_channel_vc_recording()
+    ctrl_rec.source_file = tmp_path / "cellA_ctrl.abf"
+    ctrl_rec.source_file.write_bytes(b"ABF2")
+
+    blk_rec = _make_ion_channel_vc_recording()
+    blk_rec.source_file = tmp_path / "cellA_ttx.abf"
+    blk_rec.source_file.write_bytes(b"ABF2")
+    for idx in range(len(blk_rec.channels["0"].data_trials)):
+        # Blocker leaves only passive holding offset + 15% residual TTX-resistant component
+        blk_rec.channels["0"].data_trials[idx] = -8.0 + 0.15 * (ctrl_rec.channels["0"].data_trials[idx] + 8.0)
+
+    mock_adapter = MagicMock()
+    mock_adapter.read_recording.side_effect = lambda p, **_kw: (
+        ctrl_rec if Path(p).name == "cellA_ctrl.abf" else blk_rec
+    )
+
+    tab_act = MetadataDrivenAnalysisTab("ion_activation", neo_adapter=mock_adapter)
+    qtbot.addWidget(tab_act)
+    tab_act.apply_global_preprocessing(
+        {"reference": {"type": "reference", "reference_file": str(blk_rec.source_file), "mode": "sweep_by_sweep"}}
+    )
+    tab_act._analysis_items = [{"path": ctrl_rec.source_file, "target_type": "Current Trial", "trial_index": 0}]
+    tab_act._selected_item_index = 0
+    tab_act._on_item_load_success(ctrl_rec)
+    _select_combobox_data(tab_act.data_source_combobox, 0)
+    if not tab_act._current_plot_data:
+        tab_act._plot_selected_data()
+
+    act_params = dict(tab_act._gather_analysis_parameters())
+    act_params.update(
+        {"response_start_s": 0.025, "response_end_s": 0.12, "e_rev_mode": "fixed_nernst", "fixed_e_rev_mv": 60.0}
+    )
+    gui_act = tab_act._execute_core_analysis(dict(act_params), tab_act._current_plot_data)
+    assert tab_act._cached_ion_activation_fit is not None
+
+    # Switch same tab's cached fit into ion_inactivation with Window Current enabled
+    tab_inact = MetadataDrivenAnalysisTab("ion_inactivation", neo_adapter=mock_adapter)
+    qtbot.addWidget(tab_inact)
+    tab_inact._cached_ion_activation_fit = tab_act._cached_ion_activation_fit
+    tab_inact.apply_global_preprocessing(
+        {"reference": {"type": "reference", "reference_file": str(blk_rec.source_file), "mode": "sweep_by_sweep"}}
+    )
+    tab_inact._analysis_items = [{"path": ctrl_rec.source_file, "target_type": "Current Trial", "trial_index": 0}]
+    tab_inact._selected_item_index = 0
+    tab_inact._on_item_load_success(ctrl_rec)
+    tab_inact._sync_cached_activation_to_inactivation_widgets()
+    if not tab_inact._current_plot_data:
+        tab_inact._plot_selected_data()
+
+    inact_params = dict(tab_inact._gather_analysis_parameters())
+    inact_params.update(
+        {
+            "prepulse_start_s": 0.025,
+            "prepulse_end_s": 0.12,
+            "test_start_s": 0.222,
+            "test_end_s": 0.268,
+            "show_window_current": True,
+        }
+    )
+    gui_inact = tab_inact._execute_core_analysis(dict(inact_params), tab_inact._current_plot_data)
+
+    # Run BatchAnalysisEngine over BOTH [ctrl, ttx] files -> ttx partner must be auto-excluded as standalone row!
+    engine = BatchAnalysisEngine(neo_adapter=mock_adapter, max_workers=1)
+    pipeline = [
+        {
+            "analysis": "reference_subtraction",
+            "scope": "channel_set",
+            "params": {"mode": "sweep_by_sweep", "control_token": "_ctrl", "reference_token": "_ttx"},
+        },
+        {"analysis": "ion_activation", "scope": "channel_set", "params": dict(act_params)},
+        {
+            "analysis": "ion_inactivation",
+            "scope": "channel_set",
+            "params": {k: v for k, v in inact_params.items() if k not in ("act_v_half_mv", "act_k_mv")},
+        },
+    ]
+    df = engine.run_batch([ctrl_rec.source_file, blk_rec.source_file], pipeline, channel_filter=["0"])
+    assert len(df) == 2, f"Expected 2 rows (ctrl activation + ctrl inactivation; ttx partner excluded), got {len(df)}"
+
+    batch_act = df[df["analysis"] == "ion_activation"].iloc[0].to_dict()
+    batch_inact = df[df["analysis"] == "ion_inactivation"].iloc[0].to_dict()
+
+    for key, (gv, bv) in _extract_comparable_scalars(gui_act, batch_act).items():
+        np.testing.assert_allclose(gv, bv, rtol=1e-12, atol=1e-12, err_msg=f"Blocker Activation mismatch on {key}")
+    for key, (gv, bv) in _extract_comparable_scalars(gui_inact, batch_inact).items():
+        np.testing.assert_allclose(gv, bv, rtol=1e-12, atol=1e-12, err_msg=f"Window Inactivation mismatch on {key}")
+    assert np.isfinite(batch_inact["window_area_mv"]) and batch_inact["window_area_mv"] > 0.0

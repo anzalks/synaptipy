@@ -250,6 +250,21 @@ _TRAIN = ProtocolRequirement(
     requires_stimulus_timing=True,
     description="Stimulus-train timing from TTL or verified manual timings",
 )
+_VOLTAGE_STEP_MULTI = ProtocolRequirement(
+    families=("voltage_step",),
+    requires_command=True,
+    requires_multi_trial=True,
+    description="Voltage-clamp step sweeps with DAC command or verified manual step table",
+)
+_VOLTAGE_RAMP = ProtocolRequirement(
+    families=("voltage_ramp", "ramp", "voltage_step"),
+    requires_command=True,
+    description="Voltage-clamp ramp waveform or verified manual ramp bounds",
+)
+_VOLTAGE_CLAMP_SIGNAL = ProtocolRequirement(
+    families=("signal_only", "voltage_step"),
+    description="Voltage-clamp patch trace or repeated voltage-step sweeps",
+)
 
 
 BUILTIN_ANALYSIS_REQUIREMENTS: Dict[str, ProtocolRequirement] = {
@@ -274,6 +289,12 @@ BUILTIN_ANALYSIS_REQUIREMENTS: Dict[str, ProtocolRequirement] = {
     "paired_pulse_ratio": _PPR,
     "stimulus_train_stp": _TRAIN,
     "evoked_responses": _EVOKED,
+    "ion_activation": _VOLTAGE_STEP_MULTI,
+    "ion_inactivation": _VOLTAGE_STEP_MULTI,
+    "ion_dynamic_kinetics": _VOLTAGE_STEP_MULTI,
+    "ion_voltage_ramp": _VOLTAGE_RAMP,
+    "ion_unitary_pharmacology": _VOLTAGE_CLAMP_SIGNAL,
+    "ion_channels": _VOLTAGE_STEP_MULTI,
 }
 
 
@@ -322,6 +343,13 @@ def apply_builtin_protocol_requirements(registry: Any) -> None:
             registry.set_metadata(name, protocol_requirements=requirement.as_dict())
 
 
+def _has_command_evidence(assignment: ProtocolAssignment) -> bool:
+    """Return True when *assignment* carries recorded or manual command/step/ramp evidence."""
+    if assignment.source == ProtocolSource.RECORDED or assignment.parameters.get("command"):
+        return True
+    return any(k in assignment.parameters for k in ("current_steps", "voltage_steps", "ramp_bounds"))
+
+
 def resolve_protocols(
     recording: Any,
     trial_index: int,
@@ -357,11 +385,7 @@ def resolve_protocols(
         explicit = not assignment.assignment_id.startswith("implicit-signal-only-")
         if requirement.families != ("signal_only",) and assignment.protocol_family not in requirement.families:
             missing.append(f"requires protocol family: {', '.join(requirement.families)}")
-        if requirement.requires_command and not (
-            assignment.source == ProtocolSource.RECORDED
-            or assignment.parameters.get("command")
-            or "current_steps" in assignment.parameters
-        ):
+        if requirement.requires_command and not _has_command_evidence(assignment):
             missing.append("requires command waveform or verified manual step table")
         recorded_timing = assignment.source == ProtocolSource.RECORDED and bool(
             assignment.parameters.get("ttl_channel")

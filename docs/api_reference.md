@@ -134,10 +134,10 @@ recording = adapter.read_recording(Path("/path/to/data.abf"))
 
 ### Analysis Modules
 
-Synaptipy organises its 16 built-in leaf analysis routines across 5 pillar
-modules, plus 7 registered preprocessing processors. Each pillar module
-corresponds to a tab in the GUI Analyser and exposes its leaf analyses to both
-the interactive GUI and the headless batch processing pipeline.
+Synaptipy organises its 21 built-in leaf analysis routines across 6 modules,
+plus 8 registered preprocessing processors. Each module corresponds to a tab in
+the GUI Analyser and exposes its leaf analyses to both the interactive GUI and
+the headless batch processing pipeline.
 
 #### Cross-File Averaging Safety
 
@@ -224,6 +224,23 @@ Stimulus Train short-term plasticity analysis (`stimulus_train_stp`).
 
 ```{eval-rst}
 .. automodule:: synaptipy.core.analysis.evoked_responses
+   :members:
+   :undoc-members: False
+   :show-inheritance:
+```
+
+#### Module 6 - Ion Channels
+
+Five voltage-clamp routines covering macroscopic conductance-voltage gating and
+step kinetics (`ion_activation`), two-pulse steady-state inactivation and window
+current overlap (`ion_inactivation`), tail-current / recovery / pulse-train
+kinetics (`ion_dynamic_kinetics`), continuous voltage-ramp I-V and G-V mapping
+(`ion_voltage_ramp`), and wash-in pharmacology / Hill concentration-response,
+pairwise non-stationary fluctuation analysis, and single-channel patch
+idealization (`ion_unitary_pharmacology`).
+
+```{eval-rst}
+.. automodule:: synaptipy.core.analysis.ion_channels
    :members:
    :undoc-members: False
    :show-inheritance:

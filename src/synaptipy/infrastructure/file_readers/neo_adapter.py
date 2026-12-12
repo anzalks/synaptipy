@@ -555,6 +555,53 @@ class NeoAdapter:
                 "evidence_count": len(assignments),
             }
 
+    @staticmethod
+    def _detect_dac_command_units(reader: object, created_channels: List[Channel]) -> Tuple[List[Channel], str]:
+        """Resolve target recording channel(s) and command units ('pA' vs 'mV') for DAC protocols."""
+        current_unit_set = {"pa", "na", "ua", "ma", "a", "picoampere", "picoamperes", "nanoampere", "ampere", "amperes"}
+        voltage_unit_set = {"mv", "v", "uv", "millivolt", "millivolts", "volt", "volts", "microvolt", "microvolts"}
+        current_chs = [ch for ch in created_channels if ch.units.strip().lower() in current_unit_set]
+        voltage_chs = [ch for ch in created_channels if ch.units.strip().lower() in voltage_unit_set]
+
+        dac_unit_hint = ""
+        axon_info = getattr(reader, "_axon_info", None)
+        if isinstance(axon_info, dict):
+            dac_list = axon_info.get("listDACInfo") or axon_info.get("DACSection") or []
+            if isinstance(dac_list, (list, tuple)):
+                for dac_entry in dac_list:
+                    if isinstance(dac_entry, dict):
+                        raw_u = dac_entry.get("sDACChannelUnits", b"")
+                        u_txt = (
+                            raw_u.decode("utf-8", "ignore").strip() if isinstance(raw_u, bytes) else str(raw_u).strip()
+                        )
+                        if u_txt:
+                            dac_unit_hint = u_txt.lower()
+                            break
+            proto_sec = axon_info.get("ProtocolSection")
+            if not dac_unit_hint and isinstance(proto_sec, dict) and "nExperimentType" in proto_sec:
+                # Axon ABF: nExperimentType == 0 is Voltage-Clamp (DAC in mV), 1 is Current-Clamp (DAC in pA)
+                exp_type = proto_sec.get("nExperimentType")
+                if exp_type == 0 and current_chs:
+                    return current_chs, "mV"
+                if exp_type == 1 and voltage_chs:
+                    return voltage_chs, "pA"
+
+        if dac_unit_hint in voltage_unit_set and current_chs:
+            return current_chs, "mV"
+        if dac_unit_hint in current_unit_set and voltage_chs:
+            return voltage_chs, "pA"
+
+        # Fallback: inspect the primary (first electrical) recorded channel's clamp domain
+        if created_channels:
+            first_u = created_channels[0].units.strip().lower()
+            if first_u in current_unit_set and current_chs:
+                return current_chs, "mV"
+        if voltage_chs:
+            return voltage_chs, "pA"
+        if current_chs:
+            return current_chs, "mV"
+        return created_channels[:1], "pA"
+
     def _populate_command_signals(
         self,
         reader: object,
@@ -565,9 +612,9 @@ class NeoAdapter:
         """Populate channel.current_data_trials from ABF read_raw_protocol().
 
         Called for every recording; silently exits for non-ABF readers, lazy
-        loads, or when no protocol data is available.  On success the first
-        voltage-units channel (or the first channel when no voltage channel is
-        found) receives per-trial command arrays with ``current_units = "pA"``.
+        loads, or when no protocol data is available. Current-clamp channels
+        receive DAC command waveforms in ``"pA"``; voltage-clamp channels
+        receive DAC command waveforms in ``"mV"``.
 
         ABF epoch parameters are also stored under
         ``recording.metadata["abf_epochs"]`` for the NWB Attempt-2 synthetic
@@ -576,8 +623,7 @@ class NeoAdapter:
         if lazy:
             return
 
-        voltage_chs = [ch for ch in created_channels if ch.units.lower() in ("mv", "v", "millivolts", "volts")]
-        target_chs = voltage_chs if voltage_chs else created_channels[:1]
+        target_chs, cmd_units = self._detect_dac_command_units(reader, created_channels)
         if not target_chs:
             return
 
@@ -592,11 +638,12 @@ class NeoAdapter:
                 if command_trials:
                     for ch in target_chs:
                         ch.current_data_trials = command_trials
-                        ch.current_units = "pA"
+                        ch.current_units = cmd_units
                     command_channel_ids = [channel.id for channel in target_chs]
                     log.debug(
-                        "_populate_command_signals: stored %d trial(s) on %d channel(s).",
+                        "_populate_command_signals: stored %d trial(s) (%s) on %d channel(s).",
                         len(command_trials),
+                        cmd_units,
                         len(target_chs),
                     )
             except Exception as exc:

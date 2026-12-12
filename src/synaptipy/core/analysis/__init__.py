@@ -25,6 +25,7 @@ from . import batch_engine  # noqa: F401
 from . import epoch_manager  # noqa: F401 - EpochManager for TTL and manual epoch management
 from . import evoked_responses  # noqa: F401 - registers: optogenetic_sync
 from . import firing_dynamics  # noqa: F401 - registers: excitability_analysis, burst_analysis, train_dynamics
+from . import ion_channels  # noqa: F401 - registers voltage-clamp ion-channel analyses
 from . import passive_properties  # noqa: F401 - registers passive-property analyses
 from . import preprocessing  # noqa: F401 - registers batch signal preprocessors
 from . import single_spike  # noqa: F401 - registers: spike_detection, phase_plane_analysis

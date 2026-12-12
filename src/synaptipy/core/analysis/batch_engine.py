@@ -256,6 +256,190 @@ def _ensure_worker_registry_loaded() -> None:
     _WORKER_PLUGINS_LOADED = True
 
 
+def _func_accepts_var_kw(func: Callable) -> bool:
+    """Return True if *func* accepts arbitrary ``**kwargs``."""
+    try:
+        sig = inspect.signature(func)
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    except (TypeError, ValueError):
+        return False
+
+
+def _inject_multi_trial_context_params(
+    analysis_func: Callable,
+    target_params: Dict[str, Any],
+    recording: Optional[Any],
+    channel: Any,
+    selected_trial_indices: Optional[List[int]],
+) -> None:
+    """Forward embedded command waveforms, per-trial timestamps, and epoch metadata to multi-trial analyses."""
+    if not _func_accepts_var_kw(analysis_func):
+        return
+    n_total = getattr(channel, "num_trials", 0) or len(getattr(channel, "data_trials", []))
+    idxs = selected_trial_indices if selected_trial_indices is not None else list(range(n_total))
+
+    raw_cmd = getattr(channel, "current_data_trials", None) or []
+    if raw_cmd and "_command_trials" not in target_params:
+        cmd_sel = [raw_cmd[i] for i in idxs if 0 <= i < len(raw_cmd) and raw_cmd[i] is not None]
+        if len(cmd_sel) == len(idxs):
+            target_params["_command_trials"] = cmd_sel
+            target_params["_command_units"] = getattr(channel, "current_units", None)
+
+    raw_ts = getattr(channel, "t_starts", None) or []
+    if raw_ts and "_trial_t_starts_s" not in target_params:
+        ts_sel = [float(raw_ts[i]) for i in idxs if 0 <= i < len(raw_ts) and raw_ts[i] is not None]
+        if len(ts_sel) == len(idxs):
+            target_params["_trial_t_starts_s"] = ts_sel
+
+    if recording is not None:
+        rec_meta = getattr(recording, "metadata", None)
+        if isinstance(rec_meta, dict):
+            if "abf_epochs" in rec_meta:
+                target_params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
+                target_params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
+                target_params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
+        proto_map = getattr(recording, "protocol_map", None)
+        if proto_map is not None:
+            target_params.setdefault("_protocol_map", proto_map)
+
+
+def _match_reference_channel(ref_rec: Any, channel: Any, channel_name: str) -> Any:
+    """Select the matching channel from *ref_rec* by ID, name, physical units, or first channel."""
+    ch_id = getattr(channel, "id", None)
+    if ch_id in ref_rec.channels:
+        return ref_rec.channels[ch_id]
+    for cand in ref_rec.channels.values():
+        if getattr(cand, "name", "") == channel_name:
+            return cand
+    t_u = str(getattr(channel, "units", "")).strip().lower()
+    for cand in ref_rec.channels.values():
+        if str(getattr(cand, "units", "")).strip().lower() == t_u:
+            return cand
+    return next(iter(ref_rec.channels.values()))
+
+
+def _resolve_batch_reference_trials(
+    neo_adapter: Any,
+    file_path: Path,
+    channel: Any,
+    channel_name: str,
+    params: Dict[str, Any],
+    candidate_files: Optional[List[Path]],
+    recording: Optional[Any],
+) -> List[np.ndarray]:
+    """Load the paired blocker/reference file and return trial arrays for *channel*."""
+    from synaptipy.core.analysis.preprocessing import resolve_reference_file_path
+
+    partner_path = resolve_reference_file_path(
+        file_path,
+        candidate_files,
+        control_token=str(params.get("control_token", "_ctrl") or ""),
+        reference_token=str(params.get("reference_token", "_blocker") or ""),
+        pair_manifest_csv=str(params.get("pair_manifest_csv", "") or ""),
+        explicit_reference_file=str(params.get("reference_file", "") or ""),
+    )
+    if partner_path is None:
+        raise ValueError(
+            f"Reference subtraction could not find a paired blocker file for '{file_path.name}' "
+            f"(control_token={params.get('control_token', '_ctrl')!r}, "
+            f"reference_token={params.get('reference_token', '_blocker')!r})."
+        )
+    ref_rec = neo_adapter.read_recording(partner_path)
+    if ref_rec is None or not getattr(ref_rec, "channels", None):
+        raise ValueError(f"Paired reference file '{partner_path.name}' contained no readable channels.")
+    try:
+        ref_ch = _match_reference_channel(ref_rec, channel, channel_name)
+        n_tr = getattr(ref_ch, "num_trials", 0) or len(getattr(ref_ch, "data_trials", []))
+        trials = [
+            np.asarray(ref_ch.get_data(i), dtype=np.float64) for i in range(n_tr) if ref_ch.get_data(i) is not None
+        ]
+    finally:
+        if hasattr(ref_rec, "close"):
+            try:
+                ref_rec.close()
+            except Exception:  # noqa: BLE001
+                pass
+    if recording is not None and hasattr(recording, "add_preprocessing_step"):
+        recording.add_preprocessing_step(
+            "reference_subtraction",
+            {"reference_file": partner_path.name, "mode": str(params.get("method", "sweep_by_sweep"))},
+        )
+    return trials
+
+
+def _normalize_cell_prefix(file_name: str) -> str:
+    """Strip common activation/inactivation protocol suffixes to match same-cell recordings."""
+    stem = Path(str(file_name)).stem.lower()
+    for tok in ("_activation", "-activation", "_inactivation", "-inactivation", "_inact", "-inact", "_act", "-act"):
+        if stem.endswith(tok):
+            return stem[: -len(tok)]
+        stem = stem.replace(tok + "_", "_")
+    return stem
+
+
+def _build_batch_activation_lookup(df: pd.DataFrame) -> Dict[Tuple[str, str], Tuple[float, float]]:
+    """Build ``{(cell_prefix, channel): (v_half_mv, slope_k_mv)}`` from ``ion_activation`` rows."""
+    act_lookup: Dict[Tuple[str, str], Tuple[float, float]] = {}
+    for _, row in df[df["analysis"] == "ion_activation"].iterrows():
+        vh, sk = row.get("v_half_mv"), row.get("slope_k_mv")
+        if vh is not None and sk is not None and pd.notna(vh) and pd.notna(sk) and float(sk) > 0:
+            key = (_normalize_cell_prefix(str(row.get("file_name", ""))), str(row.get("channel", "")))
+            act_lookup[key] = (float(vh), float(sk))
+    return act_lookup
+
+
+def _resolve_inactivation_window_bounds(df: pd.DataFrame, idx: Any, vh_act: float) -> Tuple[float, float, float]:
+    """Return *(c_pedestal, v_min_grid, v_max_grid)* for an ``ion_inactivation`` DataFrame row."""
+    c_ped = (
+        float(df.at[idx, "non_inactivating_pct"]) / 100.0
+        if ("non_inactivating_pct" in df.columns and pd.notna(df.at[idx, "non_inactivating_pct"]))
+        else 0.0
+    )
+    raw_d = df.at[idx, "_raw_arrays"] if "_raw_arrays" in df.columns else None
+    v_pre_arr = raw_d.get("prepulse_voltage_mv") if isinstance(raw_d, dict) else None
+    if v_pre_arr is not None and len(v_pre_arr) > 0:
+        return c_ped, float(np.min(v_pre_arr)) - 10.0, max(float(np.max(v_pre_arr)) + 30.0, vh_act + 40.0)
+    return c_ped, -130.0, 60.0
+
+
+def _pair_batch_window_currents(df: pd.DataFrame) -> pd.DataFrame:
+    """Populate Window Current metrics on batch ``ion_inactivation`` rows from paired ``ion_activation`` rows."""
+    if df.empty or "analysis" not in df.columns:
+        return df
+    analyses = set(df["analysis"].dropna().astype(str))
+    if "ion_activation" not in analyses or "ion_inactivation" not in analyses:
+        return df
+
+    act_lookup = _build_batch_activation_lookup(df)
+    if not act_lookup:
+        return df
+
+    from synaptipy.core.analysis.ion_channels.models import compute_window_current_metrics
+
+    for idx in df.index[df["analysis"] == "ion_inactivation"]:
+        if "window_peak_v_mv" in df.columns and pd.notna(df.at[idx, "window_peak_v_mv"]):
+            continue
+        vh_in = df.at[idx, "v_half_mv"] if "v_half_mv" in df.columns else np.nan
+        sk_in = df.at[idx, "slope_k_mv"] if "slope_k_mv" in df.columns else np.nan
+        if pd.isna(vh_in) or pd.isna(sk_in) or float(sk_in) <= 0:
+            continue
+        key = (_normalize_cell_prefix(str(df.at[idx, "file_name"])), str(df.at[idx, "channel"]))
+        pair = act_lookup.get(key) or (next(iter(act_lookup.values())) if len(act_lookup) == 1 else None)
+        if pair is None:
+            continue
+        vh_act, sk_act = pair
+        c_ped, v_min_g, v_max_g = _resolve_inactivation_window_bounds(df, idx, vh_act)
+        w_out = compute_window_current_metrics(
+            vh_act, sk_act, float(vh_in), float(sk_in), c_pedestal=c_ped, v_min_mv=v_min_g, v_max_mv=v_max_g
+        )
+        df.loc[idx, "act_v_half_mv"] = vh_act
+        df.loc[idx, "act_k_mv"] = sk_act
+        df.loc[idx, "window_peak_v_mv"] = w_out["window_peak_v_mv"]
+        df.loc[idx, "window_peak_prob"] = w_out["window_peak_prob"]
+        df.loc[idx, "window_area_mv"] = w_out["window_area_mv"]
+    return df
+
+
 def _format_sweep_export_row(
     analysis_result: Any,
     export_ctx: Dict[str, Any],
@@ -880,22 +1064,45 @@ class BatchAnalysisEngine:
             log.warning("Empty pipeline_config provided. No analyses will be run.")
             return pd.DataFrame()
 
+        # Exclude standalone reference/blocker partner files from duplicate primary execution
+        from synaptipy.core.analysis.preprocessing import find_standalone_reference_partners
+
+        self._batch_candidate_files = [Path(f) for f in files if isinstance(f, (str, Path))]
+        partner_set = find_standalone_reference_partners(files, pipeline_config)
+        if partner_set:
+            filtered_files = [
+                item
+                for item in files
+                if not (isinstance(item, (str, Path)) and Path(item).exists() and Path(item).resolve() in partner_set)
+            ]
+            if filtered_files:
+                log.info(
+                    "BatchAnalysisEngine: skipping %d standalone reference partner file(s).",
+                    len(files) - len(filtered_files),
+                )
+                files = filtered_files
+                total_files = len(files)
+
         # Route to cross-file average mode when requested
         if cross_file_average:
             log.info("BatchAnalysisEngine: cross-file average mode enabled (%d files).", total_files)
-            return self._run_cross_file_average(files, pipeline_config, progress_callback, channel_filter)
+            return _pair_batch_window_currents(
+                self._run_cross_file_average(files, pipeline_config, progress_callback, channel_filter)
+            )
 
         use_sweep_parallel = self.parallelize_sweeps if parallelize_sweeps is None else bool(parallelize_sweeps)
         all_paths = bool(files) and all(isinstance(item, (str, Path)) for item in files)
         effective_workers = self._effective_worker_count(files)
 
         if use_sweep_parallel and self.max_workers > 1 and (not all_paths or total_files < self.max_workers):
-            return self._run_with_sweep_pool(
-                files,
-                pipeline_config,
-                progress_callback,
-                channel_filter,
-                rs_tolerance=rs_tolerance,
+            return _pair_batch_window_currents(
+                self._run_with_sweep_pool(
+                    files,
+                    pipeline_config,
+                    progress_callback,
+                    channel_filter,
+                    rs_tolerance=rs_tolerance,
+                )
             )
 
         # Route to file-level parallel executor when CPU and RAM limits allow it.
@@ -903,16 +1110,20 @@ class BatchAnalysisEngine:
             log.info(
                 "BatchAnalysisEngine: starting parallel batch (%d workers, %d files).", effective_workers, total_files
             )
-            return self._run_batch_parallel(
-                files,
-                pipeline_config,
-                progress_callback,
-                channel_filter,
-                worker_count=effective_workers,
-                rs_tolerance=rs_tolerance,
+            return _pair_batch_window_currents(
+                self._run_batch_parallel(
+                    files,
+                    pipeline_config,
+                    progress_callback,
+                    channel_filter,
+                    worker_count=effective_workers,
+                    rs_tolerance=rs_tolerance,
+                )
             )
 
-        return self._run_batch_sequential(files, pipeline_config, progress_callback, channel_filter, rs_tolerance)
+        return _pair_batch_window_currents(
+            self._run_batch_sequential(files, pipeline_config, progress_callback, channel_filter, rs_tolerance)
+        )
 
     def _run_with_sweep_pool(
         self,
@@ -2074,21 +2285,28 @@ class BatchAnalysisEngine:
             original_context = context.copy() if context else None
 
             try:
-                # Preprocessing functions typically take (data, time, fs, **kwargs)
-                # and return modified data.
-                # If scope is 'all_trials', we might need to iterate if the func expects single trace.
+                run_params = dict(params)
+                if analysis_name == "reference_subtraction" and "_reference_trials" not in run_params:
+                    run_params["_reference_trials"] = _resolve_batch_reference_trials(
+                        self.neo_adapter,
+                        file_path,
+                        channel,
+                        channel_name,
+                        run_params,
+                        getattr(self, "_batch_candidate_files", None),
+                        recording,
+                    )
 
                 # Heuristic: Check if data is list (multiple trials)
                 if isinstance(data, list):
                     # Apply to each item
                     new_data = []
                     new_time = []
-                    for d, t in zip(data, time):
-                        # Filter might modify data or time? Usually just data.
-                        # Some filters might return (data, time) tuple?
-                        # Let's assume standard signature returns just data for now,
-                        # or we check return type.
-                        res = analysis_func(d, t, sampling_rate, **params)
+                    for tr_idx, (d, t) in enumerate(zip(data, time)):
+                        call_params = dict(run_params)
+                        if analysis_name == "reference_subtraction":
+                            call_params["_trial_index"] = tr_idx
+                        res = analysis_func(d, t, sampling_rate, **call_params)
                         new_data.append(res)
                         new_time.append(t)  # Assume time unchanged
 
@@ -2096,7 +2314,7 @@ class BatchAnalysisEngine:
                     modified_time = new_time
                 else:
                     # Single trace
-                    modified_data = analysis_func(data, time, sampling_rate, **params)
+                    modified_data = analysis_func(data, time, sampling_rate, **run_params)
                     modified_time = time
 
                 # Return empty results, but updated context
@@ -2258,8 +2476,13 @@ class BatchAnalysisEngine:
                         list_params.pop("trial_indices", None)
                         list_params.pop("trial_index", None)
                         _inject_channel_units_param(analysis_func, analysis_name, list_params, channel_units)
+                        _inject_multi_trial_context_params(
+                            analysis_func, list_params, recording, channel, selected_trial_indices
+                        )
                         if secondary_channel is not None:
                             list_params[secondary_param_name] = secondary_trial_list()
+                            if _func_accepts_var_kw(analysis_func):
+                                list_params["_secondary_units"] = getattr(secondary_channel, "units", None)
                         analysis_result = AnalysisRegistry.execute(
                             analysis_name, data, time, sampling_rate, **list_params
                         )

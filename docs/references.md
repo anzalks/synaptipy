@@ -188,6 +188,59 @@ channel. I. Sodium current experiments. *Journal of General Physiology*,
 
 ---
 
+## Voltage-Clamp Ion Channel Biophysics and Unitary Analysis
+
+**Goldman, D. E. (1943).** Potential, impedance, and rectification in membranes.
+*Journal of General Physiology*, 27(1), 37-60.
+[doi:10.1085/jgp.27.1.37](https://doi.org/10.1085/jgp.27.1.37)
+> Constant-field electrodiffusion flux equation underlying `boltzmann_ghk`
+> rectification fitting in `core/analysis/ion_channels/models.py` (Section 18.2).
+
+**Hodgkin, A. L., & Katz, B. (1949).** The effect of sodium ions on the
+electrical activity of the giant axon of the squid. *Journal of Physiology*,
+108(1), 37-77.
+[doi:10.1113/jphysiol.1949.sp004310](https://doi.org/10.1113/jphysiol.1949.sp004310)
+> Goldman-Hodgkin-Katz ionic current equation coupled with Boltzmann activation
+> in `ion_activation` (`core/analysis/ion_channels/models.py`, Section 18.2).
+
+**Armstrong, C. M., & Bezanilla, F. (1974).** Charge movement associated with
+the opening and closing of the activation gates of the Na channels.
+*Journal of General Physiology*, 63(5), 533-552.
+[doi:10.1085/jgp.63.5.533](https://doi.org/10.1085/jgp.63.5.533)
+> Sub-pulse leak subtraction and voltage-clamp gating protocols
+> (`core/analysis/ion_channels/`, Section 18.1-18.4).
+
+**Armstrong, C. M., & Gilly, W. F. (1992).** Access resistance and space clamp
+problems associated with whole-cell patch clamping. *Methods in Enzymology*,
+207, 100-122.
+[doi:10.1016/0076-6879(92)07007-B](https://doi.org/10.1016/0076-6879(92)07007-B)
+> Residual series-resistance voltage-drop correction
+> $V_{\text{corr}} = V_m - I \cdot R_{s,\text{uncomp}}$ and the $> 5\,\text{mV}$
+> voltage-escape warning threshold (`core/analysis/ion_channels/conditioning.py`,
+> Section 18.1).
+
+**Sigworth, F. J., & Sine, S. M. (1987).** Data transformations for improved
+display and fitting of single-channel dwell time histograms. *Biophysical
+Journal*, 52(6), 1047-1054.
+[doi:10.1016/S0006-3495(87)83298-8](https://doi.org/10.1016/S0006-3495(87)83298-8)
+> Logarithmic dwell-time binning with square-root ordinate transformation in
+> `single_channel_patch` (`core/analysis/ion_channels/unitary.py`, Section 18.5).
+
+**Heinemann, S. H., & Conti, F. (1992).** Nonstationary noise analysis and
+application to patch clamp recordings. *Methods in Enzymology*, 207, 131-148.
+[doi:10.1016/0076-6879(92)07009-D](https://doi.org/10.1016/0076-6879(92)07009-D)
+> Pairwise-difference ensemble variance estimator and binomial variance-mean
+> parabola fit in `nonstationary_noise` (`core/analysis/ion_channels/unitary.py`,
+> Section 18.5).
+
+**Hille, B. (2001).** *Ion Channels of Excitable Membranes* (3rd ed.).
+Sinauer Associates.
+> Conductance-voltage Boltzmann models, window-current $m_{\infty}(V)h_{\infty}(V)$
+> overlap, tail-current kinetics, and Hill concentration-response equations
+> (`core/analysis/ion_channels/`, Section 18).
+
+---
+
 ## Signal Processing
 
 **Savitzky, A., & Golay, M. J. E. (1964).** Smoothing and differentiation of

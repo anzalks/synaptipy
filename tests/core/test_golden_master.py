@@ -748,6 +748,11 @@ GOLDEN_COVERED_CORE_LEAF_ANALYSES = {
     "optogenetic_sync",
     "paired_pulse_ratio",
     "stimulus_train_stp",
+    "ion_activation",
+    "ion_inactivation",
+    "ion_dynamic_kinetics",
+    "ion_voltage_ramp",
+    "ion_unitary_pharmacology",
 }
 
 CORE_MODULE_AGGREGATOR_TABS = {
@@ -756,6 +761,7 @@ CORE_MODULE_AGGREGATOR_TABS = {
     "firing_dynamics",
     "synaptic_events",
     "evoked_responses",
+    "ion_channels",
 }
 
 
@@ -1118,3 +1124,114 @@ class TestGoldenMasterFullSuiteCoverage:
         )
         assert pytest.approx(rmp_hk.metrics["rmp_mv"], abs=1e-3) == -65.0
         assert pytest.approx(tau_hk.metrics["tau_ms"], rel=1e-2) == 20.0
+
+    def test_ion_channels_five_core_methods_golden_values(self):
+        """Golden master reference values across all 5 voltage-clamp Ion Channels leaf analyses."""
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        fs = 20_000.0
+        t = np.arange(0.0, 0.40, 1.0 / fs)
+        v_steps = np.arange(-100.0, 40.0, 10.0)
+        sweeps, cmds = [], []
+        step_m = (t >= 0.025) & (t < 0.125)
+        tail_m = (t >= 0.125) & (t < 0.215)
+        test_m = (t >= 0.220) & (t < 0.265)
+        ramp_m = (t >= 0.280) & (t < 0.380)
+
+        for k_idx, v_s in enumerate(v_steps):
+            vc = np.full_like(t, -80.0)
+            vc[step_m], vc[tail_m], vc[test_m] = v_s, -80.0, -10.0
+            vc[ramp_m] = np.linspace(-100.0, 40.0, int(np.sum(ramp_m)))
+            g_s = 40.0 / (1.0 + np.exp((-28.0 - v_s) / 6.5))
+            h_s = 0.10 + 0.90 / (1.0 + np.exp((v_s - (-55.0)) / 5.5))
+            im = np.zeros_like(t)
+            im[step_m] = g_s * (v_s - 60.0)
+            im[tail_m] = -500.0 * (g_s / 40.0) * np.exp(-(t[tail_m] - 0.125) / 0.015)
+            im[test_m] = -1200.0 * h_s * (1.0 - 0.02 * k_idx)
+            v_r = vc[ramp_m]
+            im[ramp_m] = (30.0 / (1.0 + np.exp((-24.0 - v_r) / 7.0))) * (v_r - 55.0)
+            sweeps.append(im)
+            cmds.append(vc)
+        t_list = [t] * len(sweeps)
+
+        act = AnalysisRegistry.execute(
+            "ion_activation",
+            sweeps,
+            t_list,
+            fs,
+            _command_trials=cmds,
+            _command_units="mV",
+            measure_mode="steady_state_mean",
+            response_start_s=0.025,
+            response_end_s=0.120,
+            e_rev_mode="fixed_nernst",
+            fixed_e_rev_mv=60.0,
+        )
+        assert pytest.approx(act.metrics["g_max"], rel=1e-4) == 40.0
+        assert pytest.approx(act.metrics["v_half_mv"], abs=1e-3) == -28.0
+        assert pytest.approx(act.metrics["slope_k_mv"], rel=1e-4) == 6.5
+
+        inact = AnalysisRegistry.execute(
+            "ion_inactivation",
+            [np.where(test_m, -1200.0 * (0.10 + 0.90 / (1.0 + np.exp((v_s - (-55.0)) / 5.5))), 0.0) for v_s in v_steps],
+            t_list,
+            fs,
+            _command_trials=cmds,
+            _command_units="mV",
+            prepulse_start_s=0.025,
+            prepulse_end_s=0.120,
+            test_start_s=0.220,
+            test_end_s=0.260,
+            show_window_current=True,
+            act_v_half_mv=-28.0,
+            act_k_mv=6.5,
+        )
+        assert pytest.approx(inact.metrics["v_half_mv"], abs=0.05) == -55.0
+        assert pytest.approx(inact.metrics["non_inactivating_pct"], abs=0.2) == 10.0
+        assert inact.metrics["window_area_mv"] > 0.2
+
+        kin = AnalysisRegistry.execute(
+            "ion_dynamic_kinetics",
+            sweeps,
+            t_list,
+            fs,
+            _command_trials=cmds,
+            _command_units="mV",
+            protocol_mode="tail_currents",
+            tail_mode="constant_tail_gv",
+            response_start_s=0.025,
+            response_end_s=0.120,
+            tail_start_s=0.125,
+            tail_end_s=0.210,
+        )
+        assert pytest.approx(kin.metrics["v_half_mv"], abs=0.05) == -28.0
+        assert pytest.approx(kin.metrics["mean_tau_deact_ms"], rel=1e-2) == 15.0
+
+        ramp = AnalysisRegistry.execute(
+            "ion_voltage_ramp",
+            sweeps[:1],
+            t_list[:1],
+            fs,
+            _command_trials=cmds[:1],
+            _command_units="mV",
+            ramp_start_s=0.280,
+            ramp_end_s=0.380,
+            artifact_blanking_ms=0.0,
+            e_rev_mode="fixed_nernst",
+            fixed_e_rev_mv=55.0,
+        )
+        assert pytest.approx(ramp.metrics["g_max"], rel=1e-2) == 30.0
+        assert pytest.approx(ramp.metrics["v_half_mv"], abs=0.2) == -24.0
+
+        pharm = AnalysisRegistry.execute(
+            "ion_unitary_pharmacology",
+            sweeps,
+            t_list,
+            fs,
+            sub_mode="wash_in_diary_hill",
+            response_start_s=0.220,
+            response_end_s=0.260,
+            sweep_interval_s=5.0,
+        )
+        assert pharm.metrics["sub_mode_used"] == "wash_in_diary_hill"
+        assert np.isfinite(pharm.metrics["control_amplitude_pa"])

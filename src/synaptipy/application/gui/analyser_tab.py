@@ -150,7 +150,7 @@ class AnalyserTab(QtWidgets.QWidget):
             # Reset the confirmation flag so the popup can re-appear
             # if preprocessing is later re-applied from the Explorer tab
             self._global_preprocessing_confirmed = False
-        elif "baseline" in settings or "filters" in settings:
+        elif "reference" in settings or "baseline" in settings or "filters" in settings:
             # Already in slot format - strip any 'none' entries and deep-copy
             self._global_preprocessing_settings = _normalize_preprocessing_slots(settings)
         else:
@@ -162,7 +162,14 @@ class AnalyserTab(QtWidgets.QWidget):
             else:
                 self._global_preprocessing_settings = copy.deepcopy(self._global_preprocessing_settings)
 
-            if step_type == "baseline":
+            if step_type == "reference":
+                if str(step_copy.get("method", "")).strip().lower() in ("none", "") or not step_copy.get(
+                    "reference_file"
+                ):
+                    self._global_preprocessing_settings.pop("reference", None)
+                else:
+                    self._global_preprocessing_settings["reference"] = step_copy
+            elif step_type == "baseline":
                 if str(step_copy.get("method", "")).strip().lower() in ("none", ""):
                     self._global_preprocessing_settings.pop("baseline", None)
                 else:
@@ -211,6 +218,11 @@ class AnalyserTab(QtWidgets.QWidget):
 
         # Build description of active preprocessing
         steps = []
+
+        if "reference" in self._global_preprocessing_settings:
+            ref_cfg = self._global_preprocessing_settings["reference"]
+            ref_name = ref_cfg.get("reference_name") or Path(str(ref_cfg.get("reference_file", "Ref"))).name
+            steps.append(f"Ref Sub: {ref_name} ({ref_cfg.get('method', 'sweep_by_sweep')})")
 
         if "baseline" in self._global_preprocessing_settings:
             baseline = self._global_preprocessing_settings["baseline"]
@@ -538,18 +550,20 @@ class AnalyserTab(QtWidgets.QWidget):
         # via a method_selector.  Child leaf registrations (e.g. spike_detection,
         # phase_plane_analysis) are covered by get_covered_analysis_names() and
         # must NOT appear here as standalone top-level tabs.
-        # The five pillars of the Synaptipy Analyser UI:
-        #   1. Passive Properties   → intrinsic membrane features
-        #   2. Spike Analysis       → single-spike kinetics & phase plane
-        #   3. Excitability         → firing dynamics & adaptation
-        #   4. Synaptic Events      → event detection methods
-        #   5. Evoked Responses     → optogenetics & paired-pulse
+        # The six pillars of the Synaptipy Analyser UI:
+        #   1. Passive Properties   -> intrinsic membrane features
+        #   2. Spike Analysis       -> single-spike kinetics & phase plane
+        #   3. Excitability         -> firing dynamics & adaptation
+        #   4. Synaptic Events      -> event detection methods
+        #   5. Evoked Responses     -> optogenetics & paired-pulse
+        #   6. Ion Channels         -> voltage-clamp gating, kinetics, unitary & pharmacology
         CORE_ORDER = [
             "passive_properties",
             "single_spike",
             "firing_dynamics",
             "synaptic_events",
             "evoked_responses",
+            "ion_channels",
         ]
 
         def _tab_sort_key(name):
@@ -768,7 +782,20 @@ class AnalyserTab(QtWidgets.QWidget):
                         global_prep = self.get_global_preprocessing()
                         start_steps = []
                         if global_prep:
-                            # Convert settings to steps
+                            # Convert settings to steps (reference subtraction first, then baseline, then filters)
+                            if "reference" in global_prep and isinstance(global_prep["reference"], dict):
+                                r = global_prep["reference"]
+                                if str(r.get("method", "")).strip().lower() not in ("none", ""):
+                                    ref_params = copy.deepcopy(r)
+                                    ref_params.pop("_reference_trials", None)
+                                    start_steps.append(
+                                        {
+                                            "analysis": "reference_subtraction",
+                                            "scope": "all_trials",
+                                            "params": ref_params,
+                                        }
+                                    )
+
                             if "baseline" in global_prep and isinstance(global_prep["baseline"], dict):
                                 b = global_prep["baseline"]
                                 if str(b.get("method", "")).strip().lower() not in ("none", ""):

@@ -50,6 +50,16 @@ def _normalize_preprocessing_slots(settings: Optional[Dict[str, Any]]) -> Option
     if not settings or not isinstance(settings, dict):
         return None
     cleaned = copy.deepcopy(settings)
+    if "reference" in cleaned:
+        r_cfg = cleaned["reference"]
+        has_source = isinstance(r_cfg, dict) and bool(
+            r_cfg.get("reference_file") or r_cfg.get("pair_manifest_csv") or r_cfg.get("control_token")
+        )
+        ref_method = str((r_cfg.get("method") or r_cfg.get("mode") or "") if isinstance(r_cfg, dict) else "").strip()
+        if not has_source or ref_method.lower() in ("none", ""):
+            cleaned.pop("reference", None)
+        else:
+            r_cfg["method"] = ref_method.lower()
     if "baseline" in cleaned:
         b_cfg = cleaned["baseline"]
         if not isinstance(b_cfg, dict) or str(b_cfg.get("method", "")).strip().lower() in ("none", ""):
@@ -170,6 +180,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         self.preprocessing_widget = PreprocessingWidget()
         self.preprocessing_widget.preprocessing_requested.connect(self._handle_preprocessing_request)
         self.preprocessing_widget.preprocessing_reset_requested.connect(self._handle_preprocessing_reset)
+        self._cached_reference_recordings: Dict[str, Any] = {}
+        self._logged_ref_provenance_keys: set = set()
         # --- END ADDED ---
 
         # --- Scrollbar State ---
@@ -641,7 +653,12 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         else:
             self._active_preprocessing_settings = copy.deepcopy(self._active_preprocessing_settings)
 
-        if step_type == "baseline":
+        if step_type == "reference":
+            if str(step_copy.get("method", "")).strip().lower() in ("none", "") or not step_copy.get("reference_file"):
+                self._active_preprocessing_settings.pop("reference", None)
+            else:
+                self._active_preprocessing_settings["reference"] = step_copy
+        elif step_type == "baseline":
             if str(step_copy.get("method", "")).strip().lower() in ("none", ""):
                 # "None" selected - remove baseline step and revert
                 self._active_preprocessing_settings.pop("baseline", None)
@@ -716,7 +733,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             # Reset the PreprocessingWidget UI so combos show "None"
             if self.preprocessing_widget:
                 self.preprocessing_widget.reset_ui()
-        elif "baseline" in settings or "filters" in settings:
+        elif "reference" in settings or "baseline" in settings or "filters" in settings:
             # Slot-based format - apply all valid steps
             self._active_preprocessing_settings = _normalize_preprocessing_slots(settings)
             self._rebuild_pipeline_from_settings()
@@ -731,7 +748,14 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             else:
                 self._active_preprocessing_settings = copy.deepcopy(self._active_preprocessing_settings)
 
-            if step_type == "baseline":
+            if step_type == "reference":
+                ref_m = str(step_copy.get("method") or step_copy.get("mode") or "").strip().lower()
+                if ref_m in ("none", "") or not step_copy.get("reference_file"):
+                    self._active_preprocessing_settings.pop("reference", None)
+                else:
+                    step_copy["method"] = ref_m
+                    self._active_preprocessing_settings["reference"] = step_copy
+            elif step_type == "baseline":
                 if str(step_copy.get("method", "")).strip().lower() in ("none", ""):
                     self._active_preprocessing_settings.pop("baseline", None)
                 else:
@@ -811,11 +835,87 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             except Exception as e:
                 log.error(f"Failed to re-plot after preprocessing reset: {e}")
 
+    def _refresh_reference_widget_options(self) -> None:
+        """Sync available session recordings into PreprocessingWidget's Blocker dropdown."""
+        if not self.preprocessing_widget or not hasattr(self.preprocessing_widget, "set_available_recordings"):
+            return
+        cur_path = None
+        if 0 <= self._selected_item_index < len(self._analysis_items):
+            cur_path = self._analysis_items[self._selected_item_index].get("path")
+        self.preprocessing_widget.set_available_recordings(self._analysis_items, exclude_path=cur_path)
+
+    def _load_reference_recording(self, ref_file: str) -> Optional[Recording]:
+        """Return a cached or freshly loaded Recording for *ref_file*."""
+        if not ref_file:
+            return None
+        for item in self._analysis_items or []:
+            if str(item.get("path", "")) == ref_file and item.get("recording_ref") is not None:
+                return item["recording_ref"]
+        if ref_file in self._cached_reference_recordings:
+            return self._cached_reference_recordings[ref_file]
+        try:
+            raw_path = ref_file.split("::", 1)[0] if "::" in ref_file else ref_file
+            proto = ref_file.split("::", 1)[1] if "::" in ref_file else None
+            p = Path(raw_path)
+            if isinstance(self.neo_adapter, NeoAdapter) and not p.exists():
+                return None
+            rec = self.neo_adapter.read_recording(p, protocol=proto) if proto else self.neo_adapter.read_recording(p)
+            self._cached_reference_recordings[ref_file] = rec
+            return rec
+        except Exception as exc:
+            log.warning("Could not load reference recording '%s': %s", ref_file, exc)
+            return None
+
+    def _resolve_reference_trials_for_pipeline(self, ref_cfg: Dict[str, Any]) -> List[np.ndarray]:
+        """Extract trial arrays from the paired reference recording matching the active channel."""
+        ref_file = str(ref_cfg.get("reference_file", "") or "")
+        ref_rec = self._load_reference_recording(ref_file)
+        if ref_rec is None or not getattr(ref_rec, "channels", None):
+            return []
+        target_id = self.signal_channel_combobox.currentData() if self.signal_channel_combobox else None
+        target_ch = (
+            self._selected_item_recording.channels.get(target_id)
+            if (self._selected_item_recording and target_id is not None)
+            else None
+        )
+        ref_ch = ref_rec.channels.get(target_id) if target_id in ref_rec.channels else None
+        if ref_ch is None and target_ch is not None:
+            t_unit = str(getattr(target_ch, "units", "")).strip().lower()
+            for cand in ref_rec.channels.values():
+                if str(getattr(cand, "units", "")).strip().lower() == t_unit:
+                    ref_ch = cand
+                    break
+        if ref_ch is None:
+            ref_ch = next(iter(ref_rec.channels.values()))
+        n_tr = getattr(ref_ch, "num_trials", 0) or len(getattr(ref_ch, "data_trials", []))
+        trials = [ref_ch.get_data(i) for i in range(n_tr)]
+        valid = [np.asarray(t, dtype=np.float64) for t in trials if t is not None]
+        if valid and self._selected_item_recording is not None:
+            prov_key = (id(self._selected_item_recording), ref_file, str(ref_cfg.get("method", "sweep_by_sweep")))
+            if prov_key not in self._logged_ref_provenance_keys and hasattr(
+                self._selected_item_recording, "add_preprocessing_step"
+            ):
+                self._logged_ref_provenance_keys.add(prov_key)
+                self._selected_item_recording.add_preprocessing_step(
+                    "reference_subtraction",
+                    {
+                        "reference_file": Path(ref_file.split("::", 1)[0]).name,
+                        "mode": ref_cfg.get("method", "sweep_by_sweep"),
+                    },
+                )
+        return valid
+
     def _rebuild_pipeline_from_settings(self):
         """Rebuild pipeline from current slot-based settings."""
         self.pipeline.clear()
         if self._active_preprocessing_settings:
-            # Baseline first
+            if "reference" in self._active_preprocessing_settings:
+                ref_step = copy.deepcopy(self._active_preprocessing_settings["reference"])
+                ref_trials = self._resolve_reference_trials_for_pipeline(ref_step)
+                if ref_trials:
+                    ref_step["_reference_trials"] = ref_trials
+                self.pipeline.add_step(ref_step)
+            # Baseline next
             if "baseline" in self._active_preprocessing_settings:
                 self.pipeline.add_step(self._active_preprocessing_settings["baseline"])
             # Then all filters in sorted order for consistency
@@ -847,7 +947,17 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
         processed_data = raw_data.copy()
         if self._active_preprocessing_settings and self.pipeline:
-            result = self.pipeline.process(raw_data, fs, raw_time)
+            self._rebuild_pipeline_from_settings()
+            data_src_val = self._current_plot_data.get("data_source", "")
+            t_idx = int(data_src_val) if str(data_src_val).isdigit() else 0
+            if data_src_val == "average" and "reference" in self._active_preprocessing_settings:
+                avg_pipe = copy.deepcopy(self.pipeline)
+                for st in avg_pipe._steps:
+                    if st.get("type") == "reference":
+                        st["method"] = "reference_mean"
+                result = avg_pipe.process(raw_data, fs, raw_time, trial_index=0)
+            else:
+                result = self.pipeline.process(raw_data, fs, raw_time, trial_index=t_idx)
             if result is not None:
                 processed_data = result
 
@@ -881,7 +991,9 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
                         if trial_data is not None and trial_time is not None:
                             if self._active_preprocessing_settings and self.pipeline:
-                                processed_trial = self.pipeline.process(trial_data, fs, trial_time)
+                                processed_trial = self.pipeline.process(
+                                    trial_data, fs, trial_time, trial_index=trial_idx
+                                )
                                 if processed_trial is not None:
                                     trial_data = processed_trial
                             self.plot_widget.plot(trial_time, trial_data, pen=trial_pen)
@@ -1340,6 +1452,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         self._set_wait_cursor(False)
         self.setEnabled(True)
         self._analysis_items = analysis_items
+        self._cached_reference_recordings.clear()
+        self._refresh_reference_widget_options()
         # Clear currently loaded data when the list changes
         self._selected_item_recording = None
         self._selected_item_index = -1
@@ -1452,6 +1566,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
         self._selected_item_recording = recording
         self._current_plot_data = None  # Force reset of view state for new recording
+        self._refresh_reference_widget_options()
 
         # Re-enable widget immediately so UI updates (which check isEnabled) can succeed
         self.setEnabled(True)
@@ -2428,7 +2543,10 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                                     # Apply any preprocessing if active
                                     if self._active_preprocessing_settings:
                                         processed = self.pipeline.process(
-                                            trial_data, plot_package.sampling_rate, trial_time
+                                            trial_data,
+                                            plot_package.sampling_rate,
+                                            trial_time,
+                                            trial_index=trial_idx,
                                         )
                                         if processed is not None:
                                             trial_data = processed

@@ -4,6 +4,8 @@ Includes controls for Baseline Subtraction and Filtering (Notch, Bandpass, Lowpa
 """
 
 import logging
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -36,9 +38,100 @@ class PreprocessingWidget(QtWidgets.QWidget):
         group_layout = QtWidgets.QVBoxLayout(self.group_box)
         group_layout.setSpacing(10)
 
+        group_layout.addWidget(self._build_reference_group())
         group_layout.addWidget(self._build_baseline_group())
         group_layout.addWidget(self._build_filter_group())
         main_layout.addWidget(self.group_box)
+
+    def _build_reference_group(self) -> QtWidgets.QGroupBox:
+        """Construct the Reference / Blocker Subtraction sub-group."""
+        ref_group = QtWidgets.QGroupBox("Reference / Blocker Subtraction")
+        ref_layout = QtWidgets.QVBoxLayout(ref_group)
+        ref_layout.setContentsMargins(5, 5, 5, 5)
+
+        file_row = QtWidgets.QHBoxLayout()
+        file_row.addWidget(QtWidgets.QLabel("Blocker:"))
+        self.reference_file_combo = QtWidgets.QComboBox()
+        self.reference_file_combo.addItem("(None)", userData=None)
+        self.reference_file_combo.setToolTip(
+            "Select a loaded blocker/reference recording (e.g. TTX, Cd2+, 4-AP, NBQX)\n"
+            "to subtract from the active control recording across all Analyser tabs."
+        )
+        file_row.addWidget(self.reference_file_combo, 1)
+        ref_layout.addLayout(file_row)
+
+        mode_row = QtWidgets.QHBoxLayout()
+        mode_row.addWidget(QtWidgets.QLabel("Mode:"))
+        self.reference_mode_combo = QtWidgets.QComboBox()
+        self.reference_mode_combo.addItem("Sweep-by-sweep (k vs k)", userData="sweep_by_sweep")
+        self.reference_mode_combo.addItem("Subtract Reference Mean", userData="reference_mean")
+        self.reference_mode_combo.setToolTip(
+            "Sweep-by-sweep (k vs k): subtract sweep k of the blocker file from sweep k of control (step protocols).\n"
+            "Subtract Reference Mean: subtract the mean trace of the blocker file from every sweep (evoked protocols)."
+        )
+        mode_row.addWidget(self.reference_mode_combo, 1)
+        ref_layout.addLayout(mode_row)
+
+        self.apply_reference_btn = QtWidgets.QPushButton("Apply Subtraction")
+        style_button(self.apply_reference_btn, style="secondary")
+        self.apply_reference_btn.setToolTip(
+            "Apply Control - Reference trace subtraction before baseline and filter stages.\n"
+            "Select '(None)' and click Apply to remove reference subtraction."
+        )
+        self.apply_reference_btn.clicked.connect(self._on_reference_apply_clicked)
+        ref_layout.addWidget(self.apply_reference_btn)
+        return ref_group
+
+    def set_available_recordings(
+        self,
+        items: List[Dict[str, Any]],
+        exclude_path: Optional[Any] = None,
+    ) -> None:
+        """Populate the Blocker/Reference selector from loaded session items."""
+        prev_data = self.reference_file_combo.currentData()
+        excl_str = (
+            str(Path(exclude_path).resolve())
+            if exclude_path and Path(str(exclude_path)).exists()
+            else str(exclude_path or "")
+        )
+        self.reference_file_combo.blockSignals(True)
+        self.reference_file_combo.clear()
+        self.reference_file_combo.addItem("(None)", userData=None)
+        seen = set()
+        for item in items or []:
+            p = item.get("path")
+            if p is None:
+                continue
+            p_str = str(p)
+            norm = str(Path(p_str).resolve()) if Path(p_str).exists() else p_str
+            if norm in seen or (excl_str and norm == excl_str):
+                continue
+            seen.add(norm)
+            label = Path(p_str.split("::", 1)[0]).name if "::" in p_str else Path(p_str).name
+            if "::" in p_str:
+                label = f"{label} [{p_str.split('::', 1)[1]}]"
+            self.reference_file_combo.addItem(label, userData=p_str)
+        if prev_data is not None:
+            idx = self.reference_file_combo.findData(prev_data)
+            if idx >= 0:
+                self.reference_file_combo.setCurrentIndex(idx)
+        self.reference_file_combo.blockSignals(False)
+
+    def _on_reference_apply_clicked(self) -> None:
+        ref_path = self.reference_file_combo.currentData()
+        if not ref_path:
+            self.preprocessing_requested.emit({"type": "reference", "method": "none"})
+            return
+        mode = str(self.reference_mode_combo.currentData() or "sweep_by_sweep")
+        ref_label = self.reference_file_combo.currentText()
+        self.preprocessing_requested.emit(
+            {
+                "type": "reference",
+                "method": mode,
+                "reference_file": str(ref_path),
+                "reference_name": ref_label,
+            }
+        )
 
     @staticmethod
     def _set_input_tooltip(page: QtWidgets.QWidget, key: str, tooltip: str) -> None:
@@ -313,6 +406,8 @@ class PreprocessingWidget(QtWidgets.QWidget):
         Called after a preprocessing reset so the widget visually reflects
         that no preprocessing is active.
         """
+        self.reference_file_combo.setCurrentIndex(0)  # "(None)"
+        self.reference_mode_combo.setCurrentIndex(0)
         self.baseline_type_combo.setCurrentIndex(0)  # "None"
         self.filter_type_combo.setCurrentIndex(0)  # "None"
         for page in (self.page_lowpass, self.page_highpass, self.page_bandpass):
@@ -368,6 +463,9 @@ class PreprocessingWidget(QtWidgets.QWidget):
 
     def set_processing_state(self, is_processing: bool):
         """Enable/Disable controls during processing."""
+        self.reference_file_combo.setEnabled(not is_processing)
+        self.reference_mode_combo.setEnabled(not is_processing)
+        self.apply_reference_btn.setEnabled(not is_processing)
         self.baseline_type_combo.setEnabled(not is_processing)
         # Apply Baseline is always enabled (index 0 = "None" removes baseline)
         self.apply_baseline_btn.setEnabled(not is_processing)
