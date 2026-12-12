@@ -260,7 +260,7 @@ jobs:
         run: twine check dist/*
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -287,7 +287,7 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
@@ -357,7 +357,7 @@ jobs:
 
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
@@ -393,7 +393,7 @@ jobs:
           fetch-depth: 0               # needed to read full CHANGELOG
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
@@ -446,7 +446,7 @@ jobs:
 
       - name: Download Synaptipy-Linux.AppImage artifact
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
           run-id: ${{ steps.installer_run.outputs.run_id }}
@@ -456,7 +456,7 @@ jobs:
 
       - name: Download Synaptipy_Setup.exe artifact
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
           run-id: ${{ steps.installer_run.outputs.run_id }}
@@ -466,7 +466,7 @@ jobs:
 
       - name: Download Synaptipy-macOS-arm64.dmg artifact
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
           run-id: ${{ steps.installer_run.outputs.run_id }}
@@ -476,7 +476,7 @@ jobs:
 
       - name: Download Synaptipy-macOS-x86_64.dmg artifact
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
           run-id: ${{ steps.installer_run.outputs.run_id }}
@@ -530,7 +530,7 @@ jobs:
 
       - name: "Dry-run: upload dist as run artifact"
         if: github.event_name == 'workflow_dispatch' && !(github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dry-run-dist-${{ github.run_id }}
           path: dist/

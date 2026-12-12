@@ -275,8 +275,11 @@ jobs:
       - name: Package and verify DMG (macOS)
         if: runner.os == 'macOS'
         run: |
-          command -v create-dmg >/dev/null 2>&1 || \
-            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install create-dmg
+          if ! command -v create-dmg >/dev/null 2>&1; then
+            rm -rf /tmp/create-dmg
+            git clone --depth 1 --branch v1.3.0 https://github.com/create-dmg/create-dmg.git /tmp/create-dmg
+            export PATH="/tmp/create-dmg:${PATH}"
+          fi
           VERSION="${{ env.APP_VERSION }}"
           ARCH="${{ matrix.arch_label }}"
           EXPECTED_ARCH="${{ matrix.target_arch }}"
@@ -442,7 +445,7 @@ jobs:
           echo "Post-package Linux AppImage verification PASSED"
 
       - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: ${{ matrix.artifact_path }}

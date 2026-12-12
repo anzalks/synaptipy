@@ -272,6 +272,29 @@ class TestPackagingConfigurations:
         assert "hdiutil attach" in installer_yml
         assert "lipo -archs" in installer_yml
         assert "--skip-jenkins" in installer_yml
+        assert "brew install create-dmg" not in installer_yml
+        assert "https://github.com/create-dmg/create-dmg.git" in installer_yml
+
+        # Guard all workflows against deprecated Node.js 20 action pins
+        deprecated_node20_pins = (
+            "actions/upload-artifact@v4",
+            "actions/upload-artifact@v5",
+            "actions/download-artifact@v4",
+            "actions/download-artifact@v5",
+            "actions/download-artifact@v6",
+            "actions/checkout@v4",
+            "actions/setup-python@v5",
+            "actions/github-script@v7",
+            "codecov/codecov-action@v5",
+            "softprops/action-gh-release@v2",
+        )
+        for wf_path in (PROJECT_ROOT / ".github" / "workflows").glob("*.yml"):
+            wf_text = wf_path.read_text(encoding="utf-8")
+            for bad_pin in deprecated_node20_pins:
+                assert bad_pin not in wf_text, f"Deprecated Node 20 pin {bad_pin} found in {wf_path.name}"
+        assert "actions/upload-artifact@v7" in installer_yml
+        assert "actions/upload-artifact@v7" in release_yml
+        assert "actions/download-artifact@v8" in release_yml
 
         # Windows MAX_PATH check + silent Inno Setup install smoke verification
         assert "maxRelLen -ge 160" in installer_yml
