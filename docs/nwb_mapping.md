@@ -46,8 +46,8 @@ details.
 | Experimental condition group | `ExperimentalConditionsTable` | Top-level intracellular sweep hierarchy row via `nwbfile.add_icephys_experimental_condition` |
 | Detected spike timestamps | `nwbfile.units` (`Units`) | Top-level NWB `Units` table (`spike_times`, `channel_name`, `analysis_name`, `trial_index`) populated for `spike_detection` and separated spikes |
 | Embedded scalar metrics | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `scalar_metrics` table with columns `channel`, `analysis`, `metric`, `value` |
-| Discrete event arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (`time_s`, `entity_type`, amplitude, kinetics, AUC) and `{channel}_{analysis}_spikes` tables (separated spike timestamps, peaks, takeoffs, shoulder boundaries, durations) from `_raw_arrays` |
-| Preprocessing audit trail | `/processing/preprocessing` (`ProcessingModule` -> `DynamicTable`) | `preprocessing_steps` table (`timestamp`, `operation`, `parameters`) |
+| Discrete event & curve arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (synaptic events with `time_s`, `entity_type`, amplitude, kinetics, AUC; or aligned 1-D gating curves, variance-mean bins, and single-channel dwell-time vectors) and `{channel}_{analysis}_spikes` tables (separated spike timestamps, peaks, takeoffs, shoulder boundaries, durations) from `_raw_arrays` |
+| Preprocessing audit trail | `/processing/preprocessing` (`ProcessingModule` -> `DynamicTable`) | `preprocessing_steps` table (`timestamp`, `operation`, `parameters`, including `reference_subtraction` partner provenance) |
 
 ---
 
@@ -240,6 +240,10 @@ NWBFile
         summated_time_s    : float64 - timestamp of un-peeled raw summated peak (s, optional)
         local_baseline, stim_to_peak_ms, onset_to_peak_ms, rise_time_10_90_ms, tau_rise_ms,
         decay_time_90_10_ms, tau_decay_ms, tau_fast_ms, tau_slow_ms, fwhm_ms, auc, charge : float64
+      {channel}_{analysis}[_{n}] (DynamicTable - when _raw_arrays holds aligned 1-D curve or dwell-time vectors)
+        <vector_name>      : float64 - aligned 1-D summary vectors (e.g. voltage_steps_mv, current_responses,
+                             conductance_values, prepulse_voltages_mv, availability_h, primary_x, primary_y,
+                             ramp_voltage_mv, ramp_current, ramp_conductance, open_dwells_ms, closed_dwells_ms)
       {channel}_{analysis}_spikes[_{n}] (DynamicTable - when _raw_arrays["separated_spike_times"] exists)
         time_s          : float64 - separated action potential peak timestamp (s)
         peak_value      : float64 - raw signal peak at spike crest
@@ -254,7 +258,7 @@ NWBFile
     preprocessing (ProcessingModule - populated when recording.metadata["processing_history"] exists)
       preprocessing_steps (DynamicTable)
         timestamp  : string - ISO 8601 timestamp when the step was applied
-        operation  : string - operation name (e.g. "lowpass", "baseline_subtract")
+        operation  : string - operation name (e.g. "lowpass", "baseline_subtract", "reference_subtraction")
         parameters : string - JSON-encoded parameter dictionary
 ```
 
@@ -271,7 +275,8 @@ mode and logs any DANDI-compliance warnings without aborting the export.
    warning in the response description) rather than guessing stimulus amplitudes.
 2. **Continuous high-rate fit curves** - Top-level `nwbfile.units` embeds all
    detected and separated spike timestamps, and `/processing/analysis` embeds
-   all finite scalar metrics in `scalar_metrics` plus discrete event tables from
+   all finite scalar metrics in `scalar_metrics` plus discrete event, gating
+   curve, variance-mean, and single-channel dwell-time tables from
    `_raw_arrays`; continuous 10-50 kHz fitted overlay waveforms (such as
    `_fit_values`) are intentionally excluded to avoid multi-megabyte HDF5 file
    bloat.
@@ -280,13 +285,13 @@ mode and logs any DANDI-compliance warnings without aborting the export.
 
 ## Per-Analysis-Module PyNWB Class Mapping
 
-The table below lists all 16 built-in leaf analysis routines across Synaptipy's
-five core pillars, the acquisition series class used for raw trace export, and
+The table below lists all 21 built-in leaf analysis routines across Synaptipy's
+six core module tabs, the acquisition series class used for raw trace export, and
 the implemented `/processing/analysis` containers written when batch results
 are passed via `analysis_results`.
 
-| # | Pillar | Analysis Routine | Registry Name | Trace Export Class | `/processing/analysis` NWB Container |
-|---|--------|------------------|---------------|--------------------|--------------------------------------|
+| # | Core Tab | Analysis Routine | Registry Name | Trace Export Class | `/processing/analysis` NWB Container |
+|---|----------|------------------|---------------|--------------------|--------------------------------------|
 | 1 | Intrinsic Properties | Baseline (RMP) | `rmp_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`rmp_mv`, `rmp_std`, `rmp_drift_rate_mv_per_sweep`) |
 | 2 | Intrinsic Properties | Input Resistance | `rin_analysis` | `CurrentClampSeries` (CC) / `VoltageClampSeries` (VC) | `scalar_metrics` `DynamicTable` (`rin_mohm`, `rin_peak_mohm`, `rin_steady_state_mohm`, `conductance_us`) |
 | 3 | Intrinsic Properties | Tau (Time Constant) | `tau_analysis` | `CurrentClampSeries` | `scalar_metrics` `DynamicTable` (`tau_ms` or `tau_fast_ms`/`tau_slow_ms`, `r_squared`, `tau_decay_after_stimulus_ms`) |
@@ -303,6 +308,11 @@ are passed via `analysis_results`.
 | 14 | Evoked Responses | Evoked | `optogenetic_sync` | `CurrentClampSeries` / `VoltageClampSeries` + stimulus series | `scalar_metrics` `DynamicTable` + `{chan}_optogenetic_sync` event `DynamicTable` (`time_s`) |
 | 15 | Evoked Responses | Paired-Pulse Ratio | `paired_pulse_ratio` | `CurrentClampSeries` / `VoltageClampSeries` | `scalar_metrics` `DynamicTable` (`amplitude_raw_pN`, `amplitude_corrected_pN`, `ratio_pN`, `decay_tau_ms_pN`) |
 | 16 | Evoked Responses | Stimulus Train (STP) | `stimulus_train_stp` | `CurrentClampSeries` / `VoltageClampSeries` | `scalar_metrics` `DynamicTable` (`r1_amplitude`, `steady_state_ratio`, `R2/R1` ... `Rn/R1`) |
+| 17 | Ion Channels | Activation (I-V & G-V) | `ion_activation` | `VoltageClampSeries` + `VoltageClampStimulusSeries` | `scalar_metrics` `DynamicTable` (`v_half_mv`, `k_mv`, `g_max_ns`, `e_rev_mv`, `r_squared`) + `{chan}_ion_activation` curve `DynamicTable` (`voltage_steps_mv`, `current_responses`, `conductance_values`) |
+| 18 | Ion Channels | Inactivation (h_inf & Window) | `ion_inactivation` | `VoltageClampSeries` + `VoltageClampStimulusSeries` | `scalar_metrics` `DynamicTable` (`v_half_mv`, `k_mv`, `c_pedestal`, `window_peak_v_mv`, `window_area_mv`) + `{chan}_ion_inactivation` curve `DynamicTable` (`prepulse_voltages_mv`, `test_currents`, `availability_h`) |
+| 19 | Ion Channels | Dynamic Kinetics | `ion_dynamic_kinetics` | `VoltageClampSeries` + `VoltageClampStimulusSeries` | `scalar_metrics` `DynamicTable` (`tau_deact_mean_ms` / `tau_rec_ms` / `use_dep_steady_state_ratio`) + `{chan}_ion_dynamic_kinetics` curve `DynamicTable` (`primary_x`, `primary_y`) |
+| 20 | Ion Channels | Voltage Ramp (Continuous I-V & G-V) | `ion_voltage_ramp` | `VoltageClampSeries` + `VoltageClampStimulusSeries` | `scalar_metrics` `DynamicTable` (`e_rev_mv`, `inward_peak`, `outward_peak`, `v_half_mv`, `k_mv`) + `{chan}_ion_voltage_ramp` curve `DynamicTable` (`ramp_voltage_mv`, `ramp_current`, `ramp_conductance`) |
+| 21 | Ion Channels | Unitary & Pharmacology | `ion_unitary_pharmacology` | `VoltageClampSeries` | `scalar_metrics` `DynamicTable` (`ic50_um`, `hill_n`, `unitary_current_pa`, `unitary_conductance_ps`, `open_probability_po`, `tau_open_ms`) + `{chan}_ion_unitary_pharmacology` diary / NSFA / dwell `DynamicTable` |
 
 ---
 

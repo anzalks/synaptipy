@@ -16,11 +16,12 @@ is implemented via the `Neo <https://neo.readthedocs.io/en/latest/>`_ library, w
 over 30 acquisition formats including extracellular and multi-channel data.
 
 The software is implemented in Python using the Qt6 framework (PySide6). Signal visualization
-employs PyQtGraph's CPU-vectorized native raster engine. The application includes 16 built-in analysis
-routines organized into 5 core pillar tabs spanning intrinsic membrane properties, action potential
-characterization, firing dynamics, synaptic event detection, and evoked responses (Evoked,
-Paired-Pulse Ratio, Stimulus Train STP), alongside 7 registered signal-preprocessing stages for
-batch and CLI parity. A batch processing engine implements composable analysis pipelines. An extensible plugin
+employs PyQtGraph's CPU-vectorized native raster engine. The application includes 21 built-in analysis
+routines organized into 6 core module tabs spanning intrinsic membrane properties, action potential
+characterization, firing dynamics, synaptic event detection, evoked responses (Evoked,
+Paired-Pulse Ratio, Stimulus Train STP), and voltage-clamp ion-channel biophysics and pharmacology,
+alongside 8 registered signal-preprocessing stages for batch and CLI parity. A batch processing engine
+implements composable analysis pipelines. An extensible plugin
 interface permits integration of user-written analysis routines without modification to the
 core package. Five example plugins are available for download from the application. File I/O is handled
 via `Neo <https://neo.readthedocs.io/en/latest/>`_, supporting Axon ABF, WinWCP, CED/Spike2,

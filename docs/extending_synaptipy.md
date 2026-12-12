@@ -46,7 +46,7 @@ the GUI Analyser and headless batch engine.
    - [5.12 `trace_overlay` - Highlight a Region on the Raw Trace](#512-trace_overlay-highlight-a-region-on-the-raw-trace)
    - [5.13 `event_fit_overlay` - Overlay Fitted Event Decay Curves](#513-event_fit_overlay-overlay-fitted-event-decay-curves)
 6. [Where to Put Your Plugin File](#6-where-to-put-your-plugin-file)
-7. [For Core Contributors - 5-Pillar Architecture Rules](#7-for-core-contributors-5-pillar-architecture-rules)
+7. [For Core Contributors - 6-Module Architecture Rules](#7-for-core-contributors-6-module-architecture-rules)
 8. [Testing Your Plugin](#8-testing-your-plugin)
 9. [Full Annotated Example - Synaptic Charge Transfer](#9-full-annotated-example-synaptic-charge-transfer)
 10. [Plot Overlay Styling and Customization](#10-plot-overlay-styling-and-customization)
@@ -967,44 +967,45 @@ To activate or customize an example plugin:
 ### Option C: Repository Contributions (`examples/plugins/` vs. Core Pillars)
 
 If you are contributing an analysis back to the Synaptipy repository, follow the
-immutable **5-Pillar UI Architecture** rule:
+immutable **6-Module UI Architecture** rule:
 
 - **Standalone or specialized analyses:** Contribute the file under
   `examples/plugins/<your_plugin>.py` with accompanying tests in
-  `examples/tests/`. Never add a sixth top-level tab or custom GUI tab subclass
+  `examples/tests/`. Never add a seventh top-level tab or custom GUI tab subclass
   for domain-specific metrics.
-- **Core sub-analyses within an existing pillar:** Only metrics that belong
-  directly inside one of the five canonical pillars (`passive_properties.py`,
-  `single_spike.py`, `firing_dynamics.py`, `synaptic_events.py`, or
-  `evoked_responses.py`) are added to `src/synaptipy/core/analysis/` (see
+- **Core sub-analyses within an existing module:** Only metrics that belong
+  directly inside one of the six canonical core modules (`passive_properties.py`,
+  `single_spike.py`, `firing_dynamics.py`, `synaptic_events.py`,
+  `evoked_responses.py`, or `ion_channels/`) are added to `src/synaptipy/core/analysis/` (see
   Section 7).
 
 ---
 
-## 7. For Core Contributors - 5-Pillar Architecture Rules
+## 7. For Core Contributors - 6-Module Architecture Rules
 
-Synaptipy's core Analyser UI is locked to exactly five pillar tabs:
+Synaptipy's core Analyser UI is locked to six core module tabs:
 
-1. `Passive Properties` (`src/synaptipy/core/analysis/passive_properties.py`)
-2. `Single Spike Kinetics` (`src/synaptipy/core/analysis/single_spike.py`)
-3. `Firing Dynamics` (`src/synaptipy/core/analysis/firing_dynamics.py`)
+1. `Intrinsic Properties` (`src/synaptipy/core/analysis/passive_properties.py`)
+2. `Spike Analysis` (`src/synaptipy/core/analysis/single_spike.py`)
+3. `Excitability` (`src/synaptipy/core/analysis/firing_dynamics.py`)
 4. `Synaptic Events` (`src/synaptipy/core/analysis/synaptic_events.py`)
 5. `Evoked Responses` (`src/synaptipy/core/analysis/evoked_responses.py`)
+6. `Ion Channels` (`src/synaptipy/core/analysis/ion_channels/`)
 
-When adding a new built-in leaf routine to one of these five pillars:
+When adding a new built-in leaf routine to one of these six core modules:
 
 | Step | File | Action |
 |---|---|---|
 | 1 | `src/synaptipy/core/results.py` | Define or reuse a typed `@dataclass` inheriting from `AnalysisResult` (including a `parameters` dict for provenance). |
-| 2 | `src/synaptipy/core/analysis/<pillar>.py` | Implement the pure vectorized logic function returning that dataclass, plus the `@AnalysisRegistry.register` wrapper returning a flat `Dict[str, Any]`, and add the routine to the pillar's `method_selector` mapping. |
+| 2 | `src/synaptipy/core/analysis/<module>` | Implement the pure vectorized logic function, plus the `@AnalysisRegistry.register` wrapper returning a flat `Dict[str, Any]`, and add the routine to the module's `method_selector` mapping. |
 | 3 | `src/synaptipy/core/protocols.py` | Register the routine's `ProtocolRequirement` in `BUILTIN_ANALYSIS_REQUIREMENTS`. |
 | 4 | `tests/core/test_registry_metadata.py` | Add the new registry `name` to `EXPECTED_BUILTIN_ANALYSES`. |
-| 5 | `tests/core/test_<pillar>.py` | Add deterministic `pytest` unit tests covering nominal inputs, empty arrays, and epsilon-guarded edge cases. |
+| 5 | `tests/core/test_<module>.py` | Add deterministic `pytest` unit tests covering nominal inputs, empty arrays, and epsilon-guarded edge cases. |
 
 > **Important:** Core analyses are loaded because `src/synaptipy/core/analysis/__init__.py`
-> imports all five pillar modules and `preprocessing.py`. Never add standalone
+> imports all six core analysis modules and `preprocessing.py`. Never add standalone
 > top-level GUI tabs in `src/synaptipy/application/gui/analysis_tabs/`; any metric
-> outside the five pillars must be contributed as a plugin in `examples/plugins/`.
+> outside the six core modules must be contributed as a plugin in `examples/plugins/`.
 
 ---
 

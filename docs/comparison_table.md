@@ -48,6 +48,10 @@ software to demonstrate its contribution and positioning within the ecosystem.
 | Synaptic event detection | 2 methods | Yes (template) | Yes (threshold) | No |
 | Paired-pulse ratio | Yes (N-pulse, iterative decay subtraction) | No | Yes | No |
 | Stimulus train (STP) | Yes | No | No | No |
+| Voltage-clamp gating (Boltzmann / GHK G-V, h_inf & Window Current) | Yes | No | No | No |
+| Tail, recovery & use-dependent kinetics | Yes | No | No | No |
+| Non-stationary fluctuation & single-channel dwell analysis | Yes (variance-mean + 50% dead-time idealization) | No | No | No |
+| Paired reference / blocker trace subtraction | Yes (GUI + batch token/CSV pairing) | No | No | No |
 | Cross-file averaging | Yes | No | No | No |
 | Batch processing | Yes (GUI + headless pipeline) | Scriptable (`stfio`) | Yes (sequential in-GUI Batch Mode) | Scripted |
 

@@ -117,7 +117,7 @@ containing the software version, input files, and full pipeline configuration.
 
 ## Analysis Capabilities
 
-Synaptipy provides 16 built-in analysis routines covering passive membrane properties, action potential characterisation, firing dynamics, synaptic event detection, and evoked responses - organised into five core module tabs alongside 7 registered signal-preprocessing stages for batch and CLI parity. Each routine is available interactively in the graphical interface and as a composable unit in the batch processing pipeline.
+Synaptipy provides 21 built-in analysis routines covering passive membrane properties, action potential characterisation, firing dynamics, synaptic event detection, evoked responses, and voltage-clamp ion-channel biophysics and pharmacology - organised into six core module tabs alongside 8 registered signal-preprocessing stages for batch and CLI parity. Each routine is available interactively in the graphical interface and as a composable unit in the batch processing pipeline.
 
 ### Tab 1: Intrinsic Properties
 
@@ -150,11 +150,19 @@ Synaptipy provides 16 built-in analysis routines covering passive membrane prope
 - **Paired-Pulse Ratio** - N-pulse stimulus-evoked PPR (`Window Peak`, `Events (Threshold)`, or `Events (Template)`) with iterative cumulative residual decay subtraction (Thanawala & Regehr, 2013), 3 baseline modes, `AnalysePPR` Symlet-4 wavelet + Tukey bisquare bi-exponential stimulus-artifact subtraction (with per-sweep least-squares access-resistance rescaling and optional Pass-2 pre-onset residual refinement), independent spike/event separation, and full per-event kinetics and fitted AUC. This is the GUI-accessible PPR analysis (Tab 5); there is no standalone PPR in Tab 4 (Synaptic Events).
 - **Stimulus Train** - measures multi-event and primary per-pulse response amplitudes across a multi-pulse stimulus train (`Window Peak`, `Events (Threshold)`, or `Events (Template)`), normalises each pulse to R1, computes `steady_state_ratio`, classifies short-term plasticity (`facilitation`, `depression`, `biphasic`, or `none`), and supports 3 baseline modes, fitted-curve AUC integration, `AnalysePPR` stimulus-artifact subtraction, and independent spike/event separation
 
+### Tab 6: Ion Channels
+
+- **Activation (I-V & G-V)** - multi-sweep voltage-clamp peak or steady-state current-voltage and chord conductance-voltage extraction with automatic command-voltage resolution (recorded voltage channel, embedded DAC epochs, or manual step schedule), LJP and residual series-resistance voltage-drop correction, capacitance normalisation (`pA/pF`, `nS/pF`), subthreshold linear or P/N leak subtraction, single/double Boltzmann and Boltzmann-GHK (`Ca2+` / rectifying permeability) fits, and optional per-step activation/inactivation time-constant (`mono_decay`, `bi_decay`, `hh_mph`) profiles
+- **Inactivation (h_inf & Window)** - two-pulse conditioning steady-state availability ($I / I_{\max}$) fitting with optional non-inactivating pedestal ($C$) and double-Boltzmann components, paired with automatic or manual activation $m_{\infty}(V)$ overlay to compute tonic window-current peak voltage and integrated overlap area
+- **Dynamic Kinetics** - voltage-clamp tail-current analysis (constant-tail instantaneous G-V or variable-tail deactivation $\tau_{\text{deact}}(V)$), two-pulse recovery from inactivation ($I_2 / I_1$ vs. $\Delta t$ with automatic inter-pulse command tracking and mono- or bi-exponential fits), and repetitive-pulse use-dependent block ($I_n / I_1$ accumulation profiles)
+- **Voltage Ramp (Continuous I-V & G-V)** - sample-wise continuous ramp current-voltage and chord conductance-voltage extraction with subthreshold linear leak subtraction, reversal-potential interpolation, inward/outward peak detection, and Boltzmann G-V fitting
+- **Unitary & Pharmacology** - sweep-diary time-course tracking (`I(t)` across drug wash-in/wash-out with 4-parameter Hill $\text{IC}_{50}$ / $\text{EC}_{50}$ dose-response fitting), non-stationary fluctuation analysis ($\sigma^2(I) = i I - I^2/N + \sigma_0^2$ estimating unitary current $i$, channel count $N$, and $P_{o,\max}$), and single-channel patch analysis (all-points Gaussian mixture histogram, Colquhoun-Sigworth 50% threshold crossing idealization with filter dead-time rejection, and Sigworth-Sine log-binned dwell-time $\tau_{\text{open}}$ / $\tau_{\text{closed}}$ estimation)
+
 ---
 
 ## Visualization
 
-Trace rendering is implemented via PyQtGraph's CPU-vectorized native raster engine by default for cross-platform stability; optional hardware-accelerated OpenGL rendering can be enabled under **Edit > Preferences > Performance**. The interface comprises a tree-based multi-file explorer with synchronized trial navigation and per-channel amplitude scaling. View-range management, zooming, and panning are performed explicitly via mouse interactions. Popup plots are generated for I-V curves, F-I curves, phase planes, and inter-spike interval distributions.
+Trace rendering is implemented via PyQtGraph's CPU-vectorized native raster engine by default for cross-platform stability; optional hardware-accelerated OpenGL rendering can be enabled under **Edit > Preferences > Performance**. The interface comprises a tree-based multi-file explorer with synchronized trial navigation and per-channel amplitude scaling. View-range management, zooming, and panning are performed explicitly via mouse interactions. Popup plots are generated for I-V and G-V curves, steady-state inactivation and window-current overlays, kinetic time-constant and recovery profiles, non-stationary variance-mean parabolas, single-channel histograms, F-I curves, phase planes, and inter-spike interval distributions.
 
 ### Cross-file trial averaging
 
@@ -164,7 +172,7 @@ The Explorer tab implements grand-average construction across multiple files and
 
 ## Batch Processing
 
-The batch processing engine implements a composable pipeline architecture in which registered analysis routines are chained sequentially. Analysis operations execute in a background worker thread; the graphical interface remains responsive during execution. Recording metadata (sampling rate, gain, acquisition datetime) are extracted automatically. Results are exported to CSV in wide format (scalar metrics), tidy long format, relational per-event tables (`<stem>_events.csv` containing `Entity_Type`, per-event peak, baseline, raw and fitted amplitudes, stimulus-to-peak and onset-to-peak latencies, 10-90% rise, tau rise, 90-10% decay, tau decay, FWHM, AUC, and charge), separated action-potential tables (`<stem>_spikes.csv`), and spike/artifact-subtracted trace files (`<stem>_cleaned_trace.csv`); all tabular outputs are compatible with Python/Pandas, R, GraphPad Prism, and MATLAB. NWB 2.x export includes icephys sweep tables, a three-step stimulus reconstruction fallback, and `/processing/analysis` `DynamicTable` containers storing scalar metrics, per-event synaptic kinetic arrays, and separated `{channel}_{analysis}_spikes` tables for FAIR-compliant data archival.
+The batch processing engine implements a composable pipeline architecture in which registered analysis routines and preprocessors (including paired control/blocker `reference_subtraction`) are chained sequentially. Analysis operations execute in a background worker thread; the graphical interface remains responsive during execution. Recording metadata (sampling rate, gain, acquisition datetime) are extracted automatically. Results are exported to CSV in wide format (scalar metrics), tidy long format, relational per-event tables (`<stem>_events.csv` containing `Entity_Type`, per-event peak, baseline, raw and fitted amplitudes, stimulus-to-peak and onset-to-peak latencies, 10-90% rise, tau rise, 90-10% decay, tau decay, FWHM, AUC, and charge), derived gating/diary/dwell curve tables (`<stem>_curves.csv`), separated action-potential tables (`<stem>_spikes.csv`), and spike/artifact-subtracted trace files (`<stem>_cleaned_trace.csv`); all tabular outputs are compatible with Python/Pandas, R, GraphPad Prism, and MATLAB. NWB 2.x export includes icephys sweep tables, a three-step stimulus reconstruction fallback, and `/processing/analysis` `DynamicTable` containers storing scalar metrics, per-event synaptic kinetic arrays, derived gating curve and single-channel dwell-time vectors, and separated `{channel}_{analysis}_spikes` tables for FAIR-compliant data archival.
 
 ---
 
@@ -199,7 +207,7 @@ Synaptipy exports raw traces and analysis results to [Neurodata Without Borders 
 - Raw electrophysiology traces pre-scaled to SI base units (`volts` / `amperes`, `conversion=1.0`) and stored as `CurrentClampSeries` / `VoltageClampSeries`
 - Sweep-level organisation via `IntracellularRecordingsTable`, `SimultaneousRecordingsTable`, and `SequentialRecordingsTable` (NWB 2.x icephys hierarchy)
 - Stimulus waveform reconstruction from ABF step and linear ramp (`nEpochType == 2`) epoch metadata when the command channel is absent; a three-step fallback (raw channel -> synthetic reconstruction -> `stimulus=None` with a warning) preserves NWB conformance
-- Scalar analysis metrics written as a `scalar_metrics` `DynamicTable` alongside discrete event `DynamicTable` objects inside `/processing/analysis`, plus preprocessing provenance in `/processing/preprocessing`
+- Scalar analysis metrics written as a `scalar_metrics` `DynamicTable` alongside discrete event, gating curve, variance-mean, and single-channel dwell-time `DynamicTable` objects inside `/processing/analysis`, plus preprocessing provenance in `/processing/preprocessing`
 - Electrode metadata and session provenance fields (including temperature, liquid junction potential offset, and digital filter provenance in session `notes`)
 
 ---
@@ -342,9 +350,13 @@ in the documentation for a complete annotated bibliography.
 - Savitzky A & Golay MJE (1964). *Anal Chem* 36:1627-1639. [doi:10.1021/ac60214a047](https://doi.org/10.1021/ac60214a047) - Savitzky-Golay smoothing
 - Welch PD (1967). *IEEE Trans Audio Electroacoust* 15:70-73. [doi:10.1109/TAU.1967.1161901](https://doi.org/10.1109/TAU.1967.1161901) - Welch PSD / line noise detection
 
-**Electrode corrections:**
+**Electrode corrections and ion-channel biophysics:**
 - Barry PH & Lynch JW (1991). *J Membr Biol* 121:101-117. [doi:10.1007/BF01870526](https://doi.org/10.1007/BF01870526) - liquid junction potential correction
 - Armstrong CM & Bezanilla F (1977). *J Gen Physiol* 70:567-590. [doi:10.1085/jgp.70.5.567](https://doi.org/10.1085/jgp.70.5.567) - P/N leak subtraction protocol
+- Hodgkin AL & Katz B (1949). *J Physiol* 108:37-77. [doi:10.1113/jphysiol.1949.sp004310](https://doi.org/10.1113/jphysiol.1949.sp004310) - Goldman-Hodgkin-Katz constant-field electrodiffusion
+- Sigworth FJ (1980). *J Physiol* 307:97-129. [doi:10.1113/jphysiol.1980.sp013426](https://doi.org/10.1113/jphysiol.1980.sp013426) - non-stationary fluctuation analysis
+- Colquhoun D & Sakmann B (1985). *J Physiol* 369:501-557. [doi:10.1113/jphysiol.1985.sp015912](https://doi.org/10.1113/jphysiol.1985.sp015912) - 50% threshold single-channel idealization and dead-time resolution
+- Sigworth FJ & Sine SM (1987). *Biophys J* 52:1047-1054. [doi:10.1016/S0006-3495(87)83298-8](https://doi.org/10.1016/S0006-3495(87)83298-8) - logarithmic dwell-time histogram transformation
 
 ---
 

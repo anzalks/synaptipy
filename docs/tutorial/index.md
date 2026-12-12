@@ -22,6 +22,7 @@ display-only "Plot Selected Trials" value), and **Mark Current Trial** requires
 1. [The Explorer Tab](#1-the-explorer-tab)
    - [1.6 Protocol Map](#16-protocol-map)
 2. [Signal Preprocessing](#2-signal-preprocessing)
+   - [2.6 Reference / Blocker Subtraction](#26-reference--blocker-subtraction)
 3. [The Analyser Tab](#3-the-analyser-tab)
    - [3.6 Adding Your Own Analysis Tab](#36-adding-your-own-analysis-tab)
 4. [Analysis Modules: Detailed Reference](#4-analysis-modules-detailed-reference)
@@ -41,6 +42,11 @@ display-only "Plot Selected Trials" value), and **Mark Current Trial** requires
    - [4.14 Evoked](#414-evoked)
    - [4.15 Paired-Pulse Ratio (PPR)](#415-paired-pulse-ratio-ppr)
    - [4.16 Stimulus Train (STP)](#416-stimulus-train-stp)
+   - [4.17 Activation (I-V & G-V)](#417-activation-i-v--g-v)
+   - [4.18 Inactivation (h_inf & Window)](#418-inactivation-h_inf--window)
+   - [4.19 Dynamic Kinetics](#419-dynamic-kinetics)
+   - [4.20 Voltage Ramp (Continuous I-V & G-V)](#420-voltage-ramp-continuous-i-v--g-v)
+   - [4.21 Unitary & Pharmacology](#421-unitary--pharmacology)
 5. [Batch Processing](#5-batch-processing)
 6. [The Exporter Tab](#6-the-exporter-tab)
 7. [Preferences and Customization](#7-preferences-and-customization)
@@ -149,11 +155,14 @@ acquisition file does not carry enough trustworthy command or stimulus metadata
 to identify the protocol automatically. Neo-loaded ABF command waveforms and
 explicitly labelled TTL timing traces appear as unverified contextual evidence
 in this dialog. Select that evidence to carry its recorded details into a new
-assignment, then choose and review the experimental family. The dialog maps
-one-based trial ranges and optional time windows to protocol families. It
-distinguishes an exclusive analysis segment from an overlapping contextual
-annotation, and records whether the provenance is manual, drawn, imported,
-recorded, or signal-only.
+assignment, then choose and review the experimental family (such as
+`current_step`, `voltage_step`, `voltage_ramp`, `paired_pulse`, `stimulus_train`,
+or `optogenetic`). The dialog maps one-based trial ranges and optional time
+windows to protocol families. For `current_step` and `voltage_step` families,
+optional manual per-trial command schedules (`mV` or `pA`) can be entered and
+marked reviewed. It distinguishes an exclusive analysis segment from an
+overlapping contextual annotation, and records whether the provenance is manual,
+drawn, imported, recorded, or signal-only.
 
 The tutorial capture above uses the bundled recording with a **reviewed manual
 current-step table**. It does not claim that the command waveform was imported.
@@ -271,13 +280,38 @@ mean, standard deviation, minimum, and maximum values for each condition. This
 lets you verify that preprocessing parameters produce the intended
 effect without introducing artefacts.
 
+### 2.6 Reference / Blocker Subtraction
+
+Pharmacological isolation of specific currents (for example, TTX-sensitive
+$I_{\text{Na}}$, 4-AP-sensitive $I_A$, or $\text{Cd}^{2+}$-sensitive
+$I_{\text{Ca}}$) and subtraction of agonist-free vehicle traces are performed as
+a global preprocessing step so any downstream analysis in the **Ion Channels**,
+**Synaptic Events**, **Evoked Responses**, or **Intrinsic Properties** tabs runs
+directly on the isolated difference signal $y_{\text{isolated}}(t) = y_{\text{control}}(t) - s \cdot y_{\text{ref}}(t)$.
+
+- **Interactive GUI (`Reference / Blocker Subtraction` group):** Select a loaded
+  analysis-set recording or browse to a partner file from disk, choose the
+  subtraction mode (`Sweep-by-Sweep` $y_k - s \cdot y_{\text{ref},k}$ when sweep
+  counts match, or `Reference Mean` $y_k - s \cdot \bar{y}_{\text{ref}}$), set
+  the scale factor $s$ (default `1.0`), and click **Apply Reference Subtraction**.
+  Sampling-rate and channel-unit mismatches are rejected before subtraction; if
+  trace lengths differ slightly, traces are truncated to the common overlap with
+  a logged warning.
+- **Headless / Batch (`reference_subtraction` preprocessor):** Pairs control and
+  blocker files by filename tokens (`control_token="ctrl"`,
+  `reference_token="ttx"`) or via a two-column CSV manifest
+  (`control_file,reference_file`). Matched blocker partner files are consumed
+  solely as reference waveforms and automatically excluded from standalone
+  downstream analysis rows so summary tables never mix subtracted currents with
+  raw blocker traces.
+
 ---
 
 ## 3. The Analyser Tab
 
 ![Analyser Tab](screenshots/analyser_tab.png)
 
-The central analysis engine. All 16 built-in analyses are organised across 5
+The central analysis engine. All 21 built-in analyses are organised across 6
 core module tabs and auto-built from registry metadata - parameter widgets,
 interactive plots, and result tables are generated automatically.
 
@@ -358,6 +392,7 @@ Each sub-tab provides:
 - **Phase Plane popup** - $dV/dt$ vs. $V$ with threshold circles and max-$dV/dt$ crosses.
 - **ISI Plot popup** - ISI number vs. ISI duration scatter.
 - **STP Profile popup** - Normalised amplitude ($R_n / R_1$) vs. pulse number.
+- **Ion Channels Gating & Kinetic popups** - Activation I-V and Boltzmann/GHK G-V curves, per-step $\tau(V)$ profiles, steady-state inactivation $h_{\infty}(V)$ with shaded Window Current $P_{\text{win}}(V)$ overlap, tail/recovery/use-dependence kinetic curves, continuous ramp I-V and G-V curves, wash-in diary and 4-parameter Hill dose-response fits, non-stationary variance-mean parabolas, and single-channel all-points Gaussian mixture + Sigworth-Sine log dwell-time histograms.
 
 ### 3.5 Session Summary
 
@@ -567,7 +602,7 @@ off and back on. Synaptipy reloads the plugin and the new tab appears in the
 Analyser without restarting the application:
 
 ```text
-Analyser -> Intrinsic Properties | Spike Analysis | Excitability | Synaptic Events | Evoked Responses | Synaptic Charge (AUC)
+Analyser -> Intrinsic Properties | Spike Analysis | Excitability | Synaptic Events | Evoked Responses | Ion Channels | Synaptic Charge (AUC)
 ```
 
 Load a voltage-clamp recording, select the current channel, and click
@@ -585,7 +620,7 @@ immediately.
   (Windows: `C:\Users\<YourUsername>\.synaptipy\logs\`).
 - **Multiple plugins** - place any number of `.py` files in `~/.synaptipy/plugins/`;
   each function decorated with `@AnalysisRegistry.register` creates an
-  independent tab after the five core pillars.
+  independent tab after the six core module tabs.
 - **Use any installed package** - your plugin can import SciPy, scikit-learn,
   or any library installed in the active Python environment.
 - **Template location** - the starter template is located at
@@ -601,17 +636,18 @@ immediately.
 > **Formal mathematics:** For publication-ready LaTeX derivations of every metric
 > computed below, see [Algorithmic Definitions](../algorithmic_definitions.md).
 
-All 16 built-in analyses are grouped into five module tabs matching the standard
-patch-clamp workflow from passive membrane characterisation through synaptic and
-evoked-response studies.
+All 21 built-in analyses are grouped into six module tabs matching the standard
+patch-clamp workflow from passive membrane characterisation through synaptic,
+evoked-response, and voltage-clamp ion-channel studies.
 
-| UI Module Tab | Built-in Analyses Covered (16 total) |
+| UI Module Tab | Built-in Analyses Covered (21 total) |
 |---------------|--------------------------------------|
 | **Intrinsic Properties** (`passive_properties`) | [4.1 Baseline / RMP](#41-baseline--rmp-analysis), [4.2 Input Resistance](#42-input-resistance-rin), [4.3 Tau](#43-tau-membrane-time-constant), [4.4 Sag Ratio](#44-sag-ratio-ih), [4.5 I-V Curve](#45-i-v-curve), [4.6 Capacitance](#46-capacitance) |
 | **Spike Analysis** (`single_spike`) | [4.7 Spike Detection](#47-spike-detection), [4.8 Phase Plane](#48-phase-plane-analysis) |
 | **Excitability** (`firing_dynamics`) | [4.9 Excitability (F-I Curve)](#49-excitability-f-i-curve), [4.10 Burst Analysis](#410-burst-analysis), [4.11 Spike Train Dynamics](#411-spike-train-dynamics) |
 | **Synaptic Events** (`synaptic_events`) | [4.12 Event Detection: Amplitude](#412-event-detection-amplitude), [4.13 Event Detection: Template](#413-event-detection-template) |
 | **Evoked Responses** (`evoked_responses`) | [4.14 Evoked](#414-evoked), [4.15 Paired-Pulse Ratio](#415-paired-pulse-ratio-ppr), [4.16 Stimulus Train (STP)](#416-stimulus-train-stp) |
+| **Ion Channels** (`ion_channels`) | [4.17 Activation (I-V & G-V)](#417-activation-i-v--g-v), [4.18 Inactivation (h_inf & Window)](#418-inactivation-h_inf--window), [4.19 Dynamic Kinetics](#419-dynamic-kinetics), [4.20 Voltage Ramp](#420-voltage-ramp-continuous-i-v--g-v), [4.21 Unitary & Pharmacology](#421-unitary--pharmacology) |
 
 ![Intrinsic Properties tab](screenshots/analyser_intrinsic_properties.png)
 
@@ -622,6 +658,8 @@ evoked-response studies.
 ![Synaptic Events tab](screenshots/analyser_synaptic_events.png)
 
 ![Evoked Responses tab](screenshots/analyser_evoked_responses.png)
+
+![Ion Channels tab](screenshots/analyser_ion_channels.png)
 
 ---
 
@@ -1312,6 +1350,207 @@ amplitude ($R_n / R_1$) vs. pulse number.
 
 ---
 
+### 4.17 Activation (I-V & G-V)
+
+![Ion Channels Activation interface](screenshots/analyser_ion_channels_activation.png)
+
+**Registry name**: `ion_activation` | **Tab label**: *Activation (I-V & G-V)*
+**Supported units**: Voltage-clamp current (`pA`, `nA`, `uA`, `A`) | **Optional secondary channel**: Digitized command voltage (`mV` / `V`)
+
+Extracts multi-sweep voltage-clamp current-voltage ($I$-$V$) and chord
+conductance-voltage ($G$-$V$) curves, fits single/double Boltzmann or
+Boltzmann-GHK activation models, and optionally measures per-step time constants
+$\tau(V)$.
+
+#### Parameters
+
+| Parameter | Key | Type | Description |
+|-----------|-----|------|-------------|
+| Response Mode | `measure_mode` | choice | `inward_peak` (default), `outward_peak`, `steady_state_mean`, or `abs_peak` |
+| Baseline Start / End (s) | `baseline_start_s`, `baseline_end_s` | float (s) | Holding-current baseline window (defaults `0.0` - `0.02`) |
+| Step Start / End (s) | `response_start_s`, `response_end_s` | float (s) | Voltage-step evaluation window (defaults `0.025` - `0.10`) |
+| Cap. Blanking (ms) | `artifact_blanking_ms` | float (ms) | Post-onset capacitive transient blanking (default `0.25`) |
+| V_cmd Source | `v_cmd_source` | choice | `auto` (Recorded V Channel -> Embedded DAC Epochs -> Manual), `secondary_channel`, `dac_protocol`, or `manual` |
+| Normalize by Cm (pA/pF) | `normalize_cm`, `cm_pf` | bool / float | Normalise current (`pA/pF`) and conductance (`nS/pF`) by cell capacitance $C_m$ |
+| Correct Residual Rs Drop | `apply_rs_correction`, `rs_mohm`, `rs_comp_pct` | bool / float | Apply $V_{\text{corr}} = V_{\text{cmd}} - \text{LJP} - I R_s (1 - \%/100)$ and flag clamp escape (`> 5 mV`) |
+| Manual Start / Step V (mV) | `start_v_mv`, `step_v_mv` | float (mV) | Fallback command step schedule (defaults `-80.0`, `+10.0`) |
+| Leak Subtraction | `leak_mode` | choice | `none`, `linear_subthreshold` (`leak_v_min_mv` to `leak_v_max_mv`), or `pn_subpulse` (`pn_sub_sweeps`, `pn_scale`) |
+| E_rev Estimation | `e_rev_mode`, `fixed_e_rev_mv` | choice / float | `auto_zero_crossing` above peak activation voltage or `fixed_nernst` (default `65.0 mV`) |
+| Activation Fit Model | `fit_model` | choice | `single_boltzmann`, `double_boltzmann`, or `boltzmann_ghk` (`ghk_valence`, `ghk_c_in_mm`, `ghk_c_out_mm`) |
+| Fit V Min / Max (mV) | `fit_v_min_mv`, `fit_v_max_mv` | float (mV) | Voltage range included in $G$-$V$ fit (defaults `-120.0` to `45.0`) to exclude voltage-escape or pore-block roll-off |
+| Fit Step Kinetics Tau(V) | `fit_step_kinetics`, `kinetic_model`, `hh_power` | bool / choice / int | Optional per-sweep step fit (`mono_decay`, `bi_decay`, or Hodgkin-Huxley $m^p h$ `hh_mph`) |
+
+#### Methods
+
+1. Resolve per-sweep command potentials $V_k$, subtract holding baseline and optional subthreshold linear or $P/N$ leak current, and apply LJP plus residual $R_s$ voltage-drop correction.
+2. Estimate reversal potential $E_{\text{rev}}$ (ascending zero-crossing beyond peak inward activation or user-specified Nernst value) and compute chord conductance $G(V_k) = I_k / (V_k - E_{\text{rev}})$ with a $\pm 2.0\text{ mV}$ singularity dead-band around $E_{\text{rev}}$.
+3. Fit the chosen Boltzmann or constant-field Boltzmann-GHK permeability model over `[fit_v_min_mv, fit_v_max_mv]`, caching `(v_half_mv, k_mv)` in the Analyser for downstream Window Current overlays.
+
+#### Results
+
+`v_half_mv`, `k_mv`, `g_max_ns` (or `p_max` for `boltzmann_ghk`; `v_half_1_mv`, `k_1_mv`, `fraction_1`, `v_half_2_mv`, `k_2_mv` for `double_boltzmann`), `e_rev_mv`, `peak_current`, `peak_voltage_mv`, `max_rs_error_mv`, `clamp_escape_flag`, `r_squared`, `voltage_steps_mv`, `current_responses`, `conductance_values`
+
+#### Visualization
+
+Step evaluation window highlighted on the main trace; floating **Activation I-V Curve** and **Activation G-V Curve** popups displaying fitted curves, vertical `[fit_v_min_mv, fit_v_max_mv]` boundary markers, and biophysical parameter badges (plus **Step Kinetics Tau-V** when `fit_step_kinetics=True`).
+
+![Ion Channels Activation G-V popup](screenshots/analyser_ion_channels_activation_popup.png)
+
+---
+
+### 4.18 Inactivation (h_inf & Window)
+
+![Ion Channels Inactivation interface](screenshots/analyser_ion_channels_inactivation.png)
+
+**Registry name**: `ion_inactivation` | **Tab label**: *Inactivation (h_inf & Window)*
+**Supported units**: Voltage-clamp current (`pA`, `nA`, `uA`, `A`) | **Optional secondary channel**: Digitized command voltage (`mV` / `V`)
+
+Quantifies steady-state channel availability $h_{\infty}(V_{\text{pre}}) = I_{\text{test}} / I_{\text{test},\max}$ across a two-pulse conditioning protocol and optionally overlays activation $m_{\infty}(V)$ to measure the persistent tonic Window Current overlap.
+
+#### Parameters
+
+| Parameter | Key | Type | Description |
+|-----------|-----|------|-------------|
+| Test Peak Polarity | `measure_mode` | choice | `inward_peak` (default), `outward_peak`, or `abs_peak` |
+| Prepulse Start / End (s) | `prepulse_start_s`, `prepulse_end_s` | float (s) | Conditioning prepulse window used to read $V_{\text{pre}}$ (defaults `0.025` - `0.22`) |
+| Test Pulse Start / End (s) | `test_start_s`, `test_end_s` | float (s) | Fixed-voltage test pulse window used to measure $I_{\text{test}}$ (defaults `0.222` - `0.26`) |
+| Inactivation Model | `fit_model` | choice | `single_boltzmann` or `double_boltzmann` |
+| Fit Non-Inactivating Pedestal | `allow_pedestal` | bool | Fit persistent pedestal $C \in [0, 1)$ in $h_{\infty}(V) = C + (1 - C)/[1 + \exp((V - V_{0.5})/k)]$ (default `True`) |
+| Overlay Window Current | `show_window_current` | bool | Compute and shade $P_{\text{win}}(V) = m_{\infty}(V)\cdot h_{\infty}(V)$ (default `False`) |
+| Auto-Sync Cached Activation Fit | `use_cached_activation` | bool | Pull $(V_{0.5,\text{act}}, k_{\text{act}})$ automatically from the most recent `ion_activation` run (default `True`) |
+| Activation V_0.5 / Slope k (mV) | `act_v_half_mv`, `act_k_mv` | float (mV) | Manual activation parameters when `use_cached_activation=False` (defaults `-20.0`, `6.0`) |
+
+#### Methods
+
+1. Measure baseline-subtracted peak current $I_{\text{test},k}$ inside `[test_start_s + blanking, test_end_s]` for each conditioning prepulse potential $V_{\text{pre},k}$.
+2. Normalise availability $h_k = I_{\text{test},k} / \max(I_{\text{test}})$ and fit the inactivation Boltzmann model.
+3. When `show_window_current=True` (or when `ion_activation` and `ion_inactivation` run in the same batch pipeline on matching cell files), evaluate $P_{\text{win}}(V)$ across the overlap grid and integrate transient gating overlap to locate `window_peak_v_mv` and `window_area_mv`.
+
+#### Results
+
+`v_half_mv`, `k_mv`, `c_pedestal`, `r_squared`, `window_peak_v_mv`, `window_peak_prob`, `window_area_mv`, `prepulse_voltages_mv`, `test_currents`, `availability_h`
+
+#### Visualization
+
+Test-pulse evaluation overlay on the main trace; floating **Inactivation Test Current** and **Steady-State Inactivation (h_inf)** popups (including dashed green $m_{\infty}(V)$ curve and shaded orange $P_{\text{win}}(V)$ overlap region when `show_window_current=True`).
+
+![Ion Channels Inactivation Window Current popup](screenshots/analyser_ion_channels_inactivation_popup.png)
+
+---
+
+### 4.19 Dynamic Kinetics
+
+![Ion Channels Dynamic Kinetics interface](screenshots/analyser_ion_channels_dynamic_kinetics.png)
+
+**Registry name**: `ion_dynamic_kinetics` | **Tab label**: *Dynamic Kinetics*
+**Supported units**: Voltage-clamp current (`pA`, `nA`, `uA`, `A`) | **Optional secondary channel**: Digitized command voltage (`mV` / `V`)
+
+Consolidates three time- and frequency-dependent voltage-clamp protocols under a single selector (`protocol_mode`): tail-current analysis, two-pulse recovery from inactivation, and repetitive-train use-dependent block.
+
+#### Parameters
+
+| Parameter | Key | Type | Description |
+|-----------|-----|------|-------------|
+| Kinetic Protocol | `protocol_mode` | choice | `tail_currents` (default), `recovery_inactivation`, or `use_dependence` |
+| Tail Sub-Mode | `tail_mode` | choice | `constant_tail_gv` (instantaneous tail amplitude vs. step $V$, Boltzmann G-V) or `variable_tail_deact` (exponential tail decay $\tau_{\text{deact}}(V_{\text{tail}})$) |
+| Auto-Track Pulse-2 Onset | `auto_track_pulses` | bool | Detect shifting Pulse-2 onsets per sweep automatically from DAC epochs or recorded command transitions (default `True`) |
+| Recovery Fit | `recovery_fit_model` | choice | `mono_exp` or `bi_exp` fit to $I_2 / I_1(\Delta t) = 1 - \sum A_i \exp(-\Delta t / \tau_i)$ |
+| Pulse Train Layout | `train_layout` | choice | `auto`, `one_pulse_per_sweep`, or `intra_sweep_train` (`train_start_s`, `train_freq_hz`, `train_pulse_dur_s`, `train_pulse_count`) |
+
+#### Methods
+
+- **`tail_currents`:** Measures post-step tail amplitude (`constant_tail_gv`, avoiding driving-force nonlinearity near $E_{\text{rev}}$) or fits exponential tail relaxation $\tau_{\text{deact}}(V_{\text{tail}})$ (`variable_tail_deact`).
+- **`recovery_inactivation`:** Tracks $P_1$ and variable-delay $P_2(\Delta t_k)$ windows across sweeps and fits mono- or bi-exponential recovery time constants ($\tau_{\text{rec}}$ or $\tau_{\text{fast}}, \tau_{\text{slow}}$).
+- **`use_dependence`:** Measures peak amplitude $I_n$ across an $N$-pulse stimulus train, normalises $I_n / I_1$, and computes steady-state block percentage $100 \cdot (1 - I_N / I_1)$ and exponential onset rate $\tau_{\text{block,pulses}}$.
+
+#### Results
+
+`v_half_mv`, `k_mv` (`constant_tail_gv`); `tau_deact_mean_ms`, `tau_deact_min_ms`, `tau_deact_max_ms` (`variable_tail_deact`); `tau_rec_ms` or `tau_rec_fast_ms`, `tau_rec_slow_ms`, `fast_fraction` (`recovery_inactivation`); `use_dep_steady_state_ratio`, `use_dep_block_pct`, `tau_block_pulses` (`use_dependence`); `r_squared`
+
+#### Visualization
+
+Evaluated tail or pulse windows highlighted on the main trace; floating **Dynamic Gating Curve** and **Dynamic Amplitude Profile** popups with fitted curves and kinetic summary badges.
+
+![Ion Channels Dynamic Kinetics popup](screenshots/analyser_ion_channels_dynamic_kinetics_popup.png)
+
+---
+
+### 4.20 Voltage Ramp (Continuous I-V & G-V)
+
+![Ion Channels Voltage Ramp interface](screenshots/analyser_ion_channels_voltage_ramp.png)
+
+**Registry name**: `ion_voltage_ramp` | **Tab label**: *Voltage Ramp (Continuous I-V & G-V)*
+**Supported units**: Voltage-clamp current (`pA`, `nA`, `uA`, `A`) | **Optional secondary channel**: Digitized command voltage (`mV` / `V`)
+
+Maps continuous linear voltage-ramp currents $I(t)$ against instantaneous membrane potential $V(t)$ to extract continuous $I$-$V$ and chord $G$-$V$ profiles without requiring discrete multi-step families.
+
+#### Parameters
+
+| Parameter | Key | Type | Description |
+|-----------|-----|------|-------------|
+| Holding Baseline Start / End (s) | `baseline_start_s`, `baseline_end_s` | float (s) | Pre-ramp holding baseline window (defaults `0.0` - `0.05`) |
+| Ramp Start / End (s) | `ramp_start_s`, `ramp_end_s` | float (s) | Linear voltage-ramp segment boundaries (defaults `0.10` - `1.10`) |
+| Step-Edge Blanking (ms) | `artifact_blanking_ms` | float (ms) | Blanking after ramp onset to skip step-to-ramp capacitive charging (default `1.0`) |
+| Manual Ramp Start / End V (mV) | `ramp_v_start_mv`, `ramp_v_end_mv` | float (mV) | Fallback linear ramp command endpoints (defaults `-100.0` to `+80.0`) |
+| Leak Subtraction | `leak_mode`, `leak_v_min_mv`, `leak_v_max_mv` | choice / float | Optional `linear_subthreshold` ohmic leak subtraction over subthreshold ramp voltages |
+| Fit Boltzmann to Ramp G-V | `fit_boltzmann_on_ramp` | bool | Fit a single Boltzmann activation curve to the binned continuous $G(V)$ profile (default `True`) |
+
+#### Methods
+
+1. Average eligible sweeps (or analyse a single ramp sweep), resolve continuous $V(t)$ across `[ramp_start_s + blanking, ramp_end_s]`, and apply optional LJP, residual $R_s$, $C_m$ density, and subthreshold linear leak corrections.
+2. Locate inward and outward current extrema, interpolate $E_{\text{rev}}$, compute $G(V) = I(V)/(V - E_{\text{rev}})$ outside the $\pm 2.0\text{ mV}$ reversal dead-band, and fit Boltzmann parameters when enabled.
+
+#### Results
+
+`e_rev_mv`, `inward_peak`, `inward_peak_v_mv`, `outward_peak`, `outward_peak_v_mv`, `v_half_mv`, `k_mv`, `g_max_ns`, `r_squared`, `ramp_voltage_mv`, `ramp_current`, `ramp_conductance`
+
+#### Visualization
+
+Ramp segment highlighted on the main trace; floating continuous-line **Ramp I-V Curve** and **Ramp G-V Curve** popups with Boltzmann fit overlay.
+
+![Ion Channels Voltage Ramp popup](screenshots/analyser_ion_channels_voltage_ramp_popup.png)
+
+---
+
+### 4.21 Unitary & Pharmacology
+
+![Ion Channels Unitary and Pharmacology interface](screenshots/analyser_ion_channels_unitary_pharmacology.png)
+
+**Registry name**: `ion_unitary_pharmacology` | **Tab label**: *Unitary & Pharmacology*
+**Supported units**: Voltage-clamp current (`pA`, `nA`, `uA`, `A`)
+
+Provides three fluctuation, single-channel, and pharmacological analyses (`sub_mode`): sweep-diary wash-in/wash-out tracking with 4-parameter Hill dose-response fitting, non-stationary fluctuation analysis (NSFA), and excised/cell-attached single-channel patch idealization.
+
+#### Parameters
+
+| Parameter | Key | Type | Description |
+|-----------|-----|------|-------------|
+| Analysis Sub-Mode | `sub_mode` | choice | `wash_in_diary_hill` (default), `nonstationary_noise`, or `single_channel_patch` |
+| Dose Epochs (uM:sweeps) | `dose_epochs` | str | Optional concentration-to-sweep specification (e.g. `'0:1-5, 0.3:6-10, 1:11-15, 10:16-20'`) for 4-parameter Hill $\text{IC}_{50}$ / $\text{EC}_{50}$ fitting |
+| Variance-Mean Bins | `nsfa_bins` | int | Amplitude bins for NSFA $\sigma^2(I)$ vs. $I$ parabola fitting (default `35`) |
+| Step / Patch V & E_rev (mV) | `patch_voltage_mv`, `fixed_e_rev_mv` | float (mV) | Clamp and reversal potentials used to convert unitary current $i$ (`pA`) to unitary conductance $\gamma$ (`pS`) |
+| Opening Polarity | `channel_polarity` | choice | `inward` (negative openings, default) or `outward` (positive openings) |
+| Max Simultaneous Open Levels | `max_open_levels` | int | Maximum simultaneous open channel levels $K \in \{1, 2, 3\}$ for Gaussian mixture fitting (default `1`) |
+| Filter -3 dB Cutoff (Hz) | `filter_cutoff_hz` | float (Hz) | Low-pass filter `-3 dB` cutoff $f_c$ determining minimum resolvable dead time $t_d = 0.1787 / f_c$ (default `2000.0`) |
+
+#### Methods
+
+- **`wash_in_diary_hill`:** Extracts response amplitude $I(t_{\text{sweep}})$ across `Channel.t_starts` (or `sweep_interval_s`); when `dose_epochs` is supplied, averages steady-state epochs per concentration, normalises to control (`0 uM`), and fits $Y(C) = Y_{\min} + (Y_{\max} - Y_{\min}) / [1 + (C / \text{IC}_{50})^{n_H}]$.
+- **`nonstationary_noise`:** Computes the ensemble mean $\bar{I}(t)$ and pairwise difference variance $\sigma^2(t) = \frac{1}{2(M-1)}\sum_{k=1}^{M-1}[y_{k+1}(t) - y_k(t)]^2$ (cancelling linear rundown across $M$ sweeps), bins $\sigma^2$ against $|\bar{I}|$, and fits Sigworth's parabola $\sigma^2(I) = i I - I^2 / N + \sigma_0^2$.
+- **`single_channel_patch`:** Fits a $(K+1)$-component 1-D Gaussian mixture to the all-points amplitude histogram via deterministic EM, idealizes state transitions at 50% half-amplitude thresholds with Colquhoun-Sigworth filter dead-time ($t_d$) brief-event rejection, and computes open probability $P_o$ plus Sigworth-Sine log-binned open and closed dwell-time constants ($\tau_{\text{open}}$, $\tau_{\text{closed}}$).
+
+#### Results
+
+`diary_initial`, `diary_final`, `diary_change_pct`, `ic50_um`, `hill_n` (`wash_in_diary_hill`); `unitary_current_pa`, `unitary_conductance_ps`, `channel_count_n`, `max_open_prob`, `baseline_variance_pa2` (`nonstationary_noise`); `open_probability_po`, `tau_open_ms`, `tau_closed_ms`, `n_openings`, `dead_time_ms` (`single_channel_patch`); `r_squared`
+
+#### Visualization
+
+In `single_channel_patch` mode, the idealized step-transition waveform overlays directly onto the raw patch current trace; floating **Primary Unitary / Diary Plot** and **Companion Hill / Dwell / Variance Plot** popups render sweep diaries, Hill curves, NSFA variance-mean parabolas, all-points Gaussian mixture histograms, and Sigworth-Sine log dwell-time histograms.
+
+![Ion Channels Unitary histogram popup](screenshots/analyser_ion_channels_unitary_pharmacology_popup.png)
+
+---
+
 ## 5. Batch Processing
 
 ### 5.1 Overview
@@ -1351,10 +1590,10 @@ Click **"Run Batch"** in the Analyser tab toolbar. The dialog shows:
    - *First Trial* - analysis runs on trial 0 only.
    - *Specific Trial* - pick a 0-based trial index.
    - *Selected Trials* / *Selected Trials Average* - subset of trials parsed from a selection string (e.g. `"0, 2-4"`).
-   - *Channel Set* - pass the full list of trials to multi-sweep functions (`iv_curve_analysis`, `excitability_analysis`, `rmp_analysis`).
+   - *Channel Set* - pass the full list of trials to multi-sweep functions (`iv_curve_analysis`, `excitability_analysis`, `rmp_analysis`, and the five `ion_*` voltage-clamp routines).
 3. Configure **Parameters** with auto-generated widgets driven by
    `ui_params` in the registry metadata.
-4. Optionally prepend **Preprocessing Steps** (`baseline_subtraction`, `lowpass_filter`, `highpass_filter`, `bandpass_filter`, `notch_filter`, `comb_filter`, `detrend_filter`).
+4. Optionally prepend **Preprocessing Steps** (`baseline_subtraction`, `lowpass_filter`, `highpass_filter`, `bandpass_filter`, `notch_filter`, `comb_filter`, `detrend_filter`, `reference_subtraction`).
    Preprocessing modifies the data context for all subsequent analysis steps
    in the same channel.
 
@@ -1409,6 +1648,11 @@ Examples by analysis module:
 | `capacitance_analysis` | `capacitance_pf`, `tau_ms`, `rin_mohm`, `rs_cc_mohm` / `series_resistance_mohm` |
 | `optogenetic_sync` | `optical_latency_ms`, `response_probability`, `spike_jitter_ms`, `mean_response_amplitude` |
 | `stimulus_train_stp` | `pulse_count`, `r1_amplitude`, `steady_state_ratio`, `stp_type`, `R2/R1` |
+| `ion_activation` | `v_half_mv`, `k_mv`, `g_max_ns`, `e_rev_mv`, `peak_current`, `max_rs_error_mv`, `clamp_escape_flag`, `r_squared` |
+| `ion_inactivation` | `v_half_mv`, `k_mv`, `c_pedestal`, `window_peak_v_mv`, `window_peak_prob`, `window_area_mv`, `r_squared` |
+| `ion_dynamic_kinetics` | `tau_deact_mean_ms`, `tau_rec_ms`, `use_dep_steady_state_ratio`, `use_dep_block_pct`, `r_squared` |
+| `ion_voltage_ramp` | `e_rev_mv`, `inward_peak`, `outward_peak`, `v_half_mv`, `k_mv`, `g_max_ns`, `r_squared` |
+| `ion_unitary_pharmacology` | `ic50_um`, `hill_n`, `unitary_current_pa`, `unitary_conductance_ps`, `channel_count_n`, `open_probability_po`, `tau_open_ms` |
 
 Dimensionless or abbreviated metrics also receive human-readable alias columns
 automatically (`coeff_of_variation` for `cv`, `local_cv2_holt` for `cv2`,
@@ -1437,7 +1681,7 @@ Click **"Export Results..."** to save:
 
 | Format | Extension | Notes |
 |--------|-----------|-------|
-| **CSV** | `.csv` | Comment header with batch metadata (`#`-prefixed lines), companion `<stem>_provenance.json`, and 10-significant-figure timestamps. Private columns stripped. |
+| **CSV** | `.csv` | Comment header with batch metadata (`#`-prefixed lines), companion `<stem>_provenance.json`, relational `<stem>_events.csv` / `<stem>_spikes.csv` / `<stem>_curves.csv` sidecars when applicable, and 10-significant-figure timestamps. Private columns stripped. |
 | **Excel** | `.xlsx` | Multi-sheet workbook (`Summary` + provenance metadata; requires `openpyxl`). Private columns stripped. |
 | **JSON** | `.json` | Array of records with `indent=2`. Arrays are preserved as lists for programmatic consumption. |
 
@@ -1504,11 +1748,12 @@ clean.to_csv("results.csv", index=False)
 
 ### 5.8 Pipeline Context and Preprocessing
 
-Seven preprocessing tasks are registered in `synaptipy.core.analysis.preprocessing`
+Eight preprocessing tasks are registered in `synaptipy.core.analysis.preprocessing`
 (`baseline_subtraction`, `lowpass_filter`, `highpass_filter`, `bandpass_filter`,
-`notch_filter`, `comb_filter`, and `detrend_filter`). When placed in a pipeline,
-each preprocessor transforms the signal in-order for all subsequent analysis
-steps on the *same channel* without leaking across channels or files:
+`notch_filter`, `comb_filter`, `detrend_filter`, and `reference_subtraction`).
+When placed in a pipeline, each preprocessor transforms the signal in-order for
+all subsequent analysis steps on the *same channel* without leaking across
+channels or files:
 
 1. `bandpass_filter` (preprocessing) - filters channel trace in context
 2. `spike_detection` - runs on the filtered trace
@@ -1555,8 +1800,9 @@ NWB/DANDI/Neo tools never double-scale values:
 
 Stimulus waveforms use a 3-step fallback (digitized command channel, synthetic
 ABF step + linear ramp reconstruction from `EpochSections`, or `stimulus=None`
-with response warning). Batch scalar results and discrete event arrays are
-embedded in `/processing/analysis` (`scalar_metrics` and `{chan}_{analysis}`
+with response warning). Batch scalar results, discrete synaptic event arrays,
+and derived gating curve or single-channel dwell-time vectors are embedded in
+`/processing/analysis` (`scalar_metrics` and `{chan}_{analysis}`
 `DynamicTable`s) and preprocessing provenance in `/processing/preprocessing`.
 See [NWB Export Mapping](../nwb_mapping.md) for full details.
 

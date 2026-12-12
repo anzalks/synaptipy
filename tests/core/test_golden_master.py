@@ -1235,3 +1235,265 @@ class TestGoldenMasterFullSuiteCoverage:
         )
         assert pharm.metrics["sub_mode_used"] == "wash_in_diary_hill"
         assert np.isfinite(pharm.metrics["control_amplitude_pa"])
+
+    def test_ion_channels_gating_and_reference_subtraction_golden_values(self):
+        """Golden master reference values for Reference/Blocker Subtraction, HH m^3*h, Double-Boltzmann, and GHK."""
+        from synaptipy.core.analysis.ion_channels.models import ghk_driving_term
+        from synaptipy.core.analysis.preprocessing import run_reference_subtraction_processor
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        fs = 20_000.0
+        t = np.arange(0.0, 0.14, 1.0 / fs)
+        step_m = (t >= 0.025) & (t < 0.115)
+        t_rel = np.clip(t - 0.025, 0.0, None)
+
+        # 1. Reference / Blocker Subtraction (Control - TTX) + Hodgkin-Huxley m^3*h step kinetics
+        v_steps = np.arange(-90.0, 45.0, 10.0)
+        ctrl_sweeps, ttx_sweeps, cmds = [], [], []
+        env_hh = (1.0 - np.exp(-t_rel / 0.0008)) ** 3 * np.exp(-t_rel / 0.0050)
+        env_pk = float(np.max(env_hh[step_m]))
+        for v_s in v_steps:
+            vc = np.full_like(t, -90.0)
+            vc[step_m] = v_s
+            leak_kv = np.where(step_m, 0.45 * (v_s + 80.0), 0.0)
+            g_na = 35.0 / (1.0 + np.exp((-26.0 - v_s) / 5.5))
+            i_na = np.where(step_m, (g_na * (v_s - 65.0)) * (env_hh / env_pk), 0.0)
+            ctrl_sweeps.append(i_na + leak_kv)
+            ttx_sweeps.append(leak_kv)
+            cmds.append(vc)
+
+        isolated = [
+            run_reference_subtraction_processor(
+                tr, t, fs, _reference_trials=ttx_sweeps, _trial_index=idx, method="sweep_by_sweep"
+            )
+            for idx, tr in enumerate(ctrl_sweeps)
+        ]
+        act_hh = AnalysisRegistry.execute(
+            "ion_activation",
+            isolated,
+            [t] * len(isolated),
+            fs,
+            _command_trials=cmds,
+            _command_units="mV",
+            measure_mode="inward_peak",
+            response_start_s=0.025,
+            response_end_s=0.110,
+            artifact_blanking_ms=0.0,
+            e_rev_mode="fixed_nernst",
+            fixed_e_rev_mv=65.0,
+            fit_step_kinetics=True,
+            kinetic_model="hh_mph",
+            hh_power=3,
+        )
+        assert pytest.approx(act_hh.metrics["g_max"], rel=1e-3) == 35.0
+        assert pytest.approx(act_hh.metrics["v_half_mv"], abs=0.05) == -26.0
+        assert pytest.approx(act_hh.metrics["slope_k_mv"], rel=1e-3) == 5.5
+        assert pytest.approx(act_hh.metrics["peak_step_tau_act_ms"], rel=2e-2) == 0.8
+        assert pytest.approx(act_hh.metrics["peak_step_tau_inact_ms"], rel=2e-2) == 5.0
+
+        # 2. Double-Boltzmann Activation + Boltzmann-GHK Ca2+ Activation
+        v_dbl = np.arange(-100.0, 55.0, 5.0)
+        dbl_sweeps, dbl_cmds = [], []
+        ghk_sweeps = []
+        for v_s in v_dbl:
+            vc = np.full_like(t, -100.0)
+            vc[step_m] = v_s
+            g_2 = 50.0 * (0.60 / (1.0 + np.exp((-42.0 - v_s) / 4.5)) + 0.40 / (1.0 + np.exp((-8.0 - v_s) / 8.0)))
+            dbl_sweeps.append(np.where(step_m, g_2 * (v_s - 60.0), 0.0))
+            p_open = 1.0 / (1.0 + np.exp((-12.0 - v_s) / 6.0))
+            drv = float(ghk_driving_term(np.array([v_s]), z_ion=2, c_in_mm=0.0001, c_out_mm=2.0)[0])
+            ghk_sweeps.append(np.where(step_m, 250.0 * p_open * drv, 0.0))
+            dbl_cmds.append(vc)
+
+        res_dbl = AnalysisRegistry.execute(
+            "ion_activation",
+            dbl_sweeps,
+            [t] * len(dbl_sweeps),
+            fs,
+            _command_trials=dbl_cmds,
+            _command_units="mV",
+            measure_mode="steady_state_mean",
+            response_start_s=0.025,
+            response_end_s=0.110,
+            e_rev_mode="fixed_nernst",
+            fixed_e_rev_mv=60.0,
+            fit_model="double_boltzmann",
+        )
+        assert pytest.approx(res_dbl.metrics["g_max"], rel=1e-2) == 50.0
+        assert res_dbl.metrics["boltzmann_r2"] > 0.999
+
+        res_ghk = AnalysisRegistry.execute(
+            "ion_activation",
+            ghk_sweeps,
+            [t] * len(ghk_sweeps),
+            fs,
+            _command_trials=dbl_cmds,
+            _command_units="mV",
+            measure_mode="inward_peak",
+            response_start_s=0.025,
+            response_end_s=0.110,
+            artifact_blanking_ms=0.0,
+            fit_model="boltzmann_ghk",
+            ghk_valence=2,
+            ghk_c_in_mm=0.0001,
+            ghk_c_out_mm=2.0,
+        )
+        assert pytest.approx(res_ghk.metrics["v_half_mv"], abs=0.2) == -12.0
+        assert pytest.approx(res_ghk.metrics["slope_k_mv"], rel=2e-2) == 6.0
+
+    def test_ion_channels_kinetics_and_unitary_submodes_golden_values(self):
+        """Golden master reference values for Tail, Recovery, Use-Dependence, Hill, NSFA, and Single-Channel."""
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        fs = 20_000.0
+        t = np.arange(0.0, 0.14, 1.0 / fs)
+        step_m = (t >= 0.025) & (t < 0.115)
+
+        # 3. Variable-Tail Deactivation, Command-Tracked Two-Pulse Recovery, and Use-Dependence
+        t_kin = np.arange(0.0, 0.28, 1.0 / fs)
+        v_tails = np.array([-120.0, -110.0, -100.0, -90.0, -80.0, -70.0])
+        tau_tails_ms = np.array([4.0, 6.0, 9.0, 14.0, 20.0, 28.0])
+        vt_sweeps, vt_cmds = [], []
+        m_act = (t_kin >= 0.025) & (t_kin < 0.085)
+        m_tl = (t_kin >= 0.085) & (t_kin < 0.220)
+        for vt, tau_m in zip(v_tails, tau_tails_ms):
+            vc = np.full_like(t_kin, -90.0)
+            vc[m_act], vc[m_tl] = 20.0, vt
+            im = np.zeros_like(t_kin)
+            im[m_act] = 600.0
+            im[m_tl] = -400.0 * np.exp(-(t_kin[m_tl] - 0.085) / (tau_m * 1e-3))
+            vt_sweeps.append(im)
+            vt_cmds.append(vc)
+        res_vt = AnalysisRegistry.execute(
+            "ion_dynamic_kinetics",
+            vt_sweeps,
+            [t_kin] * len(vt_sweeps),
+            fs,
+            _command_trials=vt_cmds,
+            _command_units="mV",
+            protocol_mode="tail_currents",
+            tail_mode="variable_tail_deact",
+            response_start_s=0.025,
+            response_end_s=0.085,
+            tail_start_s=0.085,
+            tail_end_s=0.215,
+            artifact_blanking_ms=0.0,
+        )
+        assert pytest.approx(res_vt.metrics["mean_tau_deact_ms"], rel=2e-2) == float(np.mean(tau_tails_ms))
+
+        dt_list = np.array([3.0, 7.0, 12.0, 20.0, 35.0, 55.0, 85.0])
+        rec_sweeps, rec_cmds = [], []
+        for dt_ms in dt_list:
+            vc = np.full_like(t_kin, -100.0)
+            p1_m = (t_kin >= 0.025) & (t_kin < 0.075)
+            p2_on = 0.075 + dt_ms * 1e-3
+            p2_m = (t_kin >= p2_on) & (t_kin < p2_on + 0.025)
+            vc[p1_m], vc[p2_m] = -10.0, -10.0
+            im = np.zeros_like(t_kin)
+            im[p1_m] = -1000.0
+            im[p2_m] = -1000.0 * (1.0 - np.exp(-dt_ms / 18.0))
+            rec_sweeps.append(im)
+            rec_cmds.append(vc)
+        res_rec = AnalysisRegistry.execute(
+            "ion_dynamic_kinetics",
+            rec_sweeps,
+            [t_kin] * len(rec_sweeps),
+            fs,
+            _command_trials=rec_cmds,
+            _command_units="mV",
+            protocol_mode="recovery_inactivation",
+            auto_track_pulses=True,
+            artifact_blanking_ms=0.1,
+        )
+        assert res_rec.metrics["pulse_tracking_source"] == "command_epochs"
+        assert pytest.approx(res_rec.metrics["tau_recovery_fast_ms"], rel=2e-2) == 18.0
+
+        use_sweeps = []
+        for n_i in range(1, 11):
+            ratio_n = 0.40 + 0.60 * np.exp(-(n_i - 1.0) / 3.0)
+            im = np.zeros_like(t)
+            im[step_m] = -1000.0 * ratio_n
+            use_sweeps.append(im)
+        res_use = AnalysisRegistry.execute(
+            "ion_dynamic_kinetics",
+            use_sweeps,
+            [t] * len(use_sweeps),
+            fs,
+            protocol_mode="use_dependence",
+            train_layout="one_pulse_per_sweep",
+            response_start_s=0.025,
+            response_end_s=0.075,
+        )
+        assert pytest.approx(res_use.metrics["tau_train_pulses"], rel=2e-2) == 3.0
+        assert pytest.approx(res_use.metrics["use_dependent_block_pct"], abs=0.5) == 100.0 * (
+            1.0 - (0.40 + 0.60 * np.exp(-9.0 / 3.0))
+        )
+
+        # 4. Hill IC50, Non-Stationary Fluctuation Analysis, and Single-Channel Idealization
+        concs = [0.0, 0.3, 1.0, 3.0, 10.0]
+        hill_sweeps = []
+        for c_um in concs:
+            frac = 1.0 / (1.0 + (c_um / 1.5) ** 1.2)
+            for _ in range(3):
+                im = np.zeros_like(t)
+                im[step_m] = -800.0 * frac
+                hill_sweeps.append(im)
+        res_hill = AnalysisRegistry.execute(
+            "ion_unitary_pharmacology",
+            hill_sweeps,
+            [t] * len(hill_sweeps),
+            fs,
+            sub_mode="wash_in_diary_hill",
+            response_start_s=0.025,
+            response_end_s=0.100,
+            dose_epochs="0:1-3, 0.3:4-6, 1:7-9, 3:10-12, 10:13-15",
+        )
+        assert pytest.approx(res_hill.metrics["ic50_um"], rel=3e-2) == 1.5
+        assert pytest.approx(res_hill.metrics["hill_slope"], rel=3e-2) == 1.2
+
+        rng = np.random.default_rng(2026)
+        po_t = np.where(step_m, 0.85 * np.exp(-(t - 0.025) / 0.025), 0.0)
+        nsfa_sweeps = [
+            -1.5 * rng.binomial(60, po_t).astype(float) + rng.normal(0.0, 0.4, size=t.size) for _ in range(40)
+        ]
+        res_nsfa = AnalysisRegistry.execute(
+            "ion_unitary_pharmacology",
+            nsfa_sweeps,
+            [t] * len(nsfa_sweeps),
+            fs,
+            sub_mode="nonstationary_noise",
+            response_start_s=0.025,
+            response_end_s=0.115,
+            artifact_blanking_ms=0.0,
+            patch_voltage_mv=-20.0,
+            fixed_e_rev_mv=60.0,
+        )
+        assert pytest.approx(res_nsfa.metrics["unitary_current_pa"], rel=0.15) == -1.5
+        assert pytest.approx(res_nsfa.metrics["channel_count_n"], rel=0.20) == 60.0
+
+        t_sc = np.arange(0.0, 1.0, 1.0 / fs)
+        sc_state = np.zeros(t_sc.size, dtype=int)
+        st = 0
+        for i_s in range(int(0.025 * fs), t_sc.size):
+            if st == 0 and rng.random() < (1.0 / (0.010 * fs)):
+                st = 1
+            elif st == 1 and rng.random() < (1.0 / (0.005 * fs)):
+                st = 0
+            sc_state[i_s] = st
+        sc_trace = -2.5 * sc_state + rng.normal(0.0, 0.18, size=t_sc.size)
+        res_sc = AnalysisRegistry.execute(
+            "ion_unitary_pharmacology",
+            [sc_trace],
+            [t_sc],
+            fs,
+            sub_mode="single_channel_patch",
+            response_start_s=0.025,
+            response_end_s=0.98,
+            patch_voltage_mv=-80.0,
+            fixed_e_rev_mv=0.0,
+        )
+        assert pytest.approx(res_sc.metrics["unitary_current_pa"], rel=0.05) == -2.5
+        assert pytest.approx(res_sc.metrics["unitary_conductance_ps"], rel=0.05) == 31.25
+        assert 0.2 < res_sc.metrics["npo"] < 0.5
+        assert res_sc.metrics["opening_frequency_hz"] > 10.0
+        assert np.isfinite(res_sc.metrics["tau_open_ms"])

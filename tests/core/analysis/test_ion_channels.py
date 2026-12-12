@@ -624,3 +624,514 @@ def test_csv_nwb_exporters_and_methods_generator_for_ion_channels(tmp_path):
         "ion_voltage_ramp",
         "ion_unitary_pharmacology",
     }
+    assert AnalysisRegistry.get_function("ion_channels")() == {}
+
+
+def test_models_edge_cases_and_all_step_kinetic_branches():
+    from synaptipy.core.analysis.ion_channels.models import (
+        compute_r_squared,
+        compute_window_current_metrics,
+        double_boltzmann_inactivation,
+        fit_boltzmann_activation,
+        fit_boltzmann_ghk_current,
+        fit_boltzmann_inactivation,
+        fit_hill_equation,
+        fit_nonstationary_parabola,
+        fit_step_gating_kinetics,
+    )
+
+    assert np.isnan(compute_r_squared(np.array([1.0]), np.array([1.0])))
+    assert compute_r_squared(np.array([2.0, 2.0, 2.0]), np.array([2.0, 2.0, 2.0])) == 1.0
+    assert compute_r_squared(np.array([2.0, 2.0, 2.0]), np.array([2.0, 3.0, 2.0])) == 0.0
+
+    assert not fit_boltzmann_activation(np.array([-60.0, -40.0]), np.array([1.0, 2.0]))["fit_valid"]
+    assert not fit_boltzmann_activation(np.arange(5, dtype=float), np.arange(5, dtype=float), double=True)["fit_valid"]
+    assert not fit_boltzmann_ghk_current(np.array([-50.0, -30.0]), np.array([-10.0, -20.0]))["fit_valid"]
+    assert not fit_boltzmann_inactivation(np.array([-80.0, -60.0]), np.array([1.0, 0.5]))["fit_valid"]
+    assert not fit_boltzmann_inactivation(np.arange(5, dtype=float), np.ones(5), double=True)["fit_valid"]
+
+    v_in = np.linspace(-120.0, 0.0, 20)
+    h_dbl = double_boltzmann_inactivation(v_in, 0.65, -75.0, 5.0, -40.0, 7.0, 0.05)
+    fit_hd = fit_boltzmann_inactivation(v_in, h_dbl, double=True)
+    assert fit_hd["fit_valid"] and fit_hd["r_squared"] > 0.99
+
+    degen_win = compute_window_current_metrics(float("nan"), 6.0, -55.0, 6.0)
+    assert np.isnan(degen_win["window_area_mv"])
+
+    # Short / zero-peak traces
+    assert np.isnan(fit_step_gating_kinetics(np.arange(4) * 1e-3, np.zeros(4))["tau_act_ms"])
+    assert np.isnan(fit_step_gating_kinetics(np.arange(20) * 1e-3, np.zeros(20))["tau_act_ms"])
+
+    # Bi-exponential post-peak inactivation decay
+    t_st = np.arange(0.0, 0.080, 1.0 / 20_000.0)
+    s_bi = -1000.0 * (0.65 * np.exp(-t_st / 0.004) + 0.30 * np.exp(-t_st / 0.022) + 0.05)
+    res_bi = fit_step_gating_kinetics(t_st, s_bi, polarity="inward", kinetic_model="bi_decay")
+    assert pytest.approx(res_bi["tau_inact_fast_ms"], rel=0.15) == 4.0
+    assert pytest.approx(res_bi["tau_inact_slow_ms"], rel=0.15) == 22.0
+
+    # Mono-exponential post-peak inactivation decay
+    s_mono = -800.0 * (0.90 * np.exp(-t_st / 0.009) + 0.10)
+    res_mono = fit_step_gating_kinetics(t_st, s_mono, polarity="inward", kinetic_model="mono_decay")
+    assert pytest.approx(res_mono["tau_inact_fast_ms"], rel=0.05) == 9.0
+
+    # Non-inactivating delayed-rectifier outward rising step
+    s_rise = 500.0 * (1.0 - np.exp(-t_st / 0.006))
+    res_rise = fit_step_gating_kinetics(t_st, s_rise, polarity="outward", kinetic_model="mono_decay")
+    assert pytest.approx(res_rise["tau_act_ms"], rel=0.05) == 6.0
+
+    assert not fit_hill_equation(np.array([0.0, 1.0]), np.array([100.0, 50.0]))["fit_valid"]
+    assert not fit_nonstationary_parabola(np.array([1.0, 1.0, 1.0]), np.array([0.1, 0.1, 0.1]))["fit_valid"]
+
+    # Non-convergence resilience across every nonlinear optimizer in models.py
+    from unittest.mock import patch
+
+    v_grid = np.linspace(-90.0, 30.0, 12)
+    y_grid = np.linspace(0.0, 10.0, 12)
+    with patch("synaptipy.core.analysis.ion_channels.models.curve_fit", side_effect=RuntimeError("no conv")):
+        assert not fit_boltzmann_activation(v_grid, y_grid)["fit_valid"]
+        assert not fit_boltzmann_activation(v_grid, y_grid, double=True)["fit_valid"]
+        assert not fit_boltzmann_ghk_current(v_grid, -y_grid - 1.0)["fit_valid"]
+        assert not fit_boltzmann_inactivation(v_grid, y_grid / 10.0)["fit_valid"]
+        assert not fit_boltzmann_inactivation(v_grid, y_grid / 10.0, double=True)["fit_valid"]
+        assert not fit_hill_equation(np.array([0.0, 1.0, 3.0, 10.0]), np.array([100.0, 70.0, 40.0, 10.0]))["fit_valid"]
+        assert not fit_nonstationary_parabola(np.linspace(1.0, 20.0, 8), np.linspace(0.5, 5.0, 8))["fit_valid"]
+        assert np.isnan(fit_step_gating_kinetics(t_st, s_bi, kinetic_model="hh_mph")["tau_act_ms"])
+        assert np.isnan(fit_step_gating_kinetics(t_st, s_bi, kinetic_model="bi_decay")["tau_inact_fast_ms"])
+        assert np.isnan(fit_step_gating_kinetics(t_st, s_rise, polarity="outward")["tau_act_ms"])
+
+
+def test_conditioning_gating_kinetics_and_unitary_branches():
+    from synaptipy.core.analysis.ion_channels.conditioning import (
+        apply_pn_subpulse_sweeps,
+        apply_subthreshold_linear_leak,
+        estimate_reversal_potential,
+        extract_window_currents,
+        normalize_sweep_lists,
+        resolve_command_waveforms,
+    )
+    from synaptipy.core.analysis.ion_channels.gating import (
+        analyze_steady_state_inactivation,
+        analyze_step_activation,
+        analyze_voltage_ramp,
+    )
+    from synaptipy.core.analysis.ion_channels.kinetics import (
+        _detect_two_pulse_windows_from_cmd,
+        analyze_dynamic_kinetics,
+    )
+    from synaptipy.core.analysis.ion_channels.unitary import (
+        analyze_unitary_and_pharmacology,
+        parse_dose_epoch_spec,
+    )
+
+    # 1-D and 2-D ndarray normalization + ABF epoch reconstruction
+    t_1d = np.arange(200) / 10_000.0
+    sw_1, tm_1 = normalize_sweep_lists(np.ones(200), t_1d, "nA")
+    assert len(sw_1) == 1 and pytest.approx(float(sw_1[0][0])) == 1000.0
+    sw_2, tm_2 = normalize_sweep_lists(np.ones((3, 200)), np.tile(t_1d, (3, 1)), "pA")
+    assert len(sw_2) == 3 and len(tm_2) == 3
+
+    abf_ep = [
+        {
+            "nEpochType": 1,
+            "fEpochInitLevel": -80.0,
+            "fEpochLevelInc": 0.0,
+            "lEpochInitDuration": 40,
+            "lEpochDurationInc": 0,
+        },
+        {
+            "nEpochType": 1,
+            "fEpochInitLevel": -60.0,
+            "fEpochLevelInc": 10.0,
+            "lEpochInitDuration": 120,
+            "lEpochDurationInc": 0,
+        },
+    ]
+    waves_ep, src_ep, _ = resolve_command_waveforms(
+        3, tm_2, v_source="auto", abf_epochs=abf_ep, abf_holding_level=-80.0
+    )
+    assert src_ep == "abf_epochs" and len(waves_ep) == 3
+
+    # Out-of-bounds & abs_peak window extraction + leak / P/N / E_rev warnings
+    amps_empty, _, _ = extract_window_currents(sw_1, tm_1, (0.0, 0.001), (5.0, 6.0), measure_mode="abs_peak")
+    assert np.isnan(amps_empty[0])
+    amps_abs, _, _ = extract_window_currents(
+        [np.array([0.0, -5.0, 12.0, -3.0])],
+        [np.array([0.0, 0.01, 0.02, 0.03])],
+        (0.0, 0.005),
+        (0.005, 0.035),
+        artifact_blanking_ms=0.0,
+        measure_mode="abs_peak",
+    )
+    assert pytest.approx(float(amps_abs[0])) == 12.0
+    assert not apply_subthreshold_linear_leak(np.array([-50.0, -40.0]), np.array([-10.0, -20.0]))["leak_applied"]
+    _, pn_warn = apply_pn_subpulse_sweeps(sw_2, pn_sweep_count=4)
+    assert "skipped" in pn_warn
+    erev_fb, erev_w = estimate_reversal_potential(
+        np.array([-60.0, -40.0]), np.array([-100.0, -200.0]), fixed_e_rev_mv=55.0
+    )
+    assert erev_fb == 55.0 and erev_w
+
+    # Gating: P/N subpulse activation (both valid and skipped), double_boltzmann inactivation, ramp guardrails
+    assert "error" in analyze_step_activation(sw_2, tm_2, 10_000.0)
+    t_g = np.arange(0.0, 0.12, 1.0 / 10_000.0)
+    step_m = (t_g >= 0.025) & (t_g < 0.095)
+    pn_sub = [np.where(step_m, 5.0, 0.0) for _ in range(2)]
+    v_main = np.arange(-80.0, 50.0, 15.0)
+    main_sw = [np.where(step_m, 20.0 + (25.0 / (1.0 + np.exp((-25.0 - v) / 6.0))) * (v - 60.0), 0.0) for v in v_main]
+    all_pn_sw = pn_sub + main_sw
+    all_pn_cmd = [np.full_like(t_g, -90.0)] * 2 + [np.where(step_m, v, -90.0) for v in v_main]
+    act_pn = analyze_step_activation(
+        all_pn_sw,
+        [t_g] * len(all_pn_sw),
+        10_000.0,
+        _command_trials=all_pn_cmd,
+        _command_units="mV",
+        leak_mode="pn_subpulse",
+        pn_sub_sweeps=2,
+        pn_scale=4.0,
+        response_start_s=0.025,
+        response_end_s=0.090,
+        measure_mode="steady_state_mean",
+        e_rev_mode="fixed_nernst",
+        fixed_e_rev_mv=60.0,
+    )
+    assert pytest.approx(act_pn["g_max"], rel=2e-2) == 25.0
+    act_pn_skip = analyze_step_activation(
+        main_sw[:4],
+        [t_g] * 4,
+        10_000.0,
+        leak_mode="pn_subpulse",
+        pn_sub_sweeps=6,
+        response_start_s=0.025,
+        response_end_s=0.090,
+    )
+    assert "warnings" in act_pn_skip
+
+    assert "error" in analyze_steady_state_inactivation(sw_2, tm_2, 10_000.0)
+    t_in = np.arange(0.0, 0.28, 1.0 / 10_000.0)
+    m_test = (t_in >= 0.222) & (t_in < 0.26)
+    v_pre = np.linspace(-120.0, -10.0, 10)
+    in_sw = [
+        np.where(
+            m_test, -900.0 * (0.6 / (1.0 + np.exp((v + 75.0) / 5.0)) + 0.4 / (1.0 + np.exp((v + 40.0) / 7.0))), 0.0
+        )
+        for v in v_pre
+    ]
+    res_in_dbl = analyze_steady_state_inactivation(
+        in_sw,
+        [t_in] * len(in_sw),
+        10_000.0,
+        v_cmd_source="manual",
+        prepulse_start_v_mv=-120.0,
+        prepulse_step_v_mv=float(v_pre[1] - v_pre[0]),
+        fit_model="double_boltzmann",
+    )
+    assert res_in_dbl["boltzmann_r2"] > 0.99
+
+    assert "error" in analyze_voltage_ramp([], [], 10_000.0)
+    assert "error" in analyze_voltage_ramp(sw_1, tm_1, 10_000.0, ramp_start_s=0.5, ramp_end_s=0.1)
+    assert "error" in analyze_voltage_ramp(
+        sw_1, tm_1, 10_000.0, ramp_start_s=0.0, ramp_end_s=0.0002, artifact_blanking_ms=0.0
+    )
+    rmp_warn = analyze_voltage_ramp(
+        [np.linspace(-50.0, 150.0, 2000)],
+        [np.linspace(0.0, 1.2, 2000)],
+        2000.0,
+        v_cmd_source="manual",
+        ramp_v_start_mv=-40.0,
+        ramp_v_end_mv=60.0,
+        leak_mode="linear_subthreshold",
+        leak_v_min_mv=-110.0,
+        leak_v_max_mv=-80.0,
+    )
+    assert "warnings" in rmp_warn
+
+    # Kinetics: command detection edge cases, bi_exp manual recovery, intra-sweep use-dependence
+    assert _detect_two_pulse_windows_from_cmd(np.zeros(10), np.zeros(10)) is None
+    assert _detect_two_pulse_windows_from_cmd(np.zeros(100), np.linspace(0, 1, 100)) is None
+    one_pulse_cmd = np.where((t_g >= 0.03) & (t_g < 0.06), 10.0, -80.0)
+    assert _detect_two_pulse_windows_from_cmd(one_pulse_cmd, t_g) is None
+
+    assert "error" in analyze_dynamic_kinetics([], [], 10_000.0)
+    assert "error" in analyze_dynamic_kinetics(sw_2, tm_2, 10_000.0, protocol_mode="tail_currents")
+    assert "error" in analyze_dynamic_kinetics(
+        [np.zeros(200)] * 4,
+        [t_1d] * 4,
+        10_000.0,
+        protocol_mode="tail_currents",
+        tail_start_s=0.005,
+        tail_end_s=0.015,
+    )
+    assert "error" in analyze_dynamic_kinetics(
+        [np.zeros(200)] * 4,
+        [t_1d] * 4,
+        10_000.0,
+        protocol_mode="tail_currents",
+        tail_start_s=0.5,
+        tail_end_s=0.6,
+    )
+    tail_warn_fit = analyze_dynamic_kinetics(
+        [np.where(t_1d >= 0.010, -10.0 * (i + 1) * np.exp(-(t_1d - 0.010) / 0.003), 0.0) for i in range(4)],
+        [t_1d] * 4,
+        10_000.0,
+        protocol_mode="tail_currents",
+        tail_mode="constant_tail_gv",
+        response_start_s=0.002,
+        response_end_s=0.010,
+        tail_start_s=0.010,
+        tail_end_s=0.019,
+        fit_v_min_mv=100.0,
+        fit_v_max_mv=120.0,
+    )
+    assert "warnings" in tail_warn_fit
+    assert "error" in analyze_dynamic_kinetics(
+        [np.zeros(200)] * 4, [t_1d] * 4, 10_000.0, protocol_mode="recovery_inactivation"
+    )
+    assert "error" in analyze_dynamic_kinetics(sw_2, tm_2, 10_000.0, protocol_mode="recovery_inactivation")
+    t_rec = np.arange(0.0, 0.35, 1.0 / 10_000.0)
+    rec_bi_sw = []
+    for idx_r in range(8):
+        dt_ms = 3.0 + idx_r * 18.0
+        p1_m = (t_rec >= 0.025) & (t_rec < 0.085)
+        p2_on = 0.085 + dt_ms * 1e-3
+        p2_m = (t_rec >= p2_on) & (t_rec < p2_on + 0.025)
+        frac = 1.0 - 0.6 * np.exp(-dt_ms / 8.0) - 0.4 * np.exp(-dt_ms / 45.0)
+        tr = np.zeros_like(t_rec)
+        tr[p1_m], tr[p2_m] = 600.0, 600.0 * frac
+        rec_bi_sw.append(tr)
+    res_rec_bi = analyze_dynamic_kinetics(
+        rec_bi_sw,
+        [t_rec] * 8,
+        10_000.0,
+        protocol_mode="recovery_inactivation",
+        auto_track_pulses=False,
+        pulse1_start_s=0.025,
+        pulse1_duration_s=0.060,
+        pulse2_duration_s=0.025,
+        initial_delta_t_ms=3.0,
+        step_delta_t_ms=18.0,
+        measure_mode="outward_peak",
+        recovery_fit_model="bi_exp",
+    )
+    assert res_rec_bi["pulse_tracking_source"] == "manual_schedule"
+    assert np.isfinite(res_rec_bi["tau_recovery_fast_ms"])
+
+    t_tr = np.arange(0.0, 0.70, 1.0 / 10_000.0)
+    intra_tr = np.zeros_like(t_tr)
+    for p_i in range(6):
+        ps = 0.05 + p_i * 0.10
+        intra_tr[(t_tr >= ps) & (t_tr < ps + 0.02)] = -500.0 * (0.5 + 0.5 * np.exp(-p_i / 2.0))
+    res_intra = analyze_dynamic_kinetics(
+        [intra_tr],
+        [t_tr],
+        10_000.0,
+        protocol_mode="use_dependence",
+        train_layout="intra_sweep_train",
+        train_start_s=0.05,
+        train_freq_hz=10.0,
+        train_pulse_dur_s=0.02,
+        train_pulse_count=6,
+        measure_mode="abs_peak",
+    )
+    assert res_intra["pulse_count_analyzed"] == 6
+    assert "error" in analyze_dynamic_kinetics([np.zeros_like(t_tr)], [t_tr], 10_000.0, protocol_mode="use_dependence")
+
+    # Unitary & Pharmacology guardrails and multi-level outward single-channel patch
+    epochs = parse_dose_epoch_spec("0:1+2, 1:3-4, invalid_tok, bad:1-2, 3:xyz", 5)
+    assert epochs == [(0.0, [0, 1]), (1.0, [2, 3])]
+    assert "error" in analyze_unitary_and_pharmacology([], [], 10_000.0)
+    assert "error" in analyze_unitary_and_pharmacology(sw_1, tm_1, 10_000.0, sub_mode="wash_in_diary_hill")
+    diary_warn = analyze_unitary_and_pharmacology(
+        [np.full(200, -100.0), np.full(200, -80.0)],
+        [t_1d, t_1d],
+        10_000.0,
+        sub_mode="wash_in_diary_hill",
+        response_start_s=0.005,
+        response_end_s=0.018,
+        dose_epochs="0:1, 1:2",
+        _trial_t_starts_s=[0.0, 10.0],
+    )
+    assert diary_warn["diary_time_source"] == "recorded_t_starts" and "warnings" in diary_warn
+
+    assert "error" in analyze_unitary_and_pharmacology(sw_2, tm_2, 10_000.0, sub_mode="nonstationary_noise")
+    assert "error" in analyze_unitary_and_pharmacology(
+        [np.ones(200)] * 5,
+        [t_1d] * 5,
+        10_000.0,
+        sub_mode="nonstationary_noise",
+        response_start_s=0.001,
+        response_end_s=0.002,
+    )
+    assert "error" in analyze_unitary_and_pharmacology(
+        [np.ones(200)] * 5,
+        [t_1d] * 5,
+        10_000.0,
+        sub_mode="nonstationary_noise",
+        response_start_s=0.002,
+        response_end_s=0.018,
+        artifact_blanking_ms=0.0,
+    )
+    assert "error" in analyze_unitary_and_pharmacology(
+        [np.ones(30)],
+        [np.arange(30) / 10_000.0],
+        10_000.0,
+        sub_mode="single_channel_patch",
+        response_end_s=0.0,
+    )
+    assert "error" in analyze_unitary_and_pharmacology(
+        sw_1,
+        tm_1,
+        10_000.0,
+        sub_mode="single_channel_patch",
+        response_start_s=5.0,
+        response_end_s=6.0,
+    )
+    rng = np.random.default_rng(99)
+    t_out = np.arange(2000) / 10_000.0
+    lvls = rng.choice([0.0, 2.0, 4.0], size=2000, p=[0.5, 0.35, 0.15])
+    sc_out = analyze_unitary_and_pharmacology(
+        [lvls + rng.normal(0.0, 0.12, size=2000)],
+        [t_out],
+        10_000.0,
+        sub_mode="single_channel_patch",
+        response_end_s=0.0,
+        channel_polarity="outward",
+        max_open_levels=2,
+    )
+    assert sc_out["unitary_current_pa"] > 1.0
+
+
+def test_all_registered_preprocessors_and_nwb_multisweep_roundtrip(tmp_path, qtbot):
+    from synaptipy.application.gui.dialogs.protocol_map_dialog import ProtocolMapDialog
+    from synaptipy.core.analysis.preprocessing import (
+        find_standalone_reference_partners,
+        resolve_reference_file_path,
+        run_bandpass_processor,
+        run_baseline_subtraction_processor,
+        run_comb_processor,
+        run_detrend_processor,
+        run_highpass_processor,
+        run_lowpass_processor,
+        run_notch_processor,
+        run_reference_subtraction_processor,
+        subtract_reference_trace,
+    )
+    from synaptipy.core.protocols import ProtocolAssignment, ProtocolSource
+    from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
+
+    fs = 10_000.0
+    t = np.arange(1000) / fs
+    sig = 5.0 + 0.5 * t + np.sin(2.0 * np.pi * 20.0 * t) + 0.3 * np.sin(2.0 * np.pi * 50.0 * t)
+
+    # Exercise all 8 registered preprocessors and edge branches
+    assert np.allclose(run_baseline_subtraction_processor(sig, t, fs, method="none"), sig)
+    assert np.allclose(run_baseline_subtraction_processor(sig, t, fs, method="constant", offset_value=5.0), sig - 5.0)
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="linear")).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="region", start_t=0.0, end_t=0.02)).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="mode", start_t=0.0, end_t=0.02)).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="median", start_t=0.0, end_t=0.02)).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="mode", start_t=5.0, end_t=6.0)).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="median", start_t=5.0, end_t=6.0)).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="mode")).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="median")).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="mean", start_t=0.0, end_t=0.02)).all()
+    assert np.isfinite(run_baseline_subtraction_processor(sig, t, fs, method="mean")).all()
+
+    assert np.isfinite(run_lowpass_processor(sig, t, fs, cutoff=500.0)).all()
+    assert np.isfinite(run_highpass_processor(sig, t, fs, cutoff=2.0)).all()
+    assert np.isfinite(run_bandpass_processor(sig, t, fs, low_cut=2.0, high_cut=500.0)).all()
+    assert np.isfinite(run_notch_processor(sig, t, fs, freq=50.0, q_factor=30.0)).all()
+    assert np.isfinite(run_comb_processor(sig, t, fs, freq=50.0, q_factor=30.0, max_harmonics=3)).all()
+    assert np.isfinite(run_detrend_processor(sig, t, fs, method="linear")).all()
+    assert np.isfinite(run_detrend_processor(sig, t, fs, method="constant")).all()
+
+    # Reference subtraction edge cases & manifest/explicit/folder resolution
+    assert subtract_reference_trace(np.array([]), [sig]).size == 0
+    assert np.allclose(subtract_reference_trace(sig, []), sig)
+    short_ref = subtract_reference_trace(np.ones(10), [np.full(6, 0.5)], mode="reference_mean")
+    assert pytest.approx(float(short_ref[0])) == 0.5 and pytest.approx(float(short_ref[-1])) == 1.0
+    assert np.allclose(run_reference_subtraction_processor(sig, t, fs), sig)
+
+    ctrl_f = tmp_path / "cellA_ctrl.abf"
+    blk_f = tmp_path / "cellA_ttx.abf"
+    ctrl_f.write_bytes(b"ctrl")
+    blk_f.write_bytes(b"ttx")
+    assert resolve_reference_file_path(ctrl_f, explicit_reference_file=str(blk_f)) == blk_f.resolve()
+    assert resolve_reference_file_path(ctrl_f, None, control_token="_ctrl", reference_token="_ttx") == blk_f.resolve()
+    assert resolve_reference_file_path(ctrl_f, pair_manifest_csv=str(tmp_path / "missing.csv")) is None
+    assert find_standalone_reference_partners([ctrl_f], [{"analysis": "reference_subtraction"}]) == set()
+
+    # NWB multi-sweep voltage-clamp round-trip through NeoAdapter
+    v_steps = np.array([-80.0, -50.0, -20.0, 10.0, 40.0])
+    sweeps, times, cmds = _make_step_sweeps(v_steps, boltzmann_activation(v_steps, 20.0, -25.0, 6.0), e_rev_mv=60.0)
+    nwb_rt = tmp_path / "vc_roundtrip.nwb"
+    rec_src = Recording(source_file=nwb_rt)
+    rec_src.sampling_rate = FS
+    ch_src = Channel("0", "Im_VC", "pA", FS, sweeps)
+    ch_src.current_data_trials = cmds
+    ch_src.current_units = "mV"
+    rec_src.channels = {"0": ch_src}
+    NWBExporter().export(
+        rec_src,
+        nwb_rt,
+        {
+            "session_description": "VC multi-sweep roundtrip",
+            "identifier": str(uuid.uuid4()),
+            "session_start_time": datetime.now(timezone.utc),
+            "subject_id": "mouse_rt",
+            "device_description": "Patch-clamp amplifier",
+        },
+    )
+    rec_loaded = NeoAdapter().read_recording(nwb_rt)
+    assert len(rec_loaded.channels) == 2
+    ch_loaded = rec_loaded.channels["0"]
+    assert ch_loaded.name == "Im_VC" and ch_loaded.num_trials == 5
+    assert len(ch_loaded.current_data_trials) == 5 and ch_loaded.current_units == "mV"
+    assert pytest.approx(float(np.max(ch_loaded.current_data_trials[-1])), abs=0.1) == 40.0
+
+    # ProtocolMapDialog voltage_step manual steps, detected evidence selection, validation, and row removal
+    from unittest.mock import patch
+
+    from PySide6 import QtWidgets
+
+    rec_loaded.protocol_map.add(
+        ProtocolAssignment(
+            protocol_family="recorded_evidence",
+            trial_indices=(0, 1, 2),
+            label="Detected VC command",
+            source=ProtocolSource.RECORDED,
+            parameters={"auto_detected": True},
+            is_analysis_segment=False,
+        )
+    )
+    dlg = ProtocolMapDialog(rec_loaded, current_trial=0)
+    qtbot.addWidget(dlg)
+    assert dlg.detected_evidence.count() >= 2
+    dlg.detected_evidence.setCurrentIndex(dlg.detected_evidence.count() - 1)
+    assert dlg.label.text() == "Detected VC command"
+    dlg.detected_evidence.setCurrentIndex(0)
+    with patch.object(QtWidgets.QMessageBox, "warning", return_value=QtWidgets.QMessageBox.StandardButton.Ok):
+        dlg.trials.setText("4-2")
+        dlg._add()
+        dlg.trials.setText("99")
+        dlg._add()
+        dlg.trials.setText("1, , 2")
+        dlg.start.setValue(0.1)
+        dlg.end.setValue(0.0)
+        dlg._add()
+    dlg.start.setValue(0.0)
+    dlg.end.setValue(0.0)
+    dlg.family.setCurrentText("voltage_step")
+    dlg.trials.setText("1-5")
+    dlg.manual_steps.setChecked(True)
+    dlg.verified.setChecked(True)
+    dlg._add()
+    added = [a for a in rec_loaded.protocol_map.assignments if a.protocol_family == "voltage_step"]
+    assert len(added) == 1 and added[0].parameters.get("voltage_steps") == "manual"
+    before_cnt = len(rec_loaded.protocol_map.assignments)
+    dlg.table.clearSelection()
+    dlg.table.setCurrentCell(-1, -1)
+    dlg._remove()
+    dlg.table.selectRow(0)
+    dlg._remove()
+    assert len(rec_loaded.protocol_map.assignments) == before_cnt - 1

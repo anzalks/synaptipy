@@ -1554,6 +1554,8 @@ class NeoAdapter:
 
         # Stage 3: Create Channel objects
         created_channels = self._build_channels(channel_metadata_map, lazy, recording)
+        if not lazy and filepath.suffix.lower() == ".nwb" and created_channels:
+            created_channels = self._coalesce_nwb_icephys_sweeps(filepath, created_channels)
 
         # Stage 4: Populate command/stimulus waveforms for ABF files (and HEKA .pgf companion channel).
         # read_raw_protocol() is called here (after channel creation) so that
@@ -1976,3 +1978,90 @@ class NeoAdapter:
             created_channels.append(channel)
 
         return created_channels
+
+    def _load_nwb_icephys_stimuli(
+        self,
+        filepath: Path,
+        base_name: str,
+        trial_indices: List[int],
+    ) -> Tuple[List[np.ndarray], Optional[str]]:
+        """Read NWB ``/stimulus/presentation/{base_name}_stim_trial_NNN`` waveforms into ``mV`` or ``pA``."""
+        try:
+            import h5py
+        except ImportError:
+            return [], None
+
+        stim_trials: List[np.ndarray] = []
+        cmd_unit: Optional[str] = None
+        try:
+            with h5py.File(str(filepath), "r") as h5f:
+                stim_grp = h5f.get("stimulus/presentation")
+                if stim_grp is None:
+                    return [], None
+                for t_idx in trial_indices:
+                    stem = f"{base_name}_stim_trial_{t_idx:03d}"
+                    s_obj = next(
+                        (stim_grp[cand] for cand in (stem, f"{stem}_synth", f"{stem}_protocol") if cand in stim_grp),
+                        None,
+                    )
+                    if s_obj is None or "data" not in s_obj:
+                        return [], None
+                    ds = s_obj["data"]
+                    conv = float(ds.attrs.get("conversion", 1.0) or 1.0)
+                    arr = np.asarray(ds[:], dtype=np.float64).ravel() * conv
+                    raw_u = self._decode_annotation_text(ds.attrs.get("unit", "")).strip().lower()
+                    if raw_u in ("v", "volt", "volts"):
+                        arr = arr * 1e3
+                        cmd_unit = "mV"
+                    elif raw_u in ("a", "amp", "ampere", "amperes"):
+                        arr = arr * 1e12
+                        cmd_unit = "pA"
+                    elif raw_u:
+                        cmd_unit = raw_u
+                    stim_trials.append(arr)
+        except Exception as exc:
+            log.debug("Could not read NWB icephys stimulus series from '%s': %s", filepath.name, exc)
+            return [], None
+        return stim_trials, cmd_unit
+
+    def _coalesce_nwb_icephys_sweeps(self, filepath: Path, channels: List[Channel]) -> List[Channel]:
+        """Group NWB ``{channel}_trial_NNN`` series exported by ``NWBExporter`` back into multi-sweep channels."""
+        grouped: Dict[Tuple[str, str, float], List[Tuple[int, Channel]]] = {}
+        passthrough: List[Channel] = []
+        for ch in channels:
+            m = re.match(r"^(?P<base>.+)_trial_(?P<idx>\d+)$", ch.name or "")
+            if m and len(ch.data_trials) == 1:
+                key = (m.group("base"), ch.units, round(float(ch.sampling_rate), 3))
+                grouped.setdefault(key, []).append((int(m.group("idx")), ch))
+            else:
+                passthrough.append(ch)
+
+        if not grouped or (max(len(v) for v in grouped.values()) < 2 and passthrough):
+            return channels
+
+        merged: List[Channel] = []
+        for (base_name, units, _), items in grouped.items():
+            items_sorted = sorted(items, key=lambda pair: pair[0])
+            first_ch = items_sorted[0][1]
+            trial_indices = [pair[0] for pair in items_sorted]
+            new_ch = Channel(
+                id=str(len(merged)),
+                name=base_name,
+                units=units,
+                sampling_rate=first_ch.sampling_rate,
+                data_trials=[pair[1].data_trials[0] for pair in items_sorted],
+            )
+            new_ch.t_start = first_ch.t_start
+            new_ch.t_starts = [
+                float(pair[1].t_starts[0]) if pair[1].t_starts else float(pair[1].t_start) for pair in items_sorted
+            ]
+            stim_trials, stim_unit = self._load_nwb_icephys_stimuli(filepath, base_name, trial_indices)
+            if len(stim_trials) == len(items_sorted):
+                new_ch.current_data_trials = stim_trials
+                new_ch.current_units = stim_unit
+            merged.append(new_ch)
+
+        for ch in passthrough:
+            ch.id = str(len(merged))
+            merged.append(ch)
+        return merged

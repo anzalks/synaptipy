@@ -879,7 +879,7 @@ same multi-core execution options across recordings and individual sweeps:
   `"selected_trials"` with `expects_list=False`) are partitioned into
   memory-bounded sweep chunks across a reusable worker pool and reassembled in
   exact `trial_index` order before series-resistance drift checks run.
-- **Serial-versus-parallel determinism (`random_seed`):** All 16 built-in
+- **Serial-versus-parallel determinism (`random_seed`):** All 21 built-in
   analyses are deterministic. For custom `@AnalysisRegistry` plugins that draw
   random samples (for example, bootstrap or permutation routines), passing
   `random_seed=<int>` derives a collision-free seed per `(file_index, trial_index)`
@@ -1285,8 +1285,10 @@ can choose values that match your experimental design.
 | `sigma_ms` | ms | Width of the Savitzky-Golay smoothing window applied to $dV/dt$ in phase-plane analysis. Increase for noisy recordings; set to `0` for unsmoothed derivatives. | 0.1-0.5 ms |
 | `stim_start_time` | s | Onset time of the current or voltage command step. | Protocol-dependent |
 | `voltage_step_mv` | mV | Amplitude of the VC command step, required for $R_s$ and $C_m$ calculation. Use the command amplitude rather than the measured response. | -10 to -5 mV (typical access resistance protocol) |
-| `artifact_blanking_ms` | ms | Duration after a stimulus onset excluded from peak or fit evaluation so shock or photo-electric artifacts are not misclassified as responses. | 0.5-2.0 ms |
+| `artifact_blanking_ms` | ms | Duration after a stimulus onset excluded from peak or fit evaluation so shock, capacitive, or photo-electric artifacts are not misclassified as responses. | 0.25-2.0 ms |
 | `rs_tolerance` | fraction | Maximum fractional increase in series resistance before a sweep is flagged as unstable (`0.20` flags sweeps where $R_s$ increased by >20% relative to Sweep 1). | 0.10-0.30 |
+| `rs_comp_pct` | % | Hardware series-resistance compensation set on the patch-clamp amplifier during voltage-clamp acquisition, used when correcting residual uncompensated voltage drop $V_{\text{corr}} = V_{\text{cmd}} - \text{LJP} - I R_s (1 - \%/100)$. | 70-85% |
+| `filter_cutoff_hz` | Hz | Hardware or digital `-3 dB` low-pass cutoff frequency $f_c$ used to derive the Gaussian filter rise time $t_r = 0.3321 / f_c$ and minimum resolvable single-channel dead time $t_d = 0.538 \cdot t_r$ (Colquhoun & Sigworth, 1995). | 1000-5000 Hz |
 
 ### Getting Help
 

@@ -6,7 +6,7 @@ This guide is intended for developers who want to understand, modify, or contrib
 
 - [Development Environment Setup](#development-environment-setup)
 - [Project Structure](#project-structure)
-- [5-Pillar Analyser Architecture](#5-pillar-analyser-architecture)
+- [6-Module Analyser Architecture](#6-module-analyser-architecture)
 - [Writing Custom Analysis Plugins](#writing-custom-analysis-plugins)
 - [Architecture and Performance Patterns](#architecture-and-performance-patterns)
 - [UI and Styling Guidelines](#ui-and-styling-guidelines)
@@ -66,7 +66,7 @@ src/synaptipy/                           # Main package
 │   ├── data_loader.py                   # Background file loading (QThread)
 │   ├── gui/                             # Main GUI components
 │   │   ├── main_window.py               # MainWindow (Explorer, Analyser, Exporter tabs)
-│   │   ├── analyser_tab.py              # Dynamic 5-pillar analysis tab manager
+│   │   ├── analyser_tab.py              # Dynamic 6-module analysis tab manager
 │   │   ├── exporter_tab.py              # NWB/CSV export tab
 │   │   ├── about_dialog.py              # About and citation dialog
 │   │   ├── analysis_config_dialog.py    # Global analysis parameter defaults dialog
@@ -128,15 +128,16 @@ src/synaptipy/                           # Main package
 │   └── analysis/                        # Analysis algorithms and registry
 │       ├── registry.py                  # AnalysisRegistry (@register, @register_processor)
 │       ├── contracts.py                 # Canonical AnalysisResult (schema v1) contract
-│       ├── preprocessing.py             # 7 registered batch/CLI signal preprocessors
+│       ├── preprocessing.py             # 8 registered batch/CLI signal preprocessors
 │       ├── batch_engine.py              # Parallel BatchAnalysisEngine
 │       ├── epoch_manager.py             # EpochManager for TTL and manual epochs
 │       ├── cross_file_utils.py          # Cross-file trial averaging and compatibility report
-│       ├── passive_properties.py        # Pillar 1: RMP, Rin, Tau, Sag, I-V, Capacitance
-│       ├── single_spike.py              # Pillar 2: Spike detection and phase plane
-│       ├── firing_dynamics.py           # Pillar 3: Excitability, burst, train dynamics
-│       ├── synaptic_events.py           # Pillar 4: Threshold and deconvolution events
-│       └── evoked_responses.py          # Pillar 5: Evoked, PPR, Stimulus Train (STP)
+│       ├── passive_properties.py        # Tab 1: RMP, Rin, Tau, Sag, I-V, Capacitance
+│       ├── single_spike.py              # Tab 2: Spike detection and phase plane
+│       ├── firing_dynamics.py           # Tab 3: Excitability, burst, train dynamics
+│       ├── synaptic_events.py           # Tab 4: Threshold and deconvolution events
+│       ├── evoked_responses.py          # Tab 5: Evoked, PPR, Stimulus Train (STP)
+│       └── ion_channels/                # Tab 6: Activation, inactivation, kinetics, ramp, unitary/pharmacology
 ├── infrastructure/                      # File I/O and external format adapters
 │   ├── file_readers/                    # Neo and rescue file readers
 │   │   ├── neo_adapter.py               # Header-first NeoAdapter
@@ -192,26 +193,27 @@ docs/                                    # Sphinx + MyST documentation source
 examples/                                # Example scripts, notebooks, data, and 5 plugins
 ```
 
-## 5-Pillar Analyser Architecture
+## 6-Module Analyser Architecture
 
-The Synaptipy Analyser UI is strictly fixed to five core pillar tabs. Each
-pillar corresponds to a module-level aggregator entry in `AnalysisRegistry`,
-covering 16 built-in leaf analysis routines in total (alongside 7 registered
+The Synaptipy Analyser UI is strictly fixed to six core module tabs. Each
+core tab corresponds to a module-level aggregator entry in `AnalysisRegistry`,
+covering 21 built-in leaf analysis routines in total (alongside 8 registered
 signal preprocessors in `core/analysis/preprocessing.py`). Sub-analyses are
-exposed via `method_selector` drop-downs inside each pillar tab and are never
+exposed via `method_selector` drop-downs inside each core module tab and are never
 added as separate core top-level tabs.
 
-| Pillar | Module file | Registry key | Sub-analyses (16 total) |
+| Core Tab | Module / Package | Registry key | Sub-analyses (21 total) |
 |---|---|---|---|
-| 1 - Passive Properties | `passive_properties.py` | `passive_properties` | Baseline (RMP), Input Resistance, Tau, Sag Ratio, I-V Curve, Capacitance |
-| 2 - Single Spike Kinetics | `single_spike.py` | `single_spike` | Spike Detection, Phase Plane |
-| 3 - Firing Dynamics | `firing_dynamics.py` | `firing_dynamics` | Excitability, Burst Analysis, Spike Train Dynamics |
+| 1 - Intrinsic Properties | `passive_properties.py` | `passive_properties` | Baseline (RMP), Input Resistance, Tau, Sag Ratio, I-V Curve, Capacitance |
+| 2 - Spike Analysis | `single_spike.py` | `single_spike` | Spike Detection, Phase Plane |
+| 3 - Excitability | `firing_dynamics.py` | `firing_dynamics` | Excitability, Burst Analysis, Spike Train Dynamics |
 | 4 - Synaptic Events | `synaptic_events.py` | `synaptic_events` | Amplitude (Threshold), Template (Deconvolution) |
 | 5 - Evoked Responses | `evoked_responses.py` | `evoked_responses` | Evoked, Paired-Pulse Ratio, Stimulus Train (STP) |
+| 6 - Ion Channels | `ion_channels/` | `ion_channels` | Activation (I-V & G-V), Inactivation (h_inf & Window), Dynamic Kinetics, Voltage Ramp, Unitary & Pharmacology |
 
 Specialized or domain-specific analyses are implemented as standalone plugins
 in `examples/plugins/` (or `~/.synaptipy/plugins/`), which appear after the
-five core pillars when custom plugins are enabled.
+six core module tabs when custom plugins are enabled.
 
 ### Immutable Trace Correction Pipeline
 
@@ -243,13 +245,13 @@ Synaptipy supports two ways to add analysis functionality:
 
 1. **Standalone plugins (recommended for new metrics):** Place a `.py` file in
    `~/.synaptipy/plugins/` (or contribute reusable domain examples to
-   `examples/plugins/`). Because the core UI is locked to the five pillar tabs,
-   novel standalone metrics belong in plugins rather than new core tabs.
-2. **Core pillar sub-analyses (core contributors):** When extending one of the
-   five existing pillars, add a pure logic function (returning a typed dataclass
-   from `src/synaptipy/core/results.py`) and an `@AnalysisRegistry.register`
-   wrapper inside the appropriate pillar module in `src/synaptipy/core/analysis/`,
-   wire it into that pillar's `method_selector`, and add unit tests in `tests/core/`.
+   `examples/plugins/`). Because the core UI is locked to the six core module tabs,
+   custom standalone metrics belong in plugins rather than new core tabs.
+2. **Core module sub-analyses (core contributors):** When extending one of the
+   six existing core modules, add a pure logic function (returning a typed dataclass
+   from `src/synaptipy/core/results.py` or flat scalar/curve metrics) and an `@AnalysisRegistry.register`
+   wrapper inside the appropriate module in `src/synaptipy/core/analysis/`,
+   wire it into that module's `method_selector`, and add unit tests in `tests/core/`.
 
 Four example plugins are available from **Help > Download Example Plugins...**.
 They are saved to `~/.synaptipy/plugins/` and load when **Enable Custom
