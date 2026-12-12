@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.10] - 2026-12-12
+
+
 ### Changed
 
 - Standardized standalone desktop installers, container images, Read the Docs, and primary GitHub Actions CI/release workflows on Python 3.13 while preserving Python 3.11-3.13 package compatibility (`requires-python = ">=3.11,<3.14"`), migrated `pyproject.toml` to PEP 639 license metadata with LTS major-version upper-bound dependency caps, upgraded GitHub Actions artifact steps to Node.js 24 (`actions/upload-artifact@v7`, `actions/download-artifact@v8`) and pinned `create-dmg` (`v1.3.0`) without Homebrew on macOS, updated `PySide6` to `6.11.3`, `pyqtgraph` to `>=0.14.0`, `numpy` to `>=2.1.0`, `scipy` to `>=1.14.1`, `matplotlib` to `>=3.10.0`, `pyinstaller` to `>=6.16.0`, and macOS `LSMinimumSystemVersion` to `13.0`, refactored `SynaptipyPlotCanvas.clear_plots()` to swap in a fresh `GraphicsLayoutWidget` per reset cycle (retaining emptied shells in offscreen CI to prevent macOS `DeferredDelete` teardown faults), eliminated re-entrant `QObject` teardown races in `AnalyserTab._on_batch_analysis_clicked()` and `MainWindow._offer_session_restore()`, patched `PlotExporter` for Qt 6.11 `QSvgGenerator` `Z` closepath SVG tokens, and added NumPy 2.4+ (`np.trapz`/`np.in1d`) and `tensorflow>=2.20` compatibility to `examples/plugins/miniml_integration.py`.
@@ -1013,7 +1016,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Examples need further development
 - No support for all possible Neo file formats (depends on installed backends)
 
-[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.9...HEAD
+[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.10...HEAD
+[0.1.10]: https://github.com/anzalks/synaptipy/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/anzalks/synaptipy/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/anzalks/synaptipy/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/anzalks/synaptipy/compare/v0.1.6.1...v0.1.7
