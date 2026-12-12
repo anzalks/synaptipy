@@ -9,7 +9,9 @@ the GUI Analyser and headless batch engine.
 
 ## Table of Contents
 
-[Draft plugins with a local assistant](#draft-plugins-with-a-local-assistant)
+- [Draft plugins with a local assistant](#draft-plugins-with-a-local-assistant)
+  - [Quick-Start for Researchers (3 Steps)](#quick-start-for-researchers-3-steps)
+  - [Under the Hood: Sandbox Validation and Security Model](#under-the-hood-sandbox-validation-and-security-model)
 
 1. [Overview - How the Plugin System Works](#1-overview-how-the-plugin-system-works)
 2. [Getting Started - Your First Plugin in 5 Minutes](#2-getting-started-your-first-plugin-in-5-minutes)
@@ -172,68 +174,84 @@ a picocoulomb charge integral) from executing on an incompatible channel.
 
 ## Draft plugins with a local assistant
 
-Install Synaptipy with the MCP extra in a Python 3.11–3.13 environment on the
-workstation. Use the same Synaptipy version in the desktop app and MCP server.
+**What is MCP and why does Synaptipy use it?** **Model Context Protocol (MCP)** is an open local tool-calling standard (communicating over standard input/output on your own workstation) that gives a desktop or command-line coding assistant structured access to local application tools without uploading your experimental recordings externally. Asking a generic chatbot to write an analysis script without MCP forces the assistant to guess Synaptipy's internal API, often producing pasted code that fails on batch runs, accepts incompatible channel units, or miscomputes edge cases silently. Connecting your assistant to `synaptipy-mcp` supplies the exact `@AnalysisRegistry` schema and requires every generated function to pass automated synthetic ground-truth waveform checks inside an offline sandbox container before you review and install it in one click.
+
+### Quick-Start for Researchers (3 Steps)
+
+#### Step 1 - One-time local setup
+
+`synaptipy-mcp` is **bundled automatically inside all standalone Synaptipy installers** (no separate Python installation required), and is also available for `pip` / Conda environments via `synaptipy[mcp]`:
+
+| Installation method | Path to `synaptipy-mcp` executable |
+|---|---|
+| **macOS `.dmg` installer** | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` |
+| **Windows `.exe` installer** | `C:\Program Files\Synaptipy\synaptipy-mcp.exe` (or `%LOCALAPPDATA%\Programs\Synaptipy\synaptipy-mcp.exe` for per-user installs) |
+| **Linux `.AppImage`** | `/path/to/Synaptipy-<version>-x86_64.AppImage` (pass `"args": ["--mcp"]` in client config, and `--mcp --prepare-validator` below) |
+| **Python (`pip` / Conda)** | Install `python -m pip install "synaptipy[mcp]"`, then locate with `which synaptipy-mcp` (macOS/Linux) or `where.exe synaptipy-mcp` (Windows) |
+
+With a local Docker engine running in Linux container mode, prepare the offline validation image once (re-run after upgrading Synaptipy):
 
 ```bash
-python -m pip install "synaptipy[mcp]"
+# Example (pip/PATH); on macOS .dmg use /Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp
 synaptipy-mcp --prepare-validator
 ```
 
-The second command requires a running local Docker engine in Linux container
-mode. Run it again after upgrading Synaptipy. The image uses the installed
-Synaptipy code and resolves its scientific dependencies for Linux. Validation
-uses a fresh container with no network or workstation mounts. Drafts and reports
-are stored in `~/.synaptipy/plugin_drafts/`. A passing report records results
-from the supplied synthetic cases. Review the measurement definition and source
-before approving installation.
+Register `synaptipy-mcp` in your local MCP client using the executable path from the table above:
 
-Replace the example command in the configurations below with the absolute path
-to `synaptipy-mcp` (`Scripts/synaptipy-mcp.exe` in a Windows virtual environment).
-
-Use this JSON entry in Claude Desktop under **Settings > Developer > Edit Config**
-or in the Gemini CLI settings file at `~/.gemini/settings.json`. Merge it into the
-existing `mcpServers` object if one is present.
-[Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop) ·
-[Gemini CLI MCP setup](https://geminicli.com/docs/tools/mcp-server/)
+- **JSON-configured clients** (for example, Claude Desktop under **Settings > Developer > Edit Config** or Gemini CLI in `~/.gemini/settings.json`; merge into an existing `mcpServers` object if present - see [Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop) and [Gemini CLI MCP setup](https://geminicli.com/docs/tools/mcp-server/)):
 
 ```{literalinclude} ../src/synaptipy/templates/mcp/claude-gemini.json
 :language: json
 ```
 
-In ChatGPT desktop, add a STDIO server under **Settings > MCP servers**, or use
-the TOML entry below in `~/.codex/config.toml` for Codex CLI.
-[ChatGPT and Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)
+- **TOML / STDIO clients** (for example, ChatGPT desktop under **Settings > MCP servers** or Codex CLI in `~/.codex/config.toml` - see [ChatGPT and Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli)):
 
 ```{literalinclude} ../src/synaptipy/templates/mcp/codex.toml
 :language: toml
 ```
 
-Restart the client and confirm the server is listed. Use `/mcp` in ChatGPT
-desktop, `codex mcp list` in the Codex CLI, or `/mcp list` in a trusted Gemini
-CLI workspace.
+Restart your assistant client and confirm `synaptipy` appears in its connected MCP tool list (for example, `/mcp`, `codex mcp list`, or `/mcp list`). Note that `synaptipy-mcp` runs locally over standard I/O (`stdio`); browser-only assistants without local STDIO MCP access cannot save drafts directly to your workstation ([MCP connection overview](https://developers.openai.com/plugins/build/app-quickstart)).
 
-The local release uses standard I/O. Connecting from a browser would require
-a reachable, authenticated MCP endpoint and delivery of the reviewed draft to
-the workstation. [ChatGPT connection guide](https://developers.openai.com/plugins/build/app-quickstart)
+#### Step 2 - Describe your measurement in plain English
 
-Try this prompt in the connected assistant.
+Ask the connected assistant to draft and validate your measurement. State the physical units (`mV`, `pA`, or `ΔF/F`), time reference (sweep-relative seconds), any interactive windows or thresholds, and a simple synthetic test with a known expected answer:
 
-> Use the Synaptipy tools to draft a plugin that subtracts the mean voltage in
-> a baseline window from the mean voltage in a response window. Use mV and
-> sweep-relative seconds. Make both windows draggable with `baseline_start`,
-> `baseline_end`, `response_start`, and `response_end`. Test a −65 mV baseline
-> and a −59 mV response with an expected +6 mV, then move the response window
-> onto the baseline and expect 0 mV. Validate the draft and show me the actual
-> registry and batch measurements and the result of the ΔF/F unit check.
+- **Example A (Two draggable time windows on a single sweep):**
+  > Use the Synaptipy tools to draft a plugin that subtracts the mean voltage in a baseline window from the mean voltage in a response window. Use `mV` and sweep-relative seconds. Make both windows draggable with `baseline_start`, `baseline_end`, `response_start`, and `response_end`. Test a `-65 mV` baseline stepping to `-59 mV` with an expected `+6.0 mV`, plus a null test where both windows overlap on baseline expecting `0.0 mV`. Validate the draft and show me the expected versus observed GUI and batch results.
 
-In Synaptipy, open **Help > Review Plugin Drafts** and select the draft named
-by the assistant. Review the definition, Python source, and validation report,
-then select **Install Reviewed Revision**. The plugin file goes into
-`~/.synaptipy/plugins/` and the Analyser refreshes through the normal plugin reload
-path. Custom Plugins must be enabled in Preferences. Check the installed
-analysis on a voltage trace by dragging the response window onto the baseline
-and observing the updated controls and 0 mV result.
+- **Example B (Threshold crossing / event count and peak metric):**
+  > Use the Synaptipy tools to draft a plugin for `pA` voltage-clamp traces that detects negative inward deflections crossing a user-set amplitude threshold within a draggable search window, returning event count, peak inward amplitude, and event markers on the plot. Validate it on a synthetic trace containing two known `-40 pA` pulses and confirm `mV` traces are rejected.
+
+- **Example C (Stimulus-locked comparison across sweeps):**
+  > Use the Synaptipy tools to draft a multi-sweep plugin (`expects_list=True`) requiring a secondary TTL stimulus channel that measures trial-to-trial onset latency variability after the first TTL rising edge in `mV` sweeps. Validate it on synthetic two-sweep step data with known latencies.
+
+The assistant automatically fetches Synaptipy's plugin contract, writes the Python code, and runs the sandbox validator until all synthetic and guard checks pass.
+
+#### Step 3 - Review and install in Synaptipy
+
+1. Ensure **Enable Custom Plugins** is checked in **Edit > Preferences** (**Extensions** group on the **General** tab).
+2. Open **Help > Review Plugin Drafts** and select the draft named by your assistant.
+3. Inspect the **Definition** (plain-language measurement specification), **Source** (generated Python file), and **Validation** (expected vs. observed synthetic test results) tabs.
+4. Click **Install Reviewed Revision**. Synaptipy copies the approved `.py` file into `~/.synaptipy/plugins/` and immediately refreshes the **Analyser** tab and **BatchAnalysisEngine** without restarting the application.
+
+---
+
+### Under the Hood: Sandbox Validation and Security Model
+
+Researchers do not call the internal MCP endpoints directly, while contributors and security reviewers can audit how unreviewed assistant code is isolated before installation:
+
+1. **Why an isolated Docker sandbox is used:**
+   - *Workstation data protection:* While an assistant iterates on a draft, it generates arbitrary Python source code. Executing unreviewed drafts directly inside the workstation's host Python environment could read, overwrite, or delete raw experimental recordings on disk, open outbound network connections, or exhaust memory. `synaptipy-mcp` therefore runs every draft inside a disposable container with **no host directory mounts**, `--network=none`, `--read-only` root filesystem, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `1 GiB` memory ceiling, `64` PID limit, a `noexec` `/tmp` scratchpad, and a `45 s` wall-clock timeout (`src/synaptipy/application/plugin_drafts/sandbox.py`).
+   - *Automated numerical and GUI-to-batch parity checks:* Assistants can write syntactically valid code that harbours silent scientific errors - such as inverted signs (`base - resp`), off-by-one window bounds, mutating input arrays in place, working on a single sweep while failing in `BatchAnalysisEngine`, or omitting `supported_channel_units` so a voltage equation runs silently on `ΔF/F` traces. Running synthetic waveforms with analytically known answers inside the container catches these defects automatically and feeds structured failure diagnostics back to the assistant before human review.
+2. **Three structured STDIO MCP tools (`src/synaptipy/application/plugin_drafts/server.py`):**
+   - `get_plugin_context(measurement)` - returns the active `@AnalysisRegistry` API/schema versions, `ui_params` and `plots` declarations, `PER_EVENT_COLUMN_SPECS`, and domain reference templates (`two_window_voltage.py`, `threshold_events.py`, `stimulus_sweep_difference.py`).
+   - `save_plugin_draft(name, definition, source, test_cases)` - writes an immutable JSON snapshot (`<= 1 MiB`) keyed by a UUID `draft_id` and SHA-256 `revision` digest inside `~/.synaptipy/plugin_drafts/` (`0700` permissions), strictly **outside** the live `~/.synaptipy/plugins/` discovery directory so unapproved drafts are never imported automatically.
+   - `validate_plugin_draft(draft_id, revision)` - verifies the SHA-256 digest of the saved draft, pipes the source and `1-16` synthetic test specifications over `stdin` into the isolated container worker (`src/synaptipy/application/plugin_drafts/worker.py`), and persists a `validation.json` report bound to that exact `revision` and `synaptipy.__version__`.
+3. **What the validation worker enforces (`worker.py` & `store.py`):**
+   - Exactly one new analysis key matching `name` is registered without mutating any built-in `AnalysisRegistry` entry, and all `ui_params`, `plots`, `protocol_requirements`, and `requires_secondary_channel` declarations satisfy schema bounds.
+   - Every synthetic test case passes within `atol` across **both** direct `AnalysisRegistry.execute(...)` invocation and `BatchAnalysisEngine(max_workers=1).run_batch(...)` on separate `Recording` instances (detecting in-place input array mutation).
+   - Declared compatibility guards actively reject incompatible channel units (`incompatible_units`), incompatible or unverified `ProtocolMap` contexts (`incompatible_protocol`), and missing required secondary stimulus channels (`missing_secondary_channel`).
+   - **Help > Review Plugin Drafts** (`PluginDraftDialog`) enables **Install Reviewed Revision** only when `plugins_enabled` is active and `validation.json` reports `passed: true` for the exact displayed SHA-256 revision, installing atomically (`replace=False`) without overwriting existing plugin files.
 
 ## 2. Getting Started - Your First Plugin in 5 Minutes
 

@@ -2,7 +2,9 @@
 
 import argparse
 import re
+import sys
 from importlib.resources import files
+from pathlib import Path
 from typing import Any
 
 from synaptipy import __version__
@@ -31,12 +33,22 @@ SYNTHETIC_TEST = {
 }
 
 
+def _templates_root() -> Any:
+    """Resolve ``synaptipy.templates`` across source, wheel, and frozen PyInstaller bundles."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / "synaptipy" / "templates"
+        if bundled.is_dir():
+            return bundled
+    return files("synaptipy.templates")
+
+
 def get_plugin_context(measurement: str) -> dict[str, Any]:
     """Get the local Synaptipy plugin contract and example source for a measurement."""
     from synaptipy.core.analysis.contracts import ANALYSIS_RESULT_SCHEMA_VERSION, PER_EVENT_COLUMN_SPECS
     from synaptipy.core.analysis.registry import ANALYSIS_PLUGIN_API_VERSION
 
-    examples = files("synaptipy.templates").joinpath("mcp")
+    templates = _templates_root()
+    examples = templates.joinpath("mcp")
     description = measurement.lower()
     if re.search(r"\b(event\w*|spik\w*|peaks?|crossings?|eps[cp]s?|ips[cp]s?)\b", description):
         example = "threshold_events.py"
@@ -50,7 +62,7 @@ def get_plugin_context(measurement: str) -> dict[str, Any]:
         "plugin_api_version": ANALYSIS_PLUGIN_API_VERSION,
         "result_schema_version": ANALYSIS_RESULT_SCHEMA_VERSION,
         "instructions": INSTRUCTIONS,
-        "template": files("synaptipy.templates").joinpath("plugin_template.py").read_text(encoding="utf-8"),
+        "template": templates.joinpath("plugin_template.py").read_text(encoding="utf-8"),
         "example": {"filename": example, "source": examples.joinpath(example).read_text(encoding="utf-8")},
         "declarations": {
             "signature": "(data, time, sampling_rate, **kwargs). Time is in sweep-relative seconds and rate is in Hz.",

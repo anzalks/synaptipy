@@ -27,6 +27,17 @@ import warnings
 from pathlib import Path
 from typing import Optional, Sequence
 
+if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
+    len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server")
+):
+    multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server"):
+        del sys.argv[1]
+    from synaptipy.application.plugin_drafts.server import main as _run_mcp_server
+
+    _run_mcp_server()
+    raise SystemExit(0)
+
 from synaptipy.shared.logging_config import ensure_stdio_streams_support_fileno, get_logger, setup_logging
 
 # PyInstaller ``console=False`` / ``--noconsole``: streams may be None or lack

@@ -2,7 +2,7 @@
 # PyInstaller 6.x compatible spec file.
 # Removed: block_cipher / cipher (removed in 6.0), win_no_prefer_redirects,
 # win_private_assemblies (removed in 6.0), a.zipfiles in COLLECT (removed in 6.0).
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules, copy_metadata
 import os
 import platform
 import re
@@ -32,12 +32,17 @@ def _safe_collect_submodules(pkg_name):
     try:
         return [
             mod
-            for mod in collect_submodules(pkg_name)
-            if ".tests." not in mod
-            and not mod.endswith(".tests")
-            and not mod.startswith("pyqtgraph.examples")
+            for mod in collect_submodules(
+                pkg_name,
+                filter=lambda mod: (
+                    ".tests." not in mod
+                    and not mod.endswith(".tests")
+                    and not mod.startswith("pyqtgraph.examples")
+                    and not mod.startswith("mcp.cli")
+                ),
+            )
         ]
-    except Exception:
+    except BaseException:
         return []
 
 
@@ -63,6 +68,7 @@ hiddenimports = [
     "matplotlib.backends.backend_agg",
     "matplotlib.backends.backend_pdf",
     "matplotlib.backends.backend_svg",
+    "anyio._backends._asyncio",
 ]
 for _pkg in (
     "pyqtgraph",
@@ -79,6 +85,7 @@ for _pkg in (
     "jsonschema_specifications",
     "referencing",
     "pyabf",
+    "mcp",
 ):
     hiddenimports += _safe_collect_submodules(_pkg)
 # Ensure every runtime synaptipy module is available for dynamically imported
@@ -116,6 +123,26 @@ if os.path.isdir(_PLUGINS_ROOT):
                     os.path.join("synaptipy", "examples", "plugins"),
                 )
             )
+# Bundle Synaptipy .py sources and MCP templates/Dockerfile (~1.5 MB) plus
+# dist-info metadata so the bundled ``synaptipy-mcp`` STDIO server and
+# ``synaptipy-mcp --prepare-validator`` work directly from standalone installers
+# without requiring a separate Python or pip installation.
+_PKG_SRC_ROOT = os.path.join("src", "synaptipy")
+for _root, _dirs, _files in os.walk(_PKG_SRC_ROOT):
+    _dirs[:] = [d for d in _dirs if d not in {"resources", "__pycache__"}]
+    for _filename in _files:
+        if _filename.endswith((".pyc", ".pyo")) or _filename == ".DS_Store":
+            continue
+        if _filename.endswith((".py", ".json", ".toml")) or _filename == "Dockerfile":
+            _source = os.path.join(_root, _filename)
+            _rel_dir = os.path.relpath(_root, _PKG_SRC_ROOT)
+            _dest = "synaptipy" if _rel_dir == "." else os.path.join("synaptipy", _rel_dir)
+            datas.append((_source, _dest))
+for _meta_pkg in ("synaptipy", "mcp"):
+    try:
+        datas += copy_metadata(_meta_pkg)
+    except Exception:
+        pass
 for _data_pkg in ("pynwb", "hdmf", "neo", "jsonschema_specifications", "tzdata"):
     datas += _safe_collect_data_files(_data_pkg)
 
@@ -127,8 +154,6 @@ icon_path = os.path.join("src", "synaptipy", "resources", "icons", f"logo{icon_e
 # packages present in the CI build environment while keeping full scipy/numpy
 # scientific subpackages bundled for custom user plugins (~/.synaptipy/plugins).
 _EXCLUDED_MODULES = [
-    # The standalone desktop reviews local drafts. The pip MCP extra provides the server.
-    "mcp",
     "tkinter",
     "_tkinter",
     "pytest",
@@ -201,8 +226,27 @@ exe = EXE(
     icon=icon_path if os.path.exists(icon_path) else None,
 )
 
+mcp_exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="synaptipy-mcp",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=_USE_UPX,
+    console=True,
+    disable_windowed_traceback=False,
+    target_arch=_TARGET_ARCH,
+    codesign_identity="-" if _IS_DARWIN else None,
+    entitlements_file=None,
+    icon=icon_path if os.path.exists(icon_path) else None,
+)
+
 coll = COLLECT(
     exe,
+    mcp_exe,
     a.binaries,
     a.datas,
     strip=False,

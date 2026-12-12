@@ -87,6 +87,8 @@ The recommended approach for most users is to install Synaptipy directly via pip
 pip install synaptipy
 # Optional: include pyabf fallback reader alongside Neo
 pip install "synaptipy[formats]"
+# Optional: local MCP server for assistant-guided plugin drafting
+pip install "synaptipy[mcp]"
 ```
 
 #### Conda Install
@@ -108,6 +110,10 @@ Pre-built installers for Windows, macOS, and Linux are published on the [GitHub 
 - **macOS (Apple Silicon)**: Download `Synaptipy_<version>_macOS_arm64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder. Because release `.dmg` builds use ad-hoc code signing, run `xattr -cr /Applications/Synaptipy.app` (or approve the app in **System Settings > Privacy & Security**) if macOS Gatekeeper blocks the first launch.
 - **macOS (Intel)**: Download `Synaptipy_<version>_macOS_x86_64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder (run `xattr -cr /Applications/Synaptipy.app` if Gatekeeper blocks the first launch).
 - **Linux**: Download `Synaptipy-<version>-x86_64.AppImage`, mark it executable (`chmod +x Synaptipy-<version>-x86_64.AppImage`), and launch it. On distributions without FUSE 2 pre-installed (such as Ubuntu 24.04+), install `libfuse2t64`/`libfuse2` or launch with `./Synaptipy-<version>-x86_64.AppImage --appimage-extract-and-run`.
+
+> **Everything is pre-bundled in standalone installers:**
+> - **Included automatically in `.exe`, `.dmg`, and `.AppImage` installers:** All core analyses, batch processing, NWB 2.x export, all `[formats]` readers (`pyabf` fallback alongside native ABF, HEKA `.dat`/`.pul`, WinWCP, NWB v1/v2, tabular CSV/TSV, and Neo formats), offline documentation, pure-Python example plugins (`synaptic_charge`, `opto_jitter`), the **Help > Review Plugin Drafts** dialog, and the bundled **`synaptipy-mcp`** local MCP server (`synaptipy-mcp.exe` next to `synaptipy.exe` on Windows, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` on macOS, and `./Synaptipy-<version>-x86_64.AppImage --mcp` on Linux; local Docker is required only when running the container validator).
+> - **Requires a Python environment (`pip` / Conda) only if you want:** programmatic Python scripting (`from synaptipy...`), the standalone `synaptipy-batch` CLI script, or optional external third-party Python frameworks (`spikeinterface`, `tensorflow` + `miniML`, or `igor2`).
 
 ### Developer Installation
 
@@ -896,10 +902,19 @@ Plugins...**. With **Enable Custom Plugins** active they load automatically from
 Edit a downloaded copy in `~/.synaptipy/plugins/` to create a personalised
 variant without modifying the Synaptipy installation.
 
+#### Reviewing Assistant-Drafted Plugins (`Help > Review Plugin Drafts`)
+
+**Model Context Protocol (MCP)** is an open local tool-calling standard (over standard input/output) that lets a desktop or command-line coding assistant invoke structured tools exposed locally by an application on your workstation without uploading experimental recordings externally. Rather than copy-pasting unverified scripts from a general chatbot (which must guess Synaptipy's internal API and can fail or miscalculate values silently), connecting your assistant to `synaptipy-mcp` lets it read Synaptipy's exact `@AnalysisRegistry` schema and requires every draft to pass automated synthetic ground-truth waveform checks in an isolated sandbox before you review or install it:
+
+1. Point your local MCP client to `synaptipy-mcp` (pre-bundled inside the standalone Windows, macOS, and Linux installers, or installed via `pip install "synaptipy[mcp]"`) and prepare the local Docker validator once with `synaptipy-mcp --prepare-validator` (full paths and setup recipes in [Writing Custom Analysis Plugins](extending_synaptipy.md#draft-plugins-with-a-local-assistant)).
+2. Prompt the assistant in plain language with your measurement formula, accepted channel units (`mV`, `pA`, or `ΔF/F`), draggable time windows, and a simple synthetic test expectation (for example, a `-65 mV` to `-59 mV` step expecting `+6.0 mV`). Behind the scenes, `synaptipy-mcp` automatically tests the generated code in an isolated local sandbox container before marking the revision ready for review.
+3. In Synaptipy, open **Help > Review Plugin Drafts**, inspect the **Definition**, **Source**, and **Validation** tabs, and click **Install Reviewed Revision** (requires **Enable Custom Plugins** in **Edit > Preferences**). The approved plugin is copied into `~/.synaptipy/plugins/` and immediately hot-reloaded into the **Analyser** and **Batch** runner.
+
 ### Command Line Arguments
 
-Synaptipy installs two console entry points: `synaptipy` (desktop GUI) and
-`synaptipy-batch` (headless batch CLI).
+Synaptipy installs two core console entry points - `synaptipy` (desktop GUI) and
+`synaptipy-batch` (headless batch CLI) - plus `synaptipy-mcp` when installed with
+`synaptipy[mcp]`.
 
 #### Desktop GUI (`synaptipy`)
 

@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
@@ -15,12 +16,23 @@ from packaging.requirements import Requirement
 
 import synaptipy
 
-PACKAGE = Path(synaptipy.__file__).parent
+
+def _resolve_package_root() -> Path:
+    """Locate Synaptipy source and MCP Dockerfile across source, wheel, and frozen bundles."""
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        bundled = Path(sys._MEIPASS) / "synaptipy"
+        if (bundled / "templates" / "mcp" / "Dockerfile").is_file():
+            return bundled
+    return Path(synaptipy.__file__).parent
+
+
+PACKAGE = _resolve_package_root()
 DOCKERFILE = PACKAGE / "templates" / "mcp" / "Dockerfile"
 
 
 def _build_sources() -> list[Path]:
-    return sorted(path for path in PACKAGE.rglob("*.py") if "resources" not in path.relative_to(PACKAGE).parts)
+    excluded = {"resources", "examples"}
+    return sorted(path for path in PACKAGE.rglob("*.py") if not (excluded & set(path.relative_to(PACKAGE).parts)))
 
 
 def _image_tag() -> str:
@@ -35,8 +47,21 @@ def _docker_executable() -> str:
     location = shutil.which("docker")
     if location:
         return location
-    # Desktop assistants launched from Finder may have a shorter PATH than the shell.
-    for path in (Path.home() / ".docker/bin/docker", Path("/usr/local/bin/docker"), Path("/opt/homebrew/bin/docker")):
+    # Desktop assistants launched from Finder or Start Menu may have a shorter PATH than the shell.
+    win_docker = (
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+        / "Docker"
+        / "Docker"
+        / "resources"
+        / "bin"
+        / "docker.exe"
+    )
+    for path in (
+        Path.home() / ".docker/bin/docker",
+        Path("/usr/local/bin/docker"),
+        Path("/opt/homebrew/bin/docker"),
+        win_docker,
+    ):
         if path.is_file() and os.access(path, os.X_OK):
             return str(path)
     raise FileNotFoundError("docker")

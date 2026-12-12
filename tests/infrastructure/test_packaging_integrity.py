@@ -186,8 +186,13 @@ class TestPackagingConfigurations:
             '_safe_collect_submodules("synaptipy")',
             'not _mod.startswith("synaptipy.templates")',
             '_PLUGINS_ROOT = os.path.join("examples", "plugins")',
+            '"mcp"',
+            "copy_metadata(_meta_pkg)",
+            'name="synaptipy-mcp"',
+            "console=True",
         ):
             assert required_token in spec
+        assert '"mcp",\n    "tkinter"' not in spec
         assert 'datas += [("examples/plugins", "synaptipy/examples/plugins")]' not in spec
 
     def test_mcp_server_is_a_wheel_extra_with_bundled_client_configs(self):

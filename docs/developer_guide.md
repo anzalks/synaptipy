@@ -86,6 +86,7 @@ src/synaptipy/                           # Main package
 │   │   ├── dialogs/                     # Specialized modal dialogs
 │   │   │   ├── export_manager.py        # Unified export coordination dialog
 │   │   │   ├── plot_export_dialog.py    # Publication plot export options
+│   │   │   ├── plugin_draft_dialog.py   # Human review/install dialog for MCP plugin drafts
 │   │   │   ├── protocol_map_dialog.py   # Trial/segment ProtocolMap editor
 │   │   │   └── trial_selection_dialog.py # Per-trial inclusion/exclusion selector
 │   │   ├── explorer/                    # Data Explorer tab components
@@ -104,6 +105,11 @@ src/synaptipy/                           # Main package
 │   │   ├── data_loader_service.py       # Service wrapper around data loading
 │   │   ├── methods_generator.py         # Automated Materials & Methods text builder
 │   │   └── parameter_templates.py       # Saved analysis parameter presets
+│   ├── plugin_drafts/                   # Local STDIO MCP plugin drafting & sandbox validator
+│   │   ├── server.py                    # `synaptipy-mcp` FastMCP tools & schema context
+│   │   ├── store.py                     # Immutable SHA-256 draft store & atomic approval install
+│   │   ├── sandbox.py                   # Read-only `--network=none` Docker validator runner
+│   │   └── worker.py                    # In-container registry/batch/guard synthetic test worker
 │   ├── plugin_manager.py                # Plugin discovery, consent, and hot-reload
 │   ├── session_manager.py               # Session state persistence
 │   └── startup_manager.py               # Application startup and update checks
@@ -257,6 +263,15 @@ Source checkouts and desktop bundles also include these files in
 | `opto_jitter.py` | Opto Latency Jitter | Trial-to-trial evoked response latency variability after TTL pulses |
 | `miniml_integration.py` | miniML Events | Deep-learning event detection via miniML (optional dependency; requires TensorFlow and cloned miniML repository) |
 | `spike_interface_integration.py` | Spike Detection (SpikeInterface) | Extracellular spike detection via SpikeInterface (optional dependency; `pip install spikeinterface`) |
+
+### Local MCP Plugin Draft Subsystem (`application/plugin_drafts/`)
+
+Optional assistant-guided plugin drafting (bundled as a companion `console=True` `synaptipy-mcp` executable in standalone PyInstaller desktop installers, and exposed via `pip install "synaptipy[mcp]"` for wheel/editable installs) is decoupled from live plugin discovery:
+
+- **Staging isolation (`store.py`):** `save_draft` writes immutable SHA-256-fingerprinted JSON bundles into `~/.synaptipy/plugin_drafts/<uuid>/draft.json` (`0700` permissions), outside `~/.synaptipy/plugins/`, so unapproved drafts are never auto-imported at startup or hot-reload.
+- **Containerised validation (`sandbox.py` + `worker.py`):** `validate_draft` invokes a disposable Linux container (`--network=none --read-only --cap-drop=ALL`, zero host mounts, `1 GiB` RAM limit, `45 s` timeout) built from `templates/mcp/Dockerfile`. Inside the container, `worker.validate` verifies metadata bounds, compares synthetic waveform outputs across both `AnalysisRegistry.execute` and `BatchAnalysisEngine.run_batch` on separate `Recording` objects, and tests unit/protocol/secondary-channel rejection guards.
+- **Human-gated installation (`plugin_draft_dialog.py`):** **Help > Review Plugin Drafts** enables **Install Reviewed Revision** only when `validation.json` matches the displayed `draft_id`, `revision` SHA-256, and `synaptipy.__version__` with `passed: true`, installing atomically (`replace=False`) into `~/.synaptipy/plugins/`.
+- **CI testing (`tests/application/test_plugin_drafts.py`):** Automated CI tests verify the FastMCP tool contract over in-memory streams (`mcp.shared.memory.create_connected_server_and_client_session`) alongside direct unit tests for `store.py`, `worker.py`, `sandbox.py` flags, and `PluginDraftDialog` without requiring a running Docker daemon on GitHub runners.
 
 A starter template is provided at `src/synaptipy/templates/plugin_template.py`.
 For the complete plugin specification - including `ui_params` widgets, `plots`

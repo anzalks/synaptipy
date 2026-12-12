@@ -33,11 +33,13 @@ The recommended approach for most users is to install Synaptipy directly via pip
 pip install synaptipy
 # Optional: include pyabf fallback reader alongside Neo
 pip install "synaptipy[formats]"
+# Optional: local MCP server for assistant-guided plugin drafting (see plugin guide)
+pip install "synaptipy[mcp]"
 ```
 
 ### Standalone Application
 
-Pre-compiled binaries for Windows, macOS, and Linux are available on the [Releases page](https://github.com/anzalks/synaptipy/releases). Download the asset matching your operating system and CPU architecture from the latest release:
+Pre-compiled binaries for Windows, macOS, and Linux (bundling all format readers, offline documentation, and `synaptipy-mcp`) are available on the [Releases page](https://github.com/anzalks/synaptipy/releases). Download the asset matching your operating system and CPU architecture from the latest release:
 
 - **Windows (x64):** `Synaptipy_Setup_<version>.exe` - run the setup wizard
 - **macOS (Apple Silicon `arm64`):** `Synaptipy_<version>_macOS_arm64.dmg` - open the disk image and drag `Synaptipy.app` to `Applications` (if Gatekeeper blocks the unsigned/ad-hoc signed bundle on first launch, run `xattr -cr /Applications/Synaptipy.app` or allow it under **System Settings > Privacy & Security**)
@@ -254,7 +256,7 @@ PySide6 is pinned to 6.11.3 on all platforms for Python 3.13 compatibility, inco
 - [Full documentation](https://synaptipy.readthedocs.io/en/latest/)
 - [API reference](https://synaptipy.readthedocs.io/en/latest/api_reference.html)
 - [Developer guide](https://synaptipy.readthedocs.io/en/latest/developer_guide.html)
-- [Extending Synaptipy (plugin guide)](https://github.com/anzalks/synaptipy/blob/main/docs/extending_synaptipy.md)
+- [Extending Synaptipy (plugin & MCP guide)](https://synaptipy.readthedocs.io/en/latest/extending_synaptipy.html)
 
 ---
 

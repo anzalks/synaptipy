@@ -38,6 +38,8 @@ QtWidgets.QMessageBox.critical = lambda *a, **k: QtWidgets.QMessageBox.StandardB
 
 import synaptipy.core.analysis  # noqa: E402, F401
 from synaptipy.application.gui.analysis_tabs.metadata_driven import MetadataDrivenAnalysisTab  # noqa: E402
+from synaptipy.application.plugin_drafts.server import get_plugin_context  # noqa: E402
+from synaptipy.application.plugin_drafts.worker import validate as validate_plugin_worker  # noqa: E402
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E402
 from synaptipy.core.analysis.registry import AnalysisRegistry  # noqa: E402
 from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter  # noqa: E402
@@ -127,6 +129,69 @@ def verify_live_architecture_contract() -> None:
 
     tab.close()
     app.processEvents()
+    _verify_mcp_draft_validator_contract()
+
+
+def _verify_mcp_draft_validator_contract() -> None:
+    """Programmatically verify MCP context schema and synthetic-signal draft validation worker."""
+    ctx = get_plugin_context("two-window step voltage difference")
+    if "declarations" not in ctx or "test_case_example" not in ctx:
+        raise AssertionError("MCP get_plugin_context missing required plugin schema keys")
+
+    draft_src = "\n".join(
+        [
+            "import numpy as np",
+            "from synaptipy.core.analysis.registry import AnalysisRegistry",
+            "",
+            "@AnalysisRegistry.register(",
+            '    "mcp_supp_fig_delta_v",',
+            '    label="Step Delta V",',
+            '    supported_channel_units=("mV",),',
+            "    ui_params=[",
+            '        {"name": "baseline_start", "label": "Base t0 (s):", "type": "float",',
+            '         "default": 0.1, "min": 0.0, "max": 1.0},',
+            '        {"name": "baseline_end", "label": "Base t1 (s):", "type": "float",',
+            '         "default": 0.2, "min": 0.0, "max": 1.0},',
+            '        {"name": "response_start", "label": "Resp t0 (s):", "type": "float",',
+            '         "default": 0.6, "min": 0.0, "max": 1.0},',
+            '        {"name": "response_end", "label": "Resp t1 (s):", "type": "float",',
+            '         "default": 0.7, "min": 0.0, "max": 1.0},',
+            "    ],",
+            '    plots=[{"type": "hlines", "data": ["Baseline_mV", "Response_mV"]}],',
+            ")",
+            "def run_step_delta_v(data, time, sampling_rate, **kwargs):",
+            '    b0, b1 = float(kwargs.get("baseline_start", 0.1)), float(kwargs.get("baseline_end", 0.2))',
+            '    r0, r1 = float(kwargs.get("response_start", 0.6)), float(kwargs.get("response_end", 0.7))',
+            "    base = float(np.mean(data[(time >= b0) & (time < b1)]))",
+            "    resp = float(np.mean(data[(time >= r0) & (time < r1)]))",
+            '    return {"Baseline_mV": base, "Response_mV": resp, "Delta_mV": resp - base}',
+        ]
+    )
+    cases = [
+        {
+            "name": "Step +6 mV",
+            "units": "mV",
+            "sampling_rate": 1000,
+            "sample_count": 1000,
+            "sweeps": [{"initial": -65.0, "steps": [{"start_s": 0.5, "end_s": 0.8, "value": -59.0}]}],
+            "params": {"baseline_start": 0.1, "baseline_end": 0.2, "response_start": 0.6, "response_end": 0.7},
+            "expected": {"Delta_mV": 6.0},
+            "atol": 1e-8,
+        },
+        {
+            "name": "Null 0 mV",
+            "units": "mV",
+            "sampling_rate": 1000,
+            "sample_count": 1000,
+            "sweeps": [{"initial": -65.0, "steps": [{"start_s": 0.5, "end_s": 0.8, "value": -59.0}]}],
+            "params": {"baseline_start": 0.1, "baseline_end": 0.2, "response_start": 0.1, "response_end": 0.2},
+            "expected": {"Delta_mV": 0.0},
+            "atol": 1e-8,
+        },
+    ]
+    report = validate_plugin_worker("mcp_supp_fig_delta_v", draft_src, cases)
+    if not report.get("passed"):
+        raise AssertionError(f"MCP worker contract check failed: {report}")
 
 
 def _soft_card(
@@ -953,6 +1018,291 @@ def _draw_batch_and_outputs(ax) -> None:
     )
 
 
+def _draw_vector_check(ax, x: float, y: float, color: str = SAGE, lw: float = 0.85) -> None:
+    """Draw a crisp platform-independent vector checkmark."""
+    ax.plot([x, x + 0.34, x + 0.86], [y, y - 0.32, y + 0.38], color=color, linewidth=lw, zorder=4.8)
+
+
+def _draw_assistant_header_block(ax, x: float, y: float, w: float, h: float) -> None:
+    """Draw a single vendor-neutral MCP-compatible coding assistant header block."""
+    _soft_card(ax, x, y, w, h, fc=SLATE_SOFT, ec=SLATE_MID, lw=0.6, r=0.42, zorder=3.0)
+    gx, gy = x + 1.5, y + h / 2.0
+    _soft_card(ax, gx - 0.8, gy - 0.65, 1.6, 1.3, fc="white", ec=SLATE, lw=0.6, r=0.22, zorder=4.0)
+    ax.plot([gx - 0.35, gx - 0.02, gx - 0.35], [gy + 0.28, gy, gy - 0.28], color=SLATE, linewidth=0.7, zorder=4.4)
+    ax.plot([gx + 0.10, gx + 0.44], [gy - 0.28, gy - 0.28], color=SLATE, linewidth=0.7, zorder=4.4)
+    ax.text(
+        x + 3.0,
+        gy,
+        "Local MCP-compatible assistant",
+        fontsize=4.15,
+        fontweight="bold",
+        color=SLATE,
+        ha="left",
+        va="center",
+        zorder=4.5,
+    )
+
+
+def _draw_mcp_draft_stage(ax) -> None:
+    """Draw Stage 1 (Left) of Panel C: vendor-neutral MCP client + plain-English researcher prompt."""
+    _soft_card(ax, 1.4, 2.8, 28.3, 26.8, fc="white", ec=SLATE_MID, lw=0.7, r=0.6, zorder=2.0)
+    ax.text(2.4, 27.6, "1. Plain-language prompt", fontsize=5.05, fontweight="bold", color=SLATE, va="center", zorder=4)
+
+    # Single vendor-neutral MCP assistant block
+    _draw_assistant_header_block(ax, 2.3, 23.0, 26.5, 2.9)
+
+    # Natural-language researcher prompt bubble
+    _soft_card(ax, 2.3, 7.6, 26.5, 14.5, fc=PANEL_MIST, ec=HAIRLINE, lw=0.55, r=0.45, zorder=2.5)
+    ax.text(3.2, 20.1, "Researcher prompt:", fontsize=4.05, fontweight="bold", color=CHARCOAL, va="center", zorder=4)
+    prompt_lines = [
+        '"Draft a Synaptipy plugin that',
+        " subtracts mean baseline voltage",
+        " from a response window (mV, s)",
+        " with 2 draggable windows, and",
+        ' test -65 to -59 mV (+6.0 mV)."',
+    ]
+    for idx, line in enumerate(prompt_lines):
+        ax.text(
+            3.1,
+            17.7 - idx * 2.15,
+            line,
+            fontsize=4.05,
+            fontstyle="italic",
+            color=INK,
+            va="center",
+            zorder=4,
+        )
+
+    # Subtle 1-time local MCP link pill at bottom of prompt stage
+    _soft_card(ax, 2.3, 3.8, 26.5, 2.7, fc=SLATE_SOFT, ec=SLATE_MID, lw=0.5, r=0.35, zorder=2.6)
+    ax.text(
+        15.55,
+        5.15,
+        "1-time MCP setup: synaptipy-mcp",
+        fontsize=3.7,
+        family="monospace",
+        color=SLATE,
+        ha="center",
+        va="center",
+        zorder=4,
+    )
+
+
+def _draw_docker_validator_stage(ax) -> None:
+    """Draw Stage 2 (Centre) of Panel C: automated behind-the-scenes container validation."""
+    _arrow(ax, (30.0, 15.6), (32.8, 15.6), color=SAGE, lw=0.85)
+    ax.text(31.4, 17.3, "auto", fontsize=3.9, fontstyle="italic", color=SAGE, ha="center")
+
+    dx, dy, dw, dh = 33.1, 2.8, 33.4, 26.8
+    _soft_card(ax, dx, dy, dw, dh, fc=SAGE_SOFT, ec=SAGE, lw=0.9, r=0.7, zorder=2.0)
+    ax.text(
+        dx + 1.2,
+        dy + dh - 2.0,
+        "2. Automated sandbox check",
+        fontsize=4.95,
+        fontweight="bold",
+        color=SAGE,
+        va="center",
+        zorder=4,
+    )
+    ax.text(
+        dx + dw - 1.1,
+        dy + dh - 2.0,
+        "offline · no disk mounts",
+        fontsize=3.7,
+        fontstyle="italic",
+        color=MUTED,
+        ha="right",
+        va="center",
+        zorder=4,
+    )
+
+    # Inner synthetic waveform card with mathematically computed step (-65 mV -> -59 mV)
+    px, py, pw, ph = dx + 1.2, dy + 11.6, dw - 2.4, 12.0
+    _soft_card(ax, px, py, pw, ph, fc="white", ec=SAGE_MID, lw=0.55, r=0.45, zorder=2.5)
+    ts = np.linspace(0.0, 1.0, 240)
+    vs = np.where((ts >= 0.42) & (ts < 0.72), -59.0, -65.0)
+    plot_w = pw - 8.2
+    tx_map = px + 1.4 + plot_w * ts
+    vy_map = py + 2.8 + (vs + 65.0) / 6.0 * 5.6
+
+    # Shaded baseline [0.10, 0.24] and response [0.50, 0.64] test windows
+    bx0 = px + 1.4 + plot_w * 0.10
+    bx1 = px + 1.4 + plot_w * 0.24
+    rx0 = px + 1.4 + plot_w * 0.50
+    rx1 = px + 1.4 + plot_w * 0.64
+    ax.add_patch(Rectangle((bx0, py + 1.0), bx1 - bx0, ph - 2.4, facecolor=SLATE_SOFT, edgecolor="none", zorder=2.7))
+    ax.add_patch(Rectangle((rx0, py + 1.0), rx1 - rx0, ph - 2.4, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.7))
+    ax.plot([bx0, bx1], [py + 2.8, py + 2.8], color=SLATE, linestyle="--", linewidth=0.7, zorder=3.4)
+    ax.plot([rx0, rx1], [py + 8.4, py + 8.4], color=CORAL, linestyle="--", linewidth=0.7, zorder=3.4)
+    ax.plot(tx_map, vy_map, color=INK, linewidth=0.95, zorder=3.6)
+
+    # Delta V bracket cleanly in right margin + L-scale bar
+    brk_x = px + 1.4 + plot_w + 0.8
+    ax.plot([rx1, brk_x + 0.3], [py + 8.4, py + 8.4], color=CORAL_MID, linestyle=":", linewidth=0.55, zorder=3.2)
+    ax.plot(
+        [px + 1.4 + plot_w, brk_x + 0.3],
+        [py + 2.8, py + 2.8],
+        color=CORAL_MID,
+        linestyle=":",
+        linewidth=0.55,
+        zorder=3.2,
+    )
+    _arrow(ax, (brk_x, py + 2.8), (brk_x, py + 8.4), color=CORAL, lw=0.65, both=True, ms=4.2)
+    ax.text(brk_x + 0.65, py + 6.1, "+6.0 mV", fontsize=4.05, fontweight="bold", color=CORAL, va="center", zorder=4)
+    ax.text(bx0, py + ph - 1.5, "Base (-65 mV)", fontsize=3.8, color=SLATE, va="center", zorder=4)
+    ax.text(rx0 - 0.8, py + ph - 1.5, "Resp (-59 mV)", fontsize=3.8, color=CORAL, va="center", zorder=4)
+
+    sbx, sby = px + pw - 3.3, py + 1.2
+    ax.plot([sbx, sbx + 2.0], [sby, sby], color=CHARCOAL, linewidth=0.8, zorder=4)
+    ax.plot([sbx, sbx], [sby, sby + 1.8], color=CHARCOAL, linewidth=0.8, zorder=4)
+
+    # Verification checklist pill inside container (plain user-readable outcomes)
+    _soft_card(ax, px, dy + 1.1, pw, 9.5, fc="white", ec=SAGE_MID, lw=0.55, r=0.45, zorder=2.5)
+    checks = [
+        ("Expected +6.00 mV = GUI & Batch (+6.00 mV)", dy + 8.3),
+        ("Null control: 0.00 mV when windows overlap", dy + 5.7),
+        ("Unit guard: incompatible ΔF/F trace rejected", dy + 3.1),
+    ]
+    for label, cy_i in checks:
+        _draw_vector_check(ax, px + 1.0, cy_i, color=SAGE, lw=0.9)
+        ax.text(px + 2.35, cy_i, label, fontsize=4.05, color=INK, va="center", zorder=4)
+
+
+def _draw_gui_review_stage(ax) -> None:
+    """Draw Stage 3 (Right) of Panel C: 1-click researcher approval in Help > Review Plugin Drafts."""
+    _arrow(ax, (66.8, 15.6), (69.8, 15.6), color=SAGE, lw=0.85)
+    ax.text(68.3, 17.3, "report", fontsize=3.9, fontstyle="italic", color=SAGE, ha="center")
+
+    rx, ry, rw, rh = 70.1, 9.4, 28.5, 20.2
+    _soft_card(ax, rx, ry, rw, rh, fc="white", ec=CHARCOAL, lw=0.75, r=0.55, zorder=2.5)
+    ax.text(
+        rx + 1.2,
+        ry + rh - 2.0,
+        "3. Help > Review Plugin Drafts",
+        fontsize=4.8,
+        fontweight="bold",
+        color=INK,
+        va="center",
+        zorder=4,
+    )
+
+    # Dialog tabs: Definition | Source | Validation (active)
+    tab_specs = [
+        (rx + 1.1, 8.2, "Definition", False),
+        (rx + 9.5, 7.2, "Source", False),
+        (rx + 16.9, 10.4, "Validation", True),
+    ]
+    ty = ry + rh - 5.2
+    for tx_i, tw_i, tlbl, act in tab_specs:
+        ax.add_patch(
+            Rectangle(
+                (tx_i, ty),
+                tw_i,
+                2.2,
+                facecolor="white" if act else SURFACE,
+                edgecolor=HAIRLINE,
+                linewidth=0.55,
+                zorder=3.0,
+            )
+        )
+        if act:
+            ax.plot([tx_i, tx_i + tw_i], [ty + 2.2, ty + 2.2], color=SAGE, linewidth=1.3, zorder=3.5)
+        ax.text(
+            tx_i + tw_i / 2.0,
+            ty + 1.1,
+            tlbl,
+            fontsize=4.05,
+            fontweight="bold" if act else "normal",
+            color=SAGE if act else MUTED,
+            ha="center",
+            va="center",
+            zorder=4,
+        )
+
+    _soft_card(ax, rx + 1.1, ry + 4.8, rw - 2.2, 9.8, fc=PANEL_MIST, ec=HAIRLINE, lw=0.5, r=0.35, zorder=2.8)
+    ax.text(
+        rx + 1.9,
+        ry + 12.4,
+        "Step Delta V  (2/2 tests passed)",
+        fontsize=4.1,
+        fontweight="bold",
+        color=SAGE,
+        va="center",
+    )
+    ax.text(
+        rx + 1.9,
+        ry + 9.9,
+        "Expected: +6.00 mV | Actual: +6.00 mV",
+        fontsize=3.65,
+        family="monospace",
+        color=INK,
+        va="center",
+    )
+    ax.text(
+        rx + 1.9,
+        ry + 7.2,
+        "Review summary & Python code to approve",
+        fontsize=3.95,
+        fontstyle="italic",
+        color=MUTED,
+        va="center",
+    )
+
+    # Install Reviewed Revision button
+    _soft_card(ax, rx + 3.8, ry + 1.0, rw - 7.6, 2.8, fc=SLATE_SOFT, ec=SLATE, lw=0.7, r=0.4, zorder=3.2)
+    ax.text(
+        rx + rw / 2.0,
+        ry + 2.4,
+        "Install Reviewed Revision",
+        fontsize=4.35,
+        fontweight="bold",
+        color=SLATE,
+        ha="center",
+        va="center",
+        zorder=4,
+    )
+    _draw_cursor_pointer(ax, rx + rw - 4.7, ry + 1.5, scale=0.72, zorder=6)
+
+    # Ready in Analyser & Batch
+    _arrow(ax, (rx + rw / 2.0, ry + 0.8), (rx + rw / 2.0, 6.8), color=OCHRE, lw=0.8)
+    _soft_card(ax, rx + 1.1, 2.8, rw - 2.2, 3.8, fc=OCHRE_SOFT, ec=OCHRE, lw=0.65, r=0.45, zorder=2.8)
+    _draw_vector_check(ax, rx + 2.0, 4.7, color=OCHRE, lw=0.85)
+    ax.text(
+        rx + 3.3,
+        4.7,
+        "Live in Analyser tab & Batch (A, B)",
+        fontsize=4.05,
+        fontweight="bold",
+        color=OCHRE,
+        va="center",
+        zorder=4,
+    )
+
+
+def draw_panel_c_mcp_workflow(ax) -> None:
+    """Draw Panel C: user-facing natural-language MCP drafting, automated synthetic validation, and GUI review."""
+    ax.set_xlim(0.0, 100.0)
+    ax.set_ylim(0.2, 34.8)
+    ax.set_aspect("equal")
+    ax.axis("off")
+
+    _soft_card(ax, 0.2, 0.8, 99.6, 33.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
+    ax.text(
+        1.6,
+        31.9,
+        "Natural-language plugin drafting, automated synthetic validation and one-click approval",
+        fontsize=7.1,
+        fontweight="bold",
+        color=INK,
+        va="center",
+    )
+
+    _draw_mcp_draft_stage(ax)
+    _draw_docker_validator_stage(ax)
+    _draw_gui_review_stage(ax)
+
+
 def draw_panel_b_lifecycle(ax) -> None:
     """Draw Panel B: illustrated end-to-end interactive and headless batch execution lifecycle."""
     ax.set_xlim(0.0, 100.0)
@@ -981,8 +1331,8 @@ def build_extended_data_figure_1_1() -> None:
     verify_live_architecture_contract()
     set_paper_styles()
 
-    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 5.20), facecolor="white")
-    gs = fig.add_gridspec(2, 1, height_ratios=[0.95, 1.05], hspace=0.10)
+    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 7.55), facecolor="white")
+    gs = fig.add_gridspec(3, 1, height_ratios=[0.95, 1.05, 0.90], hspace=0.09)
 
     ax_a = fig.add_subplot(gs[0, 0])
     draw_panel_a_anatomy(ax_a)
@@ -991,6 +1341,10 @@ def build_extended_data_figure_1_1() -> None:
     ax_b = fig.add_subplot(gs[1, 0])
     draw_panel_b_lifecycle(ax_b)
     add_panel_label(ax_b, "B", x=-0.022, y=0.98)
+
+    ax_c = fig.add_subplot(gs[2, 0])
+    draw_panel_c_mcp_workflow(ax_c)
+    add_panel_label(ax_c, "C", x=-0.022, y=0.98)
 
     out_dir = REPO_ROOT / "paper" / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)

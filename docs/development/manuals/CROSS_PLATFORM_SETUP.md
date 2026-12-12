@@ -1,7 +1,7 @@
 # Cross-Platform Installation and Development Setup
 
-Synaptipy supports Windows, macOS, and Linux with Python 3.13. The
-published package is the normal installation path; Conda is recommended for
+Synaptipy supports Windows, macOS, and Linux with Python 3.13 recommended (`>=3.11,<3.14` supported for `pip` installs). The
+published package is the normal Python installation path; Conda is recommended for
 development and for the repository's reproducible validation environment.
 
 ## Install the application with pip
@@ -24,7 +24,9 @@ Silicon and `x86_64` Intel architectures), and Linux AppImages (`.AppImage`)
 are published on the
 [GitHub Releases page](https://github.com/anzalks/synaptipy/releases).
 Select the asset matching your operating system and processor architecture;
-release filenames include the release version and architecture suffix.
+release filenames include the release version and architecture suffix. Standalone
+bundles include all core and `[formats]` file readers, offline documentation,
+and the `synaptipy-mcp` local MCP server out of the box.
 
 - **Windows:** run the downloaded `Synaptipy_Setup_*.exe` installer and follow
   the setup wizard.

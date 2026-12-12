@@ -11,7 +11,7 @@ software to demonstrate its contribution and positioning within the ecosystem.
 | **Language** | Python | C++/Python | Python | Python | C++ | C++ |
 | **GUI** | Yes (Qt6) | Yes (wxWidgets) | Yes (Qt) | No | Yes | Yes |
 | **Headless/batch** | Yes (GUI + headless CLI/API) | Scriptable (`stfio`) | In-GUI Batch Mode | Scripted | In-GUI macro/batch | No |
-| **Plugin system** | Yes (`@AnalysisRegistry`) | Script shell (`stfio`) | Source-editable core | No | Formula/macro | No |
+| **Plugin system** | Yes (`@AnalysisRegistry` + optional `synaptipy-mcp` validator) | Script shell (`stfio`) | Source-editable core | No | Formula/macro | No |
 | **Cross-platform** | Win/Mac/Linux | Win/Mac/Linux | Win/Mac installers (Python core cross-platform) | Any | Windows | Mac |
 
 ## File Format Support

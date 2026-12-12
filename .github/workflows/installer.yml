@@ -131,6 +131,8 @@ jobs:
         run: |
           xvfb-run -a dist/synaptipy/synaptipy --version > /tmp/smoke_version.txt 2>&1
           cat /tmp/smoke_version.txt
+          dist/synaptipy/synaptipy-mcp --version > /tmp/smoke_mcp_version.txt 2>&1
+          cat /tmp/smoke_mcp_version.txt
           rm -f /tmp/synaptipy_smoke_ok.txt
           if ! SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_smoke_ok.txt \
             xvfb-run -a dist/synaptipy/synaptipy --smoke-test > /tmp/smoke_gui.txt 2>&1; then
@@ -150,6 +152,8 @@ jobs:
         run: |
           dist/Synaptipy.app/Contents/MacOS/synaptipy --version < /dev/null > /tmp/smoke_version.txt 2>&1
           cat /tmp/smoke_version.txt
+          dist/Synaptipy.app/Contents/MacOS/synaptipy-mcp --version < /dev/null > /tmp/smoke_mcp_version.txt 2>&1
+          cat /tmp/smoke_mcp_version.txt
           rm -f /tmp/synaptipy_smoke_ok.txt
           # Include -psn_0_12345 and detached stdin to emulate Finder / LaunchServices launch
           SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_smoke_ok.txt \
@@ -186,6 +190,16 @@ jobs:
           Write-Host ("Longest relative bundle path ({0} chars): {1}" -f $maxRelLen, $longestRel)
           if ($maxRelLen -ge 160) {
             Write-Error ("Relative path exceeds 160-char MAX_PATH safety margin ({0} chars): {1}" -f $maxRelLen, $longestRel)
+            exit 1
+          }
+          $mcpBinaryPath = Join-Path $distRoot "synaptipy-mcp.exe"
+          if (-not (Test-Path $mcpBinaryPath)) {
+            Write-Error "Bundled MCP binary not found: $mcpBinaryPath"
+            exit 1
+          }
+          & $mcpBinaryPath --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Bundled synaptipy-mcp.exe --version failed with exit code $LASTEXITCODE"
             exit 1
           }
           $sentinel = Join-Path $env:TEMP "synaptipy_smoke_ok.txt"
@@ -235,6 +249,16 @@ jobs:
           $installedBinary = Join-Path $installDir "synaptipy.exe"
           if (-not (Test-Path $installedBinary)) {
             Write-Error "Installed binary missing at $installedBinary"
+            exit 1
+          }
+          $installedMcp = Join-Path $installDir "synaptipy-mcp.exe"
+          if (-not (Test-Path $installedMcp)) {
+            Write-Error "Installed MCP binary missing at $installedMcp"
+            exit 1
+          }
+          & $installedMcp --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Installed synaptipy-mcp.exe --version failed with exit code $LASTEXITCODE"
             exit 1
           }
           $sentinel = Join-Path $env:TEMP "synaptipy_installed_smoke_ok.txt"
@@ -360,6 +384,10 @@ jobs:
             FALLBACK_LD="${HERE}/usr/fallback-cxx:${FALLBACK_LD}"
           fi
           export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${FALLBACK_LD}"
+          if [ "${1:-}" = "--mcp" ] || [ "${1:-}" = "--mcp-server" ]; then
+            shift
+            exec "${HERE}/usr/bin/synaptipy-mcp" "$@"
+          fi
           exec "${HERE}/usr/bin/synaptipy" "$@"
           EOF
           chmod +x AppDir/AppRun
@@ -399,6 +427,7 @@ jobs:
           echo "AppImage created successfully: $(($SIZE / 1024 / 1024)) MB"
           file "${APPIMAGE_PATH}"
 
+          "./${APPIMAGE_PATH}" --appimage-extract-and-run --mcp --version
           rm -f /tmp/synaptipy_appimage_smoke_ok.txt
           if ! QT_QPA_PLATFORM=offscreen SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_appimage_smoke_ok.txt \
             xvfb-run -a "./${APPIMAGE_PATH}" --appimage-extract-and-run --smoke-test > /tmp/smoke_appimage.txt 2>&1; then
