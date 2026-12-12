@@ -46,7 +46,7 @@ def _ensure_cached_file(cache_dir: Path, filename: str, url: str, expected_sha25
         if offline:
             raise FileNotFoundError(f"Cached file missing in offline mode: {dest}")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(url, headers={"User-Agent": "SynaptiPy-FormatAudit/0.1.9"})
+        req = urllib.request.Request(url, headers={"User-Agent": "SynaptiPy-FormatAudit/0.1.10"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             dest.write_bytes(resp.read())
 
