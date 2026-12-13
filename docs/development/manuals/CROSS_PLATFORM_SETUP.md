@@ -21,8 +21,10 @@ application configuration.
 
 Windows installers (`.exe`), macOS disk images (`.dmg` for both `arm64` Apple
 Silicon and `x86_64` Intel architectures), and Linux AppImages (`.AppImage`)
-are published on the
-[GitHub Releases page](https://github.com/anzalks/synaptipy/releases).
+are published at the
+[Latest Stable Release on GitHub](https://github.com/anzalks/synaptipy/releases/latest)
+(older versions are archived under
+[all GitHub Releases](https://github.com/anzalks/synaptipy/releases)).
 Select the asset matching your operating system and processor architecture;
 release filenames include the release version and architecture suffix. Standalone
 bundles include the desktop GUI (`synaptipy`), the headless batch CLI
@@ -41,7 +43,7 @@ offline manual.
 | Custom NumPy/SciPy & MCP-drafted plugins | Supported (`~/.synaptipy/plugins/`) | Supported (`~/.synaptipy/plugins/`) |
 | External framework plugins (`spikeinterface`, `tensorflow` + `miniML`) | Requires a `pip` / Conda install (cannot `pip install` into a frozen bundle) | Supported via `pip install` in the environment |
 | Python / Jupyter scripting (`from synaptipy...`) | Not applicable | Full Python API |
-| Applying updates | Download new installer from GitHub Releases (`~/.synaptipy/` preserved) | `python -m pip install --upgrade synaptipy` |
+| Applying updates | Download new installer from the [Latest Stable Release](https://github.com/anzalks/synaptipy/releases/latest) (`~/.synaptipy/` preserved) | `python -m pip install --upgrade synaptipy` |
 
 - **Windows:** run the downloaded `Synaptipy_Setup_*.exe` installer and follow
   the setup wizard.

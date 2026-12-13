@@ -27,10 +27,19 @@ import warnings
 from pathlib import Path
 from typing import Optional, Sequence
 
+from synaptipy.shared.logging_config import ensure_stdio_streams_support_fileno, get_logger, setup_logging
+
+# PyInstaller ``console=False`` / ``--noconsole``: streams may be None or lack
+# ``fileno()`` (e.g. *None* patched to :class:`io.StringIO` elsewhere).
+# :func:`faulthandler.enable` requires ``sys.stderr.fileno()``, and frozen
+# ``ProcessPoolExecutor`` workers must exit via ``freeze_support()`` before
+# ``PySide6`` is imported.
+ensure_stdio_streams_support_fileno()
+multiprocessing.freeze_support()
+
 if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
     len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server")
 ):
-    multiprocessing.freeze_support()
     if len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server"):
         del sys.argv[1]
     from synaptipy.application.plugin_drafts.server import main as _run_mcp_server
@@ -41,19 +50,11 @@ if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
 if Path(sys.argv[0]).stem.lower().startswith("synaptipy-batch") or (
     len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli")
 ):
-    multiprocessing.freeze_support()
     if len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli"):
         del sys.argv[1]
     from synaptipy.application.cli.main import main as _run_batch_cli
 
     raise SystemExit(_run_batch_cli())
-
-from synaptipy.shared.logging_config import ensure_stdio_streams_support_fileno, get_logger, setup_logging
-
-# PyInstaller ``console=False`` / ``--noconsole``: streams may be None or lack
-# ``fileno()`` (e.g. *None* patched to :class:`io.StringIO` elsewhere).
-# :func:`faulthandler.enable` requires ``sys.stderr.fileno()`` - bootstrap before Qt.
-ensure_stdio_streams_support_fileno()
 
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
@@ -275,9 +276,24 @@ class CrashReportDialog(QtWidgets.QDialog):
     def _copy_to_clipboard(self) -> None:
         QtWidgets.QApplication.clipboard().setText(self._markdown_report)
 
+    @classmethod
+    def _build_github_issue_url(cls, markdown_report: str, max_body_chars: int = 4500) -> str:
+        """Build a pre-populated GitHub Bug/Crash Issue URL bounded to a safe query length."""
+        import urllib.parse
+
+        body = markdown_report
+        if len(body) > max_body_chars:
+            body = (
+                body[:max_body_chars].rstrip()
+                + "\n```\n\n*(Truncated for URL length; full crash report has been copied to your clipboard.)*\n"
+            )
+        params = urllib.parse.urlencode({"labels": "bug", "title": "[CRASH] Unhandled exception", "body": body})
+        return f"{cls._GITHUB_ISSUES_URL}?{params}"
+
     def _open_github_issue(self) -> None:
         self._copy_to_clipboard()
-        QtGui.QDesktopServices.openUrl(QtCore.QUrl(self._GITHUB_ISSUES_URL))
+        url = self._build_github_issue_url(self._markdown_report)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
 
 
 def _install_excepthook(headless: bool = False) -> None:

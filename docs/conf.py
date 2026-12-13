@@ -256,6 +256,7 @@ linkcheck_ignore = [
 # Allow redirects without treating them as broken (DOI resolvers always redirect)
 linkcheck_allowed_redirects = {
     r"https://doi\.org/.*": r".*",
+    r"https://github\.com/anzalks/synaptipy/releases/latest.*": r"https://github\.com/anzalks/synaptipy/releases/.*",
 }
 linkcheck_timeout = 15
 linkcheck_retries = 2

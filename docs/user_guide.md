@@ -108,7 +108,7 @@ pip install synaptipy
 
 #### Standalone Application
 
-Pre-built installers for Windows, macOS, and Linux are published on the [GitHub Releases page](https://github.com/anzalks/synaptipy/releases):
+Pre-built installers for Windows, macOS, and Linux are published at the [Latest Stable Release on GitHub](https://github.com/anzalks/synaptipy/releases/latest) (historical builds and pre-releases are listed under [all GitHub Releases](https://github.com/anzalks/synaptipy/releases)):
 - **Windows**: Download and execute `Synaptipy_Setup_<version>.exe`.
 - **macOS (Apple Silicon)**: Download `Synaptipy_<version>_macOS_arm64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder. Because release `.dmg` builds use ad-hoc code signing, run `xattr -cr /Applications/Synaptipy.app` (or approve the app in **System Settings > Privacy & Security**) if macOS Gatekeeper blocks the first launch.
 - **macOS (Intel)**: Download `Synaptipy_<version>_macOS_x86_64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder (run `xattr -cr /Applications/Synaptipy.app` if Gatekeeper blocks the first launch).
@@ -129,7 +129,7 @@ Both distribution formats execute the same core analysis algorithms, batch engin
 | **Pure-Python & MCP-drafted custom plugins (`~/.synaptipy/plugins/`)** | Supported directly (NumPy/SciPy and the four example plugins are pre-bundled; open via **Help > Open Plugin Folder**) | Supported directly |
 | **External third-party framework plugins (`spikeinterface`, `tensorflow` + `miniML`, `igor2`)** | Cannot `pip install` packages into the frozen bundle; use a `pip` / Conda installation when external ML or spike-sorting libraries are required | Supported by running `pip install` inside the same Python environment |
 | **Programmatic Python / Jupyter scripting (`from synaptipy...`)** | Not applicable (frozen desktop bundle) | Full Python API (`BatchAnalysisEngine`, `NeoAdapter`, `NWBExporter`) |
-| **How updates are applied** | Click **View release notes** on the update banner, download the new installer from GitHub Releases, and install/replace (`~/.synaptipy/` is preserved) | Run `python -m pip install --upgrade synaptipy` (or `"synaptipy[formats,mcp]"`) |
+| **How updates are applied** | Click **View release notes** on the update banner, download the new installer from the [Latest Stable Release](https://github.com/anzalks/synaptipy/releases/latest), and install/replace (`~/.synaptipy/` is preserved) | Run `python -m pip install --upgrade synaptipy` (or `"synaptipy[formats,mcp]"`) |
 
 ### Developer Installation
 
@@ -945,8 +945,9 @@ Open **Edit > Preferences** to configure application settings across two tabs:
 ### Version Checking and Updating
 
 The application performs a background version check at startup. If a newer
-release tag is published on
-[GitHub Releases](https://github.com/anzalks/synaptipy/releases), a yellow
+stable release tag is published on the
+[Latest Stable Release](https://github.com/anzalks/synaptipy/releases/latest)
+endpoint (pre-release tags are ignored), a yellow
 notification banner appears below the menu bar displaying the new version number
 and a **View release notes** link. The banner can be dismissed at any time.
 
@@ -969,7 +970,7 @@ applied explicitly according to your installation method:
 
 - **Standalone installed applications (`.exe`, `.dmg`, `.AppImage`):** Click
   **View release notes** on the update banner (or open the
-  [GitHub Releases page](https://github.com/anzalks/synaptipy/releases)),
+  [Latest Stable Release page](https://github.com/anzalks/synaptipy/releases/latest)),
   download the installer matching your operating system and processor
   architecture, and install it over the previous version:
   - *Windows:* Run the new `Synaptipy_Setup_<version>.exe` wizard (Inno Setup

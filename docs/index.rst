@@ -28,7 +28,9 @@ via `Neo <https://neo.readthedocs.io/en/latest/>`_, supporting Axon ABF, WinWCP,
 Intan, Igor Pro, NWB, Open Ephys, and additional formats. NWB 2.x export is provided via
 `PyNWB <https://pynwb.readthedocs.io/en/stable/>`_.
 
-The source code is hosted on `GitHub <https://github.com/anzalks/synaptipy>`_.
+The source code is hosted on `GitHub <https://github.com/anzalks/synaptipy>`_, and pre-built
+standalone desktop installers for Windows, macOS, and Linux are available from the
+`Latest Stable Release <https://github.com/anzalks/synaptipy/releases/latest>`_.
 
 .. image:: tutorial/workflow_demo.gif
    :alt: Synaptipy Interactive Workflow Demonstration
@@ -102,6 +104,19 @@ The source code is hosted on `GitHub <https://github.com/anzalks/synaptipy>`_.
 
       Full annotated bibliography - all algorithms, methods, and
       upstream libraries with verified DOIs.
+
+   .. grid-item-card:: Desktop Installers (Latest Stable)
+      :link: https://github.com/anzalks/synaptipy/releases/latest
+      :link-type: url
+
+      Download the latest stable standalone installer for Windows (``.exe``),
+      macOS (``arm64`` and ``x86_64`` ``.dmg``), or Linux (``.AppImage``).
+
+   .. grid-item-card:: Reproducibility Guide
+      :link: reproducibility
+      :link-type: doc
+
+      Pinned environments, container execution, and validation benchmarks.
 
    .. grid-item-card:: Source on GitHub
       :link: https://github.com/anzalks/synaptipy

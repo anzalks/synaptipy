@@ -419,3 +419,41 @@ class TestCrashReporterMarkdown:
         assert "ValueError: synthetic" in report
         assert "## Stack Trace" in report
         assert "## Environment" in report
+
+    def test_crash_dialog_github_issue_url_prefills_and_caps_length(self):
+        """CrashReportDialog._build_github_issue_url must prefill bug label and cap huge stack traces."""
+        import urllib.parse
+
+        from synaptipy.application.__main__ import CrashReportDialog
+
+        huge_tb = "RuntimeError: deep\n" * 600
+        report = CrashReportDialog._build_markdown_report(huge_tb)
+        url = CrashReportDialog._build_github_issue_url(report)
+        assert len(url) < 8000
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        assert qs.get("labels") == ["bug"]
+        assert "Truncated for URL length" in qs.get("body", [""])[0]
+
+    def test_help_menu_folder_and_bug_actions_invoke_desktop_services(self, main_window_e2e, tmp_path, monkeypatch):
+        """Help > Open Plugin Folder, Open Log Folder, and Report a Bug... must invoke QDesktopServices.openUrl."""
+        monkeypatch.setenv("SYNAPTIPY_LOG_DIR", str(tmp_path / "logs"))
+        opened_urls = []
+        monkeypatch.setattr(
+            "PySide6.QtGui.QDesktopServices.openUrl",
+            lambda qurl: (opened_urls.append(qurl.toString()) or True),
+        )
+
+        assert hasattr(main_window_e2e, "open_plugin_folder_action")
+        assert hasattr(main_window_e2e, "open_log_folder_action")
+        assert hasattr(main_window_e2e, "report_bug_action")
+        assert hasattr(main_window_e2e, "review_drafts_action")
+
+        main_window_e2e.open_plugin_folder_action.trigger()
+        main_window_e2e.open_log_folder_action.trigger()
+        main_window_e2e.report_bug_action.trigger()
+
+        assert len(opened_urls) == 3
+        assert opened_urls[0].startswith("file://")
+        assert opened_urls[1].startswith("file://") and (tmp_path / "logs").is_dir()
+        assert opened_urls[2].startswith("https://github.com/anzalks/synaptipy/issues/new?")

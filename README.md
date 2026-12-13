@@ -6,7 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/synaptipy?color=blue&label=PyPI)](https://pypi.org/project/synaptipy/)
 [![PyPI Downloads](https://img.shields.io/pepy/dt/synaptipy?label=pypi%20downloads&color=blue)](https://pepy.tech/projects/synaptipy)
 [![App Downloads](https://img.shields.io/github/downloads/anzalks/synaptipy/total?label=app%20downloads&color=orange)](https://github.com/anzalks/synaptipy/releases)
-[![Release](https://flat.badgen.net/github/tag/anzalks/synaptipy?color=orange&label=release)](https://github.com/anzalks/synaptipy/releases)
+[![Release](https://flat.badgen.net/github/tag/anzalks/synaptipy?color=orange&label=release)](https://github.com/anzalks/synaptipy/releases/latest)
 [![Python](https://img.shields.io/badge/python-3.11--3.13-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](https://github.com/anzalks/synaptipy/blob/main/LICENSE)
 [![Documentation Status](https://app.readthedocs.org/projects/synaptipy/badge/?version=latest)](https://synaptipy.readthedocs.io/en/latest/)
@@ -39,7 +39,7 @@ pip install "synaptipy[mcp]"
 
 ### Standalone Application
 
-Pre-compiled binaries for Windows, macOS, and Linux (bundling all format readers, offline documentation, example plugins, `synaptipy-batch`, and `synaptipy-mcp`) are available on the [Releases page](https://github.com/anzalks/synaptipy/releases). Download the asset matching your operating system and CPU architecture from the latest release:
+Pre-compiled binaries for Windows, macOS, and Linux (bundling all format readers, offline documentation, example plugins, `synaptipy-batch`, and `synaptipy-mcp`) are published at the [Latest Stable Release](https://github.com/anzalks/synaptipy/releases/latest) (historical versions are listed on the [Releases page](https://github.com/anzalks/synaptipy/releases)). Download the asset matching your operating system and CPU architecture:
 
 - **Windows (x64):** `Synaptipy_Setup_<version>.exe` - run the setup wizard
 - **macOS (Apple Silicon `arm64`):** `Synaptipy_<version>_macOS_arm64.dmg` - open the disk image and drag `Synaptipy.app` to `Applications` (if Gatekeeper blocks the unsigned/ad-hoc signed bundle on first launch, run `xattr -cr /Applications/Synaptipy.app` or allow it under **System Settings > Privacy & Security**)
