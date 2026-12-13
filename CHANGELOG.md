@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added the sixth core analysis module tab, **Ion Channels** (`src/synaptipy/core/analysis/ion_channels/`), registering five biophysical and pharmacological sub-analyses in `AnalysisRegistry` with interactive GUI, headless `BatchAnalysisEngine`, `MethodsGenerator`, companion `<stem>_curves.csv`, and NWB 2.x `DynamicTable` export support:
+  - **Activation (I-V & G-V)** (`ion_activation`): peak and steady-state I-V extraction, reversal potential estimation (manual, Nernst equilibrium, or linear zero-crossing interpolation), liquid-junction-potential and residual series-resistance voltage-drop correction, standard and fourth-power Hodgkin-Huxley ($G^4$) Boltzmann fits ($V_{1/2}$, $k$, $G_{\max}$), and per-sweep activation $\tau(V)$ profiles.
+  - **Inactivation ($h_\infty$ & Window)** (`ion_inactivation`): pre-pulse availability Boltzmann fits ($V_{1/2,\text{inact}}$, $k_{\text{inact}}$, non-inactivating pedestal $c$) and analytical window-current overlap ($m_\infty(V) \cdot h_\infty(V)$ peak voltage, peak probability, and voltage integral).
+  - **Dynamic Kinetics** (`ion_dynamic_kinetics`): tail-current reversal potential and weighted bi-exponential deactivation fits, single- and bi-exponential recovery-from-inactivation ($\Delta t$) time courses, and repetitive-pulse use-dependent block ($I_N / I_1$, $\tau_{\text{pulses}}$).
+  - **Voltage Ramp (Continuous I-V & G-V)** (`ion_voltage_ramp`): capacitive-charging offset subtraction ($C_m \cdot dV/dt$), decimated continuous I-V and G-V curves, and Boltzmann activation fits from linear command ramps.
+  - **Unitary & Pharmacology** (`ion_unitary_pharmacology`): non-stationary fluctuation analysis (Sigworth parabolic $\sigma^2(I)$ variance-mean fit for unitary current $i$, channel count $N$, and $P_{o,\max}$), Colquhoun-Sigworth 50% threshold single-channel idealization with Gaussian filter dead-time enforcement ($t_d = 0.1787 / f_c$) and log-binned open/closed dwell-time histograms, and 4-parameter Hill concentration-response fitting ($\text{IC}_{50}$ / $\text{EC}_{50}$, $n_H$) with sweep time-course diaries.
+- Added global **Reference / Blocker Subtraction** (`reference_subtraction` in `PreprocessingWidget` and `SignalProcessingPipeline`) supporting reference-sweep subtraction, `P/N` leak scaling, and paired external control-minus-blocker recording subtraction across GUI and batch pipelines, alongside `voltage_step` and `voltage_ramp` protocol definitions in `ProtocolMap`.
+- Bundled the headless batch CLI (`synaptipy-batch`) alongside `synaptipy` and `synaptipy-mcp` in all standalone desktop installers (`.exe`, `arm64`/`x86_64` `.dmg`, and `.AppImage`), added opt-in Windows Inno Setup tasks for `PATH` registration and non-destructive electrophysiology file associations (`Synaptipy.Recording` / `OpenWithProgids`), added Linux AppImage `$ARGV0` symlink dispatch (`synaptipy-batch`, `synaptipy-mcp`) and `.desktop` MIME declarations, and added **Help > Open Plugin Folder**, **Help > Open Log Folder**, **Help > Report a Bug...**, and bounded pre-filled GitHub Issue links in `CrashReportDialog`.
+
+### Changed
+
+- Updated standalone installer download links across ReadTheDocs (`docs/index.rst`, `docs/user_guide.md`, `docs/development/manuals/CROSS_PLATFORM_SETUP.md`) and `README.md` to target the GitHub `releases/latest` stable endpoint, documented cross-platform `PATH` setup, file associations, PyPI wheel offline documentation, and air-gapped Demo Data usage, and refreshed all 88 ReadTheDocs screenshots and 6-tab `workflow_demo.{gif,mp4}` assets.
+
+### Fixed
+
+- Coalesced multi-sweep NWB `PatchClampSeries` entries on reload in `NeoAdapter` so exported multi-trial NWB files round-trip as unified multi-sweep channels, moved `multiprocessing.freeze_support()` ahead of `PySide6` imports in `synaptipy.application.__main__` so frozen `ProcessPoolExecutor` workers remain headless across all entry points, aligned `Sag Ratio (Ih)` default dip (`0.10-0.30 s`) and steady-state (`0.45-0.55 s`) windows and overlays, matched Figure 1 threshold and AHP inset markers to `single_spike.py`, stripped remote badge images from offline `HelpWindow` rendering, and capped wide-range spinbox width hints in `ui_generator.py` and `PreprocessingWidget` to prevent left-sidebar horizontal clipping.
+
 ## [0.1.10] - 2026-12-12
 
 

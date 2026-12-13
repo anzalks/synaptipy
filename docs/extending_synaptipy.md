@@ -185,9 +185,9 @@ a picocoulomb charge integral) from executing on an incompatible channel.
 
 | Installation method | Path to `synaptipy-mcp` executable |
 |---|---|
-| **macOS `.dmg` installer** | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` |
-| **Windows `.exe` installer** | `C:\Program Files\Synaptipy\synaptipy-mcp.exe` (or `%LOCALAPPDATA%\Programs\Synaptipy\synaptipy-mcp.exe` for per-user installs) |
-| **Linux `.AppImage`** | `/path/to/Synaptipy-<version>-x86_64.AppImage` (pass `"args": ["--mcp"]` in client config, and `--mcp --prepare-validator` below) |
+| **macOS `.dmg` installer** | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` (or `synaptipy-mcp` if `Contents/MacOS` was added to `PATH`) |
+| **Windows `.exe` installer** | `C:\Program Files\Synaptipy\synaptipy-mcp.exe` (or `%LOCALAPPDATA%\Programs\Synaptipy\synaptipy-mcp.exe` for per-user installs; `synaptipy-mcp` directly if the setup `PATH` checkbox was selected) |
+| **Linux `.AppImage`** | `/path/to/Synaptipy-<version>-x86_64.AppImage` with `"args": ["--mcp"]` (or `~/.local/bin/synaptipy-mcp` if symlinked to the `.AppImage`, which dispatches via `$ARGV0` with `"args": []`) |
 | **Python (`pip` / Conda)** | Install `python -m pip install "synaptipy[mcp]"`, then locate with `which synaptipy-mcp` (macOS/Linux) or `where.exe synaptipy-mcp` (Windows) |
 
 With a local Docker engine running in Linux container mode, prepare the offline validation image once (re-run after upgrading Synaptipy):

@@ -247,8 +247,15 @@ class TestPackagingConfigurations:
         assert "ArchitecturesInstallIn64BitMode=x64compatible" in iss
         assert "CloseApplications=yes" in iss
         assert "CompressionThreads=auto" in iss
+        assert "ChangesEnvironment=yes" in iss
+        assert "ChangesAssociations=yes" in iss
         assert "[InstallDelete]" in iss
         assert r'Name: "{app}\_internal"' in iss
+        assert 'Name: "addtopath"' in iss
+        assert 'Name: "associatefiles"' in iss
+        assert 'Subkey: "Software\\Classes\\Synaptipy.Recording"' in iss
+        assert "procedure EnvAddPath(" in iss
+        assert "procedure EnvRemovePath(" in iss
 
     def test_linux_desktop_entry_supports_file_open_and_wm_class(self):
         desktop = _read("installer/linux/synaptipy.desktop")
@@ -256,6 +263,7 @@ class TestPackagingConfigurations:
         assert "X-AppVersion=" in desktop
         assert "Exec=synaptipy %f" in desktop
         assert "StartupWMClass=synaptipy" in desktop
+        assert "MimeType=" in desktop
 
     def test_installer_and_release_workflows_verify_packaged_artifacts_across_all_oses(self):
         installer_yml = _read(".github/workflows/installer.yml")

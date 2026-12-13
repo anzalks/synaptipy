@@ -254,10 +254,20 @@ jobs:
             "/SUPPRESSMSGBOXES",
             "/NORESTART",
             "/CURRENTUSER",
+            "/TASKS=addtopath,associatefiles",
             "/DIR=$installDir"
           ) -PassThru -Wait
           if ($installProc.ExitCode -ne 0) {
             Write-Error ("Silent installer execution failed with exit code {0}" -f $installProc.ExitCode)
+            exit 1
+          }
+          $userPath = (Get-ItemProperty -Path "HKCU:\Environment" -Name "Path" -ErrorAction SilentlyContinue).Path
+          if (-not $userPath -or ($userPath -notlike "*$installDir*")) {
+            Write-Error "Expected $installDir in HKCU:\Environment Path after /TASKS=addtopath; got: $userPath"
+            exit 1
+          }
+          if (-not (Test-Path "HKCU:\Software\Classes\Synaptipy.Recording\shell\open\command")) {
+            Write-Error "Expected HKCU:\Software\Classes\Synaptipy.Recording file association after /TASKS=associatefiles"
             exit 1
           }
           $installedBinary = Join-Path $installDir "synaptipy.exe"
@@ -411,11 +421,20 @@ jobs:
             FALLBACK_LD="${HERE}/usr/fallback-cxx:${FALLBACK_LD}"
           fi
           export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}${FALLBACK_LD}"
-          if [ "${1:-}" = "--mcp" ] || [ "${1:-}" = "--mcp-server" ]; then
+          ARGV0_BASE="$(basename "${ARGV0:-$0}")"
+          case "${ARGV0_BASE}" in
+            synaptipy-mcp*)
+              exec "${HERE}/usr/bin/synaptipy-mcp" "$@"
+              ;;
+            synaptipy-batch*)
+              exec "${HERE}/usr/bin/synaptipy-batch" "$@"
+              ;;
+          esac
+          if [ "${1:-}" = "--mcp" ] || [ "${1:-}" = "--mcp-server" ] || [ "${1:-}" = "synaptipy-mcp" ]; then
             shift
             exec "${HERE}/usr/bin/synaptipy-mcp" "$@"
           fi
-          if [ "${1:-}" = "--batch" ] || [ "${1:-}" = "--batch-cli" ]; then
+          if [ "${1:-}" = "--batch" ] || [ "${1:-}" = "--batch-cli" ] || [ "${1:-}" = "synaptipy-batch" ]; then
             shift
             exec "${HERE}/usr/bin/synaptipy-batch" "$@"
           fi
@@ -460,6 +479,11 @@ jobs:
 
           "./${APPIMAGE_PATH}" --appimage-extract-and-run --mcp --version
           "./${APPIMAGE_PATH}" --appimage-extract-and-run --batch --version
+          ln -sf "$(pwd)/${APPIMAGE_PATH}" /tmp/synaptipy-batch
+          ln -sf "$(pwd)/${APPIMAGE_PATH}" /tmp/synaptipy-mcp
+          /tmp/synaptipy-batch --appimage-extract-and-run --version
+          /tmp/synaptipy-mcp --appimage-extract-and-run --version
+          rm -f /tmp/synaptipy-batch /tmp/synaptipy-mcp
           rm -f /tmp/synaptipy_appimage_smoke_ok.txt
           if ! QT_QPA_PLATFORM=offscreen SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_appimage_smoke_ok.txt \
             xvfb-run -a "./${APPIMAGE_PATH}" --appimage-extract-and-run --smoke-test > /tmp/smoke_appimage.txt 2>&1; then

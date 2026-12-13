@@ -38,9 +38,9 @@ ensure_stdio_streams_support_fileno()
 multiprocessing.freeze_support()
 
 if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
-    len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server")
+    len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server", "synaptipy-mcp")
 ):
-    if len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server", "synaptipy-mcp"):
         del sys.argv[1]
     from synaptipy.application.plugin_drafts.server import main as _run_mcp_server
 
@@ -48,9 +48,9 @@ if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
     raise SystemExit(0)
 
 if Path(sys.argv[0]).stem.lower().startswith("synaptipy-batch") or (
-    len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli")
+    len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli", "synaptipy-batch")
 ):
-    if len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli"):
+    if len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli", "synaptipy-batch"):
         del sys.argv[1]
     from synaptipy.application.cli.main import main as _run_batch_cli
 

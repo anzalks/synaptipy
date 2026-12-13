@@ -8,7 +8,8 @@ abstract: >-
   data. It provides experimental neuroscientists with a unified graphical
   interface and a programmatic backend supporting over 30 file formats via
   the Neo I/O library, covering analyses from passive membrane properties
-  and action potential kinetics to synaptic event detection. All extracted
+  and action potential kinetics to synaptic event detection and voltage-clamp
+  ion-channel biophysics. All extracted
   metrics are returned as tidy tabular data directly traceable to their
   source file, channel, and trial, enabling reproducible statistical
   workflows without post-processing.
@@ -30,6 +31,8 @@ keywords:
   - data-visualization
   - spike-detection
   - synaptic-events
+  - ion-channels
+  - voltage-clamp
   - optogenetics
   - batch-analysis
   - neurodata-without-borders

@@ -9,3 +9,4 @@ Icon=synaptipy
 StartupWMClass=synaptipy
 Terminal=false
 Categories=Science;Education;DataVisualization;
+MimeType=application/x-hdf5;text/csv;text/tab-separated-values;

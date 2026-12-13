@@ -109,10 +109,10 @@ pip install synaptipy
 #### Standalone Application
 
 Pre-built installers for Windows, macOS, and Linux are published at the [Latest Stable Release on GitHub](https://github.com/anzalks/synaptipy/releases/latest) (historical builds and pre-releases are listed under [all GitHub Releases](https://github.com/anzalks/synaptipy/releases)):
-- **Windows**: Download and execute `Synaptipy_Setup_<version>.exe`.
-- **macOS (Apple Silicon)**: Download `Synaptipy_<version>_macOS_arm64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder. Because release `.dmg` builds use ad-hoc code signing, run `xattr -cr /Applications/Synaptipy.app` (or approve the app in **System Settings > Privacy & Security**) if macOS Gatekeeper blocks the first launch.
+- **Windows**: Download and execute `Synaptipy_Setup_<version>.exe`. During setup, two optional checkboxes let you add the CLI tools (`synaptipy`, `synaptipy-batch`, `synaptipy-mcp`) to `PATH` and associate recording extensions (`.abf`, `.nwb`, `.wcp`, `.smr`, `.smrx`, `.dat`, `.ibw`, `.h5`) with Synaptipy (registering Windows **Open with** without overwriting an existing default handler such as Clampfit).
+- **macOS (Apple Silicon)**: Download `Synaptipy_<version>_macOS_arm64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder (`Finder` file associations for `.abf`, `.nwb`, `.wcp`, `.smr`, `.dat`, `.ibw`, and `.h5` are registered automatically via `Info.plist`). Because release `.dmg` builds use ad-hoc code signing, run `xattr -cr /Applications/Synaptipy.app` (or approve the app in **System Settings > Privacy & Security**) if macOS Gatekeeper blocks the first launch.
 - **macOS (Intel)**: Download `Synaptipy_<version>_macOS_x86_64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder (run `xattr -cr /Applications/Synaptipy.app` if Gatekeeper blocks the first launch).
-- **Linux**: Download `Synaptipy-<version>-x86_64.AppImage`, mark it executable (`chmod +x Synaptipy-<version>-x86_64.AppImage`), and launch it. On distributions without FUSE 2 pre-installed (such as Ubuntu 24.04+), install `libfuse2t64`/`libfuse2` or launch with `./Synaptipy-<version>-x86_64.AppImage --appimage-extract-and-run`.
+- **Linux**: Download `Synaptipy-<version>-x86_64.AppImage`, mark it executable (`chmod +x Synaptipy-<version>-x86_64.AppImage`), and launch it. On distributions without FUSE 2 pre-installed (such as Ubuntu 24.04+), install `libfuse2t64`/`libfuse2` or launch with `./Synaptipy-<version>-x86_64.AppImage --appimage-extract-and-run`. Symlinking `synaptipy`, `synaptipy-batch`, and `synaptipy-mcp` in `~/.local/bin/` to the `.AppImage` exposes all three commands directly on `PATH`.
 
 ### Standalone Installer vs. Python Package (pip / Conda)
 
@@ -123,9 +123,11 @@ Both distribution formats execute the same core analysis algorithms, batch engin
 | **Python runtime required** | None (frozen Python 3.13 and `PySide6==6.11.3` included) | Python 3.11-3.13 (`3.13` recommended; pins `PySide6==6.11.3`) |
 | **Desktop GUI (`synaptipy`), 6 core modules, 21 analyses, 8 preprocessors** | Included | Included |
 | **Format readers (`pyabf` rescue, HEKA `.dat`/`.pul`, WinWCP, NWB v1/v2, CSV/TSV, Neo)** | All pre-bundled | Core readers included; install `"synaptipy[formats]"` for `pyabf` |
-| **Headless batch CLI (`synaptipy-batch`)** | Pre-bundled (`synaptipy-batch.exe` on Windows, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-batch` on macOS, `./Synaptipy-<version>-x86_64.AppImage --batch` on Linux) | Installed directly on `PATH` (`synaptipy-batch`) |
-| **Local MCP plugin server (`synaptipy-mcp`) & `Help > Review Plugin Drafts...`** | Pre-bundled (`synaptipy-mcp.exe`, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp`, or `.AppImage --mcp`; local Docker needed only when running the sandbox container validator) | Install `"synaptipy[mcp]"` (local Docker needed only when running the sandbox container validator) |
-| **Offline documentation (`Help > Offline Documentation`)** | Pre-built QtHelp (`.qhc`) and HTML manual bundled for offline workstations | Online ReadTheDocs by default (or build locally via `python scripts/build_offline_help.py`) |
+| **Headless batch CLI (`synaptipy-batch`)** | Pre-bundled on all OSes (can also be placed directly on `PATH` via the Windows setup checkbox, `/Applications/Synaptipy.app/Contents/MacOS` on macOS, or `~/.local/bin/synaptipy-batch` symlink / `--batch` on Linux) | Installed directly on `PATH` (`synaptipy-batch`) |
+| **Local MCP plugin server (`synaptipy-mcp`) & `Help > Review Plugin Drafts...`** | Pre-bundled on all OSes (available on `PATH` via the same setup or directly at `synaptipy-mcp.exe`, `Contents/MacOS/synaptipy-mcp`, or `.AppImage --mcp`; local Docker needed only when running the sandbox container validator) | Install `"synaptipy[mcp]"` (local Docker needed only when running the sandbox container validator) |
+| **Offline documentation (`Help > Offline Documentation`)** | Pre-built QtHelp (`.qhc`) and HTML manual bundled for offline workstations | Pre-built QtHelp (`.qhc`) and HTML manual bundled in published PyPI wheels (`pip install synaptipy`); editable `git clone` checkouts build locally via `python scripts/build_offline_help.py` |
+| **Example plugins & demo recordings offline behavior** | Four example plugins are pre-bundled and copy offline via **Help > Download Example Plugins...**; **Help > Download Demo Data...** downloads `12.3 MB` of `.abf`/`.wcp` recordings from GitHub when online (copy `examples/data/` manually on air-gapped rigs) | Both download from GitHub when online (or load directly from `examples/plugins/` and `examples/data/` in a repository checkout) |
+| **OS file associations (`.abf`, `.nwb`, `.wcp`, `.smr`, `.dat`, `.ibw`, ...)** | Included (opt-in installer checkbox + **Open with** on Windows, `Finder` `Info.plist` document types on macOS, `.desktop` file entry on Linux) | Launch via `synaptipy <recording_path>` or configure OS **Open with** manually |
 | **Pure-Python & MCP-drafted custom plugins (`~/.synaptipy/plugins/`)** | Supported directly (NumPy/SciPy and the four example plugins are pre-bundled; open via **Help > Open Plugin Folder**) | Supported directly |
 | **External third-party framework plugins (`spikeinterface`, `tensorflow` + `miniML`, `igor2`)** | Cannot `pip install` packages into the frozen bundle; use a `pip` / Conda installation when external ML or spike-sorting libraries are required | Supported by running `pip install` inside the same Python environment |
 | **Programmatic Python / Jupyter scripting (`from synaptipy...`)** | Not applicable (frozen desktop bundle) | Full Python API (`BatchAnalysisEngine`, `NeoAdapter`, `NWBExporter`) |
@@ -191,9 +193,7 @@ A set of example recordings may be downloaded automatically for testing purposes
 4. The **Help > Download Demo Data...** menu item is disabled for the session
    (and on subsequent launches if files are already present).
 
-**Note:** An internet connection is required. Files already present are not
-re-downloaded. If a download is interrupted, partially written files are
-removed.
+**Note:** An internet connection is required for **Help > Download Demo Data...** (in contrast to **Help > Offline Documentation** and **Help > Download Example Plugins...**, which both work offline in standalone installers). Files already present in `~/Documents/SynaptiPy_Demo/` are not re-downloaded, and partially written files are removed if a transfer is interrupted. On air-gapped data-acquisition rigs without internet access, copy the recordings from `examples/data/` in the repository onto USB or local network storage and open them directly in the **Explorer Tab**.
 
 ## Loading Data
 
@@ -995,9 +995,10 @@ applied explicitly according to your installation method:
 ### Offline Documentation
 
 Select **Help > Offline Documentation** (or press `F1` / standard Help shortcut)
-to open the built-in manual viewer without an internet connection. Standalone
-installers include the pre-compiled QtHelp (`.qhc`/`.qch`) and HTML
-documentation archives; source checkouts can generate them locally with
+to open the built-in manual viewer without an internet connection. Both
+standalone desktop installers and published PyPI wheels (`pip install synaptipy`)
+include the pre-compiled QtHelp (`.qhc`/`.qch`) and HTML documentation archives;
+editable developer checkouts (`pip install -e .`) can generate them locally with
 `python scripts/build_offline_help.py`.
 
 ![Offline Documentation Viewer](tutorial/screenshots/offline_help_window.png)
@@ -1063,8 +1064,25 @@ installers:
 | Entry point | Windows installer (`.exe`) | macOS bundle (`.dmg`) | Linux AppImage (`.AppImage`) |
 |---|---|---|---|
 | Desktop GUI | `C:\Program Files\Synaptipy\synaptipy.exe` | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy` | `./Synaptipy-<version>-x86_64.AppImage` |
-| Headless Batch CLI | `C:\Program Files\Synaptipy\synaptipy-batch.exe` | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-batch` | `./Synaptipy-<version>-x86_64.AppImage --batch` |
-| Local MCP Server | `C:\Program Files\Synaptipy\synaptipy-mcp.exe` | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` | `./Synaptipy-<version>-x86_64.AppImage --mcp` |
+| Headless Batch CLI | `C:\Program Files\Synaptipy\synaptipy-batch.exe` (or `synaptipy.exe --batch`) | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-batch` (or `synaptipy --batch`) | `./Synaptipy-<version>-x86_64.AppImage --batch` (or `synaptipy-batch` symlink) |
+| Local MCP Server | `C:\Program Files\Synaptipy\synaptipy-mcp.exe` (or `synaptipy.exe --mcp`) | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` (or `synaptipy --mcp`) | `./Synaptipy-<version>-x86_64.AppImage --mcp` (or `synaptipy-mcp` symlink) |
+
+#### Exposing Standalone CLI Tools on `PATH` Across Operating Systems
+
+To invoke `synaptipy`, `synaptipy-batch`, and `synaptipy-mcp` by bare command name in any terminal (matching a `pip` installation):
+
+- **Windows:** Check **Add Synaptipy CLI tools (synaptipy, synaptipy-batch, synaptipy-mcp) to PATH** in the `Synaptipy_Setup_<version>.exe` wizard (for per-user non-admin installs, the binaries reside in `%LOCALAPPDATA%\Programs\Synaptipy\`).
+- **macOS:** Add the app bundle's `MacOS` binary folder to `~/.zshrc`:
+  ```bash
+  echo 'export PATH="/Applications/Synaptipy.app/Contents/MacOS:$PATH"' >> ~/.zshrc
+  ```
+- **Linux:** Symlink all three command names in `~/.local/bin/` to the `.AppImage` (the AppImage launcher inspects `$ARGV0` and dispatches directly to `synaptipy`, `synaptipy-batch`, or `synaptipy-mcp`):
+  ```bash
+  mkdir -p ~/.local/bin
+  ln -sf /path/to/Synaptipy-<version>-x86_64.AppImage ~/.local/bin/synaptipy
+  ln -sf /path/to/Synaptipy-<version>-x86_64.AppImage ~/.local/bin/synaptipy-batch
+  ln -sf /path/to/Synaptipy-<version>-x86_64.AppImage ~/.local/bin/synaptipy-mcp
+  ```
 
 #### Desktop GUI (`synaptipy`)
 
