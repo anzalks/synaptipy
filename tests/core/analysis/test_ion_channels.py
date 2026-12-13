@@ -1001,8 +1001,7 @@ def test_conditioning_gating_kinetics_and_unitary_branches():
     assert sc_out["unitary_current_pa"] > 1.0
 
 
-def test_all_registered_preprocessors_and_nwb_multisweep_roundtrip(tmp_path, qtbot):
-    from synaptipy.application.gui.dialogs.protocol_map_dialog import ProtocolMapDialog
+def test_all_registered_preprocessors_and_nwb_multisweep_roundtrip(tmp_path):
     from synaptipy.core.analysis.preprocessing import (
         find_standalone_reference_partners,
         resolve_reference_file_path,
@@ -1016,7 +1015,6 @@ def test_all_registered_preprocessors_and_nwb_multisweep_roundtrip(tmp_path, qtb
         run_reference_subtraction_processor,
         subtract_reference_trace,
     )
-    from synaptipy.core.protocols import ProtocolAssignment, ProtocolSource
     from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
 
     fs = 10_000.0
@@ -1088,50 +1086,3 @@ def test_all_registered_preprocessors_and_nwb_multisweep_roundtrip(tmp_path, qtb
     assert ch_loaded.name == "Im_VC" and ch_loaded.num_trials == 5
     assert len(ch_loaded.current_data_trials) == 5 and ch_loaded.current_units == "mV"
     assert pytest.approx(float(np.max(ch_loaded.current_data_trials[-1])), abs=0.1) == 40.0
-
-    # ProtocolMapDialog voltage_step manual steps, detected evidence selection, validation, and row removal
-    from unittest.mock import patch
-
-    from PySide6 import QtWidgets
-
-    rec_loaded.protocol_map.add(
-        ProtocolAssignment(
-            protocol_family="recorded_evidence",
-            trial_indices=(0, 1, 2),
-            label="Detected VC command",
-            source=ProtocolSource.RECORDED,
-            parameters={"auto_detected": True},
-            is_analysis_segment=False,
-        )
-    )
-    dlg = ProtocolMapDialog(rec_loaded, current_trial=0)
-    qtbot.addWidget(dlg)
-    assert dlg.detected_evidence.count() >= 2
-    dlg.detected_evidence.setCurrentIndex(dlg.detected_evidence.count() - 1)
-    assert dlg.label.text() == "Detected VC command"
-    dlg.detected_evidence.setCurrentIndex(0)
-    with patch.object(QtWidgets.QMessageBox, "warning", return_value=QtWidgets.QMessageBox.StandardButton.Ok):
-        dlg.trials.setText("4-2")
-        dlg._add()
-        dlg.trials.setText("99")
-        dlg._add()
-        dlg.trials.setText("1, , 2")
-        dlg.start.setValue(0.1)
-        dlg.end.setValue(0.0)
-        dlg._add()
-    dlg.start.setValue(0.0)
-    dlg.end.setValue(0.0)
-    dlg.family.setCurrentText("voltage_step")
-    dlg.trials.setText("1-5")
-    dlg.manual_steps.setChecked(True)
-    dlg.verified.setChecked(True)
-    dlg._add()
-    added = [a for a in rec_loaded.protocol_map.assignments if a.protocol_family == "voltage_step"]
-    assert len(added) == 1 and added[0].parameters.get("voltage_steps") == "manual"
-    before_cnt = len(rec_loaded.protocol_map.assignments)
-    dlg.table.clearSelection()
-    dlg.table.setCurrentCell(-1, -1)
-    dlg._remove()
-    dlg.table.selectRow(0)
-    dlg._remove()
-    assert len(rec_loaded.protocol_map.assignments) == before_cnt - 1

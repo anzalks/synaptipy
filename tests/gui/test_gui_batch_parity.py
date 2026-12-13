@@ -704,3 +704,114 @@ def test_global_blocker_subtraction_and_cached_window_current_gui_batch_parity(q
     for key, (gv, bv) in _extract_comparable_scalars(gui_inact, batch_inact).items():
         np.testing.assert_allclose(gv, bv, rtol=1e-12, atol=1e-12, err_msg=f"Window Inactivation mismatch on {key}")
     assert np.isfinite(batch_inact["window_area_mv"]) and batch_inact["window_area_mv"] > 0.0
+
+
+def test_protocol_map_draft_dialog_and_cursor_manager_widgets(tmp_path, qtbot):
+    """GUI widget coverage for ProtocolMapDialog, PluginDraftDialog, and CursorToolManager."""
+    from unittest.mock import patch
+
+    import pyqtgraph as pg
+    from PySide6 import QtWidgets
+
+    from synaptipy.application.gui.dialogs.plugin_draft_dialog import PluginDraftDialog
+    from synaptipy.application.gui.dialogs.protocol_map_dialog import ProtocolMapDialog
+    from synaptipy.core.protocols import ProtocolAssignment, ProtocolSource
+    from synaptipy.shared.cursor_manager import CursorToolManager
+
+    # 1. CursorToolManager on PlotWidget and GraphicsLayoutWidget
+    pw = pg.PlotWidget()
+    qtbot.addWidget(pw)
+    pw.plot(np.linspace(0.0, 1.0, 100), np.sin(np.linspace(0.0, 6.0, 100)))
+    cm = CursorToolManager(pw, pw.scene())
+    cm.set_cursor_enabled(True)
+    cm.set_delta_mode_enabled(True)
+    assert len(cm._get_all_plots()) == 1
+    best_x, best_y = cm._find_nearest_point(0.2, 0.5, 1.0, 2.0, pw.getPlotItem().listDataItems(), 400.0, 300.0)
+    assert best_x is not None and best_y is not None
+    cm.handle_delta_click(0.1, 0.2, pw.getPlotItem())
+    cm.set_delta_mode_enabled(False)
+    cm.set_delta_mode_enabled(True)
+    cm.handle_delta_click(0.1, 0.2, pw.getPlotItem())
+    cm.handle_delta_click(0.4, 0.8, pw.getPlotItem())
+    cm.add_cursor_box(0.5, 0.3, pw.getPlotItem())
+    cm.undo()
+    cm.clear_all_cursors()
+
+    glw = pg.GraphicsLayoutWidget()
+    qtbot.addWidget(glw)
+    p1 = glw.addPlot(row=0, col=0)
+    p1.plot(np.linspace(0.0, 1.0, 20), np.zeros(20))
+    cm_glw = CursorToolManager(glw, glw.scene())
+    assert len(cm_glw._get_all_plots()) >= 1
+
+    # 2. PluginDraftDialog review and install workflows
+    fake_review = {
+        "draft_id": "d1",
+        "name": "demo_plugin",
+        "revision": "abcdef1234567890",
+        "definition": {"name": "demo_plugin"},
+        "source": "def f(): pass\n",
+        "validation": {"passed": True, "checks": []},
+    }
+    with patch("synaptipy.application.gui.dialogs.plugin_draft_dialog.list_reviews", return_value=[fake_review]):
+        dlg_draft = PluginDraftDialog(None, plugins_enabled=True)
+        qtbot.addWidget(dlg_draft)
+        assert dlg_draft.install_button.isEnabled()
+        with (
+            patch(
+                "synaptipy.application.gui.dialogs.plugin_draft_dialog.install_review",
+                side_effect=ValueError("already exists"),
+            ),
+            patch.object(QtWidgets.QMessageBox, "exec", return_value=0),
+        ):
+            dlg_draft._install()
+        with patch(
+            "synaptipy.application.gui.dialogs.plugin_draft_dialog.install_review",
+            return_value=tmp_path / "demo_plugin.py",
+        ):
+            dlg_draft._install()
+            assert dlg_draft.installed_path == tmp_path / "demo_plugin.py"
+
+    # 3. ProtocolMapDialog voltage_step manual steps, detected evidence selection, validation, and row removal
+    rec = _make_ion_channel_vc_recording()
+    rec.protocol_map.add(
+        ProtocolAssignment(
+            protocol_family="recorded_evidence",
+            trial_indices=(0, 1, 2),
+            label="Detected VC command",
+            source=ProtocolSource.RECORDED,
+            parameters={"auto_detected": True},
+            is_analysis_segment=False,
+        )
+    )
+    dlg = ProtocolMapDialog(rec, current_trial=0)
+    qtbot.addWidget(dlg)
+    assert dlg.detected_evidence.count() >= 2
+    dlg.detected_evidence.setCurrentIndex(dlg.detected_evidence.count() - 1)
+    assert dlg.label.text() == "Detected VC command"
+    dlg.detected_evidence.setCurrentIndex(0)
+    with patch.object(QtWidgets.QMessageBox, "warning", return_value=QtWidgets.QMessageBox.StandardButton.Ok):
+        dlg.trials.setText("4-2")
+        dlg._add()
+        dlg.trials.setText("99")
+        dlg._add()
+        dlg.trials.setText("1, , 2")
+        dlg.start.setValue(0.1)
+        dlg.end.setValue(0.0)
+        dlg._add()
+    dlg.start.setValue(0.0)
+    dlg.end.setValue(0.0)
+    dlg.family.setCurrentText("voltage_step")
+    dlg.trials.setText("1-5")
+    dlg.manual_steps.setChecked(True)
+    dlg.verified.setChecked(True)
+    dlg._add()
+    added = [a for a in rec.protocol_map.assignments if a.protocol_family == "voltage_step"]
+    assert len(added) == 1 and added[0].parameters.get("voltage_steps") == "manual"
+    before_cnt = len(rec.protocol_map.assignments)
+    dlg.table.clearSelection()
+    dlg.table.setCurrentCell(-1, -1)
+    dlg._remove()
+    dlg.table.selectRow(0)
+    dlg._remove()
+    assert len(rec.protocol_map.assignments) == before_cnt - 1

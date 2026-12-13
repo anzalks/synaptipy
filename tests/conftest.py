@@ -5,6 +5,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
 import pytest
 
 # Throwaway QSettings location for the session; see _isolate_qsettings().

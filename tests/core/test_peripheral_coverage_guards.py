@@ -434,20 +434,16 @@ def test_batch_engine_sweep_parallel_and_cross_file_compatible_averaging(tmp_pat
     assert len(df_xavg) >= 1 and np.isfinite(df_xavg.iloc[0]["rmp_mv"])
 
 
-def test_cursor_manager_processing_pipeline_and_draft_dialog_behaviors(tmp_path, qtbot):
-    import pyqtgraph as pg
-    from PySide6 import QtWidgets
-
-    from synaptipy.application.gui.dialogs.plugin_draft_dialog import PluginDraftDialog
+def test_cursor_manager_processing_pipeline_and_draft_dialog_behaviors(tmp_path):
     from synaptipy.core.artifact_subtraction import (
         interpolate_to_spline,
         sym4_dwt,
         sym4_idwt,
     )
     from synaptipy.core.processing_pipeline import SignalProcessingPipeline
-    from synaptipy.shared.cursor_manager import CursorToolManager, find_nearest_2d_point
+    from synaptipy.shared.cursor_manager import find_nearest_2d_point
 
-    # 1. CursorToolManager & find_nearest_2d_point edge and delta-cursor workflows
+    # 1. find_nearest_2d_point pure math edge cases
     assert find_nearest_2d_point(np.array([]), np.array([]), 0.0, 0.0, 1.0, 1.0) is None
     x_nan = np.linspace(0.0, 1.0, 50)
     y_nan = np.full(50, np.nan)
@@ -456,24 +452,6 @@ def test_cursor_manager_processing_pipeline_and_draft_dialog_behaviors(tmp_path,
     y_part[0] = 3.0
     near_res = find_nearest_2d_point(x_nan, y_part, 0.95, 0.0, 1.0, 10.0, px_width=400.0, px_height=300.0)
     assert near_res is not None and near_res[0] == 0
-
-    pw = pg.PlotWidget()
-    qtbot.addWidget(pw)
-    pw.plot(np.linspace(0.0, 1.0, 100), np.sin(np.linspace(0.0, 6.0, 100)))
-    cm = CursorToolManager(pw, pw.scene())
-    cm.set_cursor_enabled(True)
-    cm.set_delta_mode_enabled(True)
-    assert len(cm._get_all_plots()) == 1
-    best_x, best_y = cm._find_nearest_point(0.2, 0.5, 1.0, 2.0, pw.getPlotItem().listDataItems(), 400.0, 300.0)
-    assert best_x is not None and best_y is not None
-    cm.handle_delta_click(0.1, 0.2, pw.getPlotItem())
-    cm.set_delta_mode_enabled(False)  # clears active delta anchor cleanly
-    cm.set_delta_mode_enabled(True)
-    cm.handle_delta_click(0.1, 0.2, pw.getPlotItem())
-    cm.handle_delta_click(0.4, 0.8, pw.getPlotItem())
-    cm.add_cursor_box(0.5, 0.3, pw.getPlotItem())
-    cm.undo()
-    cm.clear_all_cursors()
 
     # 2. SignalProcessingPipeline filter validation & AnalysePPR artifact step
     t = np.arange(400) / 10_000.0
@@ -514,34 +492,6 @@ def test_cursor_manager_processing_pipeline_and_draft_dialog_behaviors(tmp_path,
     assert np.allclose(sym4_dwt(np.array([np.nan, np.nan, np.nan, np.nan]))[0], 0.0)
     assert sym4_idwt(np.array([]), np.array([]), 5).size == 5
     assert sym4_idwt(np.ones(2), np.zeros(2), 40).size == 40
-
-    # 4. PluginDraftDialog empty and populated review states
-    fake_review = {
-        "draft_id": "d1",
-        "name": "demo_plugin",
-        "revision": "abcdef1234567890",
-        "definition": {"name": "demo_plugin"},
-        "source": "def f(): pass\n",
-        "validation": {"passed": True, "checks": []},
-    }
-    with patch("synaptipy.application.gui.dialogs.plugin_draft_dialog.list_reviews", return_value=[fake_review]):
-        dlg = PluginDraftDialog(None, plugins_enabled=True)
-        qtbot.addWidget(dlg)
-        assert dlg.install_button.isEnabled()
-        with (
-            patch(
-                "synaptipy.application.gui.dialogs.plugin_draft_dialog.install_review",
-                side_effect=ValueError("already exists"),
-            ),
-            patch.object(QtWidgets.QMessageBox, "exec", return_value=0),
-        ):
-            dlg._install()
-        with patch(
-            "synaptipy.application.gui.dialogs.plugin_draft_dialog.install_review",
-            return_value=tmp_path / "demo_plugin.py",
-        ):
-            dlg._install()
-            assert dlg.installed_path == tmp_path / "demo_plugin.py"
 
 
 def test_synaptic_ttl_biexp_and_batch_reference_channel_fallbacks(tmp_path):
@@ -861,11 +811,9 @@ def test_worker_end_to_end_neo_tabular_ophys_and_batch_helpers(tmp_path):
     assert _synthesize_pgf_sweep_command(HekaStimSeries("Bad", 1e-3, "V", 0.0, 1, bad_seg), 0, 20, 1e-3) is None
 
 
-def test_pn_holding_window_cursor_large_trace_and_batch_scopes(tmp_path, qtbot):
-    import pyqtgraph as pg
-
+def test_pn_holding_window_cursor_large_trace_and_batch_scopes(tmp_path):
     from synaptipy.core.processing_pipeline import apply_trace_corrections
-    from synaptipy.shared.cursor_manager import CursorToolManager, _extract_viewbox_pixel_size, find_nearest_2d_point
+    from synaptipy.shared.cursor_manager import _extract_viewbox_pixel_size, find_nearest_2d_point
 
     # 1. apply_trace_corrections holding-zeroed P/N leak subtraction + Step D onset_time
     fs = 10_000.0
@@ -883,7 +831,7 @@ def test_pn_holding_window_cursor_large_trace_and_batch_scopes(tmp_path, qtbot):
     )
     assert corr.shape == raw.shape
 
-    # 2. CursorToolManager GraphicsLayoutWidget multi-plot discovery & >512-sample monotonic window fallback
+    # 2. >512-sample monotonic window fallback (pure NumPy)
     assert _extract_viewbox_pixel_size(None) == (None, None)
     x_big = np.linspace(0.0, 1.0, 1024)
     y_big = np.full(1024, np.nan)
@@ -893,13 +841,6 @@ def test_pn_holding_window_cursor_large_trace_and_batch_scopes(tmp_path, qtbot):
     y_local_nan[0] = 1.0
     assert find_nearest_2d_point(x_big, y_big, 0.5, 2.0, 1.0, 10.0) is not None
     assert find_nearest_2d_point(x_big, y_local_nan, 0.9, 0.0, 1.0, 10.0) is not None
-
-    glw = pg.GraphicsLayoutWidget()
-    qtbot.addWidget(glw)
-    p1 = glw.addPlot(row=0, col=0)
-    p1.plot(np.linspace(0.0, 1.0, 20), np.zeros(20))
-    cm_glw = CursorToolManager(glw, glw.scene())
-    assert len(cm_glw._get_all_plots()) >= 1
 
     # 3. BatchAnalysisEngine preprocessed context scope transitions & invalid trial selection guards
     rec = Recording(source_file=tmp_path / "scopes.abf")
