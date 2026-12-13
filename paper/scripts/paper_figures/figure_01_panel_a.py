@@ -695,13 +695,13 @@ def _draw_passive_and_spike_tiles(
     ax.plot(
         [ax0_2, float(lm_x[0]) + 1.5],
         [float(lm_y[0]), float(lm_y[0])],
-        color=SLATE_MID,
+        color=OCHRE_MID,
         linestyle=":",
         linewidth=0.55,
         zorder=3.1,
     )
-    ax.add_patch(Circle((float(lm_x[0]), float(lm_y[0])), radius=0.27, facecolor=SLATE, zorder=4.2))
-    ax.text(ax0_2 + 0.1, float(lm_y[0]) + 0.55, "Thr", fontsize=3.35 * fs, fontweight="bold", color=SLATE, zorder=4)
+    ax.add_patch(Circle((float(lm_x[0]), float(lm_y[0])), radius=0.27, facecolor=OCHRE, zorder=4.2))
+    ax.text(ax0_2 + 0.1, float(lm_y[0]) + 0.55, "Thr", fontsize=3.35 * fs, fontweight="bold", color=OCHRE, zorder=4)
 
     ax.plot(
         [float(lm_x[3]), float(lm_x[4])],
@@ -716,14 +716,14 @@ def _draw_passive_and_spike_tiles(
     )
 
     ax.add_patch(Circle((float(lm_x[1]), float(lm_y[1])), radius=0.29, facecolor=CORAL, zorder=4.2))
-    ax.add_patch(Circle((float(lm_x[2]), float(lm_y[2])), radius=0.27, facecolor=OCHRE, zorder=4.2))
+    ax.add_patch(Circle((float(lm_x[2]), float(lm_y[2])), radius=0.27, facecolor=SLATE, zorder=4.2))
     ax.text(
         float(lm_x[2]),
         float(lm_y[2]) - 0.52,
         "AHP",
         fontsize=3.25 * fs,
         fontweight="bold",
-        color=OCHRE,
+        color=SLATE,
         ha="center",
         va="top",
         zorder=4,
@@ -742,9 +742,9 @@ def _draw_passive_and_spike_tiles(
     thr_pp_x, thr_pp_y = _map_xy(
         [lm_ap["v_thr"]], [lm_ap["dv_thr"]], px0_2, px1_2, py0_2, py1_2, vmin_a, vmax_a, dv_min, dv_max
     )
-    ax.add_patch(Circle((float(thr_pp_x[0]), float(thr_pp_y[0])), radius=0.23, facecolor=SLATE, zorder=4.2))
+    ax.add_patch(Circle((float(thr_pp_x[0]), float(thr_pp_y[0])), radius=0.23, facecolor=OCHRE, zorder=4.2))
     ax.add_patch(Circle((float(pp_x[imax]), float(pp_y[imax])), radius=0.26, facecolor=CORAL, zorder=4.2))
-    ax.add_patch(Circle((float(pp_x[imin]), float(pp_y[imin])), radius=0.25, facecolor=OCHRE, zorder=4.2))
+    ax.add_patch(Circle((float(pp_x[imin]), float(pp_y[imin])), radius=0.25, facecolor=SLATE, zorder=4.2))
     ax.text(
         0.5 * (px0_2 + px1_2),
         y_top + 1.25,

@@ -435,22 +435,18 @@ def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
     loupe = ax_d.inset_axes([0.755, 0.36, 0.200, 0.44])
     loupe.set_facecolor("#FFFFFF")
     loupe.plot(t_ms, v_ap, color=INK, linewidth=1.0, zorder=3)
-    loupe.axhline(lm["v_thr"], xmin=0.05, xmax=0.45, color=SLATE, linestyle=":", linewidth=0.75, zorder=2)
+    loupe.axhline(lm["v_thr"], xmin=0.05, xmax=0.45, color=OCHRE, linestyle=":", linewidth=0.75, zorder=2)
     loupe.plot(
         [lm["t_hw1"] * 1000.0, lm["t_hw2"] * 1000.0], [lm["v_half"], lm["v_half"]], color=SAGE, linewidth=1.25, zorder=4
     )
-    loupe.scatter(
-        [lm["t_thr"] * 1000.0, lm["t_pk"] * 1000.0, lm["t_ahp"] * 1000.0],
-        [lm["v_thr"], lm["v_pk"], lm["v_ahp"]],
-        c=[SLATE, CORAL, OCHRE],
-        s=15,
-        zorder=5,
-    )
+    loupe.scatter([lm["t_thr"] * 1000.0], [lm["v_thr"]], c=[OCHRE], marker="s", s=14, zorder=5)
+    loupe.scatter([lm["t_pk"] * 1000.0], [lm["v_pk"]], c=[CORAL], marker="o", s=16, zorder=5)
+    loupe.scatter([lm["t_ahp"] * 1000.0], [lm["v_ahp"]], c=[SLATE], marker="D", s=13, zorder=5)
     loupe.set_xlim(-0.3, 7.6)
     loupe.set_ylim(-74.0, 52.0)
 
-    # Biophysical landmark labels matching Panel A colour palette (zero overlap with title or scale bar)
-    loupe.text(lm["t_thr"] * 1000.0 - 0.18, lm["v_thr"] + 5.0, "Thr", fontsize=4.6, fontweight="bold", color=SLATE, ha="right")
+    # Biophysical landmark labels matching live GUI markers (Thr = orange/ochre square, AHP = blue/slate diamond)
+    loupe.text(lm["t_thr"] * 1000.0 - 0.18, lm["v_thr"] + 5.0, "Thr", fontsize=4.6, fontweight="bold", color=OCHRE, ha="right")
     loupe.text(lm["t_pk"] * 1000.0 - 0.24, lm["v_pk"] - 1.5, "Peak", fontsize=4.6, fontweight="bold", color=CORAL, ha="right")
     loupe.text(
         lm["t_hw2"] * 1000.0 + 0.18,
@@ -463,7 +459,7 @@ def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
         va="center",
     )
     loupe.text(
-        lm["t_ahp"] * 1000.0, lm["v_ahp"] - 6.5, "AHP", fontsize=4.6, fontweight="bold", color=OCHRE, ha="center", va="top"
+        lm["t_ahp"] * 1000.0, lm["v_ahp"] - 6.5, "AHP", fontsize=4.6, fontweight="bold", color=SLATE, ha="center", va="top"
     )
 
     # Miniature 1 ms / 20 mV calibration scale bar placed in open right whitespace
