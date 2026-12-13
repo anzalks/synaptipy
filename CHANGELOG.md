@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.11] - 2026-12-13
+
+
 ### Added
 
 - Added the sixth core analysis module tab, **Ion Channels** (`src/synaptipy/core/analysis/ion_channels/`), registering five biophysical and pharmacological sub-analyses in `AnalysisRegistry` with interactive GUI, headless `BatchAnalysisEngine`, `MethodsGenerator`, companion `<stem>_curves.csv`, and NWB 2.x `DynamicTable` export support:
@@ -1035,7 +1038,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Examples need further development
 - No support for all possible Neo file formats (depends on installed backends)
 
-[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.10...HEAD
+[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.11...HEAD
+[0.1.11]: https://github.com/anzalks/synaptipy/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/anzalks/synaptipy/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/anzalks/synaptipy/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/anzalks/synaptipy/compare/v0.1.7...v0.1.8
