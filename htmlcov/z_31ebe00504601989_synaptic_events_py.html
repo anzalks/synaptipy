@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
-    <title>Coverage for src/synaptipy/core/analysis/synaptic_events.py: 95%</title>
+    <title>Coverage for src/synaptipy/core/analysis/synaptic_events.py: 94%</title>
     <link rel="icon" sizes="32x32" href="favicon_32_cb_c827f16f.png">
     <link rel="stylesheet" href="style_cb_4667309f.css" type="text/css">
     <script src="coverage_html_cb_54cfdca1.js" defer></script>
@@ -12,7 +12,7 @@
     <div class="content">
         <h1>
             <span class="text">Coverage for </span><b>src<span class="sep">/</span>synaptipy<span class="sep">/</span>core<span class="sep">/</span>analysis<span class="sep">/</span>synaptic_events.py</b>:
-            <span class="pc_cov">95%</span>
+            <span class="pc_cov">94%</span>
         </h1>
         <aside id="help_panel_wrapper">
             <input id="help_panel_state" type="checkbox">
@@ -55,8 +55,8 @@
         </aside>
         <h2>
             <span class="text">3157 statements &nbsp;</span>
-            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">2986<span class="text"> run</span></button>
-            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">171<span class="text"> missing</span></button>
+            <button type="button" class="run button_toggle_run" value="run" data-shortcut="r" title="Toggle lines run">2980<span class="text"> run</span></button>
+            <button type="button" class="mis show_mis button_toggle_mis" value="mis" data-shortcut="m" title="Toggle lines missing">177<span class="text"> missing</span></button>
             <button type="button" class="exc show_exc button_toggle_exc" value="exc" data-shortcut="x" title="Toggle lines excluded">0<span class="text"> excluded</span></button>
         </h2>
         <p class="text">
@@ -65,7 +65,7 @@
             <a id="nextFileLink" class="nav" href="z_33b04c48858a5e70_artifact_subtraction_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-13 12:40 +0000
+            created at 2026-12-13 12:54 +0000
         </p>
         <aside class="hidden">
             <button type="button" class="button_next_chunk" data-shortcut="j"></button>
@@ -4812,14 +4812,14 @@
     <p class="pln"><span class="n"><a id="t4730" href="#t4730">4730</a></span><span class="t">    <span class="str">&quot;&quot;&quot;Append accepted event ``(pk_i, amp_i, g_tail)`` or replace a smaller neighbor within ``req_sep``.&quot;&quot;&quot;</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t4731" href="#t4731">4731</a></span><span class="t">    <span class="nam">pk_i</span><span class="op">,</span> <span class="nam">amp_i</span><span class="op">,</span> <span class="nam">g_tail</span> <span class="op">=</span> <span class="nam">ev_out</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t4732" href="#t4732">4732</a></span><span class="t">    <span class="key">if</span> <span class="nam">accepted</span> <span class="key">and</span> <span class="op">(</span><span class="nam">pk_i</span> <span class="op">-</span> <span class="nam">accepted</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span><span class="op">[</span><span class="num">0</span><span class="op">]</span><span class="op">)</span> <span class="op">&lt;</span> <span class="nam">req_sep</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t4733" href="#t4733">4733</a></span><span class="t">        <span class="nam">old_pk</span><span class="op">,</span> <span class="nam">old_amp</span><span class="op">,</span> <span class="nam">old_tail</span> <span class="op">=</span> <span class="nam">accepted</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t4734" href="#t4734">4734</a></span><span class="t">        <span class="key">if</span> <span class="nam">amp_i</span> <span class="op">&gt;</span> <span class="nam">old_amp</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t4735" href="#t4735">4735</a></span><span class="t">            <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">old_pk</span> <span class="op">:</span> <span class="nam">old_pk</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">old_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">=</span> <span class="nam">np</span><span class="op">.</span><span class="nam">maximum</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t4736" href="#t4736">4736</a></span><span class="t">                <span class="num">0.0</span><span class="op">,</span> <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">old_pk</span> <span class="op">:</span> <span class="nam">old_pk</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">old_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">-</span> <span class="nam">old_tail</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run run2"><span class="n"><a id="t4737" href="#t4737">4737</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t4738" href="#t4738">4738</a></span><span class="t">            <span class="nam">accepted</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span> <span class="op">=</span> <span class="op">(</span><span class="nam">pk_i</span><span class="op">,</span> <span class="nam">amp_i</span><span class="op">,</span> <span class="nam">g_tail</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t4739" href="#t4739">4739</a></span><span class="t">            <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">pk_i</span> <span class="op">:</span> <span class="nam">pk_i</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">g_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">+=</span> <span class="nam">g_tail</span>&nbsp;</span><span class="r"></span></p>
-    <p class="run"><span class="n"><a id="t4740" href="#t4740">4740</a></span><span class="t">        <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t4733" href="#t4733">4733</a></span><span class="t">        <span class="nam">old_pk</span><span class="op">,</span> <span class="nam">old_amp</span><span class="op">,</span> <span class="nam">old_tail</span> <span class="op">=</span> <span class="nam">accepted</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t4734" href="#t4734">4734</a></span><span class="t">        <span class="key">if</span> <span class="nam">amp_i</span> <span class="op">&gt;</span> <span class="nam">old_amp</span><span class="op">:</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t4735" href="#t4735">4735</a></span><span class="t">            <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">old_pk</span> <span class="op">:</span> <span class="nam">old_pk</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">old_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">=</span> <span class="nam">np</span><span class="op">.</span><span class="nam">maximum</span><span class="op">(</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t4736" href="#t4736">4736</a></span><span class="t">                <span class="num">0.0</span><span class="op">,</span> <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">old_pk</span> <span class="op">:</span> <span class="nam">old_pk</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">old_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">-</span> <span class="nam">old_tail</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis mis2 show_mis"><span class="n"><a id="t4737" href="#t4737">4737</a></span><span class="t">            <span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t4738" href="#t4738">4738</a></span><span class="t">            <span class="nam">accepted</span><span class="op">[</span><span class="op">-</span><span class="num">1</span><span class="op">]</span> <span class="op">=</span> <span class="op">(</span><span class="nam">pk_i</span><span class="op">,</span> <span class="nam">amp_i</span><span class="op">,</span> <span class="nam">g_tail</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t4739" href="#t4739">4739</a></span><span class="t">            <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">pk_i</span> <span class="op">:</span> <span class="nam">pk_i</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">g_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">+=</span> <span class="nam">g_tail</span>&nbsp;</span><span class="r"></span></p>
+    <p class="mis show_mis"><span class="n"><a id="t4740" href="#t4740">4740</a></span><span class="t">        <span class="key">return</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t4741" href="#t4741">4741</a></span><span class="t">    <span class="nam">accepted</span><span class="op">.</span><span class="nam">append</span><span class="op">(</span><span class="op">(</span><span class="nam">pk_i</span><span class="op">,</span> <span class="nam">amp_i</span><span class="op">,</span> <span class="nam">g_tail</span><span class="op">)</span><span class="op">)</span>&nbsp;</span><span class="r"></span></p>
     <p class="run"><span class="n"><a id="t4742" href="#t4742">4742</a></span><span class="t">    <span class="nam">bg_exc</span><span class="op">[</span><span class="nam">pk_i</span> <span class="op">:</span> <span class="nam">pk_i</span> <span class="op">+</span> <span class="nam">len</span><span class="op">(</span><span class="nam">g_tail</span><span class="op">)</span><span class="op">]</span> <span class="op">+=</span> <span class="nam">g_tail</span>&nbsp;</span><span class="r"></span></p>
     <p class="pln"><span class="n"><a id="t4743" href="#t4743">4743</a></span><span class="t">&nbsp;</span><span class="r"></span></p>
@@ -6586,7 +6586,7 @@
             <a class="nav" href="z_33b04c48858a5e70_artifact_subtraction_py.html">&#xbb; next</a>
             &nbsp; &nbsp; &nbsp;
             <a class="nav" href="https://coverage.readthedocs.io/en/7.17.5">coverage.py v7.17.5</a>,
-            created at 2026-12-13 12:40 +0000
+            created at 2026-12-13 12:54 +0000
         </p>
     </div>
 </footer>
