@@ -459,6 +459,8 @@ def _fit_hh_mph_envelope(
             "tau_inact_slow_ms": float("nan"),
             "persistent_ratio": pers_ratio,
             "kinetics_r2": compute_r_squared(s_trace, pred),
+            "_fit_rel_t": t0,
+            "_fit_pos_y": pred,
         }
     except Exception:
         return None
@@ -493,12 +495,15 @@ def _fit_post_peak_inact_decay(
                 maxfev=8000,
             )
             tf, ts = sorted((float(popt[1]) * 1000.0, float(popt[3]) * 1000.0))
+            pred_bi = _bi(t_post, *popt)
             return {
                 "tau_act_ms": float("nan"),
                 "tau_inact_fast_ms": tf,
                 "tau_inact_slow_ms": ts,
                 "persistent_ratio": pers_ratio,
-                "kinetics_r2": compute_r_squared(s_post, _bi(t_post, *popt)),
+                "kinetics_r2": compute_r_squared(s_post, pred_bi),
+                "_fit_rel_t": t_post,
+                "_fit_pos_y": pred_bi,
             }
         except Exception:
             pass
@@ -515,12 +520,15 @@ def _fit_post_peak_inact_decay(
             bounds=([0.0, 1e-5, -0.2 * s_peak], [amp * 3.0, span * 15.0, s_peak * 1.2]),
             maxfev=5000,
         )
+        pred_m = _mono(t_post, *popt)
         return {
             "tau_act_ms": float("nan"),
             "tau_inact_fast_ms": float(popt[1]) * 1000.0,
             "tau_inact_slow_ms": float("nan"),
             "persistent_ratio": pers_ratio,
-            "kinetics_r2": compute_r_squared(s_post, _mono(t_post, *popt)),
+            "kinetics_r2": compute_r_squared(s_post, pred_m),
+            "_fit_rel_t": t_post,
+            "_fit_pos_y": pred_m,
         }
     except Exception:
         return None
@@ -555,6 +563,10 @@ def fit_step_gating_kinetics(
     if kinetic_model == "hh_mph":
         hh_res = _fit_hh_mph_envelope(t0, s_trace, pk_idx, s_peak, s_ss, pers_ratio, hh_power)
         if hh_res is not None:
+            rel_t = hh_res.pop("_fit_rel_t")
+            pos_y = hh_res.pop("_fit_pos_y")
+            hh_res["_fit_time_s"] = t[0] + rel_t
+            hh_res["_fit_current_pa"] = -pos_y if is_inward else pos_y
             return hh_res
 
     t_post = t0[pk_idx:] - float(t0[pk_idx])
@@ -562,6 +574,10 @@ def fit_step_gating_kinetics(
     if t_post.size >= 6 and (s_peak - s_ss) > 0.12 * s_peak:
         dec_res = _fit_post_peak_inact_decay(t_post, s_post, s_peak, s_ss, pers_ratio, kinetic_model == "bi_decay")
         if dec_res is not None:
+            rel_t = dec_res.pop("_fit_rel_t")
+            pos_y = dec_res.pop("_fit_pos_y")
+            dec_res["_fit_time_s"] = t[pk_idx] + rel_t
+            dec_res["_fit_current_pa"] = -pos_y if is_inward else pos_y
             return dec_res
 
     t_rise = t0[: max(pk_idx + 1, 6)]

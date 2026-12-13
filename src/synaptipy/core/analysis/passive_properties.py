@@ -1822,12 +1822,53 @@ def run_rmp_analysis_wrapper(  # noqa: C901
         return {"module_used": "passive_properties", "metrics": {"rmp_mv": None, "rmp_error": str(e)}}
 
 
+def _locate_sag_peak_time(
+    voltage_trace: np.ndarray,
+    time_vector: np.ndarray,
+    response_peak_window: Tuple[float, float],
+    peak_smoothing_ms: float = 5.0,
+) -> Optional[float]:
+    """Return the timestamp (s) of the smoothed sag trough minimum inside *response_peak_window*."""
+    if len(time_vector) == 0 or len(voltage_trace) != len(time_vector):
+        return None
+    peak_mask = (time_vector >= response_peak_window[0]) & (time_vector < response_peak_window[1])
+    if not np.any(peak_mask):
+        return None
+    peak_times = time_vector[peak_mask]
+    peak_data = voltage_trace[peak_mask]
+    dt = float(time_vector[1] - time_vector[0]) if len(time_vector) > 1 else 1.0
+    window_length = max(5, int((peak_smoothing_ms / 1000.0) / dt))
+    if window_length % 2 == 0:
+        window_length += 1
+    if len(peak_data) >= window_length:
+        from scipy.signal import savgol_filter
+
+        smoothed = savgol_filter(peak_data, window_length, 3)
+        min_idx = int(np.argmin(smoothed))
+    else:
+        min_idx = int(np.argmin(peak_data))
+    return float(peak_times[min_idx])
+
+
 @AnalysisRegistry.register(
     "sag_ratio_analysis",
     label="Sag Ratio (Ih)",
     plots=[
         {"name": "Trace", "type": "trace"},
+        {
+            "type": "trace_overlay",
+            "role": "baseline_overlay",
+            "start_time": "_sag_baseline_start_s",
+            "end_time": "_sag_baseline_end_s",
+        },
         {"type": "trace_overlay", "start_time": "_sag_overlay_starts_s", "end_time": "_sag_overlay_ends_s"},
+        {
+            "type": "markers",
+            "x": "_sag_peak_time_s",
+            "y": "_plot_v_peak",
+            "color": "#c51b8a",
+            "size": 10,
+        },
         {
             "type": "result_hlines",
             "keys": ["_plot_v_baseline", "_plot_v_peak", "_plot_v_ss"],
@@ -1875,7 +1916,7 @@ def run_rmp_analysis_wrapper(  # noqa: C901
             "name": "ss_window_start",
             "label": "Steady-State Start (s):",
             "type": "float",
-            "default": 0.8,
+            "default": 0.45,
             "min": -1e9,
             "max": 1e9,
             "decimals": 4,
@@ -1884,7 +1925,7 @@ def run_rmp_analysis_wrapper(  # noqa: C901
             "name": "ss_window_end",
             "label": "Steady-State End (s):",
             "type": "float",
-            "default": 1.0,
+            "default": 0.55,
             "min": -1e9,
             "max": 1e9,
             "decimals": 4,
@@ -1918,43 +1959,45 @@ def run_rmp_analysis_wrapper(  # noqa: C901
 def run_sag_ratio_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs) -> Dict[str, Any]:
     """Wrapper for Sag Ratio analysis. Returns namespaced schema."""
     try:
+        b_start = float(kwargs.get("baseline_start", 0.0))
+        b_end = float(kwargs.get("baseline_end", 0.1))
+        p_start = float(kwargs.get("peak_window_start", 0.1))
+        p_end = float(kwargs.get("peak_window_end", 0.3))
+        ss_start = float(kwargs.get("ss_window_start", 0.45))
+        ss_end = float(kwargs.get("ss_window_end", 0.55))
+        smooth_ms = float(kwargs.get("peak_smoothing_ms", 5.0))
+        rebound_ms = float(kwargs.get("rebound_window_ms", 100.0))
+
         result = calculate_sag_ratio(
             voltage_trace=data,
             time_vector=time,
-            baseline_window=(kwargs.get("baseline_start", 0.0), kwargs.get("baseline_end", 0.1)),
-            response_peak_window=(kwargs.get("peak_window_start", 0.1), kwargs.get("peak_window_end", 0.3)),
-            response_steady_state_window=(kwargs.get("ss_window_start", 0.8), kwargs.get("ss_window_end", 1.0)),
-            peak_smoothing_ms=kwargs.get("peak_smoothing_ms", 5.0),
-            rebound_window_ms=kwargs.get("rebound_window_ms", 100.0),
+            baseline_window=(b_start, b_end),
+            response_peak_window=(p_start, p_end),
+            response_steady_state_window=(ss_start, ss_end),
+            peak_smoothing_ms=smooth_ms,
+            rebound_window_ms=rebound_ms,
         )
 
         if result is not None:
             metrics = dict(result)
             sr = metrics.get("sag_ratio")
-            if isinstance(sr, (float, np.floating)) and np.isnan(sr):
+            is_valid_sag = sr is not None and not (isinstance(sr, (float, np.floating)) and np.isnan(sr))
+            if not is_valid_sag:
                 metrics.setdefault("sag_error", "Invalid windows or insufficient data")
-            show_sag = bool(kwargs.get("show_sag", True))
+            show_sag = bool(kwargs.get("show_sag", True)) and is_valid_sag
+            t_peak = _locate_sag_peak_time(data, time, (p_start, p_end), smooth_ms) if show_sag else None
+            dip_half_s = max(0.015, 2.5 * (smooth_ms / 1000.0))
+            dip_s0 = max(p_start, t_peak - dip_half_s) if t_peak is not None else p_start
+            dip_s1 = min(p_end, t_peak + dip_half_s) if t_peak is not None else p_end
+
             metrics["_plot_v_baseline"] = metrics.get("v_baseline") if show_sag else float("nan")
             metrics["_plot_v_peak"] = metrics.get("v_peak") if show_sag else float("nan")
             metrics["_plot_v_ss"] = metrics.get("v_ss") if show_sag else float("nan")
-            metrics["_sag_overlay_starts_s"] = (
-                [
-                    float(kwargs.get("baseline_start", 0.0)),
-                    float(kwargs.get("peak_window_start", 0.1)),
-                    float(kwargs.get("ss_window_start", 0.8)),
-                ]
-                if show_sag
-                else []
-            )
-            metrics["_sag_overlay_ends_s"] = (
-                [
-                    float(kwargs.get("baseline_end", 0.1)),
-                    float(kwargs.get("peak_window_end", 0.3)),
-                    float(kwargs.get("ss_window_end", 1.0)),
-                ]
-                if show_sag
-                else []
-            )
+            metrics["_sag_peak_time_s"] = float(t_peak) if t_peak is not None else float("nan")
+            metrics["_sag_baseline_start_s"] = b_start if show_sag else float("nan")
+            metrics["_sag_baseline_end_s"] = b_end if show_sag else float("nan")
+            metrics["_sag_overlay_starts_s"] = [dip_s0, ss_start] if show_sag else []
+            metrics["_sag_overlay_ends_s"] = [dip_s1, ss_end] if show_sag else []
         else:
             metrics = {"sag_ratio": None, "sag_error": "Sag ratio calculation failed (check windows)"}
 

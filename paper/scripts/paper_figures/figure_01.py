@@ -397,7 +397,7 @@ def _focus_spike_tab_controls(app: QApplication, spike_tab) -> None:
 
 def _capture_analyser_panel(app: QApplication, win: MainWindow) -> np.ndarray:
     """Capture Panel D: full-width Analyser view on Trial 18 with unclipped controls and plot."""
-    win.resize(1160, 560)
+    win.resize(1160, 582)
     win.tab_widget.setCurrentIndex(1)
     _pump(app, 12)
     spike_tab = None
@@ -529,11 +529,11 @@ def build_figure_01() -> None:
     set_paper_styles()
     plt.rcParams["svg.fonttype"] = "none"
 
-    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 9.55), facecolor="white")
+    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 9.95), facecolor="white")
     gs = fig.add_gridspec(
         3,
         2,
-        height_ratios=[2.06, 1.08, 1.56],
+        height_ratios=[2.29, 1.08, 1.56],
         hspace=0.12,
         wspace=0.065,
     )

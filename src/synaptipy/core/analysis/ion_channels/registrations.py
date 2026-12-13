@@ -99,6 +99,8 @@ def _common_clamp_params() -> List[Dict[str, Any]]:
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "trace_overlay", "start_time": "_overlay_starts_s", "end_time": "_overlay_ends_s"},
+        {"type": "overlay_fit", "x": "_fit_time", "y": "_fit_values", "suppress_tau_badge": True},
+        {"type": "markers", "x": "_peak_times_s", "y": "_peak_trace_y", "role": "primary"},
         {
             "type": "popup_xy",
             "title": "Activation I-V Curve",
@@ -359,6 +361,7 @@ def run_ion_activation_wrapper(data_list: Any, time_list: Any, sampling_rate: fl
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "trace_overlay", "start_time": "_overlay_starts_s", "end_time": "_overlay_ends_s"},
+        {"type": "markers", "x": "_peak_times_s", "y": "_peak_trace_y", "role": "primary"},
         {
             "type": "popup_xy",
             "title": "Inactivation Test Current",
@@ -537,6 +540,8 @@ def run_ion_inactivation_wrapper(data_list: Any, time_list: Any, sampling_rate: 
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "trace_overlay", "start_time": "_overlay_starts_s", "end_time": "_overlay_ends_s"},
+        {"type": "overlay_fit", "x": "_fit_time", "y": "_fit_values", "suppress_tau_badge": True},
+        {"type": "markers", "x": "_peak_times_s", "y": "_peak_trace_y", "role": "primary"},
         {
             "type": "popup_xy",
             "title": "Dynamic Gating Curve",
@@ -805,6 +810,7 @@ def run_ion_dynamic_kinetics_wrapper(
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "trace_overlay", "start_time": "_overlay_starts_s", "end_time": "_overlay_ends_s"},
+        {"type": "markers", "x": "_peak_times_s", "y": "_peak_trace_y", "role": "primary"},
         {
             "type": "popup_xy",
             "title": "Ramp I-V Curve",
@@ -955,8 +961,9 @@ def run_ion_voltage_ramp_wrapper(data_list: Any, time_list: Any, sampling_rate: 
     supported_channel_units=_VC_UNITS,
     plots=[
         {"name": "Trace", "type": "trace"},
-        {"type": "fit_curve", "x": "_fit_time", "y": "_fit_values", "label": "Idealized Single-Channel"},
+        {"type": "overlay_fit", "x": "_fit_time", "y": "_fit_values", "suppress_tau_badge": True},
         {"type": "trace_overlay", "start_time": "_overlay_starts_s", "end_time": "_overlay_ends_s"},
+        {"type": "markers", "x": "_peak_times_s", "y": "_peak_trace_y", "role": "primary"},
         {
             "type": "popup_xy",
             "title": "Primary Unitary / Diary Plot",

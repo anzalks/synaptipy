@@ -393,15 +393,48 @@ class TestRunSagRatioWrapper:
             data=v,
             time=t,
             sampling_rate=FS,
-            baseline_window_start=0.0,
-            baseline_window_end=0.05,
+            baseline_start=0.0,
+            baseline_end=0.05,
             # Intentionally invalid peak/ss windows so sag returns NaN
-            response_peak_window_start=5.0,
-            response_peak_window_end=5.1,
-            response_ss_window_start=5.1,
-            response_ss_window_end=5.2,
+            peak_window_start=5.0,
+            peak_window_end=5.1,
+            ss_window_start=5.1,
+            ss_window_end=5.2,
         )
         assert result["module_used"] == "passive_properties"
+        assert "sag_error" in result["metrics"]
+        assert result["metrics"]["_sag_overlay_starts_s"] == []
+
+    def test_sag_overlay_landmarks_and_hide_toggle(self):
+        """Valid sag run populates localized dip marker/overlay; show_sag=False hides plot keys."""
+        t = np.arange(0.0, 1.0, 1.0 / FS)
+        v = np.full_like(t, -65.0)
+        step = (t >= 0.15) & (t < 0.57)
+        ts = t[step] - 0.15
+        v[step] = -65.0 - 4.0 * (1.0 - np.exp(-ts / 0.02)) + 1.5 * (1.0 - np.exp(-ts / 0.10))
+        res_on = run_sag_ratio_wrapper(
+            data=v,
+            time=t,
+            sampling_rate=FS,
+            baseline_start=0.0,
+            baseline_end=0.10,
+            peak_window_start=0.10,
+            peak_window_end=0.30,
+            ss_window_start=0.45,
+            ss_window_end=0.55,
+            show_sag=True,
+        )
+        m_on = res_on["metrics"]
+        assert m_on["sag_ratio"] < 1.0
+        assert m_on["sag_percentage"] > 0.0
+        assert 0.15 < m_on["_sag_peak_time_s"] < 0.30
+        assert len(m_on["_sag_overlay_starts_s"]) == 2
+        assert np.isclose(m_on["_sag_overlay_starts_s"][1], 0.45)
+        assert np.isclose(m_on["_sag_overlay_ends_s"][1], 0.55)
+
+        res_off = run_sag_ratio_wrapper(data=v, time=t, sampling_rate=FS, show_sag=False)
+        assert np.isnan(res_off["metrics"]["_sag_peak_time_s"])
+        assert res_off["metrics"]["_sag_overlay_starts_s"] == []
 
     def test_sag_calculation_failed_branch(self):
         """When sag result is None, sag_error is set."""

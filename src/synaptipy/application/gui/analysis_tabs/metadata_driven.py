@@ -778,11 +778,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if not self._region_mode_combo:
             return
         interactive = self._region_mode_combo.currentText() == "Interactive"
-        for region in self._interactive_regions.values():
-            region.setVisible(interactive)
+        widgets = self.param_generator.widgets if hasattr(self, "param_generator") else {}
+        for start_key, region in self._interactive_regions.items():
+            w_start = widgets.get(start_key)
+            param_visible = w_start is None or not w_start.isHidden()
+            region.setVisible(interactive and param_visible)
         # In Interactive mode the draggable regions control the spinboxes,
         # so disable direct editing of them to avoid confusion.
-        widgets = self.param_generator.widgets if hasattr(self, "param_generator") else {}
         for start_key, end_key in self._region_spinbox_keys.items():
             for key in (start_key, end_key):
                 w = widgets.get(key)
@@ -1222,6 +1224,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         # Re-evaluate visibility in case a choice/bool param controls others
         if hasattr(self, "param_generator"):
             self._update_parameter_visibility()
+            self._apply_region_mode()
             sender = self.sender()
             widgets = getattr(self.param_generator, "widgets", {})
             if sender in (widgets.get("show_window_current"), widgets.get("use_cached_activation")):
@@ -2288,7 +2291,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
             # --- brackets (bursts) ---
             elif plot_type == "brackets":
-                self._viz_brackets(plot_cfg, result_item)
+                self._viz_brackets(plot_cfg, results)
 
             # --- vertical lines ---
             # Pass full results so top-level private array keys (_spike_times etc.) are found
@@ -2297,7 +2300,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
             # --- horizontal lines ---
             elif plot_type == "hlines":
-                self._viz_hlines(plot_cfg, result_item)
+                self._viz_hlines(plot_cfg, results)
 
             # --- interactive region ---
             elif plot_type == "interactive_region":
@@ -2318,7 +2321,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
             # --- result-driven h-lines (e.g. baseline/response voltage) ---
             elif plot_type == "result_hlines":
-                self._viz_result_hlines(plot_cfg, result_item)
+                self._viz_result_hlines(plot_cfg, results)
 
             # --- popup scatter / line (I-V curve) ---
             elif plot_type == "popup_xy":
@@ -2328,17 +2331,17 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             elif plot_type == "popup_phase":
                 self._viz_popup_phase(plot_cfg, result_item)
 
-            # --- overlay fit curve (e.g. tau exponential) ---
-            elif plot_type == "overlay_fit":
-                self._viz_overlay_fit(plot_cfg, result_item)
+            # --- overlay fit curve (e.g. tau exponential or idealized trace) ---
+            elif plot_type in ("overlay_fit", "fit_curve"):
+                self._viz_overlay_fit(plot_cfg, results)
 
             # --- trace region highlight overlay ---
             elif plot_type == "trace_overlay":
-                self._viz_trace_overlay(plot_cfg, result_item)
+                self._viz_trace_overlay(plot_cfg, results)
 
             # --- event bi-exponential fit curve ---
             elif plot_type == "event_fit_overlay":
-                self._viz_event_fit_overlay(plot_cfg, result_item)
+                self._viz_event_fit_overlay(plot_cfg, results)
 
             # --- baseline / extrapolated baseline curve ---
             elif plot_type == "baseline_curve_overlay":
@@ -2476,10 +2479,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
     def _viz_brackets(self, cfg, result):
         data_key = cfg.get("data")
-        bursts = self._val(result, data_key, [])
+        bursts = self._val_with_metrics(result, data_key) or []
         if not bursts:
             return
         y_offset = 0.0
+        y_span = 1.0
         if self._current_plot_data:
             try:
                 d_arr = np.asarray(self._current_plot_data["data"], dtype=float)
@@ -2487,18 +2491,23 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 y_span = float(np.nanmax(d_arr) - np.nanmin(d_arr))
                 if not np.isfinite(y_span) or y_span <= 0:
                     y_span = max(abs(y_max) * 0.1, 1.0)
-                y_offset = y_max + 0.08 * y_span
+                y_offset = y_max + 0.06 * y_span
             except Exception:
                 y_offset = 0.0
         color = cfg.get("color", "r")
+        drawn_bracket = False
         for burst_spikes in bursts:
             if len(burst_spikes) >= 2:
-                item = pg.PlotCurveItem(
-                    [burst_spikes[0], burst_spikes[-1]], [y_offset, y_offset], pen=pg.mkPen(color, width=3)
-                )
+                b0, b1 = float(burst_spikes[0]), float(burst_spikes[-1])
+                tick_h = 0.03 * y_span
+                bx = [b0, b0, b1, b1]
+                by = [y_offset - tick_h, y_offset, y_offset, y_offset - tick_h]
+                item = pg.PlotCurveItem(bx, by, pen=pg.mkPen(color, width=3))
                 item._synaptipy_role = "bracket"
+                item.setZValue(82)
                 self.plot_widget.addItem(item)
                 self._dynamic_plot_items.append(item)
+                drawn_bracket = True
                 if self._current_plot_data:
                     tv = np.asarray(self._current_plot_data["time"], dtype=float)
                     vv = np.asarray(self._current_plot_data["data"], dtype=float)
@@ -2512,6 +2521,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                         scatter._synaptipy_role = "scatter_markers"
                         self.plot_widget.addItem(scatter)
                         self._dynamic_plot_items.append(scatter)
+        if drawn_bracket and self.plot_widget is not None:
+            try:
+                vb = self.plot_widget.getViewBox()
+                (_, _), (cur_ymin, cur_ymax) = vb.viewRange()
+                needed_top = y_offset + 0.05 * y_span
+                if needed_top > cur_ymax:
+                    self.plot_widget.setYRange(cur_ymin, needed_top, padding=0)
+            except Exception:
+                pass
 
     def _viz_vlines(self, cfg, result):
         data_key = cfg.get("data")
@@ -2554,7 +2572,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         color = cfg.get("color", "r")
         styles = cfg.get("styles", ["solid"] * len(data_keys))
         for idx, key in enumerate(data_keys):
-            y = self._val(result, key)
+            y = self._val_with_metrics(result, key)
             try:
                 if y is None or not np.isfinite(float(y)):
                     continue
@@ -2780,7 +2798,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         keys = cfg.get("keys", [])
         colors = cfg.get("colors", {})  # mapping key -> color string
         for key in keys:
-            y = self._val(result, key)
+            y = self._val_with_metrics(result, key)
             if y is not None and not np.isnan(y):
                 color = colors.get(key, "b")
                 if key not in self._result_hlines:
@@ -2834,13 +2852,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self._dynamic_plot_items.append(text_item)
 
     def _viz_overlay_fit(self, cfg, result):
-        """Draw a fit curve overlay on the main plot (e.g. exponential fit for Tau)."""
+        """Draw a fit curve overlay on the main plot (e.g. exponential fit for Tau or idealized trace)."""
         from synaptipy.shared.plot_customization import get_overlay_fit_pen
 
         x_key = cfg.get("x")
         y_key = cfg.get("y")
-        x_data = self._val(result, x_key)
-        y_data = self._val(result, y_key)
+        x_data = self._val_with_metrics(result, x_key)
+        y_data = self._val_with_metrics(result, y_key)
         if x_data is None or y_data is None:
             return
         try:
@@ -2867,10 +2885,10 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         # Statistical annotation positioned cleanly within the fitted span (draggable by user)
         tau_key = cfg.get("tau_key")
-        tau = self._val(result, tau_key) if tau_key else None
-        if tau is None and cfg.get("role") != "secondary_fit":
+        tau = self._val_with_metrics(result, tau_key) if tau_key else None
+        if tau is None and cfg.get("role") != "secondary_fit" and not cfg.get("suppress_tau_badge", False):
             for fallback_key in ("tau_ms", "tau_fast_ms", "tau"):
-                tau = self._val(result, fallback_key)
+                tau = self._val_with_metrics(result, fallback_key)
                 if tau is not None:
                     break
         if tau is not None and np.isfinite(float(tau)):
@@ -3287,8 +3305,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         times_key = cfg.get("times_key", "_event_fit_times")
         values_key = cfg.get("values_key", "_event_fit_values")
 
-        fit_times = self._val(result, times_key)
-        fit_values = self._val(result, values_key)
+        fit_times = self._val_with_metrics(result, times_key)
+        fit_values = self._val_with_metrics(result, values_key)
 
         if fit_times is None or fit_values is None:
             return
@@ -3643,14 +3661,14 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             if "stat_text" not in curves:
                 from synaptipy.shared.draggable_text_item import DraggableTextItem
 
-                text_item = DraggableTextItem(anchor=(0, 1), color=(255, 255, 255), fill=(0, 0, 0, 175))
+                text_item = DraggableTextItem(anchor=(0, 0), color=(255, 255, 255), fill=(0, 0, 0, 175))
                 text_item.setZValue(95)
                 popup_plot.addItem(text_item)
                 curves["stat_text"] = text_item
             curves["stat_text"].setText("\n".join(stats_lines))
             x_span = max(px) - min(px) or 1.0
             y_span = max(py) - min(py) or 1.0
-            def_x, def_y = min(px) + 0.04 * x_span, max(py) - 0.04 * y_span
+            def_x, def_y = min(px) + 0.04 * x_span, max(py) + 0.02 * y_span
             if hasattr(curves["stat_text"], "set_default_pos"):
                 curves["stat_text"].set_default_pos(def_x, def_y)
             else:

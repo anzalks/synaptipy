@@ -16,10 +16,12 @@ from scipy.optimize import curve_fit
 
 from synaptipy.core.analysis.ion_channels.conditioning import (
     apply_clamp_corrections,
+    current_scale_to_pa,
     estimate_reversal_potential,
     normalize_sweep_lists,
     resolve_command_waveforms,
     resolve_step_command_voltages,
+    sample_sweeps_at_times,
 )
 from synaptipy.core.analysis.ion_channels.models import (
     compute_r_squared,
@@ -33,21 +35,22 @@ def _fit_single_tail_trace(
     tail_onset_s: float,
     tail_end_s: float,
     blanking_ms: float,
-) -> Tuple[float, float, float]:
-    """Back-extrapolate mono-exponential tail decay to exact *tail_onset_s* -> *(i_inst_0, tau_ms, r2)*."""
+) -> Tuple[float, float, float, Optional[np.ndarray], Optional[np.ndarray]]:
+    """Back-extrapolate mono-exponential tail decay to exact *tail_onset_s*."""
     fit_t0 = float(tail_onset_s) + max(0.0, float(blanking_ms)) * 1e-3
     mask = (t_vec >= fit_t0) & (t_vec <= float(tail_end_s))
     if np.count_nonzero(mask) < 6:
-        return float("nan"), float("nan"), float("nan")
+        return float("nan"), float("nan"), float("nan"), None, None
 
     # Measure time relative to exact step-offset (tail_onset_s) so amplitude A0 + C0 is I_tail(t_offset)
-    t_rel = t_vec[mask] - float(tail_onset_s)
+    t_seg = t_vec[mask]
+    t_rel = t_seg - float(tail_onset_s)
     y_seg = trace_pa[mask]
     c_ss = float(np.mean(y_seg[-max(2, len(y_seg) // 5) :]))
     a_guess = float(y_seg[0] - c_ss)
     span = max(float(t_rel[-1] - t_rel[0]), 1e-4)
     if abs(a_guess) < 1e-6:
-        return float(np.mean(y_seg[:3])), float("nan"), float("nan")
+        return float(np.mean(y_seg[:3])), float("nan"), float("nan"), None, None
 
     def _mono_tail(tv: np.ndarray, amp: float, tau_s: float, c0: float) -> np.ndarray:
         return amp * np.exp(-np.clip(tv / max(tau_s, 1e-6), 0.0, 60.0)) + c0
@@ -67,9 +70,9 @@ def _fit_single_tail_trace(
         )
         pred = _mono_tail(t_rel, *popt)
         i_inst = float(popt[0] + popt[2])
-        return i_inst, float(popt[1]) * 1000.0, compute_r_squared(y_seg, pred)
+        return i_inst, float(popt[1]) * 1000.0, compute_r_squared(y_seg, pred), t_seg, pred
     except Exception:
-        return float(y_seg[0]), float("nan"), float("nan")
+        return float(y_seg[0]), float("nan"), float("nan"), None, None
 
 
 def analyze_tail_currents(
@@ -111,14 +114,25 @@ def analyze_tail_currents(
     i_tail_inst = np.full(n, np.nan, dtype=np.float64)
     tau_deact_ms = np.full(n, np.nan, dtype=np.float64)
     tail_r2 = np.full(n, np.nan, dtype=np.float64)
+    inv_sc_t = 1.0 / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
+    best_tail_amp = -1.0
+    best_tail_fit_t: List[float] = []
+    best_tail_fit_y: List[float] = []
 
     for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
         bm = (tv >= base_win[0]) & (tv <= base_win[1])
         bl = float(np.mean(tr[bm])) if np.any(bm) else 0.0
-        i0, t_ms, r2 = _fit_single_tail_trace(tv, tr - bl, tail_win[0], tail_win[1], blank_ms)
+        i0, t_ms, r2, ft_s, fy_pa = _fit_single_tail_trace(tv, tr - bl, tail_win[0], tail_win[1], blank_ms)
         i_tail_inst[idx] = i0
         tau_deact_ms[idx] = t_ms
         tail_r2[idx] = r2
+        if ft_s is not None and fy_pa is not None and np.isfinite(i0) and abs(i0) > best_tail_amp:
+            best_tail_amp = abs(i0)
+            best_tail_fit_t = ft_s.tolist()
+            best_tail_fit_y = ((fy_pa + bl) * inv_sc_t).tolist()
+
+    tail_sample_t = [tail_win[0] + max(0.0, blank_ms) * 1e-3] * n
+    tail_mk_t, tail_mk_y = sample_sweeps_at_times(sweeps_pa, times, tail_sample_t, kwargs.get("channel_units", "pA"))
 
     ljp_eff = float(kwargs.get("ljp_mv", kwargs.get("_session_ljp_mv", 0.0)) or 0.0)
     corr = apply_clamp_corrections(
@@ -180,6 +194,10 @@ def analyze_tail_currents(
             "_secondary_badge_text": "",
             "_overlay_starts_s": [base_win[0], step_win[0], tail_win[0] + blank_ms * 1e-3],
             "_overlay_ends_s": [base_win[1], step_win[1], tail_win[1]],
+            "_peak_times_s": tail_mk_t,
+            "_peak_trace_y": tail_mk_y,
+            "_fit_time": best_tail_fit_t,
+            "_fit_values": best_tail_fit_y,
             "_raw_arrays": {
                 "sweep_index": np.arange(n, dtype=int),
                 "voltage_mv": v_true,
@@ -221,6 +239,10 @@ def analyze_tail_currents(
         "_secondary_badge_text": f"E_rev,tail = {e_rev_tail:.1f} mV",
         "_overlay_starts_s": [base_win[0], tail_win[0] + blank_ms * 1e-3],
         "_overlay_ends_s": [base_win[1], tail_win[1]],
+        "_peak_times_s": tail_mk_t,
+        "_peak_trace_y": tail_mk_y,
+        "_fit_time": best_tail_fit_t,
+        "_fit_values": best_tail_fit_y,
         "_raw_arrays": {
             "sweep_index": np.arange(n, dtype=int),
             "tail_voltage_mv": v_true,
@@ -262,6 +284,30 @@ def _detect_two_pulse_windows_from_cmd(
     return p1, p2, dt_ms
 
 
+def _measure_pulse_peak_with_time(
+    trace_pa: np.ndarray,
+    t_vec: np.ndarray,
+    win_s: Tuple[float, float],
+    blank_ms: float,
+    measure_mode: str,
+) -> Tuple[float, float]:
+    """Measure ``(peak_amplitude, peak_time_s)`` inside *win_s* after *blank_ms*."""
+    w0 = float(win_s[0]) + max(0.0, float(blank_ms)) * 1e-3
+    mask = (t_vec >= w0) & (t_vec <= float(win_s[1]))
+    if not np.any(mask):
+        return float("nan"), float("nan")
+    seg = trace_pa[mask]
+    t_seg = t_vec[mask]
+    m = str(measure_mode).lower()
+    if "outward" in m:
+        loc = int(np.argmax(seg))
+    elif "inward" in m:
+        loc = int(np.argmin(seg))
+    else:
+        loc = int(np.argmax(np.abs(seg)))
+    return float(seg[loc]), float(t_seg[loc])
+
+
 def _measure_pulse_peak(
     trace_pa: np.ndarray,
     t_vec: np.ndarray,
@@ -270,17 +316,7 @@ def _measure_pulse_peak(
     measure_mode: str,
 ) -> float:
     """Measure peak amplitude inside *win_s* after *blank_ms*."""
-    w0 = float(win_s[0]) + max(0.0, float(blank_ms)) * 1e-3
-    mask = (t_vec >= w0) & (t_vec <= float(win_s[1]))
-    if not np.any(mask):
-        return float("nan")
-    seg = trace_pa[mask]
-    m = str(measure_mode).lower()
-    if "outward" in m:
-        return float(np.max(seg))
-    if "inward" in m:
-        return float(np.min(seg))
-    return float(seg[int(np.argmax(np.abs(seg)))])
+    return _measure_pulse_peak_with_time(trace_pa, t_vec, win_s, blank_ms, measure_mode)[0]
 
 
 def _fit_recovery_curve(
@@ -338,6 +374,75 @@ def _fit_recovery_curve(
     return tau_fast, tau_slow, plateau, r2, fit_dt, fit_r
 
 
+def _extract_recovery_sweep_points(
+    sweeps_pa: Sequence[np.ndarray],
+    times: Sequence[np.ndarray],
+    cmd_waves: Sequence[np.ndarray],
+    base_win: Tuple[float, float],
+    blank_ms: float,
+    meas_mode: str,
+    kwargs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Measure per-sweep (Delta-t, I1, I2, I2/I1) and canvas marker coordinates."""
+    p1_start = float(kwargs.get("pulse1_start_s", 0.025))
+    p1_dur = float(kwargs.get("pulse1_duration_s", 0.10))
+    p2_dur = float(kwargs.get("pulse2_duration_s", 0.025))
+    dt0_ms = float(kwargs.get("initial_delta_t_ms", 2.0))
+    ddt_ms = float(kwargs.get("step_delta_t_ms", 5.0))
+    auto_track = bool(kwargs.get("auto_track_pulses", True))
+
+    n = len(sweeps_pa)
+    delta_t_ms = np.full(n, np.nan, dtype=np.float64)
+    i1_amps = np.full(n, np.nan, dtype=np.float64)
+    i2_amps = np.full(n, np.nan, dtype=np.float64)
+    ratio_i2_i1 = np.full(n, np.nan, dtype=np.float64)
+    tracked_source = "manual_schedule"
+    inv_sc_rec = 1.0 / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
+    rec_mk_t: List[float] = []
+    rec_mk_y: List[float] = []
+    first_w1: Tuple[float, float] = (p1_start, p1_start + p1_dur)
+
+    for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
+        bm = (tv >= base_win[0]) & (tv <= base_win[1])
+        bl_val = float(np.mean(tr[bm])) if np.any(bm) else 0.0
+        detected = (
+            _detect_two_pulse_windows_from_cmd(cmd_waves[idx], tv) if (auto_track and idx < len(cmd_waves)) else None
+        )
+        if detected is not None:
+            w1, w2, dt_val = detected
+            tracked_source = "command_epochs"
+        else:
+            dt_val = max(0.1, dt0_ms + idx * ddt_ms)
+            w1 = (p1_start, p1_start + p1_dur)
+            w2 = (w1[1] + dt_val * 1e-3, w1[1] + dt_val * 1e-3 + p2_dur)
+        if idx == 0:
+            first_w1 = w1
+        delta_t_ms[idx] = dt_val
+        a1, t1_pk = _measure_pulse_peak_with_time(tr - bl_val, tv, w1, blank_ms, meas_mode)
+        a2, t2_pk = _measure_pulse_peak_with_time(tr - bl_val, tv, w2, blank_ms, meas_mode)
+        i1_amps[idx], i2_amps[idx] = a1, a2
+        if idx == 0 and np.isfinite(a1) and np.isfinite(t1_pk):
+            rec_mk_t.append(t1_pk)
+            rec_mk_y.append((a1 + bl_val) * inv_sc_rec)
+        if np.isfinite(a2) and np.isfinite(t2_pk):
+            rec_mk_t.append(t2_pk)
+            rec_mk_y.append((a2 + bl_val) * inv_sc_rec)
+        if np.isfinite(a1) and abs(a1) > 1e-9 and np.isfinite(a2):
+            ratio_i2_i1[idx] = float(a2 / a1)
+
+    return {
+        "n": n,
+        "delta_t_ms": delta_t_ms,
+        "i1_amps": i1_amps,
+        "i2_amps": i2_amps,
+        "ratio_i2_i1": ratio_i2_i1,
+        "tracked_source": tracked_source,
+        "rec_mk_t": rec_mk_t,
+        "rec_mk_y": rec_mk_y,
+        "first_w1": first_w1,
+    }
+
+
 def analyze_recovery_from_inactivation(
     sweeps_pa: Sequence[np.ndarray],
     times: Sequence[np.ndarray],
@@ -367,39 +472,16 @@ def analyze_recovery_from_inactivation(
         abf_pre_epoch_samples=int(kwargs.get("_abf_pre_epoch_samples", 0) or 0),
     )
 
-    p1_start = float(kwargs.get("pulse1_start_s", 0.025))
-    p1_dur = float(kwargs.get("pulse1_duration_s", 0.10))
-    p2_dur = float(kwargs.get("pulse2_duration_s", 0.025))
-    dt0_ms = float(kwargs.get("initial_delta_t_ms", 2.0))
-    ddt_ms = float(kwargs.get("step_delta_t_ms", 5.0))
-    auto_track = bool(kwargs.get("auto_track_pulses", True))
-
-    n = len(sweeps_pa)
-    delta_t_ms = np.full(n, np.nan, dtype=np.float64)
-    i1_amps = np.full(n, np.nan, dtype=np.float64)
-    i2_amps = np.full(n, np.nan, dtype=np.float64)
-    ratio_i2_i1 = np.full(n, np.nan, dtype=np.float64)
-    tracked_source = "manual_schedule"
-
-    for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
-        bm = (tv >= base_win[0]) & (tv <= base_win[1])
-        corr_tr = tr - (float(np.mean(tr[bm])) if np.any(bm) else 0.0)
-        detected = (
-            _detect_two_pulse_windows_from_cmd(cmd_waves[idx], tv) if (auto_track and idx < len(cmd_waves)) else None
-        )
-        if detected is not None:
-            w1, w2, dt_val = detected
-            tracked_source = "command_epochs"
-        else:
-            dt_val = max(0.1, dt0_ms + idx * ddt_ms)
-            w1 = (p1_start, p1_start + p1_dur)
-            w2 = (w1[1] + dt_val * 1e-3, w1[1] + dt_val * 1e-3 + p2_dur)
-        delta_t_ms[idx] = dt_val
-        a1 = _measure_pulse_peak(corr_tr, tv, w1, blank_ms, meas_mode)
-        a2 = _measure_pulse_peak(corr_tr, tv, w2, blank_ms, meas_mode)
-        i1_amps[idx], i2_amps[idx] = a1, a2
-        if np.isfinite(a1) and abs(a1) > 1e-9 and np.isfinite(a2):
-            ratio_i2_i1[idx] = float(a2 / a1)
+    pts = _extract_recovery_sweep_points(sweeps_pa, times, cmd_waves, base_win, blank_ms, meas_mode, kwargs)
+    n = pts["n"]
+    delta_t_ms = pts["delta_t_ms"]
+    i1_amps = pts["i1_amps"]
+    i2_amps = pts["i2_amps"]
+    ratio_i2_i1 = pts["ratio_i2_i1"]
+    tracked_source = pts["tracked_source"]
+    rec_mk_t = pts["rec_mk_t"]
+    rec_mk_y = pts["rec_mk_y"]
+    first_w1 = pts["first_w1"]
 
     valid = np.isfinite(delta_t_ms) & np.isfinite(ratio_i2_i1)
     if np.count_nonzero(valid) < 4:
@@ -435,8 +517,10 @@ def analyze_recovery_from_inactivation(
         "_secondary_y_label": "Test Pulse I_2 (pA)",
         "_primary_badge_text": badge,
         "_secondary_badge_text": "",
-        "_overlay_starts_s": [base_win[0], p1_start],
-        "_overlay_ends_s": [base_win[1], p1_start + p1_dur],
+        "_overlay_starts_s": [base_win[0], first_w1[0]],
+        "_overlay_ends_s": [base_win[1], first_w1[1]],
+        "_peak_times_s": rec_mk_t,
+        "_peak_trace_y": rec_mk_y,
         "_raw_arrays": {
             "sweep_index": np.arange(n, dtype=int),
             "delta_t_ms": delta_t_ms,
@@ -457,22 +541,34 @@ def _extract_train_pulse_amplitudes(
     blank_ms: float,
     meas_mode: str,
     kwargs: Dict[str, Any],
-) -> np.ndarray:
-    """Extract per-pulse peak currents either across sweeps or within an intra-sweep pulse train."""
+) -> Tuple[np.ndarray, List[float], List[float], List[float], List[float]]:
+    """Extract per-pulse peak currents + marker coordinates and highlight windows."""
     train_layout = str(kwargs.get("train_layout", "auto")).strip().lower()
     use_across_sweeps = train_layout == "one_pulse_per_sweep" or (train_layout == "auto" and len(sweeps_pa) >= 5)
+    inv_sc_u = 1.0 / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
     pulse_amps: List[float] = []
+    mk_t: List[float] = []
+    mk_y: List[float] = []
+    ov_s: List[float] = [base_win[0]]
+    ov_e: List[float] = [base_win[1]]
     if use_across_sweeps:
         resp_win = (float(kwargs.get("response_start_s", 0.025)), float(kwargs.get("response_end_s", 0.075)))
+        ov_s.append(resp_win[0] + max(0.0, blank_ms) * 1e-3)
+        ov_e.append(resp_win[1])
         for tr, tv in zip(sweeps_pa, times):
             bm = (tv >= base_win[0]) & (tv <= base_win[1])
             bl = float(np.mean(tr[bm])) if np.any(bm) else 0.0
-            pulse_amps.append(_measure_pulse_peak(tr - bl, tv, resp_win, blank_ms, meas_mode))
-        return np.asarray(pulse_amps, dtype=np.float64)
+            amp, pk_t = _measure_pulse_peak_with_time(tr - bl, tv, resp_win, blank_ms, meas_mode)
+            pulse_amps.append(amp)
+            if np.isfinite(amp) and np.isfinite(pk_t):
+                mk_t.append(pk_t)
+                mk_y.append((amp + bl) * inv_sc_u)
+        return np.asarray(pulse_amps, dtype=np.float64), mk_t, mk_y, ov_s, ov_e
 
     tr, tv = sweeps_pa[0], times[0]
     bm = (tv >= base_win[0]) & (tv <= base_win[1])
-    corr_tr = tr - (float(np.mean(tr[bm])) if np.any(bm) else 0.0)
+    bl0 = float(np.mean(tr[bm])) if np.any(bm) else 0.0
+    corr_tr = tr - bl0
     t_start = float(kwargs.get("train_start_s", 0.05))
     isi_s = 1.0 / max(0.1, float(kwargs.get("train_freq_hz", 10.0)))
     p_dur_s = float(kwargs.get("train_pulse_dur_s", 0.02))
@@ -480,8 +576,15 @@ def _extract_train_pulse_amplitudes(
         ps = t_start + p_i * isi_s
         if ps >= float(tv[-1]):
             break
-        pulse_amps.append(_measure_pulse_peak(corr_tr, tv, (ps, min(ps + p_dur_s, float(tv[-1]))), blank_ms, meas_mode))
-    return np.asarray(pulse_amps, dtype=np.float64)
+        pe = min(ps + p_dur_s, float(tv[-1]))
+        amp, pk_t = _measure_pulse_peak_with_time(corr_tr, tv, (ps, pe), blank_ms, meas_mode)
+        pulse_amps.append(amp)
+        ov_s.append(ps + max(0.0, blank_ms) * 1e-3)
+        ov_e.append(pe)
+        if np.isfinite(amp) and np.isfinite(pk_t):
+            mk_t.append(pk_t)
+            mk_y.append((amp + bl0) * inv_sc_u)
+    return np.asarray(pulse_amps, dtype=np.float64), mk_t, mk_y, ov_s, ov_e
 
 
 def analyze_use_dependence(
@@ -494,7 +597,9 @@ def analyze_use_dependence(
     base_win = (float(kwargs.get("baseline_start_s", 0.0)), float(kwargs.get("baseline_end_s", 0.02)))
     blank_ms = float(kwargs.get("artifact_blanking_ms", 0.25))
     meas_mode = str(kwargs.get("measure_mode", "inward_peak"))
-    amps = _extract_train_pulse_amplitudes(sweeps_pa, times, base_win, blank_ms, meas_mode, kwargs)
+    amps, mk_t, mk_y, ov_s, ov_e = _extract_train_pulse_amplitudes(
+        sweeps_pa, times, base_win, blank_ms, meas_mode, kwargs
+    )
     if amps.size < 3 or not np.isfinite(amps[0]) or abs(float(amps[0])) <= 1e-9:
         return {"error": "Use-dependence requires >= 3 valid pulses with non-zero Pulse 1 amplitude."}
 
@@ -550,8 +655,10 @@ def analyze_use_dependence(
         "_secondary_y_label": "Pulse Peak Current (pA)",
         "_primary_badge_text": badge,
         "_secondary_badge_text": "",
-        "_overlay_starts_s": [base_win[0]],
-        "_overlay_ends_s": [base_win[1]],
+        "_overlay_starts_s": ov_s,
+        "_overlay_ends_s": ov_e,
+        "_peak_times_s": mk_t,
+        "_peak_trace_y": mk_y,
         "_raw_arrays": {
             "pulse_number": pulse_idx.astype(int),
             "peak_current_pa": amps,

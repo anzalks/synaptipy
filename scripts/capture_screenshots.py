@@ -152,6 +152,7 @@ def _grab_annotated(main_window: Any, dest: Path, target_widget: Any, style: str
         return _grab(main_window, dest)
 
     # 1. Scroll target widget into view (centered)
+    viewport_clip: Optional[QRect] = None
     parent = target_widget.parentWidget()
     while parent is not None:
         if isinstance(parent, QScrollArea):
@@ -166,7 +167,13 @@ def _grab_annotated(main_window: Any, dest: Path, target_widget: Any, style: str
                 # Center the widget vertically in the scroll area viewport
                 target_val = widget_y - (parent.viewport().height() // 2) + (target_widget.height() // 2)
                 bar.setValue(int(max(bar.minimum(), min(target_val, bar.maximum()))))
+                parent.horizontalScrollBar().setValue(0)
                 _pump(25)  # give enough time to render completely
+                vp = parent.viewport()
+                viewport_clip = QRect(
+                    vp.mapTo(main_window, vp.rect().topLeft()),
+                    vp.mapTo(main_window, vp.rect().bottomRight()),
+                )
             break
         parent = parent.parentWidget()
 
@@ -179,6 +186,8 @@ def _grab_annotated(main_window: Any, dest: Path, target_widget: Any, style: str
     top_left = target_widget.mapTo(main_window, rect.topLeft())
     bottom_right = target_widget.mapTo(main_window, rect.bottomRight())
     mapped_rect = QRect(top_left, bottom_right)
+    if viewport_clip is not None:
+        mapped_rect = mapped_rect.intersected(viewport_clip)
 
     # 4. Draw annotation
     painter = QPainter(pixmap)
@@ -279,6 +288,7 @@ def _set_method(tab: Any, method_label: str) -> None:
         if scroll.widget():
             scroll.widget().layout().activate()
             scroll.widget().adjustSize()
+        scroll.horizontalScrollBar().setValue(0)
     _pump(30)
 
 
@@ -520,6 +530,18 @@ def _capture_protocol_map(window: Any, output_dir: Path) -> List[str]:
     )
     recording.protocol_map.add(
         ProtocolAssignment(
+            protocol_family="voltage_step",
+            trial_indices=(3, 4, 5),
+            start_time=0.025,
+            end_time=0.10,
+            label="Voltage-step family (-80 to -60 mV)",
+            source=ProtocolSource.MANUAL,
+            parameters={"step_levels": [-80.0, -70.0, -60.0], "stimulus_units": "mV"},
+            verified=True,
+        )
+    )
+    recording.protocol_map.add(
+        ProtocolAssignment(
             protocol_family="custom",
             trial_indices=(0,),
             start_time=0.1,
@@ -531,6 +553,12 @@ def _capture_protocol_map(window: Any, output_dir: Path) -> List[str]:
     )
 
     dialog = ProtocolMapDialog(recording, current_trial=0, parent=window)
+    dialog.resize(780, 520)
+    idx_vs = dialog.family.findText("voltage_step")
+    if idx_vs >= 0:
+        dialog.family.setCurrentIndex(idx_vs)
+    dialog.verified.setChecked(True)
+    dialog.manual_steps.setChecked(True)
     dialog.show()
     _pump(15)
     _grab(dialog, output_dir / "explorer_protocol_map.png")
@@ -597,13 +625,14 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
     captured.append("analyser_intrinsic_properties_baseline_rmp.png")
     captured.extend(_grab_popups(tab, "analyser_intrinsic_properties_baseline_rmp", output_dir))
 
-    # ---- Input Resistance (ABF19: -20 pA hyperpolarising step 200-300 ms) ----
+    # ---- Input Resistance (ABF19: -20 pA hyperpolarising step, plateau 450-550 ms) ----
     _set_method(tab, "Input Resistance")
     _set_param(tab, "current_amplitude", -20.0)
+    _set_param(tab, "auto_detect_pulse", False)
     _set_param(tab, "baseline_start", 0.0)
-    _set_param(tab, "baseline_end", 0.19)
-    _set_param(tab, "response_start", 0.2)
-    _set_param(tab, "response_end", 0.3)
+    _set_param(tab, "baseline_end", 0.10)
+    _set_param(tab, "response_start", 0.45)
+    _set_param(tab, "response_end", 0.55)
     _run_analysis(tab)
     _grab_annotated(
         window,
@@ -613,9 +642,10 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
     )
     captured.append("analyser_intrinsic_properties_input_resistance.png")
 
-    # ---- Tau (Time Constant) on ABF19 (-20 pA step onset at 200 ms) ----
+    # ---- Tau (Time Constant) on ABF19 (-20 pA step onset at ~200 ms, offset ~565 ms) ----
     _set_method(tab, "Tau (Time Constant)")
     _set_param(tab, "stim_start_time", 0.2)
+    _set_param(tab, "stim_end_time", 0.565)
     _set_param(tab, "fit_duration", 0.08)
     _run_analysis(tab)
     _grab_annotated(
@@ -626,7 +656,7 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
     )
     captured.append("analyser_intrinsic_properties_tau_time_constant.png")
 
-    # ---- Capacitance (ABF19: CC, -20 pA step) ----
+    # ---- Capacitance (ABF19: CC, -20 pA step 200-550 ms) ----
     if _ABF19.exists():
         if tab is not None:
             _set_method(tab, "Capacitance")
@@ -634,8 +664,8 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
             _set_param(tab, "current_amplitude_pa", -20.0)
             _set_param(tab, "baseline_start_s", 0.0)
             _set_param(tab, "baseline_end_s", 0.19)
-            _set_param(tab, "response_start_s", 0.2)
-            _set_param(tab, "response_end_s", 0.3)
+            _set_param(tab, "response_start_s", 0.20)
+            _set_param(tab, "response_end_s", 0.55)
             _run_analysis(tab)
             _grab_annotated(
                 window,
@@ -645,14 +675,14 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
             )
             captured.append("analyser_intrinsic_properties_capacitance.png")
 
-            # ---- Sag Ratio (Ih) on ABF19 ----
+            # ---- Sag Ratio (Ih) on ABF19 (dip 0.10-0.30 s, flat plateau 0.45-0.55 s) ----
             _set_method(tab, "Sag Ratio (Ih)")
             _set_param(tab, "baseline_start", 0.0)
-            _set_param(tab, "baseline_end", 0.19)
-            _set_param(tab, "peak_window_start", 0.2)
-            _set_param(tab, "peak_window_end", 0.23)
-            _set_param(tab, "ss_window_start", 0.27)
-            _set_param(tab, "ss_window_end", 0.3)
+            _set_param(tab, "baseline_end", 0.10)
+            _set_param(tab, "peak_window_start", 0.10)
+            _set_param(tab, "peak_window_end", 0.30)
+            _set_param(tab, "ss_window_start", 0.45)
+            _set_param(tab, "ss_window_end", 0.55)
             _run_analysis(tab)
             _grab_annotated(
                 window,
@@ -839,8 +869,17 @@ def _capture_synaptic_events(window: Any, analyser: Any, sm: Any, output_dir: Pa
     # ---- Amplitude + Bi-Exponential Kinetics ----
     _set_method(tab, "Amplitude")
     _set_param(tab, "direction", "positive")
+    _set_param(tab, "baseline_mode", "Rolling Baseline")
+    _set_param(tab, "rolling_baseline_ms", 500.0)
     _set_param(tab, "compute_kinetics", True)
     _run_analysis(tab)
+    try:
+        pw = getattr(tab, "plot_widget", None)
+        if pw is not None:
+            pw.setXRange(5.76, 5.90, padding=0)
+            _pump(5)
+    except Exception:
+        pass
     _grab_annotated(
         window,
         output_dir / "analyser_synaptic_events_baseline_peak_kinetics.png",
@@ -969,30 +1008,39 @@ def _write_vc_nwb_fixture(
     return dest
 
 
-def _create_ion_channel_fixtures(tmp_dir: Path) -> dict:
-    """Synthesize five realistic voltage-clamp NWB recordings for the Ion Channels tutorial."""
+def _create_ion_channel_fixtures(tmp_dir: Path) -> dict:  # noqa: C901
+    """Synthesize realistic voltage-clamp NWB recordings for all Ion Channels & Reference Subtraction docs."""
     import numpy as np  # noqa: PLC0415
 
     rng = np.random.default_rng(202606)
     fs = 20000.0
 
-    # 1. Step Activation family (-90 to +50 mV, Nav-like transient inward current)
+    # 0. Control (INa + IK + leak) & TTX Blocker (IK + leak) pair for Reference / Blocker Subtraction
     t_act = np.arange(int(0.12 * fs)) / fs
     v_steps = np.arange(-90.0, 55.0, 10.0)
-    act_trials, act_cmds = [], []
+    act_trials, ctrl_trials, ttx_trials, act_cmds = [], [], [], []
     mask_step = (t_act >= 0.025) & (t_act < 0.10)
     t_rel = np.clip(t_act - 0.025, 0.0, None)
     for v in v_steps:
-        g_inf = 28.0 / (1.0 + np.exp((-24.0 - v) / 5.8))
-        env = (1.0 - np.exp(-t_rel / 0.0007)) ** 3 * np.exp(-t_rel / 0.0045)
-        env_pk = float(np.max(env)) or 1.0
-        i_tr = rng.normal(0.0, 6.0, size=t_act.size)
-        i_tr[mask_step] += (g_inf * (v - 65.0)) * (env[mask_step] / env_pk)
+        g_na = 28.0 / (1.0 + np.exp((-24.0 - v) / 5.8))
+        tau_d = 0.0012 + 0.0055 / (1.0 + np.exp((v - (-28.0)) / 9.0))
+        env_na = (1.0 - np.exp(-t_rel / 0.0006)) ** 3 * np.exp(-t_rel / tau_d)
+        env_pk = float(np.max(env_na)) or 1.0
+        i_na = np.where(mask_step, (g_na * (v - 65.0)) * (env_na / env_pk), 0.0)
+        g_k = 9.0 / (1.0 + np.exp((-10.0 - v) / 8.5))
+        env_k = (1.0 - np.exp(-t_rel / 0.004)) ** 2
+        i_bg = np.where(mask_step, g_k * (v - (-80.0)) * env_k + 0.8 * (v - (-70.0)), 0.0)
+        act_trials.append(i_na + rng.normal(0.0, 5.5, size=t_act.size))
+        ctrl_trials.append(i_na + i_bg + rng.normal(0.0, 5.0, size=t_act.size))
+        ttx_trials.append(i_bg + rng.normal(0.0, 4.5, size=t_act.size))
         cmd = np.full_like(t_act, -90.0)
         cmd[mask_step] = v
-        act_trials.append(i_tr)
         act_cmds.append(cmd)
     act_path = _write_vc_nwb_fixture(tmp_dir / "Nav_Activation_VC.nwb", act_trials, act_cmds, fs, "VC step activation")
+    ctrl_path = _write_vc_nwb_fixture(
+        tmp_dir / "Cell01_Control_VC.nwb", ctrl_trials, act_cmds, fs, "VC control (INa + IK)"
+    )
+    ttx_path = _write_vc_nwb_fixture(tmp_dir / "Cell01_TTX_Blocker_VC.nwb", ttx_trials, act_cmds, fs, "VC +1 uM TTX")
 
     # 2. Two-Pulse Steady-State Inactivation (-120 to +10 mV prepulse, -10 mV test pulse)
     t_inact = np.arange(int(0.28 * fs)) / fs
@@ -1021,7 +1069,27 @@ def _create_ion_channel_fixtures(tmp_dir: Path) -> dict:
         tmp_dir / "Nav_Inactivation_VC.nwb", inact_trials, inact_cmds, fs, "VC steady-state inactivation"
     )
 
-    # 3. Two-Pulse Recovery from Inactivation (variable Delta-t)
+    # 3a. Tail-Current Deactivation (+40 mV prepulse, -120 to -50 mV variable tail steps)
+    t_tail = np.arange(int(0.22 * fs)) / fs
+    v_tails = np.arange(-120.0, -45.0, 10.0)
+    tail_trials, tail_cmds = [], []
+    m_act_p = (t_tail >= 0.025) & (t_tail < 0.125)
+    m_tl = (t_tail >= 0.125) & (t_tail < 0.20)
+    t_act_p = np.clip(t_tail - 0.025, 0.0, None)
+    t_tl_rel = np.clip(t_tail - 0.125, 0.0, None)
+    for vt in v_tails:
+        tau_tl = 0.003 + 0.024 * np.exp((vt + 120.0) / 28.0)
+        i_tr = rng.normal(0.0, 4.0, size=t_tail.size)
+        i_tr[m_act_p] += 950.0 * (1.0 - np.exp(-t_act_p[m_act_p] / 0.006))
+        i_tr[m_tl] += 14.0 * (vt - (-85.0)) * np.exp(-t_tl_rel[m_tl] / tau_tl)
+        cmd = np.full_like(t_tail, -90.0)
+        cmd[m_act_p] = 40.0
+        cmd[m_tl] = vt
+        tail_trials.append(i_tr)
+        tail_cmds.append(cmd)
+    tail_path = _write_vc_nwb_fixture(tmp_dir / "Kv_TailDeact_VC.nwb", tail_trials, tail_cmds, fs, "VC tail currents")
+
+    # 3b. Two-Pulse Recovery from Inactivation (variable Delta-t)
     t_rec = np.arange(int(0.24 * fs)) / fs
     dt_ms_list = np.array([2.0, 5.0, 9.0, 14.0, 20.0, 28.0, 38.0, 50.0, 65.0, 82.0])
     rec_trials, rec_cmds = [], []
@@ -1046,6 +1114,23 @@ def _create_ion_channel_fixtures(tmp_dir: Path) -> dict:
         rec_cmds.append(cmd)
     rec_path = _write_vc_nwb_fixture(tmp_dir / "Nav_Recovery_VC.nwb", rec_trials, rec_cmds, fs, "VC two-pulse recovery")
 
+    # 3c. Repetitive-Train Use-Dependence (15 pulses at 20 Hz within sweep)
+    t_ud = np.arange(int(0.85 * fs)) / fs
+    ud_tr = rng.normal(0.0, 5.0, size=t_ud.size)
+    ud_cmd = np.full_like(t_ud, -90.0)
+    for p_idx in range(15):
+        p_on = 0.05 + p_idx * 0.05
+        m_p = (t_ud >= p_on) & (t_ud < p_on + 0.015)
+        t_p = np.clip(t_ud - p_on, 0.0, None)
+        env_p = (1.0 - np.exp(-t_p / 0.0005)) ** 3 * np.exp(-t_p / 0.0028)
+        env_p /= float(np.max(env_p)) or 1.0
+        ratio = 0.38 + 0.62 * np.exp(-p_idx / 4.2)
+        ud_tr[m_p] += (-1550.0 * ratio) * env_p[m_p]
+        ud_cmd[m_p] = -10.0
+    ud_path = _write_vc_nwb_fixture(
+        tmp_dir / "Nav_UseDependence_VC.nwb", [ud_tr], [ud_cmd], fs, "VC 20 Hz use-dependence"
+    )
+
     # 4. Continuous Voltage Ramp (-100 to +60 mV)
     fs_ramp = 5000.0
     t_ramp = np.arange(int(1.25 * fs_ramp)) / fs_ramp
@@ -1060,10 +1145,36 @@ def _create_ion_channel_fixtures(tmp_dir: Path) -> dict:
         ramp_cmds.append(v_rmp.copy())
     ramp_path = _write_vc_nwb_fixture(tmp_dir / "Kv_Ramp_VC.nwb", ramp_trials, ramp_cmds, fs_ramp, "VC linear ramp")
 
-    # 5. Single-Channel Excised Patch (2-state telegraph openings at -80 mV)
-    t_sc = np.arange(int(0.60 * fs)) / fs
-    p_c2o = 1.0 / (0.014 * fs)
-    p_o2c = 1.0 / (0.007 * fs)
+    # 5a. Wash-In Sweep Diary + 4-Parameter Hill Dose-Response (0, 0.1, 0.3, 1, 3, 10 uM; IC50 ~ 0.85 uM)
+    t_ph = np.arange(int(0.08 * fs)) / fs
+    m_ph = (t_ph >= 0.025) & (t_ph < 0.060)
+    t_ph_rel = np.clip(t_ph - 0.025, 0.0, None)
+    env_ph = (1.0 - np.exp(-t_ph_rel / 0.0006)) ** 3 * np.exp(-t_ph_rel / 0.0038)
+    env_ph /= float(np.max(env_ph)) or 1.0
+    doses_um = [0.0] * 4 + [0.1] * 4 + [0.3] * 4 + [1.0] * 4 + [3.0] * 4 + [10.0] * 4
+    ph_trials = []
+    for c_um in doses_um:
+        rem = 0.05 + 0.95 / (1.0 + (c_um / 0.85) ** 1.15) if c_um > 0 else 1.0
+        i_tr = rng.normal(0.0, 5.0, size=t_ph.size)
+        i_tr[m_ph] += (-1400.0 * rem) * env_ph[m_ph]
+        ph_trials.append(i_tr)
+    ph_path = _write_vc_nwb_fixture(tmp_dir / "Nav_WashIn_Hill_VC.nwb", ph_trials, None, fs, "VC wash-in dose response")
+
+    # 5b. Non-Stationary Fluctuation Analysis (45 stochastic binomial channel sweeps, N=180, i=-0.95 pA)
+    t_ns = np.arange(int(0.09 * fs)) / fs
+    m_ns = (t_ns >= 0.025) & (t_ns < 0.075)
+    t_ns_rel = np.clip(t_ns - 0.025, 0.0, None)
+    p_open_t = np.where(m_ns, 0.78 * (1.0 - np.exp(-t_ns_rel / 0.0012)) * np.exp(-t_ns_rel / 0.012), 0.0)
+    p_open_t = np.clip(p_open_t, 0.0, 0.95)
+    ns_trials = [
+        -0.95 * rng.binomial(180, p_open_t).astype(np.float64) + rng.normal(0.0, 1.4, size=t_ns.size) for _ in range(45)
+    ]
+    ns_path = _write_vc_nwb_fixture(tmp_dir / "Nav_NSFA_Ensemble_VC.nwb", ns_trials, None, fs, "VC NSFA ensemble")
+
+    # 5c. Single-Channel Excised Patch (2-state telegraph openings at -80 mV, 1.5 s for rich dwell histogram)
+    t_sc = np.arange(int(1.50 * fs)) / fs
+    p_c2o = 1.0 / (0.011 * fs)
+    p_o2c = 1.0 / (0.0055 * fs)
     state = 0
     trace = np.zeros_like(t_sc)
     for idx in range(int(0.025 * fs), t_sc.size):
@@ -1076,23 +1187,32 @@ def _create_ion_channel_fixtures(tmp_dir: Path) -> dict:
     sc_path = _write_vc_nwb_fixture(tmp_dir / "Patch_SingleChannel_VC.nwb", sc_trials, None, fs, "Single-channel patch")
 
     return {
+        "control": ctrl_path,
+        "ttx_blocker": ttx_path,
         "activation": act_path,
         "inactivation": inact_path,
+        "tail_deact": tail_path,
         "recovery": rec_path,
+        "use_dependence": ud_path,
         "ramp": ramp_path,
+        "pharmacology": ph_path,
+        "nsfa": ns_path,
         "single_channel": sc_path,
     }
 
 
-def _grab_popup_index(tab: Any, dest_stem: str, output_dir: Path, popup_idx: int = -1) -> List[str]:
-    """Capture a specific popup window index from *tab._popup_windows*."""
-    popups: List[Any] = [p for p in getattr(tab, "_popup_windows", []) if p is not None]
-    if not popups:
-        return []
-    chosen = popups[popup_idx] if (-len(popups) <= popup_idx < len(popups)) else popups[-1]
-    fname = f"{dest_stem}_popup.png"
-    _grab(chosen, output_dir / fname)
-    return [fname]
+def _grab_popup_by_title(tab: Any, title_substr: str, fname: str, output_dir: Path) -> List[str]:
+    """Capture a floating popup window matching *title_substr* from *tab*."""
+    by_method = getattr(tab, "_popup_plots_by_method", {}) or {}
+    for key, entry in by_method.items():
+        if title_substr.lower() in str(key).lower() and entry and entry[0] is not None:
+            _grab(entry[0], output_dir / fname)
+            return [fname]
+    for win in reversed([p for p in getattr(tab, "_popup_windows", []) if p is not None]):
+        if title_substr.lower() in str(win.windowTitle()).lower():
+            _grab(win, output_dir / fname)
+            return [fname]
+    return []
 
 
 def _reset_tab_popups(tab: Any) -> None:
@@ -1107,113 +1227,324 @@ def _reset_tab_popups(tab: Any) -> None:
     _pump(3)
 
 
+def _capture_reference_subtraction_ui(
+    window: Any, analyser: Any, sm: Any, fixtures: dict, output_dir: Path
+) -> List[str]:
+    """Capture global Reference / Blocker Subtraction isolating TTX-sensitive INa in the Preprocessing panel."""
+    sm.selected_analysis_items = [
+        {"path": fixtures["control"], "target_type": "Recording", "trial_index": None},
+        {"path": fixtures["ttx_blocker"], "target_type": "Recording", "trial_index": None},
+    ]
+    _pump(8)
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is None:
+        return []
+    _reset_tab_popups(tab)
+    ppw = getattr(tab, "preprocessing_widget", None)
+    if ppw is None:
+        return []
+    combo = ppw.reference_file_combo
+    for i in range(combo.count()):
+        if "TTX" in combo.itemText(i):
+            combo.setCurrentIndex(i)
+            break
+    ppw.reference_mode_combo.setCurrentIndex(0)
+    _pump(5)
+    ppw.apply_reference_btn.click()
+    _wait_data_load(tab)
+    _pump(15)
+    _grab_annotated(
+        window,
+        output_dir / "preprocessing_reference_subtraction.png",
+        ppw.apply_reference_btn.parentWidget() or ppw,
+        style="box",
+    )
+    ppw.reset_btn.click()
+    _wait_data_load(tab)
+    _pump(10)
+    return ["preprocessing_reference_subtraction.png"]
+
+
+def _capture_ion_gating_and_ramp(window: Any, analyser: Any, sm: Any, fixtures: dict, output_dir: Path) -> List[str]:
+    """Capture Activation (I-V, G-V, Step Tau-V), Inactivation (Test I & Window), and Voltage Ramp (I-V & G-V)."""
+    captured: List[str] = []
+
+    # 1. Overview & Activation (I-V, G-V, and Step Kinetics Tau-V)
+    _set_analysis_source(sm, fixtures["activation"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is None:
+        return captured
+    _reset_tab_popups(tab)
+    _set_method(tab, "Activation (I-V & G-V)")
+    _set_param(tab, "measure_mode", "inward_peak")
+    _set_param(tab, "fit_v_max_mv", 35.0)
+    _set_param(tab, "fit_step_kinetics", True)
+    _set_param(tab, "kinetic_model", "hh_mph")
+    _run_analysis(tab)
+    _grab(window, output_dir / "analyser_ion_channels.png")
+    captured.append("analyser_ion_channels.png")
+    _grab_annotated(
+        window,
+        output_dir / "analyser_ion_channels_activation.png",
+        _get_param_widget(tab, "fit_model") or getattr(tab, "method_combobox", None),
+        style="box",
+    )
+    captured.append("analyser_ion_channels_activation.png")
+    captured.extend(
+        _grab_popup_by_title(tab, "Activation I-V Curve", "analyser_ion_channels_activation_iv_popup.png", output_dir)
+    )
+    captured.extend(
+        _grab_popup_by_title(tab, "Activation G-V Curve", "analyser_ion_channels_activation_popup.png", output_dir)
+    )
+    captured.extend(
+        _grab_popup_by_title(tab, "Step Kinetics Tau-V", "analyser_ion_channels_activation_tau_popup.png", output_dir)
+    )
+    _set_param(tab, "fit_step_kinetics", False)
+
+    # 2. Inactivation (Test Current + Steady-State h_inf & Window Current)
+    _set_analysis_source(sm, fixtures["inactivation"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Inactivation (h_inf & Window)")
+        _set_param(tab, "show_window_current", True)
+        _set_param(tab, "use_cached_activation", True)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_inactivation.png",
+            _get_param_widget(tab, "show_window_current") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_inactivation.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Inactivation Test Current", "analyser_ion_channels_inactivation_test_popup.png", output_dir
+            )
+        )
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Steady-State Inactivation", "analyser_ion_channels_inactivation_popup.png", output_dir
+            )
+        )
+
+    # 3. Voltage Ramp (Continuous Ramp I-V & Ramp G-V)
+    _set_analysis_source(sm, fixtures["ramp"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Voltage Ramp (Continuous I-V & G-V)")
+        _set_param(tab, "e_rev_mode", "fixed_nernst")
+        _set_param(tab, "fixed_e_rev_mv", -82.0)
+        _set_param(tab, "fit_boltzmann_on_ramp", True)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_voltage_ramp.png",
+            _get_param_widget(tab, "fit_boltzmann_on_ramp") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_voltage_ramp.png")
+        captured.extend(
+            _grab_popup_by_title(tab, "Ramp I-V Curve", "analyser_ion_channels_voltage_ramp_iv_popup.png", output_dir)
+        )
+        captured.extend(
+            _grab_popup_by_title(tab, "Ramp G-V Curve", "analyser_ion_channels_voltage_ramp_popup.png", output_dir)
+        )
+    return captured
+
+
+def _capture_ion_kinetics_and_unitary(
+    window: Any, analyser: Any, sm: Any, fixtures: dict, output_dir: Path
+) -> List[str]:
+    """Capture all 3 Dynamic Kinetics protocol modes and all 3 Unitary & Pharmacology sub-modes."""
+    captured: List[str] = []
+
+    # 4a. Dynamic Kinetics - Tail-Current Deactivation Tau(V)
+    _set_analysis_source(sm, fixtures["tail_deact"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Dynamic Kinetics")
+        _set_param(tab, "protocol_mode", "tail_currents")
+        _set_param(tab, "tail_mode", "variable_tail_deact")
+        _set_param(tab, "measure_mode", "abs_peak")
+        _set_param(tab, "tail_start_s", 0.125)
+        _set_param(tab, "tail_end_s", 0.20)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_tail_currents.png",
+            _get_param_widget(tab, "tail_mode") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_tail_currents.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Dynamic Gating Curve", "analyser_ion_channels_tail_currents_popup.png", output_dir
+            )
+        )
+
+    # 4b. Dynamic Kinetics - Two-Pulse Recovery from Inactivation
+    _set_analysis_source(sm, fixtures["recovery"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Dynamic Kinetics")
+        _set_param(tab, "protocol_mode", "recovery_inactivation")
+        _set_param(tab, "measure_mode", "inward_peak")
+        _set_param(tab, "pulse1_start_s", 0.025)
+        _set_param(tab, "pulse1_duration_s", 0.060)
+        _set_param(tab, "pulse2_duration_s", 0.025)
+        _set_param(tab, "auto_track_pulses", True)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_dynamic_kinetics.png",
+            _get_param_widget(tab, "protocol_mode") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_dynamic_kinetics.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Dynamic Gating Curve", "analyser_ion_channels_dynamic_kinetics_popup.png", output_dir
+            )
+        )
+
+    # 4c. Dynamic Kinetics - Repetitive-Train Use-Dependence
+    _set_analysis_source(sm, fixtures["use_dependence"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Dynamic Kinetics")
+        _set_param(tab, "protocol_mode", "use_dependence")
+        _set_param(tab, "train_layout", "intra_sweep_train")
+        _set_param(tab, "train_start_s", 0.05)
+        _set_param(tab, "train_freq_hz", 20.0)
+        _set_param(tab, "train_pulse_dur_s", 0.015)
+        _set_param(tab, "train_pulse_count", 15)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_use_dependence.png",
+            _get_param_widget(tab, "train_layout") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_use_dependence.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Dynamic Gating Curve", "analyser_ion_channels_use_dependence_popup.png", output_dir
+            )
+        )
+
+    # 5a. Unitary & Pharmacology - Wash-In Diary & 4-Parameter Hill IC50
+    _set_analysis_source(sm, fixtures["pharmacology"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Unitary & Pharmacology")
+        _set_param(tab, "sub_mode", "wash_in_diary_hill")
+        _set_param(tab, "response_start_s", 0.025)
+        _set_param(tab, "response_end_s", 0.060)
+        _set_param(tab, "dose_epochs", "0:1-4, 0.1:5-8, 0.3:9-12, 1:13-16, 3:17-20, 10:21-24")
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_pharmacology_hill.png",
+            _get_param_widget(tab, "dose_epochs") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_pharmacology_hill.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Primary Unitary / Diary Plot", "analyser_ion_channels_pharmacology_diary_popup.png", output_dir
+            )
+        )
+        captured.extend(
+            _grab_popup_by_title(
+                tab,
+                "Companion Hill / Dwell / Variance",
+                "analyser_ion_channels_pharmacology_hill_popup.png",
+                output_dir,
+            )
+        )
+
+    # 5b. Unitary & Pharmacology - Non-Stationary Fluctuation Analysis (NSFA)
+    _set_analysis_source(sm, fixtures["nsfa"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Unitary & Pharmacology")
+        _set_param(tab, "sub_mode", "nonstationary_noise")
+        _set_param(tab, "response_start_s", 0.025)
+        _set_param(tab, "response_end_s", 0.075)
+        _set_param(tab, "nsfa_bins", 35)
+        _set_param(tab, "patch_voltage_mv", -20.0)
+        _set_param(tab, "fixed_e_rev_mv", 65.0)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_nsfa.png",
+            _get_param_widget(tab, "nsfa_bins") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_nsfa.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Primary Unitary / Diary Plot", "analyser_ion_channels_nsfa_popup.png", output_dir
+            )
+        )
+
+    # 5c. Unitary & Pharmacology - Single-Channel Patch (Idealization + Amplitude Histogram + Dwell Histogram)
+    _set_analysis_source(sm, fixtures["single_channel"])
+    tab = _activate_sub_tab(window, analyser, "Ion Channels")
+    if tab is not None:
+        _set_method(tab, "Unitary & Pharmacology")
+        _set_param(tab, "sub_mode", "single_channel_patch")
+        _set_param(tab, "response_start_s", 0.025)
+        _set_param(tab, "response_end_s", 1.48)
+        _set_param(tab, "patch_voltage_mv", -80.0)
+        _set_param(tab, "fixed_e_rev_mv", 0.0)
+        _reset_tab_popups(tab)
+        _run_analysis(tab)
+        try:
+            pw = getattr(tab, "plot_widget", None)
+            if pw is not None:
+                pw.setXRange(0.02, 0.42, padding=0)
+                _pump(5)
+        except Exception:
+            pass
+        _grab_annotated(
+            window,
+            output_dir / "analyser_ion_channels_unitary_pharmacology.png",
+            _get_param_widget(tab, "sub_mode") or getattr(tab, "method_combobox", None),
+            style="box",
+        )
+        captured.append("analyser_ion_channels_unitary_pharmacology.png")
+        captured.extend(
+            _grab_popup_by_title(
+                tab, "Primary Unitary / Diary Plot", "analyser_ion_channels_unitary_pharmacology_popup.png", output_dir
+            )
+        )
+        captured.extend(
+            _grab_popup_by_title(
+                tab,
+                "Companion Hill / Dwell / Variance",
+                "analyser_ion_channels_single_channel_dwell_popup.png",
+                output_dir,
+            )
+        )
+    return captured
+
+
 def _capture_ion_channels(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
-    """Capture the 6th core tab (Ion Channels) across all five voltage-clamp methods."""
+    """Capture Reference / Blocker Subtraction and all 6th-tab Ion Channels methods, sub-modes, and popups."""
     captured: List[str] = []
     with tempfile.TemporaryDirectory(prefix="synaptipy-ion-docs-") as tmp_str:
         fixtures = _create_ion_channel_fixtures(Path(tmp_str))
-
-        # 1. Overview & Activation (I-V & G-V)
-        _set_analysis_source(sm, fixtures["activation"])
-        tab = _activate_sub_tab(window, analyser, "Ion Channels")
-        if tab is None:
-            return captured
-        _reset_tab_popups(tab)
-        _set_method(tab, "Activation (I-V & G-V)")
-        _set_param(tab, "measure_mode", "inward_peak")
-        _set_param(tab, "fit_v_max_mv", 35.0)
-        _reset_tab_popups(tab)
-        _run_analysis(tab)
-        _grab(window, output_dir / "analyser_ion_channels.png")
-        captured.append("analyser_ion_channels.png")
-        _grab_annotated(
-            window,
-            output_dir / "analyser_ion_channels_activation.png",
-            _get_param_widget(tab, "fit_model") or getattr(tab, "method_combobox", None),
-            style="box",
-        )
-        captured.append("analyser_ion_channels_activation.png")
-        captured.extend(_grab_popup_index(tab, "analyser_ion_channels_activation", output_dir, -1))
-
-        # 2. Inactivation (h_inf & Window) - auto-syncs cached Activation fit
-        _set_analysis_source(sm, fixtures["inactivation"])
-        tab = _activate_sub_tab(window, analyser, "Ion Channels")
-        if tab is not None:
-            _set_method(tab, "Inactivation (h_inf & Window)")
-            _set_param(tab, "show_window_current", True)
-            _set_param(tab, "use_cached_activation", True)
-            _reset_tab_popups(tab)
-            _run_analysis(tab)
-            _grab_annotated(
-                window,
-                output_dir / "analyser_ion_channels_inactivation.png",
-                _get_param_widget(tab, "show_window_current") or getattr(tab, "method_combobox", None),
-                style="box",
-            )
-            captured.append("analyser_ion_channels_inactivation.png")
-            captured.extend(_grab_popup_index(tab, "analyser_ion_channels_inactivation", output_dir, -1))
-
-        # 3. Dynamic Kinetics (Two-pulse recovery from inactivation)
-        _set_analysis_source(sm, fixtures["recovery"])
-        tab = _activate_sub_tab(window, analyser, "Ion Channels")
-        if tab is not None:
-            _set_method(tab, "Dynamic Kinetics")
-            _set_param(tab, "protocol_mode", "recovery_inactivation")
-            _set_param(tab, "pulse1_start_s", 0.025)
-            _set_param(tab, "pulse1_duration_s", 0.060)
-            _set_param(tab, "pulse2_duration_s", 0.025)
-            _set_param(tab, "auto_track_pulses", True)
-            _reset_tab_popups(tab)
-            _run_analysis(tab)
-            _grab_annotated(
-                window,
-                output_dir / "analyser_ion_channels_dynamic_kinetics.png",
-                _get_param_widget(tab, "protocol_mode") or getattr(tab, "method_combobox", None),
-                style="box",
-            )
-            captured.append("analyser_ion_channels_dynamic_kinetics.png")
-            captured.extend(_grab_popup_index(tab, "analyser_ion_channels_dynamic_kinetics", output_dir, 0))
-
-        # 4. Voltage Ramp (Continuous I-V & G-V)
-        _set_analysis_source(sm, fixtures["ramp"])
-        tab = _activate_sub_tab(window, analyser, "Ion Channels")
-        if tab is not None:
-            _set_method(tab, "Voltage Ramp (Continuous I-V & G-V)")
-            _set_param(tab, "e_rev_mode", "fixed_nernst")
-            _set_param(tab, "fixed_e_rev_mv", -82.0)
-            _set_param(tab, "fit_boltzmann_on_ramp", True)
-            _reset_tab_popups(tab)
-            _run_analysis(tab)
-            _grab_annotated(
-                window,
-                output_dir / "analyser_ion_channels_voltage_ramp.png",
-                _get_param_widget(tab, "fit_boltzmann_on_ramp") or getattr(tab, "method_combobox", None),
-                style="box",
-            )
-            captured.append("analyser_ion_channels_voltage_ramp.png")
-            captured.extend(_grab_popup_index(tab, "analyser_ion_channels_voltage_ramp", output_dir, -1))
-
-        # 5. Unitary & Pharmacology (Single-Channel Patch idealization + histogram)
-        _set_analysis_source(sm, fixtures["single_channel"])
-        tab = _activate_sub_tab(window, analyser, "Ion Channels")
-        if tab is not None:
-            _set_method(tab, "Unitary & Pharmacology")
-            _set_param(tab, "sub_mode", "single_channel_patch")
-            _set_param(tab, "response_start_s", 0.025)
-            _set_param(tab, "response_end_s", 0.58)
-            _set_param(tab, "patch_voltage_mv", -80.0)
-            _set_param(tab, "fixed_e_rev_mv", 0.0)
-            _reset_tab_popups(tab)
-            _run_analysis(tab)
-            _grab_annotated(
-                window,
-                output_dir / "analyser_ion_channels_unitary_pharmacology.png",
-                _get_param_widget(tab, "sub_mode") or getattr(tab, "method_combobox", None),
-                style="box",
-            )
-            captured.append("analyser_ion_channels_unitary_pharmacology.png")
-            captured.extend(_grab_popup_index(tab, "analyser_ion_channels_unitary_pharmacology", output_dir, 0))
-
+        captured.extend(_capture_reference_subtraction_ui(window, analyser, sm, fixtures, output_dir))
+        captured.extend(_capture_ion_gating_and_ramp(window, analyser, sm, fixtures, output_dir))
+        captured.extend(_capture_ion_kinetics_and_unitary(window, analyser, sm, fixtures, output_dir))
     return captured
 
 
@@ -1354,11 +1685,17 @@ def _capture_miniml_plugin(window: Any, analyser: Any, sm: Any, output_dir: Path
         # Switch to a single trial so event markers are clearly visible against
         # a clean trace rather than an averaged overlay.
         _set_trial(tab, 5)
-        _pump(5)
+        _pump(8)
         _run_analysis(tab)
-        # TensorFlow inference is async -- wait until the tab re-enables itself.
         _wait_data_load(tab, timeout_s=120.0)
-        _pump(10)
+        _pump(15)
+        try:
+            pw = getattr(tab, "plot_widget", None)
+            if pw is not None:
+                pw.setXRange(0.32, 0.78, padding=0)
+                _pump(5)
+        except Exception:
+            pass
         _grab(window, output_dir / "plugin_miniml_detected.png")
         captured.append("plugin_miniml_detected.png")
     else:
@@ -1479,14 +1816,28 @@ def _remove_stale(output_dir: Path, captured: List[str]) -> None:
         "analyser_intrinsic_properties_tau_time_constant.png",
         "analyser_ion_channels.png",
         "analyser_ion_channels_activation.png",
+        "analyser_ion_channels_activation_iv_popup.png",
         "analyser_ion_channels_activation_popup.png",
+        "analyser_ion_channels_activation_tau_popup.png",
         "analyser_ion_channels_dynamic_kinetics.png",
         "analyser_ion_channels_dynamic_kinetics_popup.png",
         "analyser_ion_channels_inactivation.png",
         "analyser_ion_channels_inactivation_popup.png",
+        "analyser_ion_channels_inactivation_test_popup.png",
+        "analyser_ion_channels_nsfa.png",
+        "analyser_ion_channels_nsfa_popup.png",
+        "analyser_ion_channels_pharmacology_diary_popup.png",
+        "analyser_ion_channels_pharmacology_hill.png",
+        "analyser_ion_channels_pharmacology_hill_popup.png",
+        "analyser_ion_channels_single_channel_dwell_popup.png",
+        "analyser_ion_channels_tail_currents.png",
+        "analyser_ion_channels_tail_currents_popup.png",
         "analyser_ion_channels_unitary_pharmacology.png",
         "analyser_ion_channels_unitary_pharmacology_popup.png",
+        "analyser_ion_channels_use_dependence.png",
+        "analyser_ion_channels_use_dependence_popup.png",
         "analyser_ion_channels_voltage_ramp.png",
+        "analyser_ion_channels_voltage_ramp_iv_popup.png",
         "analyser_ion_channels_voltage_ramp_popup.png",
         "analyser_spike_analysis.png",
         "analyser_spike_analysis_phase_plane.png",
@@ -1510,6 +1861,7 @@ def _remove_stale(output_dir: Path, captured: List[str]) -> None:
         "plugin_miniml_paths_filled.png",
         "plugin_spike_interface_detected.png",
         "plugin_spike_interface_empty.png",
+        "preprocessing_reference_subtraction.png",
     }
     captured_set = set(captured)
     removed: List[str] = []
@@ -1654,6 +2006,8 @@ def capture_group_only(output_dir: Path, group: str) -> bool:
             captured.extend(_capture_synaptic_events(window, analyser, session_manager, output_dir))
             captured.extend(_capture_evoked_responses(window, analyser, session_manager, output_dir))
             captured.extend(_capture_ion_channels(window, analyser, session_manager, output_dir))
+        elif group == "ion-channels":
+            captured = _capture_ion_channels(window, analyser, session_manager, output_dir)
         elif group == "exporter":
             window.tab_widget.setCurrentIndex(2)
             _pump(5)
@@ -1719,6 +2073,7 @@ def main() -> int:
             "protocol-map",
             "batch-compatible-average",
             "core",
+            "ion-channels",
             "exporter",
             "miniml",
             "spikeinterface",

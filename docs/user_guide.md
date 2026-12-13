@@ -492,8 +492,9 @@ measurements.
    - **sag_percentage** - percentage of sag deflection `100 * (V_peak - V_ss) / (V_peak - V_baseline)`
    - **v_peak**, **v_ss**, **v_baseline** - the three voltage levels
    - **rebound_depolarization** - post-stimulus rebound amplitude
-7. The plot shows horizontal lines at `v_baseline` (blue), `v_peak` (magenta),
-   and `v_ss` (red)
+7. The plot shows baseline, peak-search, and steady-state windows alongside
+   horizontal reference lines at `v_baseline` (blue), `v_peak` (magenta, with a
+   dip nadir marker and localized trough highlight), and `v_ss` (red)
 
 ### Ion Channels Analysis
 

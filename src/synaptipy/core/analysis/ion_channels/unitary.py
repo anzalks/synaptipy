@@ -25,8 +25,10 @@ import numpy as np
 from scipy.optimize import curve_fit
 
 from synaptipy.core.analysis.ion_channels.conditioning import (
+    current_scale_to_pa,
     extract_window_currents,
     normalize_sweep_lists,
+    sample_sweeps_at_times,
 )
 from synaptipy.core.analysis.ion_channels.models import (
     fit_hill_equation,
@@ -92,7 +94,7 @@ def analyze_wash_in_diary_and_hill(
     blank_ms = float(kwargs.get("artifact_blanking_ms", 0.25))
     meas_mode = str(kwargs.get("measure_mode", "inward_peak"))
 
-    i_amps, _, _ = extract_window_currents(
+    i_amps, peak_times_s, _ = extract_window_currents(
         sweeps_pa, times, base_win, resp_win, artifact_blanking_ms=blank_ms, measure_mode=meas_mode
     )
     holding_pa = np.array(
@@ -187,6 +189,9 @@ def analyze_wash_in_diary_and_hill(
             "holding_current_pa": holding_pa,
         },
     }
+    pk_t_d, pk_y_d = sample_sweeps_at_times(sweeps_pa, times, peak_times_s, kwargs.get("channel_units", "pA"))
+    out["_peak_times_s"] = pk_t_d
+    out["_peak_trace_y"] = pk_y_d
     if warnings:
         out["warnings"] = warnings
     return out
@@ -228,10 +233,12 @@ def analyze_nonstationary_noise(
         return {"error": "Need >= 20 time points inside [Response Start, Response End] for variance-mean binning."}
 
     aligned: List[np.ndarray] = []
+    raw_win_aligned: List[np.ndarray] = []
     for tr, tv in zip(sweeps_pa, times):
         if len(tr) == len(t_ref):
             bm = (tv >= base_win[0]) & (tv <= base_win[1])
             aligned.append((tr - (float(np.mean(tr[bm])) if np.any(bm) else 0.0))[r_mask])
+            raw_win_aligned.append(tr[r_mask])
     if len(aligned) < 5:
         return {"error": "Fewer than 5 equal-length sweeps available for Non-Stationary Noise Analysis."}
 
@@ -275,7 +282,7 @@ def analyze_nonstationary_noise(
         "_fit_y": fit_res["fit_var_pa2"].tolist(),
         "_sec_fit_x": [],
         "_sec_fit_y": [],
-        "_primary_x_label": "Ensemble Mean |<I>| (pA)",
+        "_primary_x_label": "Ensemble Mean |I| (pA)",
         "_primary_y_label": "Pairwise Variance sigma^2 (pA^2)",
         "_secondary_x_label": "Time (s)",
         "_secondary_y_label": "Ensemble Variance (pA^2)",
@@ -283,6 +290,11 @@ def analyze_nonstationary_noise(
         "_secondary_badge_text": f"M = {mat.shape[0]} sweeps",
         "_overlay_starts_s": [base_win[0], r0],
         "_overlay_ends_s": [base_win[1], resp_win[1]],
+        "_fit_time": t_ref[r_mask].tolist(),
+        "_fit_values": (
+            np.mean(np.vstack(raw_win_aligned), axis=0)
+            / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
+        ).tolist(),
         "_raw_arrays": {
             "bin_mean_current_abs_pa": np.asarray(bin_m, dtype=np.float64),
             "bin_variance_pa2": np.asarray(bin_v, dtype=np.float64),
@@ -428,6 +440,7 @@ def analyze_single_channel_patch(
     segments: List[np.ndarray] = []
     first_t: Optional[np.ndarray] = None
     first_seg: Optional[np.ndarray] = None
+    first_bl: float = 0.0
     for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
         bl = 0.0
         if base_win[1] > base_win[0]:
@@ -444,7 +457,7 @@ def analyze_single_channel_patch(
             seg, seg_t = corr, tv
         segments.append(seg)
         if first_seg is None:
-            first_seg, first_t = seg, seg_t
+            first_seg, first_t, first_bl = seg, seg_t, bl
 
     if not segments or first_seg is None or first_t is None:
         return {"error": "No valid patch samples found in selected single-channel window."}
@@ -485,7 +498,8 @@ def analyze_single_channel_patch(
 
     # Idealized step trace for sweep 0 overlaid directly on the main canvas (capped to <= 8000 vertices)
     states_0, _, _, _ = _idealize_50pct_with_deadtime(first_seg, means, min_samples)
-    ideal_y0 = means[states_0]
+    inv_sc_sc = 1.0 / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
+    ideal_y0 = (means[states_0] + first_bl) * inv_sc_sc
     step_stride = max(1, len(first_t) // 4000)
     fit_t_canvas = first_t[::step_stride].tolist()
     fit_y_canvas = ideal_y0[::step_stride].tolist()

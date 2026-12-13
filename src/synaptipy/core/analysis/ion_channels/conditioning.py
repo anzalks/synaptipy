@@ -94,6 +94,29 @@ def normalize_sweep_lists(
     return sweeps[:n_common], times[:n_common]
 
 
+def sample_sweeps_at_times(
+    sweeps_pa: Sequence[np.ndarray],
+    times: Sequence[np.ndarray],
+    sample_times_s: Sequence[float],
+    channel_units: Optional[str] = "pA",
+) -> Tuple[List[float], List[float]]:
+    """Return ``(valid_times_s, raw_display_currents)`` sampled on each sweep in native *channel_units*."""
+    inv_scale = 1.0 / max(current_scale_to_pa(channel_units), 1e-18)
+    out_t: List[float] = []
+    out_y: List[float] = []
+    for tr, tv, ts in zip(sweeps_pa, times, sample_times_s):
+        if tr.size == 0 or tv.size == 0 or not np.isfinite(float(ts)):
+            continue
+        idx = int(np.clip(np.searchsorted(tv, float(ts), side="left"), 0, len(tv) - 1))
+        if idx > 0 and abs(float(tv[idx - 1]) - float(ts)) < abs(float(tv[idx]) - float(ts)):
+            idx -= 1
+        y_val = float(tr[idx]) * inv_scale
+        if np.isfinite(y_val):
+            out_t.append(float(tv[idx]))
+            out_y.append(y_val)
+    return out_t, out_y
+
+
 def _mean_in_window(wave: np.ndarray, time_vec: np.ndarray, win_s: Tuple[float, float]) -> float:
     """Mean value of *wave* inside [win_s[0], win_s[1]], skipping initial 10% transient edge."""
     w0, w1 = float(win_s[0]), float(win_s[1])

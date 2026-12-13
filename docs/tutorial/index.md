@@ -282,6 +282,8 @@ effect without introducing artefacts.
 
 ### 2.6 Reference / Blocker Subtraction
 
+![Reference / Blocker Subtraction in the Preprocessing panel](screenshots/preprocessing_reference_subtraction.png)
+
 Pharmacological isolation of specific currents (for example, TTX-sensitive
 $I_{\text{Na}}$, 4-AP-sensitive $I_A$, or $\text{Cd}^{2+}$-sensitive
 $I_{\text{Ca}}$) and subtraction of agonist-free vehicle traces are performed as
@@ -289,21 +291,21 @@ a global preprocessing step so any downstream analysis in the **Ion Channels**,
 **Synaptic Events**, **Evoked Responses**, or **Intrinsic Properties** tabs runs
 directly on the isolated difference signal $y_{\text{isolated}}(t) = y_{\text{control}}(t) - s \cdot y_{\text{ref}}(t)$.
 
-- **Interactive GUI (`Reference / Blocker Subtraction` group):** Select a loaded
-  analysis-set recording or browse to a partner file from disk, choose the
-  subtraction mode (`Sweep-by-Sweep` $y_k - s \cdot y_{\text{ref},k}$ when sweep
-  counts match, or `Reference Mean` $y_k - s \cdot \bar{y}_{\text{ref}}$), set
-  the scale factor $s$ (default `1.0`), and click **Apply Reference Subtraction**.
-  Sampling-rate and channel-unit mismatches are rejected before subtraction; if
-  trace lengths differ slightly, traces are truncated to the common overlap with
-  a logged warning.
+- **Interactive GUI (`Reference / Blocker Subtraction` group):** Load both the
+  control and blocker partner recordings into the Analysis Input Set, choose the
+  partner recording in **Blocker**, select **Mode** (`Sweep-by-sweep (k vs k)`
+  when sweep counts match, or `Subtract Reference Mean`), and click **Apply
+  Subtraction**. An active preprocessing banner confirms the subtracted blocker
+  recording across all sub-tabs. Sampling-rate and channel-unit mismatches are
+  rejected before subtraction; if trace lengths differ slightly, traces are
+  truncated to the common overlap with a logged warning.
 - **Headless / Batch (`reference_subtraction` preprocessor):** Pairs control and
   blocker files by filename tokens (`control_token="ctrl"`,
-  `reference_token="ttx"`) or via a two-column CSV manifest
-  (`control_file,reference_file`). Matched blocker partner files are consumed
-  solely as reference waveforms and automatically excluded from standalone
-  downstream analysis rows so summary tables never mix subtracted currents with
-  raw blocker traces.
+  `reference_token="ttx"`), optional `scale_factor` (default `1.0`), or via a
+  two-column CSV manifest (`control_file,reference_file`). Matched blocker
+  partner files are consumed solely as reference waveforms and automatically
+  excluded from standalone downstream analysis rows so summary tables never mix
+  subtracted currents with raw blocker traces.
 
 ---
 
@@ -808,7 +810,7 @@ provides independent window and smoothing controls for sag and rebound.
 |-----------|-----|------|-------------|
 | Baseline Start / End (s) | `baseline_start`, `baseline_end` | float (s) | Pre-step baseline window (`0.0` - `0.1` s) |
 | Peak Window Start / End (s) | `peak_window_start`, `peak_window_end` | float (s) | Early step window containing peak hyperpolarisation (`0.1` - `0.3` s) |
-| Steady-State Start / End (s) | `ss_window_start`, `ss_window_end` | float (s) | Late step plateau window (`0.8` - `1.0` s) |
+| Steady-State Start / End (s) | `ss_window_start`, `ss_window_end` | float (s) | Late step plateau window (`0.45` - `0.55` s) |
 | Peak Smoothing (ms) | `peak_smoothing_ms` | float (ms) | Savitzky-Golay smoothing window for peak and rebound (default `5.0`) |
 | Rebound Window (ms) | `rebound_window_ms` | float (ms) | Post-step window after `ss_window_end` for rebound peak (default `100.0`) |
 | Show Sag Analysis | `show_sag` | bool | Toggle sag display (default `True`) |
@@ -829,7 +831,7 @@ provides independent window and smoothing controls for sag and rebound.
 
 #### Visualization
 
-Blue h-line at `v_baseline`; magenta h-line at `v_peak`; red h-line at `v_ss`.
+Draggable baseline (blue), peak-search (orange), and steady-state (green) regions; baseline trace highlight and blue dashed h-line at `v_baseline`; localized trough highlight, magenta nadir marker, and magenta dashed h-line at `v_peak`; steady-state trace highlight and red dashed h-line at `v_ss`.
 
 ---
 
@@ -1392,9 +1394,13 @@ $\tau(V)$.
 
 #### Visualization
 
-Step evaluation window highlighted on the main trace; floating **Activation I-V Curve** and **Activation G-V Curve** popups displaying fitted curves, vertical `[fit_v_min_mv, fit_v_max_mv]` boundary markers, and biophysical parameter badges (plus **Step Kinetics Tau-V** when `fit_step_kinetics=True`).
+Step evaluation window, detected per-sweep peak markers, and optional step kinetic fit curve highlighted on the main trace; floating **Activation I-V Curve**, **Activation G-V Curve**, and **Step Kinetics Tau-V** (`fit_step_kinetics=True`) popups displaying fitted curves, vertical `[fit_v_min_mv, fit_v_max_mv]` boundary markers, and biophysical parameter badges.
+
+![Ion Channels Activation I-V popup](screenshots/analyser_ion_channels_activation_iv_popup.png)
 
 ![Ion Channels Activation G-V popup](screenshots/analyser_ion_channels_activation_popup.png)
+
+![Ion Channels Activation Step Kinetics Tau-V popup](screenshots/analyser_ion_channels_activation_tau_popup.png)
 
 ---
 
@@ -1432,7 +1438,9 @@ Quantifies steady-state channel availability $h_{\infty}(V_{\text{pre}}) = I_{\t
 
 #### Visualization
 
-Test-pulse evaluation overlay on the main trace; floating **Inactivation Test Current** and **Steady-State Inactivation (h_inf)** popups (including dashed green $m_{\infty}(V)$ curve and shaded orange $P_{\text{win}}(V)$ overlap region when `show_window_current=True`).
+Test-pulse evaluation overlay and per-sweep test peak markers on the main trace; floating **Inactivation Test Current** and **Steady-State Inactivation (h_inf)** popups (including dashed green $m_{\infty}(V)$ curve and shaded orange $P_{\text{win}}(V)$ overlap region when `show_window_current=True`).
+
+![Ion Channels Inactivation Test Current popup](screenshots/analyser_ion_channels_inactivation_test_popup.png)
 
 ![Ion Channels Inactivation Window Current popup](screenshots/analyser_ion_channels_inactivation_popup.png)
 
@@ -1469,9 +1477,17 @@ Consolidates three time- and frequency-dependent voltage-clamp protocols under a
 
 #### Visualization
 
-Evaluated tail or pulse windows highlighted on the main trace; floating **Dynamic Gating Curve** and **Dynamic Amplitude Profile** popups with fitted curves and kinetic summary badges.
+Evaluated tail or pulse windows, exponential tail deactivation fit overlay, and per-sweep / per-pulse peak markers highlighted on the main trace; floating **Dynamic Gating Curve** and **Dynamic Amplitude Profile** popups across all three `protocol_mode` workflows:
 
-![Ion Channels Dynamic Kinetics popup](screenshots/analyser_ion_channels_dynamic_kinetics_popup.png)
+![Ion Channels Tail-Current Deactivation interface](screenshots/analyser_ion_channels_tail_currents.png)
+
+![Ion Channels Tail-Current Deactivation Tau(V) popup](screenshots/analyser_ion_channels_tail_currents_popup.png)
+
+![Ion Channels Two-Pulse Recovery popup](screenshots/analyser_ion_channels_dynamic_kinetics_popup.png)
+
+![Ion Channels Repetitive-Train Use-Dependence interface](screenshots/analyser_ion_channels_use_dependence.png)
+
+![Ion Channels Repetitive-Train Use-Dependence popup](screenshots/analyser_ion_channels_use_dependence_popup.png)
 
 ---
 
@@ -1506,9 +1522,11 @@ Maps continuous linear voltage-ramp currents $I(t)$ against instantaneous membra
 
 #### Visualization
 
-Ramp segment highlighted on the main trace; floating continuous-line **Ramp I-V Curve** and **Ramp G-V Curve** popups with Boltzmann fit overlay.
+Ramp segment and extrema markers highlighted on the main trace; floating continuous-line **Ramp I-V Curve** and **Ramp G-V Curve** popups with Boltzmann fit overlay.
 
-![Ion Channels Voltage Ramp popup](screenshots/analyser_ion_channels_voltage_ramp_popup.png)
+![Ion Channels Voltage Ramp I-V popup](screenshots/analyser_ion_channels_voltage_ramp_iv_popup.png)
+
+![Ion Channels Voltage Ramp G-V popup](screenshots/analyser_ion_channels_voltage_ramp_popup.png)
 
 ---
 
@@ -1545,9 +1563,24 @@ Provides three fluctuation, single-channel, and pharmacological analyses (`sub_m
 
 #### Visualization
 
-In `single_channel_patch` mode, the idealized step-transition waveform overlays directly onto the raw patch current trace; floating **Primary Unitary / Diary Plot** and **Companion Hill / Dwell / Variance Plot** popups render sweep diaries, Hill curves, NSFA variance-mean parabolas, all-points Gaussian mixture histograms, and Sigworth-Sine log dwell-time histograms.
+Each `sub_mode` renders dedicated main-trace overlays and paired floating popups:
+- **`wash_in_diary_hill`:** Per-sweep peak markers on the main trace, plus floating **Wash-In Sweep Diary** and **4-Parameter Hill Dose-Response ($\text{IC}_{50}$)** popups.
+- **`nonstationary_noise`:** Macroscopic ensemble mean waveform overlaid on the stochastic sweep family, plus floating **Sigworth Variance-Mean Parabola** popup.
+- **`single_channel_patch`:** Idealized 50%-threshold step-transition waveform overlaid directly onto the raw patch trace, plus floating **All-Points Gaussian Mixture Amplitude Histogram** and **Sigworth-Sine Log Dwell-Time Histogram** popups.
 
-![Ion Channels Unitary histogram popup](screenshots/analyser_ion_channels_unitary_pharmacology_popup.png)
+![Ion Channels Wash-In Pharmacology and Hill interface](screenshots/analyser_ion_channels_pharmacology_hill.png)
+
+![Ion Channels Wash-In Sweep Diary popup](screenshots/analyser_ion_channels_pharmacology_diary_popup.png)
+
+![Ion Channels Hill Concentration-Response IC50 popup](screenshots/analyser_ion_channels_pharmacology_hill_popup.png)
+
+![Ion Channels Non-Stationary Fluctuation Analysis interface](screenshots/analyser_ion_channels_nsfa.png)
+
+![Ion Channels NSFA Variance-Mean Parabola popup](screenshots/analyser_ion_channels_nsfa_popup.png)
+
+![Ion Channels Unitary Amplitude Histogram popup](screenshots/analyser_ion_channels_unitary_pharmacology_popup.png)
+
+![Ion Channels Sigworth-Sine Dwell-Time Histogram popup](screenshots/analyser_ion_channels_single_channel_dwell_popup.png)
 
 ---
 

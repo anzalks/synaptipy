@@ -18,11 +18,13 @@ from synaptipy.core.analysis.ion_channels.conditioning import (
     apply_pn_subpulse_sweeps,
     apply_subthreshold_linear_leak,
     compute_chord_conductance,
+    current_scale_to_pa,
     estimate_reversal_potential,
     extract_window_currents,
     normalize_sweep_lists,
     resolve_command_waveforms,
     resolve_step_command_voltages,
+    sample_sweeps_at_times,
 )
 from synaptipy.core.analysis.ion_channels.models import (
     compute_window_current_metrics,
@@ -79,6 +81,7 @@ def _run_optional_step_kinetics(
         else ("outward" if "outward" in str(measure_mode).lower() else "auto")
     )
 
+    fit_trace_map: Dict[int, Tuple[np.ndarray, np.ndarray]] = {}
     for idx, (seg_t, seg_i) in enumerate(step_segments):
         if seg_t.size < 8 or not np.isfinite(i_scaled[idx]) or abs(float(i_scaled[idx])) < amp_thresh:
             continue
@@ -93,9 +96,12 @@ def _run_optional_step_kinetics(
         tau_inact[idx] = k_out["tau_inact_fast_ms"]
         tau_slow[idx] = k_out["tau_inact_slow_ms"]
         pers[idx] = k_out["persistent_ratio"]
+        if "_fit_time_s" in k_out and "_fit_current_pa" in k_out:
+            fit_trace_map[idx] = (np.asarray(k_out["_fit_time_s"]), np.asarray(k_out["_fit_current_pa"]))
 
     primary_tau = np.where(np.isfinite(tau_inact), tau_inact, tau_act)
     pk_i = int(np.nanargmax(np.abs(i_scaled))) if np.any(np.isfinite(i_scaled)) else 0
+    best_fit = fit_trace_map.get(pk_i) or (next(iter(fit_trace_map.values())) if fit_trace_map else None)
     return {
         "step_tau_act_ms": tau_act,
         "step_tau_inact_fast_ms": tau_inact,
@@ -105,6 +111,8 @@ def _run_optional_step_kinetics(
         "peak_step_tau_act_ms": float(tau_act[pk_i]) if pk_i < n else float("nan"),
         "peak_step_tau_inact_ms": float(tau_inact[pk_i]) if pk_i < n else float("nan"),
         "peak_persistent_pct": 100.0 * float(pers[pk_i]) if (pk_i < n and np.isfinite(pers[pk_i])) else float("nan"),
+        "best_fit_idx": pk_i if pk_i in fit_trace_map else (next(iter(fit_trace_map)) if fit_trace_map else -1),
+        "best_fit_pair": best_fit,
     }
 
 
@@ -175,6 +183,9 @@ def _attach_activation_extras(
     v_true: np.ndarray,
     i_scaled: np.ndarray,
     step_segments: Sequence[Tuple[np.ndarray, np.ndarray]],
+    sweeps_pa: Sequence[np.ndarray],
+    times: Sequence[np.ndarray],
+    base_win: Tuple[float, float],
     meas_mode: str,
     kwargs: Dict[str, Any],
 ) -> None:
@@ -203,6 +214,17 @@ def _attach_activation_extras(
     metrics["_raw_arrays"]["tau_inact_fast_ms"] = kin["step_tau_inact_fast_ms"]
     metrics["_raw_arrays"]["tau_inact_slow_ms"] = kin["step_tau_inact_slow_ms"]
     metrics["_raw_arrays"]["persistent_ratio"] = kin["step_persistent_ratio"]
+    fit_pair = kin.get("best_fit_pair")
+    b_idx = int(kin.get("best_fit_idx", -1))
+    if fit_pair is not None and 0 <= b_idx < len(sweeps_pa):
+        bl_off = 0.0
+        if bool(kwargs.get("subtract_holding_baseline", True)) and base_win[1] > base_win[0]:
+            bm = (times[b_idx] >= base_win[0]) & (times[b_idx] <= base_win[1])
+            if np.any(bm):
+                bl_off = float(np.mean(sweeps_pa[b_idx][bm]))
+        inv_sc = 1.0 / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
+        metrics["_fit_time"] = fit_pair[0].tolist()
+        metrics["_fit_values"] = ((fit_pair[1] + bl_off) * inv_sc).tolist()
 
 
 def analyze_step_activation(
@@ -342,7 +364,12 @@ def analyze_step_activation(
             "conductance_norm": g_norm,
         },
     }
-    _attach_activation_extras(metrics, fit_model, fit_res, v_true, i_scaled, step_segments, meas_mode, kwargs)
+    pk_t_disp, pk_y_disp = sample_sweeps_at_times(sweeps_pa, times, peak_times_s, kwargs.get("channel_units", "pA"))
+    metrics["_peak_times_s"] = pk_t_disp
+    metrics["_peak_trace_y"] = pk_y_disp
+    _attach_activation_extras(
+        metrics, fit_model, fit_res, v_true, i_scaled, step_segments, sweeps_pa, times, base_win, meas_mode, kwargs
+    )
     if warnings:
         metrics["warnings"] = warnings
     return metrics
@@ -493,6 +520,9 @@ def analyze_steady_state_inactivation(
             "availability_h": h_norm,
         },
     }
+    pk_t_in, pk_y_in = sample_sweeps_at_times(sweeps_pa, times, peak_times_s, kwargs.get("channel_units", "pA"))
+    metrics["_peak_times_s"] = pk_t_in
+    metrics["_peak_trace_y"] = pk_y_in
     if warnings:
         metrics["warnings"] = warnings
     return metrics
@@ -685,6 +715,14 @@ def analyze_voltage_ramp(
             "ramp_conductance": g_ramp,
         },
     }
+    raw_aligned = [tr[r_mask] for tr in sweeps_pa if len(tr) == len(t_ref)]
+    if raw_aligned:
+        inv_sc_r = 1.0 / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
+        mean_raw_r = np.mean(np.vstack(raw_aligned), axis=0) * inv_sc_r
+        t_rmp_seg = t_ref[r_mask]
+        i_min_r, i_max_r = int(np.argmin(mean_raw_r)), int(np.argmax(mean_raw_r))
+        metrics["_peak_times_s"] = [float(t_rmp_seg[i_min_r]), float(t_rmp_seg[i_max_r])]
+        metrics["_peak_trace_y"] = [float(mean_raw_r[i_min_r]), float(mean_raw_r[i_max_r])]
     if warnings:
         metrics["warnings"] = warnings
     return metrics
