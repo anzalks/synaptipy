@@ -196,6 +196,15 @@ _RE_BREADCRUMBS = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _RE_FOOTER = re.compile(r"<footer\b[^>]*>.*?</footer>", re.IGNORECASE | re.DOTALL)
+_RE_REMOTE_IMG = re.compile(
+    r"<a\b[^>]*>\s*<img\b[^>]*src=[\"']https?://[^\"']+[\"'][^>]*>\s*</a>"
+    r"|<img\b[^>]*src=[\"']https?://[^\"']+[\"'][^>]*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_RE_HEADERLINK = re.compile(
+    r"<a\b[^>]*class=[\"'][^\"']*headerlink[^\"']*[\"'][^>]*>.*?</a>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def _sanitize_sphinx_html(raw_html: str) -> str:
@@ -207,6 +216,8 @@ def _sanitize_sphinx_html(raw_html: str) -> str:
     cleaned = _RE_RTD_HEADER.sub("", cleaned)
     cleaned = _RE_BREADCRUMBS.sub("", cleaned)
     cleaned = _RE_FOOTER.sub("", cleaned)
+    cleaned = _RE_REMOTE_IMG.sub("", cleaned)
+    cleaned = _RE_HEADERLINK.sub("", cleaned)
     # Remove inline Pygments light-mode token styles if dark mode is active so code stays legible
     if is_dark_mode():
         cleaned = re.sub(r'<span\s+class="[^"]*"[^>]*>', "<span>", cleaned)

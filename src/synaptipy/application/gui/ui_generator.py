@@ -117,6 +117,26 @@ class FlexibleDoubleSpinBox(QtWidgets.QDoubleSpinBox):
         except (ValueError, TypeError):
             return f"{self.value():.{self.decimals()}f}"
 
+    def minimumSizeHint(self) -> QtCore.QSize:
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(min(hint.width(), 105), hint.height())
+
+    def sizeHint(self) -> QtCore.QSize:
+        hint = super().sizeHint()
+        return QtCore.QSize(min(hint.width(), 125), hint.height())
+
+
+class _CompactSpinBox(QtWidgets.QSpinBox):
+    """QSpinBox whose width hint is not inflated by wide (-1e9, 1e9) validation bounds."""
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(min(hint.width(), 105), hint.height())
+
+    def sizeHint(self) -> QtCore.QSize:
+        hint = super().sizeHint()
+        return QtCore.QSize(min(hint.width(), 125), hint.height())
+
 
 class ParameterWidgetGenerator:
     """
@@ -204,7 +224,7 @@ class ParameterWidgetGenerator:
             widget.valueChanged.connect(self._on_param_changed)
 
         elif param_type == "int":
-            widget = QtWidgets.QSpinBox()
+            widget = _CompactSpinBox()
             param_min = int(param.get("min", -1e9))
             param_max = int(param.get("max", 1e9))
             widget.setRange(param_min, param_max)
@@ -215,6 +235,9 @@ class ParameterWidgetGenerator:
 
         elif param_type == "choice" or param_type == "combo":
             widget = QtWidgets.QComboBox()
+            widget.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            widget.setMinimumContentsLength(8)
+            widget.view().setTextElideMode(QtCore.Qt.TextElideMode.ElideNone)
             # Handle both 'choices' and 'options' keys for flexibility
             items = param.get("choices") or param.get("options") or []
             widget.addItems(items)
@@ -251,6 +274,10 @@ class ParameterWidgetGenerator:
 
         self.layout.addRow(label, widget)
         self.widgets[name] = widget
+        if isinstance(label, str) and isinstance(self.layout, QtWidgets.QFormLayout):
+            lbl_w = self.layout.labelForField(widget)
+            if isinstance(lbl_w, QtWidgets.QLabel) and len(label) > 18:
+                lbl_w.setWordWrap(True)
 
         # Add tooltip AFTER addRow so labelForField resolves the created QLabel
         tooltip = param.get("tooltip", param.get("description", ""))

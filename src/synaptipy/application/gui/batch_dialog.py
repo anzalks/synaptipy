@@ -697,8 +697,8 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
 
         # Pipeline steps container with list widget to support drag and drop
         self.pipeline_list = QtWidgets.QListWidget()
-        self.pipeline_list.setMinimumHeight(150)
-        self.pipeline_list.setMaximumHeight(200)
+        self.pipeline_list.setMinimumHeight(110)
+        self.pipeline_list.setMaximumHeight(180)
         self.pipeline_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.pipeline_list.setDragDropMode(QtWidgets.QAbstractItemView.DragDropMode.InternalMove)
         self.pipeline_list.model().rowsMoved.connect(self._on_pipeline_reordered)

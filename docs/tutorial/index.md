@@ -273,6 +273,8 @@ Computed on file load; shown as a traffic-light badge with tooltip:
 
 ### 2.5 Preprocessing Comparison
 
+![Preprocessing Comparison Dialog](screenshots/preprocessing_comparison_dialog.png)
+
 A side-by-side comparison dialog allows visual inspection of the signal before
 and after preprocessing. Two linked PyQtGraph plots display the raw and processed
 traces with synchronised X-axes, accompanied by a statistics table comparing
@@ -398,7 +400,9 @@ Each sub-tab provides:
 
 ### 3.5 Session Summary
 
-Shows all accumulated results with **Mean +/- SD** for numeric columns across cells.
+![Session Summary Dialog](screenshots/session_summary_dialog.png)
+
+Shows all accumulated results with **Mean +/- SD** for numeric columns across cells, alongside an auto-generated methods paragraph ready for manuscript drafts.
 
 ### 3.6 Adding Your Own Analysis Tab
 
@@ -422,7 +426,13 @@ Plugins...**. When **Enable Custom Plugins** is checked in **Edit > Preferences*
 
 ![Analyser tab overview](screenshots/analyser_tab.png)
 
-To customise an example, edit its copy in `~/.synaptipy/plugins/`.
+![Synaptic Charge (AUC) bundled example plugin](screenshots/plugin_synaptic_charge_detected.png)
+
+![Opto Latency Jitter bundled example plugin](screenshots/plugin_opto_jitter_detected.png)
+
+![Opto Latency Jitter per-stimulus latency popup](screenshots/plugin_opto_jitter_popup.png)
+
+To customise an example, open `~/.synaptipy/plugins/` directly via **Help > Open Plugin Folder** and edit its copy.
 
 ---
 
@@ -1615,6 +1625,8 @@ Click **"Run Batch"** in the Analyser tab toolbar. The dialog shows:
 
 ### 5.3 Building a Pipeline
 
+![Add Analysis Step Dialog](screenshots/batch_add_step_dialog.png)
+
 1. **Add Step** - select from all registered analyses or registered
    preprocessing processors.
 2. **Scope** - determines how data is fed to the analysis function:
@@ -1639,6 +1651,8 @@ updates. Click **Stop** at any time - cancellation is thread-safe and returns a
 partial-result DataFrame.
 
 ### 5.5 Output Columns
+
+![Completed Batch Analysis Results](screenshots/batch_results_populated.png)
 
 The result DataFrame orders columns into leading metadata, alphabetically sorted
 analysis metrics, and trailing diagnostic columns:
@@ -1715,7 +1729,7 @@ Click **"Export Results..."** to save:
 | Format | Extension | Notes |
 |--------|-----------|-------|
 | **CSV** | `.csv` | Comment header with batch metadata (`#`-prefixed lines), companion `<stem>_provenance.json`, relational `<stem>_events.csv` / `<stem>_spikes.csv` / `<stem>_curves.csv` sidecars when applicable, and 10-significant-figure timestamps. Private columns stripped. |
-| **Excel** | `.xlsx` | Multi-sheet workbook (`Summary` + provenance metadata; requires `openpyxl`). Private columns stripped. |
+| **Excel** | `.xlsx` | Workbook exported via Synaptipy's built-in `.xlsx` writer (`Batch Results` sheet, no external Excel package required) plus companion `<stem>_events.csv` sidecars when applicable. Private columns stripped. |
 | **JSON** | `.json` | Array of records with `indent=2`. Arrays are preserved as lists for programmatic consumption. |
 
 CSV files include a reproducibility header:
@@ -1732,8 +1746,10 @@ file_name,file_path,channel,...
 
 ### 5.7 Programmatic and Headless CLI Batch Usage
 
-Run headless batch pipelines either from the `synaptipy-batch` CLI or from
-Python:
+Run headless batch pipelines either from the `synaptipy-batch` CLI (installed on
+`PATH` by `pip`, and pre-bundled inside standalone installers as
+`synaptipy-batch.exe`, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-batch`,
+or `./Synaptipy-<version>-x86_64.AppImage --batch`) or from Python:
 
 ```bash
 # List all registered analyses and preprocessors:
@@ -1810,6 +1826,8 @@ channels or files:
 
 ### 6.1 NWB Export
 
+![NWB Export Metadata Dialog](screenshots/exporter_nwb_metadata_dialog.png)
+
 Click **"Export to NWB"** to open the NWB Metadata Dialog (four tabs):
 - **Session** - `session_description` (required), `identifier` UUID (required, auto-generated), `session_start_time` (required), experimenter, lab, institution, temperature, LJP.
 - **Subject** - `subject_id` (required), species, age (ISO 8601), sex, genotype, weight.
@@ -1841,12 +1859,16 @@ See [NWB Export Mapping](../nwb_mapping.md) for full details.
 
 ### 6.2 Analysis Results Export
 
+![Exporter Tab - Analysis Results](screenshots/exporter_analysis_results.png)
+
 - Table: Analysis Type, Source File, Data Source, Value, Timestamp, Details.
 - Select/deselect individual results with checkboxes.
 - **Refresh Results** syncs with the latest session accumulation.
 - Export to **CSV** (with 10-significant-figure timestamps and companion `<stem>_provenance.json`, plus `CSVExporter.export_to_prism_format(..., aggregate_by_file=True)` for GraphPad Prism) or **JSON**.
 
 ### 6.3 Plot Export
+
+![Plot Export Dialog](screenshots/plot_export_dialog.png)
 
 Every Explorer and Analyser sub-tab has a **"Save Plot"** button that opens an
 export dialog with the following options:
@@ -1889,9 +1911,15 @@ The Preferences dialog organises global settings into two tabs:
     Opt-in OpenGL plot acceleration (disabled by default; requires application
     restart to take effect).
 
+![Preferences Dialog - General Tab](screenshots/preferences_general_dialog.png)
+
+![Preferences Dialog - Performance Tab](screenshots/preferences_performance_dialog.png)
+
 ### 7.2 Plot Customization Dialog (View > Plot Customization...)
 
-Customises colours, line widths, symbols, line styles, and opacity across nine
+![Plot Customization Dialog](screenshots/plot_customization_dialog.png)
+
+Customises colours, line widths, symbols, line styles, and opacity across eleven
 category tabs:
 
 - **Average** - average trace colour, line width, and opacity.
@@ -1901,13 +1929,17 @@ category tabs:
 - **Selection Windows** - draggable `LinearRegionItem` fill colour, opacity, and border line style.
 - **AUC Fill** - synaptic charge shaded area colour and opacity.
 - **H/V Lines** - horizontal and vertical marker line colour, width, opacity, and line style.
-- **Trace Overlay** - pre-stimulus baseline highlight colour, line width, and opacity slider (`0-100%`).
+- **Trace Overlay** - analysed response highlight colour, line width, and opacity slider (`0-100%`).
 - **Event Fit Overlay** - fitted event/PPR decay curve colour, line width, and opacity slider (`0-100%`).
+- **Baseline Overlay** - sampled baseline calculation window and trajectory colour, width, and opacity.
+- **Blanked Spike** - separated suprathreshold spike overlay colour, width, and opacity.
 - **Performance (`Force Opaque Single Trials (Faster Rendering)`)** - disables per-trial alpha blending to accelerate rendering on dense multi-sweep overlays, plus **Reset to Defaults**.
 
 ### 7.3 Analysis Defaults (Edit > Configure Analysis Defaults)
 
-Registry parameter editor - modify default values for any analysis module.
+![Analysis Configuration Dialog](screenshots/analysis_config_dialog.png)
+
+Registry parameter editor - modify default values for any analysis module, save or load JSON configuration profiles, or restore factory defaults.
 Changes persist across sessions.
 
 ---

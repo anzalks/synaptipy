@@ -385,11 +385,28 @@ class TestCrashReporterMarkdown:
         assert "RuntimeError: test" in report
 
     def test_markdown_github_link_present(self):
-        """The Markdown report must contain the GitHub Issues URL."""
+        """The Markdown report must contain the GitHub Issues URL and installation method."""
         from synaptipy.application.__main__ import CrashReportDialog
 
         report = CrashReportDialog._build_markdown_report("error\n")
         assert "github.com/anzalks/synaptipy/issues" in report
+        assert "Installation" in report
+
+    def test_main_window_bug_report_url_contains_environment_and_labels(self):
+        """MainWindow.build_bug_report_url must encode version, OS, and bug label."""
+        import urllib.parse
+
+        from synaptipy import __version__
+        from synaptipy.application.gui.main_window import MainWindow
+
+        url = MainWindow.build_bug_report_url()
+        parsed = urllib.parse.urlparse(url)
+        qs = urllib.parse.parse_qs(parsed.query)
+        assert parsed.netloc == "github.com"
+        assert qs.get("labels") == ["bug"]
+        body = qs.get("body", [""])[0]
+        assert __version__ in body
+        assert "Installation method" in body
 
     def test_core_error_handler_build_crash_markdown(self):
         """core.error_handler.build_crash_markdown must produce valid Markdown."""

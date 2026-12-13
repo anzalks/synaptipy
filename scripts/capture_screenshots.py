@@ -185,20 +185,20 @@ def _grab_annotated(main_window: Any, dest: Path, target_widget: Any, style: str
     rect = target_widget.rect()
     top_left = target_widget.mapTo(main_window, rect.topLeft())
     bottom_right = target_widget.mapTo(main_window, rect.bottomRight())
-    mapped_rect = QRect(top_left, bottom_right)
+    mapped_rect = QRect(top_left, bottom_right).adjusted(-3, -3, 3, 3)
     if viewport_clip is not None:
-        mapped_rect = mapped_rect.intersected(viewport_clip)
+        mapped_rect = mapped_rect.intersected(viewport_clip.adjusted(2, 2, -3, -3))
 
     # 4. Draw annotation
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
 
     if style == "box":
-        pen = QPen(QColor(255, 0, 0, 200))  # Red
-        pen.setWidth(4)
+        pen = QPen(QColor(255, 0, 0, 215))  # Red
+        pen.setWidth(3)
         painter.setPen(pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(mapped_rect.adjusted(-4, -4, 4, 4))
+        painter.drawRect(mapped_rect)
     elif style == "circle":
         pen = QPen(QColor(255, 200, 0, 255))
         pen.setWidth(2)
@@ -277,19 +277,15 @@ def _set_method(tab: Any, method_label: str) -> None:
     if cb is None:
         return
     cb.setCurrentText(method_label)
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QScrollArea
 
     QApplication.sendPostedEvents()
     _pump(30)
-    # Force any scroll area adjustments
-    from PySide6.QtWidgets import QScrollArea
-
     for scroll in tab.findChildren(QScrollArea):
-        if scroll.widget():
+        if scroll.widget() and scroll.widget().layout():
             scroll.widget().layout().activate()
-            scroll.widget().adjustSize()
         scroll.horizontalScrollBar().setValue(0)
-    _pump(30)
+    _pump(20)
 
 
 def _set_channel(tab: Any, chan_id: str) -> None:
@@ -619,7 +615,7 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
     _grab_annotated(
         window,
         output_dir / "analyser_intrinsic_properties_baseline_rmp.png",
-        getattr(tab, "method_combobox", None),
+        _get_param_widget(tab, "baseline_end") or getattr(tab, "method_combobox", None),
         style="box",
     )
     captured.append("analyser_intrinsic_properties_baseline_rmp.png")
@@ -1401,7 +1397,7 @@ def _capture_ion_kinetics_and_unitary(
         _grab_annotated(
             window,
             output_dir / "analyser_ion_channels_dynamic_kinetics.png",
-            _get_param_widget(tab, "protocol_mode") or getattr(tab, "method_combobox", None),
+            _get_param_widget(tab, "pulse2_duration_s") or _get_param_widget(tab, "protocol_mode"),
             style="box",
         )
         captured.append("analyser_ion_channels_dynamic_kinetics.png")
@@ -1510,14 +1506,14 @@ def _capture_ion_kinetics_and_unitary(
         try:
             pw = getattr(tab, "plot_widget", None)
             if pw is not None:
-                pw.setXRange(0.02, 0.42, padding=0)
+                pw.setXRange(0.0, 0.42, padding=0)
                 _pump(5)
         except Exception:
             pass
         _grab_annotated(
             window,
             output_dir / "analyser_ion_channels_unitary_pharmacology.png",
-            _get_param_widget(tab, "sub_mode") or getattr(tab, "method_combobox", None),
+            _get_param_widget(tab, "patch_voltage_mv") or _get_param_widget(tab, "sub_mode"),
             style="box",
         )
         captured.append("analyser_ion_channels_unitary_pharmacology.png")
@@ -1787,6 +1783,438 @@ def _capture_cross_file_average(window: Any, analyser: Any, sm: Any, output_dir:
 
 
 # ---------------------------------------------------------------------------
+# Pure-Python bundled plugins, Exporter, and Dialog screenshots
+# ---------------------------------------------------------------------------
+
+
+def _capture_bundled_pure_plugins(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
+    """Capture Synaptic Charge (AUC) and Opto Latency Jitter example plugins."""
+    captured: List[str] = []
+    if _WCP03.exists():
+        _set_analysis_source(sm, _WCP03)
+        tab = _activate_sub_tab(window, analyser, "Synaptic Charge (AUC)")
+        if tab is not None:
+            _reset_tab_popups(tab)
+            _set_trial(tab, 5)
+            _set_param(tab, "detection_method", "Negative Peak")
+            _set_param(tab, "window_start", 0.35)
+            _set_param(tab, "window_end", 0.75)
+            _set_param(tab, "detect_all_events", True)
+            _run_analysis(tab)
+            pw = getattr(tab, "plot_widget", None)
+            if pw is not None:
+                pw.setXRange(0.28, 0.82, padding=0)
+                _pump(5)
+            _grab_annotated(
+                window,
+                output_dir / "plugin_synaptic_charge_detected.png",
+                _get_param_widget(tab, "window_end") or _get_param_widget(tab, "detection_method"),
+                style="box",
+            )
+            captured.append("plugin_synaptic_charge_detected.png")
+
+    if _ABF22.exists():
+        _set_analysis_source(sm, _ABF22)
+        tab = _activate_sub_tab(window, analyser, "Opto Latency Jitter")
+        if tab is not None:
+            _reset_tab_popups(tab)
+            _set_channel(tab, "0")
+            sec_cb = getattr(tab, "_secondary_channel_combobox", None)
+            if sec_cb is not None:
+                for idx in range(sec_cb.count()):
+                    if sec_cb.itemData(idx) == "1":
+                        sec_cb.setCurrentIndex(idx)
+                        _pump(3)
+                        break
+            _set_param(tab, "use_ttl", True)
+            _set_param(tab, "detection_mode", "Auto (Spikes or Peak)")
+            _run_analysis(tab)
+            _grab_annotated(
+                window,
+                output_dir / "plugin_opto_jitter_detected.png",
+                _get_param_widget(tab, "detection_mode") or _get_param_widget(tab, "use_ttl"),
+                style="box",
+            )
+            captured.append("plugin_opto_jitter_detected.png")
+            captured.extend(_grab_popups(tab, "plugin_opto_jitter", output_dir))
+            _reset_tab_popups(tab)
+    return captured
+
+
+def _capture_exporter_workflows(window: Any, output_dir: Path) -> List[str]:
+    """Capture populated Exporter NWB sub-tab, NWB Metadata dialog, Analysis Results table, and Plot Export dialog."""
+    from synaptipy.application.gui.dialogs.plot_export_dialog import PlotExportDialog  # noqa: PLC0415
+    from synaptipy.application.gui.nwb_dialog import NwbMetadataDialog  # noqa: PLC0415
+
+    captured: List[str] = []
+    if _ABF21.exists():
+        _load_explorer(window, _ABF21, [_ABF21], 0)
+    rec = window.explorer_tab.get_current_recording()
+
+    window.saved_analysis_results.clear()
+    sample_rows = [
+        {
+            "analysis_type": "Baseline (RMP)",
+            "source_file_name": "2023_04_11_0019.abf",
+            "data_source_used": "Average (All Trials)",
+            "metrics": {"rmp_mv": -65.28, "rmp_std": 0.14},
+            "value": "-65.28 mV",
+        },
+        {
+            "analysis_type": "Input Resistance",
+            "source_file_name": "2023_04_11_0019.abf",
+            "data_source_used": "Average (All Trials)",
+            "metrics": {"rin_mohm": 103.98, "conductance_us": 0.00962},
+            "value": "103.98 MOhm",
+        },
+        {
+            "analysis_type": "Spike Detection",
+            "source_file_name": "2023_04_11_0021.abf",
+            "data_source_used": "Trial 18",
+            "metrics": {"spike_count": 11, "mean_freq_hz": 44.85, "ap_threshold_mean": -46.82},
+            "value": "11 spikes (44.85 Hz)",
+        },
+        {
+            "analysis_type": "Excitability (F-I)",
+            "source_file_name": "2023_04_11_0021.abf",
+            "data_source_used": "Channel Set (20 sweeps)",
+            "metrics": {"rheobase_pa": 70.0, "fi_slope": 0.281, "fi_r_squared": 0.880},
+            "value": "0.281 Hz/pA (Rheobase 70 pA)",
+        },
+    ]
+    for row in sample_rows:
+        window.add_saved_result(row)
+
+    exporter = window.exporter_tab
+    window.tab_widget.setCurrentIndex(2)
+    exporter.update_state()
+    if exporter.nwb_output_path_edit is not None:
+        exporter.nwb_output_path_edit.setText("~/Exports/2023_04_11_0021_session.nwb")
+    exporter.sub_tab_widget.setCurrentIndex(0)
+    _pump(10)
+    _grab(window, output_dir / "exporter_tab.png")
+    captured.append("exporter_tab.png")
+
+    nwb_dlg = NwbMetadataDialog(recording=rec, parent=window)
+    nwb_dlg.session_description.setText("Whole-cell current-clamp step protocol in Layer 5 pyramidal neuron")
+    nwb_dlg.experimenter.setText("Shahul, Anzal K.")
+    nwb_dlg.resize(640, 520)
+    nwb_dlg.show()
+    _pump(15)
+    _grab(nwb_dlg, output_dir / "exporter_nwb_metadata_dialog.png")
+    captured.append("exporter_nwb_metadata_dialog.png")
+    nwb_dlg.close()
+
+    exporter.sub_tab_widget.setCurrentIndex(1)
+    exporter.populate_saved_results()
+    if hasattr(exporter, "analysis_results_select_all_button") and exporter.analysis_results_select_all_button:
+        exporter.analysis_results_select_all_button.click()
+    _pump(12)
+    _grab(window, output_dir / "exporter_analysis_results.png")
+    captured.append("exporter_analysis_results.png")
+
+    plot_dlg = PlotExportDialog(parent=window)
+    plot_dlg.preset_combo.setCurrentText("Journal Quality (300 DPI, PDF)")
+    plot_dlg.resize(400, 210)
+    plot_dlg.show()
+    _pump(12)
+    _grab(plot_dlg, output_dir / "plot_export_dialog.png")
+    captured.append("plot_export_dialog.png")
+    plot_dlg.close()
+    _pump(3)
+    return captured
+
+
+def _capture_batch_and_mcp_dialogs(window: Any, output_dir: Path) -> List[str]:
+    """Capture AddStepDialog, populated BatchAnalysisDialog, and MCP PluginDraftDialog tabs."""
+    import json  # noqa: PLC0415
+
+    from synaptipy import __version__  # noqa: PLC0415
+    from synaptipy.application.gui.batch_dialog import AddStepDialog, BatchAnalysisDialog  # noqa: PLC0415
+    from synaptipy.application.gui.dialogs.plugin_draft_dialog import PluginDraftDialog  # noqa: PLC0415
+    from synaptipy.application.plugin_drafts import store  # noqa: PLC0415
+
+    captured: List[str] = []
+    add_dlg = AddStepDialog(parent=window)
+    idx_sd = add_dlg.analysis_combo.findData("spike_detection")
+    if idx_sd >= 0:
+        add_dlg.analysis_combo.setCurrentIndex(idx_sd)
+    add_dlg.resize(520, 620)
+    add_dlg.show()
+    _pump(15)
+    _grab(add_dlg, output_dir / "batch_add_step_dialog.png")
+    captured.append("batch_add_step_dialog.png")
+    add_dlg.close()
+
+    batch_files = [p for p in (_ABF21, _ABF19) if p.exists()]
+    if batch_files:
+        pipeline = [
+            {"analysis": "lowpass_filter", "params": {"cutoff": 2000.0, "order": 4, "filter_type": "bessel"}},
+            {"analysis": "rmp_analysis", "scope": "average", "params": {"baseline_start": 0.0, "baseline_end": 0.075}},
+            {"analysis": "spike_detection", "scope": "average", "params": {"threshold": -20.0}},
+        ]
+        batch_dlg = BatchAnalysisDialog(files=batch_files, pipeline_config=pipeline, parent=window)
+        df = batch_dlg.engine.run_batch(batch_files, pipeline)
+        batch_dlg._on_finished(df)
+        batch_dlg.adjustSize()
+        batch_dlg.resize(1060, max(860, batch_dlg.sizeHint().height()))
+        batch_dlg.show()
+        _pump(15)
+        for col_i in range(batch_dlg.results_table.columnCount()):
+            hdr_item = batch_dlg.results_table.horizontalHeaderItem(col_i)
+            hdr_txt = hdr_item.text() if hdr_item is not None else ""
+            if hdr_txt in ("subject_id", "cell_id", "file_path", "protocol", "protocol_fingerprint"):
+                batch_dlg.results_table.setColumnHidden(col_i, True)
+        _pump(10)
+        _grab(batch_dlg, output_dir / "batch_results_populated.png")
+        captured.append("batch_results_populated.png")
+        batch_dlg.close()
+
+    orig_draft_dir = store.DRAFT_DIR
+    try:
+        with tempfile.TemporaryDirectory(prefix="synaptipy-mcp-draft-doc-") as tmp_draft_root:
+            store.DRAFT_DIR = Path(tmp_draft_root)
+            sample_source = (
+                "import numpy as np\n"
+                "from synaptipy.core.analysis.registry import AnalysisRegistry\n\n\n"
+                "@AnalysisRegistry.register(\n"
+                '    name="mean_step_response",\n'
+                '    label="Mean Step Response (mV)",\n'
+                '    supported_channel_units=("mV",),\n'
+                "    ui_params=[\n"
+                '        {"name": "baseline_start", "label": "Baseline Start (s):", "type": "float", "default": 0.0},\n'
+                '        {"name": "baseline_end", "label": "Baseline End (s):", "type": "float", "default": 0.05},\n'
+                '        {"name": "response_start", "label": "Response Start (s):", '
+                '"type": "float", "default": 0.10},\n'
+                '        {"name": "response_end", "label": "Response End (s):", "type": "float", "default": 0.25},\n'
+                "    ],\n"
+                "    plots=[\n"
+                '        {"type": "interactive_region", "data": ["baseline_start", "baseline_end"], "color": "blue"},\n'
+                '        {"type": "interactive_region", "data": ["response_start", "response_end"], "color": "red"},\n'
+                "    ],\n"
+                ")\n"
+                "def compute_mean_step_response(data, time, sampling_rate, **params):\n"
+                '    b_mask = (time >= params["baseline_start"]) & (time <= params["baseline_end"])\n'
+                '    r_mask = (time >= params["response_start"]) & (time <= params["response_end"])\n'
+                "    v_base = float(np.mean(data[b_mask]))\n"
+                "    v_resp = float(np.mean(data[r_mask]))\n"
+                '    return {"delta_v_mv": round(v_resp - v_base, 4), "baseline_mv": round(v_base, 4)}\n'
+            )
+            saved = store.save_draft(
+                name="mean_step_response",
+                definition={
+                    "measurement": (
+                        "Subtract mean baseline voltage [baseline_start, baseline_end] "
+                        "from mean step plateau [response_start, response_end]."
+                    ),
+                    "accepted_units": ["mV"],
+                    "interactive_windows": ["baseline_start..baseline_end", "response_start..response_end"],
+                    "synthetic_ground_truth": (
+                        "-65.0 mV baseline stepping to -59.0 mV expects delta_v_mv = +6.0 mV; "
+                        "null baseline expects 0.0 mV."
+                    ),
+                },
+                source=sample_source,
+                test_cases=[
+                    {"name": "step_plus_6mv", "expected": {"delta_v_mv": 6.0}},
+                    {"name": "null_overlap_0mv", "expected": {"delta_v_mv": 0.0}},
+                ],
+            )
+            val_report = {
+                "passed": True,
+                "synaptipy_version": __version__,
+                "draft_id": saved["draft_id"],
+                "revision": saved["revision"],
+                "sandbox": "isolated-container (--network=none, --read-only, 1 GiB cap)",
+                "registry_checks": {"single_entry": True, "core_immutable": True, "unit_guard_verified": True},
+                "cases": [
+                    {
+                        "case": "step_plus_6mv (-65 mV -> -59 mV)",
+                        "expected": {"delta_v_mv": 6.0, "baseline_mv": -65.0},
+                        "gui_observed": {"delta_v_mv": 6.0, "baseline_mv": -65.0},
+                        "batch_observed": {"delta_v_mv": 6.0, "baseline_mv": -65.0},
+                        "parity": "exact",
+                    },
+                    {
+                        "case": "null_overlap_0mv (-65 mV flat)",
+                        "expected": {"delta_v_mv": 0.0},
+                        "gui_observed": {"delta_v_mv": 0.0},
+                        "batch_observed": {"delta_v_mv": 0.0},
+                        "parity": "exact",
+                    },
+                    {"case": "guard_reject_pA_units", "status": "rejected_as_expected (incompatible_units)"},
+                ],
+                "failures": [],
+            }
+            val_path = store.DRAFT_DIR / saved["draft_id"] / "validation.json"
+            val_path.write_text(json.dumps(val_report, indent=2), encoding="utf-8")
+
+            draft_dlg = PluginDraftDialog(window, plugins_enabled=True)
+            draft_dlg.resize(840, 560)
+            draft_dlg.show()
+            _pump(15)
+            _grab(draft_dlg, output_dir / "plugin_draft_review_definition.png")
+            captured.append("plugin_draft_review_definition.png")
+
+            tab_widgets = draft_dlg.findChildren(type(window.tab_widget))
+            if tab_widgets:
+                tab_widgets[0].setCurrentIndex(2)
+                _pump(10)
+                _grab(draft_dlg, output_dir / "plugin_draft_review_validation.png")
+                captured.append("plugin_draft_review_validation.png")
+            draft_dlg.close()
+    finally:
+        store.DRAFT_DIR = orig_draft_dir
+    _pump(3)
+    return captured
+
+
+def _capture_preferences_and_customization_dialogs(window: Any, output_dir: Path) -> List[str]:
+    """Capture Preferences (General & Performance), Plot Customization, and Analysis Configuration dialogs."""
+    from synaptipy.application.gui.analysis_config_dialog import AnalysisConfigDialog  # noqa: PLC0415
+    from synaptipy.application.gui.plot_customization_dialog import PlotCustomizationDialog  # noqa: PLC0415
+    from synaptipy.application.gui.preferences_dialog import PreferencesDialog  # noqa: PLC0415
+
+    captured: List[str] = []
+    pref_dlg = PreferencesDialog(parent=window)
+    pref_dlg.adjustSize()
+    pref_dlg.resize(max(560, pref_dlg.sizeHint().width()), max(620, pref_dlg.sizeHint().height()))
+    pref_dlg.tab_widget.setCurrentIndex(0)
+    pref_dlg.show()
+    _pump(12)
+    _grab(pref_dlg, output_dir / "preferences_general_dialog.png")
+    captured.append("preferences_general_dialog.png")
+
+    pref_dlg.tab_widget.setCurrentIndex(1)
+    pref_dlg.adjustSize()
+    pref_dlg.resize(max(560, pref_dlg.sizeHint().width()), max(620, pref_dlg.sizeHint().height()))
+    _pump(12)
+    _grab(pref_dlg, output_dir / "preferences_performance_dialog.png")
+    captured.append("preferences_performance_dialog.png")
+    pref_dlg.close()
+
+    plot_cust = PlotCustomizationDialog(parent=window)
+    plot_cust.resize(860, 540)
+    plot_cust.show()
+    _pump(12)
+    _grab(plot_cust, output_dir / "plot_customization_dialog.png")
+    captured.append("plot_customization_dialog.png")
+    plot_cust.close()
+
+    cfg_dlg = AnalysisConfigDialog(parent=window)
+    cfg_dlg.resize(940, 600)
+    cfg_dlg.show()
+    _pump(12)
+    _grab(cfg_dlg, output_dir / "analysis_config_dialog.png")
+    captured.append("analysis_config_dialog.png")
+    cfg_dlg.close()
+    _pump(3)
+    return captured
+
+
+def _capture_support_and_session_dialogs(window: Any, output_dir: Path) -> List[str]:
+    """Capture PreprocessingComparison, SessionSummary, Update/Demo banners, CrashReportDialog, and HelpWindow."""
+    import numpy as np  # noqa: PLC0415
+
+    from synaptipy.application.__main__ import CrashReportDialog  # noqa: PLC0415
+    from synaptipy.application.gui.help_window import HelpWindow  # noqa: PLC0415
+    from synaptipy.application.gui.session_summary_dialog import SessionSummaryDialog  # noqa: PLC0415
+    from synaptipy.application.gui.widgets.preprocessing_comparison import (  # noqa: PLC0415
+        PreprocessingComparisonDialog,
+    )
+    from synaptipy.core.signal_processor import lowpass_filter  # noqa: PLC0415
+
+    captured: List[str] = []
+    if _ABF21.exists():
+        _load_explorer(window, _ABF21, [_ABF21], 0)
+    rec = window.explorer_tab.get_current_recording()
+
+    if rec is not None and rec.channels:
+        ch0 = next(iter(rec.channels.values()))
+        raw_y = np.asarray(ch0.get_data(17), dtype=float)
+        raw_t = np.asarray(ch0.get_relative_time_vector(17), dtype=float)
+        rng = np.random.default_rng(42)
+        noisy_y = raw_y + rng.normal(0.0, 1.35, size=raw_y.size)
+        filt_y = lowpass_filter(noisy_y, 1000.0, ch0.sampling_rate, order=4, filter_type="bessel")
+        cmp_dlg = PreprocessingComparisonDialog(
+            raw_data=noisy_y,
+            raw_time=raw_t,
+            processed_data=filt_y,
+            processed_time=raw_t,
+            title="Preprocessing Comparison - 4th-Order Bessel Lowpass (1000 Hz)",
+            parent=window,
+        )
+        cmp_dlg.resize(980, 560)
+        cmp_dlg.show()
+        _pump(15)
+        _grab(cmp_dlg, output_dir / "preprocessing_comparison_dialog.png")
+        captured.append("preprocessing_comparison_dialog.png")
+        cmp_dlg.close()
+
+    sess_rows = [
+        {
+            "source_label": "Cell_01 (2023_04_11_0019.abf)",
+            "metrics": {"rin_mohm": 103.98, "tau_ms": 47.71, "rmp_mv": -65.28},
+        },
+        {
+            "source_label": "Cell_02 (2023_04_11_0021.abf)",
+            "metrics": {"rin_mohm": 131.24, "tau_ms": 38.40, "rmp_mv": -66.15},
+        },
+        {
+            "source_label": "Cell_03 (2023_04_11_0022.abf)",
+            "metrics": {"rin_mohm": 118.60, "tau_ms": 42.15, "rmp_mv": -65.72},
+        },
+    ]
+    sess_dlg = SessionSummaryDialog(results=sess_rows, parent=window)
+    sess_dlg.resize(740, 540)
+    sess_dlg.show()
+    _pump(12)
+    _grab(sess_dlg, output_dir / "session_summary_dialog.png")
+    captured.append("session_summary_dialog.png")
+    sess_dlg.close()
+
+    window.tab_widget.setCurrentIndex(0)
+    window._demo_banner.setVisible(False)
+    window.show_update_banner("0.2.0")
+    _pump(10)
+    _grab(window, output_dir / "main_window_update_banner.png")
+    captured.append("main_window_update_banner.png")
+    window._update_banner.setVisible(False)
+
+    window._show_demo_download_banner()
+    _pump(10)
+    _grab(window, output_dir / "main_window_demo_banner.png")
+    captured.append("main_window_demo_banner.png")
+    window._demo_banner.setVisible(False)
+    _pump(5)
+
+    sample_tb = (
+        "Traceback (most recent call last):\n"
+        '  File "synaptipy/infrastructure/file_readers/neo_adapter.py", line 680, in read_recording\n'
+        "    block = reader.read_block(lazy=False)\n"
+        "synaptipy.shared.error_handling.FileReadError: Corrupt acquisition header in 'truncated_trial.abf' "
+        "(expected 512-byte ABF2 header, got 48 bytes)\n"
+    )
+    crash_dlg = CrashReportDialog(sample_tb, parent=window)
+    crash_dlg.resize(760, 500)
+    crash_dlg.show()
+    _pump(12)
+    _grab(crash_dlg, output_dir / "crash_report_dialog.png")
+    captured.append("crash_report_dialog.png")
+    crash_dlg.close()
+
+    help_win = HelpWindow(parent=window)
+    help_win.resize(980, 640)
+    help_win.show()
+    _pump(20)
+    _grab(help_win, output_dir / "offline_help_window.png")
+    captured.append("offline_help_window.png")
+    help_win.close()
+    _pump(3)
+    return captured
+
+
+# ---------------------------------------------------------------------------
 # Stale-file cleanup
 # ---------------------------------------------------------------------------
 
@@ -1848,20 +2276,40 @@ def _remove_stale(output_dir: Path, captured: List[str]) -> None:
         "analyser_synaptic_events_deconvolution_custom.png",
         "analyser_synaptic_events_threshold_based.png",
         "analyser_tab.png",
+        "analysis_config_dialog.png",
+        "batch_add_step_dialog.png",
         "batch_compatible_cross_file_average.png",
+        "batch_results_populated.png",
+        "crash_report_dialog.png",
         "explorer_protocol_map.png",
         "explorer_tab.png",
         "explorer_tab_cursors.png",
         "explorer_tab_mark_trials.png",
         "explorer_tab_multichannel.png",
         "explorer_tab_voltageclamp.png",
+        "exporter_analysis_results.png",
+        "exporter_nwb_metadata_dialog.png",
         "exporter_tab.png",
+        "main_window_demo_banner.png",
+        "main_window_update_banner.png",
+        "offline_help_window.png",
+        "plot_customization_dialog.png",
+        "plot_export_dialog.png",
+        "plugin_draft_review_definition.png",
+        "plugin_draft_review_validation.png",
         "plugin_miniml_detected.png",
         "plugin_miniml_empty.png",
         "plugin_miniml_paths_filled.png",
+        "plugin_opto_jitter_detected.png",
+        "plugin_opto_jitter_popup.png",
         "plugin_spike_interface_detected.png",
         "plugin_spike_interface_empty.png",
+        "plugin_synaptic_charge_detected.png",
+        "preferences_general_dialog.png",
+        "preferences_performance_dialog.png",
+        "preprocessing_comparison_dialog.png",
         "preprocessing_reference_subtraction.png",
+        "session_summary_dialog.png",
     }
     captured_set = set(captured)
     removed: List[str] = []
@@ -1965,7 +2413,7 @@ def _load_bundled_plugins_only() -> None:
 
 def capture_group_only(output_dir: Path, group: str) -> bool:
     """Capture one isolated documentation group without pruning other assets."""
-    from PySide6.QtCore import QTimer  # noqa: PLC0415
+    from PySide6.QtCore import QLocale, QTimer  # noqa: PLC0415
     from PySide6.QtWidgets import QApplication  # noqa: PLC0415
 
     from synaptipy.application.gui.main_window import MainWindow  # noqa: PLC0415
@@ -1973,12 +2421,13 @@ def capture_group_only(output_dir: Path, group: str) -> bool:
     from synaptipy.shared.theme_manager import ThemeMode, apply_theme  # noqa: PLC0415
 
     app = QApplication.instance() or QApplication(sys.argv)
+    QLocale.setDefault(QLocale(QLocale.Language.English, QLocale.Country.UnitedStates))
     apply_theme(ThemeMode.DARK)
 
     try:
         import synaptipy.core.analysis  # noqa: F401 - register built-in analyses
 
-        if group in {"miniml", "spikeinterface"}:
+        if group in {"miniml", "spikeinterface", "plugins-core"}:
             _load_bundled_plugins_only()
 
         MainWindow._offer_session_restore = lambda self: None
@@ -2009,10 +2458,13 @@ def capture_group_only(output_dir: Path, group: str) -> bool:
         elif group == "ion-channels":
             captured = _capture_ion_channels(window, analyser, session_manager, output_dir)
         elif group == "exporter":
-            window.tab_widget.setCurrentIndex(2)
-            _pump(5)
-            _grab(window, output_dir / "exporter_tab.png")
-            captured = ["exporter_tab.png"]
+            captured = _capture_exporter_workflows(window, output_dir)
+        elif group == "dialogs":
+            captured = _capture_batch_and_mcp_dialogs(window, output_dir)
+            captured.extend(_capture_preferences_and_customization_dialogs(window, output_dir))
+            captured.extend(_capture_support_and_session_dialogs(window, output_dir))
+        elif group == "plugins-core":
+            captured = _capture_bundled_pure_plugins(window, analyser, session_manager, output_dir)
         elif group == "miniml":
             captured = _capture_miniml_plugin(window, analyser, session_manager, output_dir)
         elif group == "spikeinterface":
@@ -2039,7 +2491,7 @@ def run(output_dir: Path) -> bool:
     Isolating groups prevents one workflow from silently truncating the rest of
     the generated documentation set.
     """
-    groups = ("core", "exporter", "miniml", "spikeinterface")
+    groups = ("core", "exporter", "dialogs", "plugins-core", "miniml", "spikeinterface")
     output_dir.mkdir(parents=True, exist_ok=True)
     for group in groups:
         result = subprocess.run(
@@ -2075,6 +2527,8 @@ def main() -> int:
             "core",
             "ion-channels",
             "exporter",
+            "dialogs",
+            "plugins-core",
             "miniml",
             "spikeinterface",
         ),

@@ -171,7 +171,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         scroll_area = self._left_scroll_area
         scroll_area.setWidgetResizable(True)
         scroll_area.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll_area.setMinimumWidth(250)
+        scroll_area.setMinimumWidth(340)
 
         control_panel = QtWidgets.QWidget()
         control_layout = QtWidgets.QVBoxLayout(control_panel)
@@ -323,10 +323,12 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         splitter.addWidget(plot_container)
 
         # Set Splitter Sizes (1/3 Left, 2/3 Right) and prevent collapsing panels to 0 px
+        self._main_splitter = splitter
         splitter.setCollapsible(0, False)
         splitter.setCollapsible(1, False)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 3)
+        splitter.setSizes([395, 845])
 
         # Basic plot setup
         if self.plot_widget:
@@ -376,6 +378,10 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self._method_map = dict(method_selector)  # copy
 
             self.method_combobox = QtWidgets.QComboBox()
+            self.method_combobox.setSizeAdjustPolicy(
+                QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+            )
+            self.method_combobox.setMinimumContentsLength(8)
             self.method_combobox.addItems(list(self._method_map.keys()))
             self.method_combobox.setToolTip("Choose the analysis algorithm.")
             self.method_combobox.currentIndexChanged.connect(self._on_method_selector_changed)

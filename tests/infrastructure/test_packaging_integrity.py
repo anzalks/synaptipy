@@ -189,6 +189,7 @@ class TestPackagingConfigurations:
             '"mcp"',
             "copy_metadata(_meta_pkg)",
             'name="synaptipy-mcp"',
+            'name="synaptipy-batch"',
             "console=True",
         ):
             assert required_token in spec
@@ -311,7 +312,8 @@ class TestPackagingConfigurations:
         assert "AppDir/.DirIcon" in installer_yml
         assert "--tries=5" in installer_yml
         assert "--appimage-extract-and-run --smoke-test" in installer_yml
-        assert ".[dev,docs,formats]" in installer_yml
+        assert "--appimage-extract-and-run --batch --version" in installer_yml
+        assert ".[dev,docs,formats,mcp]" in installer_yml
 
         # Release workflow libegl1 + job-safe dry_run check + pypi_only + timeout + fast-fail + dual DMG download
         assert "libegl1" in release_yml

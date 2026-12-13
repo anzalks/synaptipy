@@ -91,7 +91,7 @@ At startup (or during an in-process hot-reload), Synaptipy:
    `~/.synaptipy/plugins/` takes precedence and logs a warning.
 3. Prompts for one-time user confirmation per SHA-256 content fingerprint before
    executing new or modified code from `~/.synaptipy/plugins/`.
-4. Builds the Analyser GUI. After the five immutable core pillar tabs, every
+4. Builds the Analyser GUI. After the six immutable core module tabs, every
    registered custom analysis automatically receives a `MetadataDrivenAnalysisTab`
    containing parameter widgets, an optional Run button, a results table, and
    interactive plot overlays.
@@ -116,17 +116,18 @@ At startup (or during an in-process hot-reload), Synaptipy:
          v  startup / hot-reload -> PluginManager.load_plugins()
 ┌──────────────────────────────────────────────────────────┐
 │  AnalysisRegistry                                        │
-│  ├── passive_properties    (core pillar 1)               │
-│  ├── single_spike          (core pillar 2)               │
-│  ├── firing_dynamics       (core pillar 3)               │
-│  ├── synaptic_events       (core pillar 4)               │
-│  ├── evoked_responses      (core pillar 5)               │
+│  ├── passive_properties    (core module 1)               │
+│  ├── single_spike          (core module 2)               │
+│  ├── firing_dynamics       (core module 3)               │
+│  ├── synaptic_events       (core module 4)               │
+│  ├── evoked_responses      (core module 5)               │
+│  ├── ion_channels          (core module 6)               │
 │  └── synaptic_charge       <-- YOUR PLUGIN               │
 └──────────────────────────────────────────────────────────┘
          │
          v  GUI build -> auto-generated MetadataDrivenAnalysisTab
 ┌──────────────────────────────────────────────────────────┐
-│  Analyser Tab:  ... | Synaptic Events | Evoked Responses │
+│  Analyser Tab:  ... | Evoked Responses | Ion Channels    │
 │                     | Synaptic Charge (AUC) <--          │
 │  ┌────────────────────────────────────────────┐          │
 │  │ Search Window Start (s): [0.0000     ]     │          │
@@ -232,7 +233,11 @@ The assistant automatically fetches Synaptipy's plugin contract, writes the Pyth
 1. Ensure **Enable Custom Plugins** is checked in **Edit > Preferences** (**Extensions** group on the **General** tab).
 2. Open **Help > Review Plugin Drafts** and select the draft named by your assistant.
 3. Inspect the **Definition** (plain-language measurement specification), **Source** (generated Python file), and **Validation** (expected vs. observed synthetic test results) tabs.
-4. Click **Install Reviewed Revision**. Synaptipy copies the approved `.py` file into `~/.synaptipy/plugins/` and immediately refreshes the **Analyser** tab and **BatchAnalysisEngine** without restarting the application.
+4. Click **Install Reviewed Revision**. Synaptipy copies the approved `.py` file into `~/.synaptipy/plugins/` and immediately refreshes the **Analyser** tab and **BatchAnalysisEngine** without restarting the application. You can inspect or edit installed user plugins at any time via **Help > Open Plugin Folder**.
+
+![Review Plugin Drafts - Definition Tab](tutorial/screenshots/plugin_draft_review_definition.png)
+
+![Review Plugin Drafts - Sandbox Validation Report](tutorial/screenshots/plugin_draft_review_validation.png)
 
 ---
 
@@ -948,9 +953,15 @@ checkouts also include them under `examples/plugins/`).
 
 To activate or customize an example plugin:
 
-1. Select **Help > Download Example Plugins...** to copy the four files into `~/.synaptipy/plugins/`.
-2. Edit any downloaded file in `~/.synaptipy/plugins/` (changing `name=` and `label=` if creating a new variant).
+1. Select **Help > Download Example Plugins...** to copy the four files into `~/.synaptipy/plugins/` (standalone desktop installers also bundle them directly for offline availability).
+2. Open the folder via **Help > Open Plugin Folder** and edit any file in `~/.synaptipy/plugins/` (changing `name=` and `label=` if creating a new variant).
 3. Toggle **Enable Custom Plugins** in **Edit > Preferences** (**Extensions** group) to hot-reload changed plugin code in-process, and confirm the security prompt when your modified file fingerprint is detected.
+
+![Synaptic Charge (AUC) bundled plugin with shaded integral and peak markers](tutorial/screenshots/plugin_synaptic_charge_detected.png)
+
+![Opto Latency Jitter bundled plugin with TTL secondary channel](tutorial/screenshots/plugin_opto_jitter_detected.png)
+
+![Opto Latency Jitter per-stimulus latency popup](tutorial/screenshots/plugin_opto_jitter_popup.png)
 
 ### Option B: User Plugin Directory (Recommended for Personal and Lab Plugins)
 
@@ -1435,6 +1446,8 @@ tab label **Spike Detection (SpikeInterface)**). Because SpikeInterface is an
 optional dependency, it is not included in `pyproject.toml` or
 `requirements.txt`; install it when needed with `pip install spikeinterface`.
 
+> **Standalone installer vs. Python package note:** External Python libraries such as `spikeinterface` cannot be installed via `pip` into a frozen `.dmg`, `.exe`, or `.AppImage` bundle. Use a Python (`pip` / Conda) installation of Synaptipy when running `SpikeInterface`, whereas pure NumPy/SciPy plugins (`synaptic_charge`, `opto_jitter`, and `synaptipy-mcp`-drafted plugins) run identically in standalone installers.
+
 ### What the Plugin Does
 
 1. Select an extracellular recording channel in the Analyser tab.
@@ -1500,7 +1513,9 @@ to `pyproject.toml`, `requirements.txt`, or `environment.yml`.
 
 > **Important:** `miniML`, `tensorflow`, `tf_keras`, `keras`, `ruptures`, and
 > other third-party ML packages must never be added to Synaptipy's core
-> dependency manifests.
+> dependency manifests. Because external ML packages cannot be installed via
+> `pip` into a frozen `.dmg`, `.exe`, or `.AppImage` desktop bundle, running
+> `miniML Events` requires a Python (`pip` / Conda) installation of Synaptipy.
 
 ### 4-Step Setup Workflow
 

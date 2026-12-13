@@ -244,9 +244,28 @@ mcp_exe = EXE(
     icon=icon_path if os.path.exists(icon_path) else None,
 )
 
+batch_exe = EXE(
+    pyz,
+    a.scripts,
+    [],
+    exclude_binaries=True,
+    name="synaptipy-batch",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=_USE_UPX,
+    console=True,
+    disable_windowed_traceback=False,
+    target_arch=_TARGET_ARCH,
+    codesign_identity="-" if _IS_DARWIN else None,
+    entitlements_file=None,
+    icon=icon_path if os.path.exists(icon_path) else None,
+)
+
 coll = COLLECT(
     exe,
     mcp_exe,
+    batch_exe,
     a.binaries,
     a.datas,
     strip=False,

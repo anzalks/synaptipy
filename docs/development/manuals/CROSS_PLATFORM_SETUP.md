@@ -25,8 +25,23 @@ are published on the
 [GitHub Releases page](https://github.com/anzalks/synaptipy/releases).
 Select the asset matching your operating system and processor architecture;
 release filenames include the release version and architecture suffix. Standalone
-bundles include all core and `[formats]` file readers, offline documentation,
-and the `synaptipy-mcp` local MCP server out of the box.
+bundles include the desktop GUI (`synaptipy`), the headless batch CLI
+(`synaptipy-batch`), the local MCP plugin server (`synaptipy-mcp`), all core and
+`[formats]` file readers (`pyabf`), the four example plugins, and the compiled
+offline manual.
+
+| Capability | Standalone Installer (`.exe` / `.dmg` / `.AppImage`) | Python Package (`pip` / Conda) |
+|---|---|---|
+| Python installation required | None (frozen Python 3.13 runtime included) | Python 3.11-3.13 (`3.13` recommended) |
+| Desktop GUI, 6 core modules, 8 preprocessors | Included | Included |
+| `[formats]` readers (`pyabf` rescue) | Pre-bundled | Install `"synaptipy[formats]"` |
+| Headless batch CLI (`synaptipy-batch`) | Pre-bundled (`synaptipy-batch.exe`, `Synaptipy.app/Contents/MacOS/synaptipy-batch`, or `.AppImage --batch`) | Installed on `PATH` |
+| Local MCP server (`synaptipy-mcp`) | Pre-bundled (`synaptipy-mcp.exe`, `Synaptipy.app/Contents/MacOS/synaptipy-mcp`, or `.AppImage --mcp`) | Install `"synaptipy[mcp]"` |
+| Offline documentation (`Help > Offline Documentation`) | Pre-built and bundled | Online ReadTheDocs (or build locally with `python scripts/build_offline_help.py`) |
+| Custom NumPy/SciPy & MCP-drafted plugins | Supported (`~/.synaptipy/plugins/`) | Supported (`~/.synaptipy/plugins/`) |
+| External framework plugins (`spikeinterface`, `tensorflow` + `miniML`) | Requires a `pip` / Conda install (cannot `pip install` into a frozen bundle) | Supported via `pip install` in the environment |
+| Python / Jupyter scripting (`from synaptipy...`) | Not applicable | Full Python API |
+| Applying updates | Download new installer from GitHub Releases (`~/.synaptipy/` preserved) | `python -m pip install --upgrade synaptipy` |
 
 - **Windows:** run the downloaded `Synaptipy_Setup_*.exe` installer and follow
   the setup wizard.
@@ -84,4 +99,9 @@ release workflow also validates the package built for publication.
   Plugins** off and on. A broken plugin is reported without preventing other
   plugins or the app from loading.
 - **An offline manual is required:** installed application bundles include the
-  packaged manual; open it through the app's Help menu.
+  packaged manual; open it through **Help > Offline Documentation**.
+- **Reporting bugs or inspecting startup failures:** use **Help > Open Log
+  Folder** (which opens `~/.synaptipy/logs/` containing `boot.log`, `app.log`,
+  and `batch_errors.log`) and **Help > Report a Bug...** to open a pre-filled
+  GitHub Issue report. Unhandled exceptions also open the built-in Crash Report
+  dialog automatically.

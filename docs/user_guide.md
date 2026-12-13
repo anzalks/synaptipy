@@ -7,6 +7,7 @@ This document describes installation, configuration, and operation of Synaptipy 
 - [Installation](#installation)
   - [System Requirements](#system-requirements)
   - [Standard Installation](#standard-installation)
+  - [Standalone Installer vs. Python Package (pip / Conda)](#standalone-installer-vs-python-package-pip--conda)
   - [Developer Installation](#developer-installation)
 - [Getting Started](#getting-started)
   - [Running the Application](#running-the-application)
@@ -34,9 +35,10 @@ This document describes installation, configuration, and operation of Synaptipy 
 - [Advanced Options](#advanced-options)
   - [Reproducibility: How GUI Adjustments Serialize to the Batch Engine](#reproducibility-how-gui-adjustments-serialize-to-the-batch-engine)
   - [Preferences](#preferences)
-  - [Version Checking](#version-checking)
+  - [Version Checking and Updating](#version-checking-and-updating)
+  - [Offline Documentation](#offline-documentation)
   - [Command Line Arguments](#command-line-arguments)
-  - [Logging and Debugging](#logging-and-debugging)
+  - [Logging, Bug, and Crash Reporting](#logging-bug-and-crash-reporting)
 - [Generating Publication-Quality Figures](#generating-publication-quality-figures)
   - [Standard rcParams block](#standard-rcparams-block)
   - [L-shaped scale bar for electrophysiology traces](#l-shaped-scale-bar-for-electrophysiology-traces)
@@ -112,9 +114,22 @@ Pre-built installers for Windows, macOS, and Linux are published on the [GitHub 
 - **macOS (Intel)**: Download `Synaptipy_<version>_macOS_x86_64.dmg`, open the disk image, and drag Synaptipy to the `Applications` folder (run `xattr -cr /Applications/Synaptipy.app` if Gatekeeper blocks the first launch).
 - **Linux**: Download `Synaptipy-<version>-x86_64.AppImage`, mark it executable (`chmod +x Synaptipy-<version>-x86_64.AppImage`), and launch it. On distributions without FUSE 2 pre-installed (such as Ubuntu 24.04+), install `libfuse2t64`/`libfuse2` or launch with `./Synaptipy-<version>-x86_64.AppImage --appimage-extract-and-run`.
 
-> **Everything is pre-bundled in standalone installers:**
-> - **Included automatically in `.exe`, `.dmg`, and `.AppImage` installers:** All core analyses, batch processing, NWB 2.x export, all `[formats]` readers (`pyabf` fallback alongside native ABF, HEKA `.dat`/`.pul`, WinWCP, NWB v1/v2, tabular CSV/TSV, and Neo formats), offline documentation, pure-Python example plugins (`synaptic_charge`, `opto_jitter`), the **Help > Review Plugin Drafts** dialog, and the bundled **`synaptipy-mcp`** local MCP server (`synaptipy-mcp.exe` next to `synaptipy.exe` on Windows, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` on macOS, and `./Synaptipy-<version>-x86_64.AppImage --mcp` on Linux; local Docker is required only when running the container validator).
-> - **Requires a Python environment (`pip` / Conda) only if you want:** programmatic Python scripting (`from synaptipy...`), the standalone `synaptipy-batch` CLI script, or optional external third-party Python frameworks (`spikeinterface`, `tensorflow` + `miniML`, or `igor2`).
+### Standalone Installer vs. Python Package (pip / Conda)
+
+Both distribution formats execute the same core analysis algorithms, batch engine, and NWB 2.x exporter, and both store user preferences, session files, and custom plugins in `~/.synaptipy/` (`%USERPROFILE%\.synaptipy\` on Windows). The table below summarises the operational differences between the pre-built desktop bundles and a Python environment installation:
+
+| Capability | Standalone Installer (`.exe` / `.dmg` / `.AppImage`) | Python Package (`pip` / Conda) |
+|---|---|---|
+| **Python runtime required** | None (frozen Python 3.13 and `PySide6==6.11.3` included) | Python 3.11-3.13 (`3.13` recommended; pins `PySide6==6.11.3`) |
+| **Desktop GUI (`synaptipy`), 6 core modules, 21 analyses, 8 preprocessors** | Included | Included |
+| **Format readers (`pyabf` rescue, HEKA `.dat`/`.pul`, WinWCP, NWB v1/v2, CSV/TSV, Neo)** | All pre-bundled | Core readers included; install `"synaptipy[formats]"` for `pyabf` |
+| **Headless batch CLI (`synaptipy-batch`)** | Pre-bundled (`synaptipy-batch.exe` on Windows, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-batch` on macOS, `./Synaptipy-<version>-x86_64.AppImage --batch` on Linux) | Installed directly on `PATH` (`synaptipy-batch`) |
+| **Local MCP plugin server (`synaptipy-mcp`) & `Help > Review Plugin Drafts...`** | Pre-bundled (`synaptipy-mcp.exe`, `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp`, or `.AppImage --mcp`; local Docker needed only when running the sandbox container validator) | Install `"synaptipy[mcp]"` (local Docker needed only when running the sandbox container validator) |
+| **Offline documentation (`Help > Offline Documentation`)** | Pre-built QtHelp (`.qhc`) and HTML manual bundled for offline workstations | Online ReadTheDocs by default (or build locally via `python scripts/build_offline_help.py`) |
+| **Pure-Python & MCP-drafted custom plugins (`~/.synaptipy/plugins/`)** | Supported directly (NumPy/SciPy and the four example plugins are pre-bundled; open via **Help > Open Plugin Folder**) | Supported directly |
+| **External third-party framework plugins (`spikeinterface`, `tensorflow` + `miniML`, `igor2`)** | Cannot `pip install` packages into the frozen bundle; use a `pip` / Conda installation when external ML or spike-sorting libraries are required | Supported by running `pip install` inside the same Python environment |
+| **Programmatic Python / Jupyter scripting (`from synaptipy...`)** | Not applicable (frozen desktop bundle) | Full Python API (`BatchAnalysisEngine`, `NeoAdapter`, `NWBExporter`) |
+| **How updates are applied** | Click **View release notes** on the update banner, download the new installer from GitHub Releases, and install/replace (`~/.synaptipy/` is preserved) | Run `python -m pip install --upgrade synaptipy` (or `"synaptipy[formats,mcp]"`) |
 
 ### Developer Installation
 
@@ -157,6 +172,9 @@ The Synaptipy interface consists of three main tabs:
 A set of example recordings may be downloaded automatically for testing purposes.
 
 1. Select **Help > Download Demo Data...** A banner appears below the menu bar.
+
+![Demo Data and Example Plugins download banner](tutorial/screenshots/main_window_demo_banner.png)
+
 2. Select **Download Demo Data**. The application downloads five example recordings
    from the public repository to `~/Documents/SynaptiPy_Demo/`:
 
@@ -648,6 +666,8 @@ All overlay settings are persisted via `QSettings` and restored across sessions.
 
 ### Exporting to NWB
 
+![Exporter Tab - NWB Export](tutorial/screenshots/exporter_tab.png)
+
 1. Load a recording in the Explorer tab
 2. Navigate to the Exporter tab and select the "NWB Export" sub-tab
 3. Specify the output file location
@@ -656,6 +676,8 @@ All overlay settings are persisted via `QSettings` and restored across sessions.
    - Subject ID (and species/sex/age)
    - Device description (and amplifier name/manufacturer)
 5. Click "Export to NWB" and wait for the export to complete
+
+![NWB Export Metadata Dialog](tutorial/screenshots/exporter_nwb_metadata_dialog.png)
 
 :::{note}
 The NWB exporter writes:
@@ -687,6 +709,8 @@ See [NWB Export Mapping](nwb_mapping.md) for full container mapping details.
 :::
 
 ### Exporting Analysis Results
+
+![Exporter Tab - Export Analysis Results](tutorial/screenshots/exporter_analysis_results.png)
 
 1. Navigate to the "Analysis Results" sub-tab in the Exporter tab
 2. Click "Refresh Results" to see all saved analysis results
@@ -732,6 +756,8 @@ six significant figures, and a companion `<stem>_provenance.json` is written
 alongside the Prism CSV.
 
 ### Exporting Plots
+
+![Plot Export Dialog](tutorial/screenshots/plot_export_dialog.png)
 
 Every Explorer and Analyser sub-tab includes a **Save Plot** button. The export
 dialog provides three predefined presets for common publication workflows:
@@ -817,10 +843,10 @@ tab shows the same parameter values as when the session was saved.
 
 Interactive trace preprocessing in the GUI uses `SignalProcessingPipeline`
 (`synaptipy.core.processing_pipeline.SignalProcessingPipeline`). For headless
-batch replay, `synaptipy.core.analysis.preprocessing` registers seven
+batch replay, `synaptipy.core.analysis.preprocessing` registers eight
 `@AnalysisRegistry.register_processor` tasks (`baseline_subtraction`,
 `lowpass_filter`, `highpass_filter`, `bandpass_filter`, `notch_filter`,
-`comb_filter`, and `detrend_filter`) that invoke the identical DSP primitives in
+`comb_filter`, `detrend_filter`, and `reference_subtraction`) that invoke the identical DSP primitives in
 `synaptipy.core.signal_processor`. Prepending preprocessing tasks in
 `pipeline_config` transforms each channel's trace in-order before subsequent
 analysis tasks run in `BatchAnalysisEngine.run_batch(files, pipeline_config)`:
@@ -912,23 +938,68 @@ Open **Edit > Preferences** to configure application settings across two tabs:
 | **Performance** | **Memory (`Max RAM allocation`)** | Target RAM ceiling in GB (`0.5` to `512.0 GB`, default `4.0 GB`) used to cap concurrent batch workers and sweep chunk sizes alongside per-file `gc.collect()`. |
 | **Performance** | **Rendering (`Enable Hardware Acceleration (OpenGL) - Experimental`)** | Opt-in OpenGL rendering toggle (disabled by default; requires application restart to take effect). Keep disabled on Linux headless/X11 or unstable GPU drivers. |
 
-### Version Checking
+![Preferences Dialog - General Tab](tutorial/screenshots/preferences_general_dialog.png)
 
-The application performs a version check at startup. If a newer release is
-detected on [GitHub Releases](https://github.com/anzalks/synaptipy/releases),
-a yellow banner appears below the menu bar displaying the version number and a
-link to release notes. The banner may be dismissed.
+![Preferences Dialog - Performance Tab](tutorial/screenshots/preferences_performance_dialog.png)
 
-A manual check may be initiated via **Help > Check for Updates...**. Status
-bar messages indicate:
+### Version Checking and Updating
 
-- *"Checking for updates..."* - check in progress.
+The application performs a background version check at startup. If a newer
+release tag is published on
+[GitHub Releases](https://github.com/anzalks/synaptipy/releases), a yellow
+notification banner appears below the menu bar displaying the new version number
+and a **View release notes** link. The banner can be dismissed at any time.
+
+![Update Available Notification Banner](tutorial/screenshots/main_window_update_banner.png)
+
+You can also run a manual check via **Help > Check for Updates...**:
+
+- *"Checking for updates..."* - request in progress.
 - *"You are on the latest version."* - no newer release detected.
-- Yellow banner - newer version available.
+- Yellow **Update Available** banner - newer release available on GitHub.
 
-The check consists of a single request to the GitHub Releases API
-(`api.github.com`). If the system is offline or behind a firewall, the check
-fails silently.
+The check sends a single read-only HTTPS request to the GitHub Releases API
+(`api.github.com`) and fails silently on offline data-acquisition rigs or behind
+institutional firewalls.
+
+#### Applying an Update
+
+Synaptipy does not overwrite binaries silently in the background; updates are
+applied explicitly according to your installation method:
+
+- **Standalone installed applications (`.exe`, `.dmg`, `.AppImage`):** Click
+  **View release notes** on the update banner (or open the
+  [GitHub Releases page](https://github.com/anzalks/synaptipy/releases)),
+  download the installer matching your operating system and processor
+  architecture, and install it over the previous version:
+  - *Windows:* Run the new `Synaptipy_Setup_<version>.exe` wizard (Inno Setup
+    automatically clears the previous `_internal/` runtime directory before
+    unpacking the new build so removed `.pyd`/`.dll` files cannot collide).
+  - *macOS:* Open the new `arm64` or `x86_64` `.dmg` and drag `Synaptipy.app` to
+    `Applications`, choosing **Replace**.
+  - *Linux:* Download the new `Synaptipy-<version>-x86_64.AppImage`, run
+    `chmod +x`, and launch it in place of the older file.
+  - Across all platforms, your preferences, saved session state, and custom
+    plugins in `~/.synaptipy/` remain untouched. If you use the Docker validator
+    for assistant-drafted plugins, re-run `synaptipy-mcp --prepare-validator`
+    once after upgrading so the container image matches the new application
+    version.
+- **Python package (`pip` / Conda):** Upgrade inside your active environment:
+  ```bash
+  python -m pip install --upgrade synaptipy
+  # Or include optional pyabf and MCP extras:
+  python -m pip install --upgrade "synaptipy[formats,mcp]"
+  ```
+
+### Offline Documentation
+
+Select **Help > Offline Documentation** (or press `F1` / standard Help shortcut)
+to open the built-in manual viewer without an internet connection. Standalone
+installers include the pre-compiled QtHelp (`.qhc`/`.qch`) and HTML
+documentation archives; source checkouts can generate them locally with
+`python scripts/build_offline_help.py`.
+
+![Offline Documentation Viewer](tutorial/screenshots/offline_help_window.png)
 
 #### Enable Custom Plugins - Hot-Reload Mechanism
 
@@ -976,13 +1047,23 @@ variant without modifying the Synaptipy installation.
 
 1. Point your local MCP client to `synaptipy-mcp` (pre-bundled inside the standalone Windows, macOS, and Linux installers, or installed via `pip install "synaptipy[mcp]"`) and prepare the local Docker validator once with `synaptipy-mcp --prepare-validator` (full paths and setup recipes in [Writing Custom Analysis Plugins](extending_synaptipy.md#draft-plugins-with-a-local-assistant)).
 2. Prompt the assistant in plain language with your measurement formula, accepted channel units (`mV`, `pA`, or `ΔF/F`), draggable time windows, and a simple synthetic test expectation (for example, a `-65 mV` to `-59 mV` step expecting `+6.0 mV`). Behind the scenes, `synaptipy-mcp` automatically tests the generated code in an isolated local sandbox container before marking the revision ready for review.
-3. In Synaptipy, open **Help > Review Plugin Drafts**, inspect the **Definition**, **Source**, and **Validation** tabs, and click **Install Reviewed Revision** (requires **Enable Custom Plugins** in **Edit > Preferences**). The approved plugin is copied into `~/.synaptipy/plugins/` and immediately hot-reloaded into the **Analyser** and **Batch** runner.
+3. In Synaptipy, open **Help > Review Plugin Drafts**, inspect the **Definition**, **Source**, and **Validation** tabs, and click **Install Reviewed Revision** (requires **Enable Custom Plugins** in **Edit > Preferences**). The approved plugin is copied into `~/.synaptipy/plugins/` (accessible directly via **Help > Open Plugin Folder**) and immediately hot-reloaded into the **Analyser** and **Batch** runner.
+
+![Review Plugin Drafts Dialog](tutorial/screenshots/plugin_draft_review_definition.png)
 
 ### Command Line Arguments
 
-Synaptipy installs two core console entry points - `synaptipy` (desktop GUI) and
-`synaptipy-batch` (headless batch CLI) - plus `synaptipy-mcp` when installed with
-`synaptipy[mcp]`.
+Synaptipy provides three console entry points - `synaptipy` (desktop GUI),
+`synaptipy-batch` (headless batch CLI), and `synaptipy-mcp` (local STDIO MCP
+server). All three are available both on `PATH` in `pip` / Conda environments
+(with `synaptipy[mcp]` for `synaptipy-mcp`) and inside standalone desktop
+installers:
+
+| Entry point | Windows installer (`.exe`) | macOS bundle (`.dmg`) | Linux AppImage (`.AppImage`) |
+|---|---|---|---|
+| Desktop GUI | `C:\Program Files\Synaptipy\synaptipy.exe` | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy` | `./Synaptipy-<version>-x86_64.AppImage` |
+| Headless Batch CLI | `C:\Program Files\Synaptipy\synaptipy-batch.exe` | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-batch` | `./Synaptipy-<version>-x86_64.AppImage --batch` |
+| Local MCP Server | `C:\Program Files\Synaptipy\synaptipy-mcp.exe` | `/Applications/Synaptipy.app/Contents/MacOS/synaptipy-mcp` | `./Synaptipy-<version>-x86_64.AppImage --mcp` |
 
 #### Desktop GUI (`synaptipy`)
 
@@ -1021,11 +1102,42 @@ synaptipy-batch run cell_01.abf cell_02.abf \
 - `--max-workers <N>`: Number of file-level worker processes (default `1`).
 - `--cross-file-average`: Pool compatible trials across files before running analyses.
 
-### Logging and Debugging
+### Logging, Bug, and Crash Reporting
 
-Logs are stored in `~/.synaptipy/logs/` by default. In development mode, logs include detailed information for debugging.
+Synaptipy writes diagnostic logs to `~/.synaptipy/logs/` (`%USERPROFILE%\.synaptipy\logs\` on Windows, or a custom directory set via `--log-dir` / `SYNAPTIPY_LOG_DIR`):
 
-To activate development mode:
+| Log file | When written | Contents |
+|---|---|---|
+| `boot.log` | Windowed desktop bundles (`.exe`, `.dmg`, `.AppImage`) | Early bootstrap messages and `faulthandler` low-level C/Qt fault stack traces when standard error is detached |
+| `app.log` | Every GUI session | File-reader warnings, format rescue diagnostics, plugin import messages, and runtime exceptions |
+| `synaptipy_<timestamp>.log` | Development / verbose sessions (`--dev` or `SYNAPTIPY_DEV_MODE=1`) | Timestamped per-session debug trace logs |
+| `batch_errors.log` | Batch processing runs | Per-file tracebacks for recordings that raised an error during `BatchAnalysisEngine` execution (also accessible via **View Error Log** in the Batch dialog) |
+
+#### Automatic Crash Report Dialog
+
+If an unhandled Python exception escapes to the Qt event loop, Synaptipy catches
+it and opens the **Unexpected Error (`CrashReportDialog`)** window instead of
+terminating silently. The dialog formats a GitHub-ready Markdown report
+containing the Synaptipy version, installation method (`Standalone installer` vs.
+`Python package`), Python and `PySide6` versions, OS platform, and full stack
+trace. Click **Copy to Clipboard** or **Report on GitHub...** (which copies the
+report and opens the GitHub Issue form in your browser).
+
+![Crash Report Dialog](tutorial/screenshots/crash_report_dialog.png)
+
+#### Reporting Non-Crash Bugs and Opening the Log Folder
+
+To report unexpected scientific outputs, file-reader issues, or UI bugs when no
+crash occurred:
+
+1. Select **Help > Open Log Folder** to open `~/.synaptipy/logs/` directly in
+   Finder, Windows Explorer, or your Linux file manager.
+2. Select **Help > Report a Bug...** to open a pre-filled GitHub Bug Report
+   template in your web browser with your OS, Synaptipy version, runtime, and
+   installation method already populated, then paste or attach relevant entries
+   from `app.log`, `boot.log`, or `batch_errors.log`.
+
+To enable verbose debug logging from the terminal:
 
 ```bash
 # Using command line flag

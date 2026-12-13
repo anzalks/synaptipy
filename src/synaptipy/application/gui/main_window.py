@@ -296,6 +296,25 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # --- Help Menu ---
         help_menu = menu_bar.addMenu("&Help")
+        self._populate_help_menu(help_menu, is_interactive_macos)
+
+        log.debug("Menu bar and status bar setup complete.")
+
+        # --- Keyboard Shortcuts for File Navigation ---
+        self._shortcut_next_file = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Right"), self)
+        self._shortcut_next_file.activated.connect(self._navigate_next_file)
+        self._shortcut_prev_file = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Left"), self)
+        self._shortcut_prev_file.activated.connect(self._navigate_prev_file)
+        self._shortcut_next_trial = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Down"), self)
+        self._shortcut_next_trial.activated.connect(self._navigate_next_trial)
+        self._shortcut_prev_trial = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Up"), self)
+        self._shortcut_prev_trial.activated.connect(self._navigate_prev_trial)
+
+        # Connect to plot customization signals
+        self._connect_plot_customization_signals()
+
+    def _populate_help_menu(self, help_menu: QtWidgets.QMenu, is_interactive_macos: bool) -> None:
+        """Populate Help menu actions including updates, offline docs, plugins, logs, and bug reporting."""
         if is_interactive_macos:
             self._macos_app_about_action = help_menu.addAction("About Synaptipy...")
             self._macos_app_about_action.setMenuRole(QtGui.QAction.MenuRole.AboutRole)
@@ -310,7 +329,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.check_updates_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
         self.check_updates_action.triggered.connect(self._check_for_updates_manual)
 
-        # Offline documentation - served via QHelpEngine from compiled .qhc artefacts
         self.offline_docs_action = help_menu.addAction("&Offline Documentation")
         self.offline_docs_action.setShortcut(QtGui.QKeySequence.StandardKey.HelpContents)
         self.offline_docs_action.setToolTip("Open the bundled offline documentation viewer")
@@ -327,29 +345,114 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.example_plugins_action = help_menu.addAction("Download Example &Plugins...")
         self.example_plugins_action.setToolTip(
-            "Download all example analysis plugins to ~/.synaptipy/plugins/ " "for use with the Custom Plugins feature"
+            "Download all example analysis plugins to ~/.synaptipy/plugins/ for use with the Custom Plugins feature"
         )
         self.example_plugins_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
         self.example_plugins_action.triggered.connect(self._show_plugin_download_banner)
 
-        review_drafts_action = help_menu.addAction("Review Plugin &Drafts...")
-        review_drafts_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
-        review_drafts_action.triggered.connect(self._review_plugin_drafts)
+        self.review_drafts_action = help_menu.addAction("Review Plugin &Drafts...")
+        self.review_drafts_action.setToolTip("Review and install sandboxed assistant-drafted plugins")
+        self.review_drafts_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
+        self.review_drafts_action.triggered.connect(self._review_plugin_drafts)
 
-        log.debug("Menu bar and status bar setup complete.")
+        self.open_plugin_folder_action = help_menu.addAction("Open &Plugin Folder")
+        self.open_plugin_folder_action.setToolTip("Open ~/.synaptipy/plugins/ in the system file manager")
+        self.open_plugin_folder_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
+        self.open_plugin_folder_action.triggered.connect(self._open_plugin_folder)
 
-        # --- Keyboard Shortcuts for File Navigation ---
-        self._shortcut_next_file = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Right"), self)
-        self._shortcut_next_file.activated.connect(self._navigate_next_file)
-        self._shortcut_prev_file = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Left"), self)
-        self._shortcut_prev_file.activated.connect(self._navigate_prev_file)
-        self._shortcut_next_trial = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Down"), self)
-        self._shortcut_next_trial.activated.connect(self._navigate_next_trial)
-        self._shortcut_prev_trial = QtGui.QShortcut(QtGui.QKeySequence("Ctrl+Up"), self)
-        self._shortcut_prev_trial.activated.connect(self._navigate_prev_trial)
+        help_menu.addSeparator()
+        self.open_log_folder_action = help_menu.addAction("Open &Log Folder")
+        self.open_log_folder_action.setToolTip(
+            "Open ~/.synaptipy/logs/ (boot.log, app.log, batch_errors.log) in the system file manager"
+        )
+        self.open_log_folder_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
+        self.open_log_folder_action.triggered.connect(self._open_log_folder)
 
-        # Connect to plot customization signals
-        self._connect_plot_customization_signals()
+        self.report_bug_action = help_menu.addAction("Report a &Bug...")
+        self.report_bug_action.setToolTip("Open a pre-filled GitHub Bug Report in your web browser")
+        self.report_bug_action.setMenuRole(QtGui.QAction.MenuRole.NoRole)
+        self.report_bug_action.triggered.connect(self._report_bug_on_github)
+
+    @staticmethod
+    def build_bug_report_url() -> str:
+        """Build a pre-populated GitHub Issue URL matching .github/ISSUE_TEMPLATE/bug_report.md."""
+        import platform
+        import urllib.parse
+
+        try:
+            from synaptipy import __version__ as synaptipy_version
+        except Exception:
+            synaptipy_version = "unknown"
+
+        install_mode = (
+            "Standalone installer (frozen bundle)" if getattr(sys, "frozen", False) else "Python package (pip / Conda)"
+        )
+        os_info = platform.platform(aliased=True, terse=False)
+        py_info = f"{platform.python_implementation()} {platform.python_version()} (PySide6 {QtCore.__version__})"
+        body = "\n".join(
+            [
+                "## Description",
+                "",
+                "Describe the bug clearly and concisely.",
+                "",
+                "## Environment",
+                "",
+                f"- **OS**: `{os_info}`",
+                f"- **Synaptipy version**: `{synaptipy_version}`",
+                f"- **Runtime**: `{py_info}`",
+                f"- **Installation method**: `{install_mode}`",
+                "",
+                "## Steps to Reproduce",
+                "",
+                "1. Open Synaptipy",
+                "2. Load file '...'",
+                "3. Run '...'",
+                "",
+                "## Expected vs. Actual Behavior",
+                "",
+                "",
+                "## Logs / Traceback",
+                "",
+                (
+                    "Attach or paste relevant lines from `Help > Open Log Folder` "
+                    "(`app.log`, `boot.log`, or `batch_errors.log`):"
+                ),
+                "```text",
+                "",
+                "```",
+            ]
+        )
+        params = urllib.parse.urlencode({"labels": "bug", "title": "[BUG] ", "body": body})
+        return f"https://github.com/anzalks/synaptipy/issues/new?{params}"
+
+    def _open_plugin_folder(self) -> None:
+        """Ensure ~/.synaptipy/plugins/ exists and open it in the OS file manager."""
+        from synaptipy.application.plugin_manager import PLUGIN_DIR, PluginManager
+
+        PluginManager.create_plugin_directory()
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(PLUGIN_DIR)))
+        self.status_bar.showMessage(f"Opened plugin folder: {PLUGIN_DIR}", 5000)
+
+    def _open_log_folder(self) -> None:
+        """Ensure ~/.synaptipy/logs/ (or SYNAPTIPY_LOG_DIR) exists and open it in the OS file manager."""
+        import os
+
+        env_dir = os.environ.get("SYNAPTIPY_LOG_DIR")
+        log_dir = Path(env_dir).expanduser() if env_dir else (Path.home() / ".synaptipy" / "logs")
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log.warning("Could not create log directory %s: %s", log_dir, exc)
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(log_dir)))
+        self.status_bar.showMessage(f"Opened log folder: {log_dir}", 5000)
+
+    def _report_bug_on_github(self) -> None:
+        """Open a pre-filled GitHub Bug Report URL in the default browser."""
+        url = self.build_bug_report_url()
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(url))
+        self.status_bar.showMessage(
+            "Opened GitHub Bug Report form. Use Help > Open Log Folder to attach logs if needed.", 7000
+        )
 
     def _setup_data_loader(self):
         """Setup the background data loader with worker thread."""

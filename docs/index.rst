@@ -23,7 +23,7 @@ Paired-Pulse Ratio, Stimulus Train STP), and voltage-clamp ion-channel biophysic
 alongside 8 registered signal-preprocessing stages for batch and CLI parity. A batch processing engine
 implements composable analysis pipelines. An extensible plugin
 interface permits integration of user-written analysis routines without modification to the
-core package. Five example plugins are available for download from the application. File I/O is handled
+core package. Four example plugins are available for download from the application and come pre-bundled in standalone desktop installers. File I/O is handled
 via `Neo <https://neo.readthedocs.io/en/latest/>`_, supporting Axon ABF, WinWCP, CED/Spike2,
 Intan, Igor Pro, NWB, Open Ephys, and additional formats. NWB 2.x export is provided via
 `PyNWB <https://pynwb.readthedocs.io/en/stable/>`_.

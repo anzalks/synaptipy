@@ -38,6 +38,16 @@ if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
     _run_mcp_server()
     raise SystemExit(0)
 
+if Path(sys.argv[0]).stem.lower().startswith("synaptipy-batch") or (
+    len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli")
+):
+    multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli"):
+        del sys.argv[1]
+    from synaptipy.application.cli.main import main as _run_batch_cli
+
+    raise SystemExit(_run_batch_cli())
+
 from synaptipy.shared.logging_config import ensure_stdio_streams_support_fileno, get_logger, setup_logging
 
 # PyInstaller ``console=False`` / ``--noconsole``: streams may be None or lack
@@ -196,6 +206,10 @@ class CrashReportDialog(QtWidgets.QDialog):
         except Exception:
             pyside_version = "unknown"
 
+        install_mode = (
+            "Standalone installer (frozen bundle)" if getattr(sys, "frozen", False) else "Python package (pip / Conda)"
+        )
+
         report_lines = [
             "# Synaptipy Crash Report",
             "",
@@ -204,6 +218,7 @@ class CrashReportDialog(QtWidgets.QDialog):
             "| Property | Value |",
             "|---|---|",
             f"| **Synaptipy** | `{synaptipy_version}` |",
+            f"| **Installation** | `{install_mode}` |",
             f"| **Python** | `{python_info}` |",
             f"| **PySide6** | `{pyside_version}` |",
             f"| **OS** | `{os_info}` |",
@@ -250,13 +265,19 @@ class CrashReportDialog(QtWidgets.QDialog):
         # ---- Buttons ----
         btn_box = QtWidgets.QDialogButtonBox()
         copy_btn = btn_box.addButton("Copy to Clipboard", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        github_btn = btn_box.addButton("Report on GitHub...", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         close_btn = btn_box.addButton(QtWidgets.QDialogButtonBox.StandardButton.Close)
         copy_btn.clicked.connect(self._copy_to_clipboard)
+        github_btn.clicked.connect(self._open_github_issue)
         close_btn.clicked.connect(self.accept)
         layout.addWidget(btn_box)
 
     def _copy_to_clipboard(self) -> None:
         QtWidgets.QApplication.clipboard().setText(self._markdown_report)
+
+    def _open_github_issue(self) -> None:
+        self._copy_to_clipboard()
+        QtGui.QDesktopServices.openUrl(QtCore.QUrl(self._GITHUB_ISSUES_URL))
 
 
 def _install_excepthook(headless: bool = False) -> None:

@@ -52,6 +52,10 @@ class PreprocessingWidget(QtWidgets.QWidget):
         file_row = QtWidgets.QHBoxLayout()
         file_row.addWidget(QtWidgets.QLabel("Blocker:"))
         self.reference_file_combo = QtWidgets.QComboBox()
+        self.reference_file_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.reference_file_combo.setMinimumContentsLength(8)
         self.reference_file_combo.addItem("(None)", userData=None)
         self.reference_file_combo.setToolTip(
             "Select a loaded blocker/reference recording (e.g. TTX, Cd2+, 4-AP, NBQX)\n"
@@ -63,6 +67,10 @@ class PreprocessingWidget(QtWidgets.QWidget):
         mode_row = QtWidgets.QHBoxLayout()
         mode_row.addWidget(QtWidgets.QLabel("Mode:"))
         self.reference_mode_combo = QtWidgets.QComboBox()
+        self.reference_mode_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.reference_mode_combo.setMinimumContentsLength(8)
         self.reference_mode_combo.addItem("Sweep-by-sweep (k vs k)", userData="sweep_by_sweep")
         self.reference_mode_combo.addItem("Subtract Reference Mean", userData="reference_mean")
         self.reference_mode_combo.setToolTip(

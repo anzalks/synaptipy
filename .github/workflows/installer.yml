@@ -91,7 +91,7 @@ jobs:
         run: |
           PY_EXE="$(python -c 'import sys; print(sys.executable)')"
           uv pip install --system --python "$PY_EXE" -r requirements.txt
-          uv pip install --system --python "$PY_EXE" -e ".[dev,docs,formats]"
+          uv pip install --system --python "$PY_EXE" -e ".[dev,docs,formats,mcp]"
 
       - name: Read app version
         shell: bash
@@ -133,6 +133,8 @@ jobs:
           cat /tmp/smoke_version.txt
           dist/synaptipy/synaptipy-mcp --version > /tmp/smoke_mcp_version.txt 2>&1
           cat /tmp/smoke_mcp_version.txt
+          dist/synaptipy/synaptipy-batch --version > /tmp/smoke_batch_version.txt 2>&1
+          cat /tmp/smoke_batch_version.txt
           rm -f /tmp/synaptipy_smoke_ok.txt
           if ! SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_smoke_ok.txt \
             xvfb-run -a dist/synaptipy/synaptipy --smoke-test > /tmp/smoke_gui.txt 2>&1; then
@@ -154,6 +156,8 @@ jobs:
           cat /tmp/smoke_version.txt
           dist/Synaptipy.app/Contents/MacOS/synaptipy-mcp --version < /dev/null > /tmp/smoke_mcp_version.txt 2>&1
           cat /tmp/smoke_mcp_version.txt
+          dist/Synaptipy.app/Contents/MacOS/synaptipy-batch --version < /dev/null > /tmp/smoke_batch_version.txt 2>&1
+          cat /tmp/smoke_batch_version.txt
           rm -f /tmp/synaptipy_smoke_ok.txt
           # Include -psn_0_12345 and detached stdin to emulate Finder / LaunchServices launch
           SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_smoke_ok.txt \
@@ -200,6 +204,16 @@ jobs:
           & $mcpBinaryPath --version
           if ($LASTEXITCODE -ne 0) {
             Write-Error "Bundled synaptipy-mcp.exe --version failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+          $batchBinaryPath = Join-Path $distRoot "synaptipy-batch.exe"
+          if (-not (Test-Path $batchBinaryPath)) {
+            Write-Error "Bundled batch CLI binary not found: $batchBinaryPath"
+            exit 1
+          }
+          & $batchBinaryPath --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Bundled synaptipy-batch.exe --version failed with exit code $LASTEXITCODE"
             exit 1
           }
           $sentinel = Join-Path $env:TEMP "synaptipy_smoke_ok.txt"
@@ -259,6 +273,16 @@ jobs:
           & $installedMcp --version
           if ($LASTEXITCODE -ne 0) {
             Write-Error "Installed synaptipy-mcp.exe --version failed with exit code $LASTEXITCODE"
+            exit 1
+          }
+          $installedBatch = Join-Path $installDir "synaptipy-batch.exe"
+          if (-not (Test-Path $installedBatch)) {
+            Write-Error "Installed batch CLI binary missing at $installedBatch"
+            exit 1
+          }
+          & $installedBatch --version
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "Installed synaptipy-batch.exe --version failed with exit code $LASTEXITCODE"
             exit 1
           }
           $sentinel = Join-Path $env:TEMP "synaptipy_installed_smoke_ok.txt"
@@ -391,6 +415,10 @@ jobs:
             shift
             exec "${HERE}/usr/bin/synaptipy-mcp" "$@"
           fi
+          if [ "${1:-}" = "--batch" ] || [ "${1:-}" = "--batch-cli" ]; then
+            shift
+            exec "${HERE}/usr/bin/synaptipy-batch" "$@"
+          fi
           exec "${HERE}/usr/bin/synaptipy" "$@"
           EOF
           chmod +x AppDir/AppRun
@@ -431,6 +459,7 @@ jobs:
           file "${APPIMAGE_PATH}"
 
           "./${APPIMAGE_PATH}" --appimage-extract-and-run --mcp --version
+          "./${APPIMAGE_PATH}" --appimage-extract-and-run --batch --version
           rm -f /tmp/synaptipy_appimage_smoke_ok.txt
           if ! QT_QPA_PLATFORM=offscreen SYNAPTIPY_SMOKE_SENTINEL=/tmp/synaptipy_appimage_smoke_ok.txt \
             xvfb-run -a "./${APPIMAGE_PATH}" --appimage-extract-and-run --smoke-test > /tmp/smoke_appimage.txt 2>&1; then

@@ -39,7 +39,7 @@ pip install "synaptipy[mcp]"
 
 ### Standalone Application
 
-Pre-compiled binaries for Windows, macOS, and Linux (bundling all format readers, offline documentation, and `synaptipy-mcp`) are available on the [Releases page](https://github.com/anzalks/synaptipy/releases). Download the asset matching your operating system and CPU architecture from the latest release:
+Pre-compiled binaries for Windows, macOS, and Linux (bundling all format readers, offline documentation, example plugins, `synaptipy-batch`, and `synaptipy-mcp`) are available on the [Releases page](https://github.com/anzalks/synaptipy/releases). Download the asset matching your operating system and CPU architecture from the latest release:
 
 - **Windows (x64):** `Synaptipy_Setup_<version>.exe` - run the setup wizard
 - **macOS (Apple Silicon `arm64`):** `Synaptipy_<version>_macOS_arm64.dmg` - open the disk image and drag `Synaptipy.app` to `Applications` (if Gatekeeper blocks the unsigned/ad-hoc signed bundle on first launch, run `xattr -cr /Applications/Synaptipy.app` or allow it under **System Settings > Privacy & Security**)
@@ -59,7 +59,7 @@ pip install -e ".[dev]"
 synaptipy  # launch the application
 ```
 
-For detailed installation instructions, system requirements, and troubleshooting, see the [full documentation](https://synaptipy.readthedocs.io/en/latest/user_guide.html#installation).
+For detailed installation instructions, a side-by-side comparison of standalone installers versus `pip` / Conda packages, update procedures, and bug-reporting logs, see the [full documentation](https://synaptipy.readthedocs.io/en/latest/user_guide.html#installation).
 
 ---
 

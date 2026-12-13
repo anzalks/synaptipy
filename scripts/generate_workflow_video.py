@@ -219,7 +219,10 @@ def run_choreography():  # noqa: C901 - linear scripted tutorial sequence is int
 
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
 
+    from PySide6.QtCore import QLocale
+
     QApplication.instance() or QApplication(sys.argv)
+    QLocale.setDefault(QLocale(QLocale.Language.English, QLocale.Country.UnitedStates))
 
     from synaptipy.shared.theme_manager import ThemeMode, apply_theme
 
