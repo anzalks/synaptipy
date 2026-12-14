@@ -25,7 +25,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from plot_utils import ENEURO_TWO_COL_IN, add_panel_label, set_paper_styles  # noqa: E402
+from plot_utils import ENEURO_TWO_COL_IN, PANEL_LABEL_SIZE, set_paper_styles  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -205,6 +205,7 @@ def _soft_card(
     lw: float = 0.65,
     r: float = 0.75,
     zorder: float = 2.0,
+    clip_on: bool = True,
 ) -> None:
     """Draw a gently chamfered editorial card (no heavy borders or drop shadows)."""
     ax.add_patch(
@@ -217,6 +218,7 @@ def _soft_card(
             edgecolor=ec,
             linewidth=lw,
             zorder=zorder,
+            clip_on=clip_on,
         )
     )
 
@@ -467,16 +469,22 @@ def _draw_folded_doc(
     ax.add_patch(flap)
 
 
+PANEL_1_1_XLIM = (0.2, 99.8)
+PANEL_1_1_A_YLIM = (0.6, 36.0)
+PANEL_1_1_B_YLIM = (0.6, 38.8)
+PANEL_1_1_C_YLIM = (0.8, 34.2)
+
+
 def draw_panel_a_anatomy(ax) -> None:
     """Draw Panel A: anatomical dissection of a plugin & visual schema-to-widget synthesis."""
-    ax.set_xlim(0.0, 100.0)
-    ax.set_ylim(0.0, 36.8)
+    ax.set_xlim(*PANEL_1_1_XLIM)
+    ax.set_ylim(*PANEL_1_1_A_YLIM)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    # Subtle background mist zones grouping left & right halves
-    _soft_card(ax, 0.2, 0.6, 49.3, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
-    _soft_card(ax, 50.8, 0.6, 49.0, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
+    # Subtle background mist zones grouping left & right halves symmetrically across [0.2, 99.8]
+    _soft_card(ax, 0.2, 0.6, 49.2, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
+    _soft_card(ax, 50.6, 0.6, 49.2, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
 
     ax.text(1.6, 33.5, "Declarative plugin anatomy", fontsize=7.1, fontweight="bold", color=INK, va="center")
 
@@ -1282,12 +1290,12 @@ def _draw_gui_review_stage(ax) -> None:
 
 def draw_panel_c_mcp_workflow(ax) -> None:
     """Draw Panel C: user-facing natural-language MCP drafting, automated synthetic validation, and GUI review."""
-    ax.set_xlim(0.0, 100.0)
-    ax.set_ylim(0.2, 34.8)
+    ax.set_xlim(*PANEL_1_1_XLIM)
+    ax.set_ylim(*PANEL_1_1_C_YLIM)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    _soft_card(ax, 0.2, 0.8, 99.6, 33.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
+    _soft_card(ax, 0.2, 0.8, 99.6, 33.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
     ax.text(
         1.6,
         31.9,
@@ -1305,12 +1313,12 @@ def draw_panel_c_mcp_workflow(ax) -> None:
 
 def draw_panel_b_lifecycle(ax) -> None:
     """Draw Panel B: illustrated end-to-end interactive and headless batch execution lifecycle."""
-    ax.set_xlim(0.0, 100.0)
-    ax.set_ylim(0.2, 39.4)
+    ax.set_xlim(*PANEL_1_1_XLIM)
+    ax.set_ylim(*PANEL_1_1_B_YLIM)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    _soft_card(ax, 0.2, 0.6, 99.6, 38.2, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5)
+    _soft_card(ax, 0.2, 0.6, 99.6, 38.2, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
 
     ax.text(
         1.6,
@@ -1326,34 +1334,73 @@ def draw_panel_b_lifecycle(ax) -> None:
     _draw_batch_and_outputs(ax)
 
 
+def _scale_axis_fonts(ax, factor: float) -> None:
+    """Uniformly scale text sizes on *ax* after widening from legacy GridSpec margins to full 6.93 in page width."""
+    for txt in ax.texts:
+        txt.set_fontsize(txt.get_fontsize() * factor)
+
+
 def build_extended_data_figure_1_1() -> None:
-    """Verify codebase contract and export Extended Data Figure 1-1 as 600 DPI PNG and vector SVG."""
+    """Verify codebase contract and export Extended Data Figure 1-1 at exact 6.93 in (4158 px @ 600 DPI) width."""
     verify_live_architecture_contract()
     set_paper_styles()
 
-    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 7.55), facecolor="white")
-    gs = fig.add_gridspec(3, 1, height_ratios=[0.95, 1.05, 0.90], hspace=0.09)
+    w_fig_in = ENEURO_TWO_COL_IN
+    pad_x_in = 0.05
+    w_content_in = w_fig_in - 2.0 * pad_x_in
+    data_w = PANEL_1_1_XLIM[1] - PANEL_1_1_XLIM[0]
+    in_per_unit = w_content_in / data_w
 
-    ax_a = fig.add_subplot(gs[0, 0])
+    h_a_in = (PANEL_1_1_A_YLIM[1] - PANEL_1_1_A_YLIM[0]) * in_per_unit
+    h_b_in = (PANEL_1_1_B_YLIM[1] - PANEL_1_1_B_YLIM[0]) * in_per_unit
+    h_c_in = (PANEL_1_1_C_YLIM[1] - PANEL_1_1_C_YLIM[0]) * in_per_unit
+
+    bot_pad_in = 0.05
+    row_gap_in = 0.24
+    top_pad_in = 0.21
+    h_fig_in = bot_pad_in + h_c_in + row_gap_in + h_b_in + row_gap_in + h_a_in + top_pad_in
+
+    y_c_in = bot_pad_in
+    y_b_in = y_c_in + h_c_in + row_gap_in
+    y_a_in = y_b_in + h_b_in + row_gap_in
+
+    fig = plt.figure(figsize=(w_fig_in, h_fig_in), facecolor="white")
+
+    def _place_label(letter: str, y_top_in: float) -> None:
+        fig.text(
+            pad_x_in / w_fig_in,
+            (y_top_in + 0.032) / h_fig_in,
+            letter,
+            fontsize=PANEL_LABEL_SIZE,
+            fontweight="bold",
+            color="#000000",
+            ha="left",
+            va="bottom",
+        )
+
+    ax_a = fig.add_axes([pad_x_in / w_fig_in, y_a_in / h_fig_in, w_content_in / w_fig_in, h_a_in / h_fig_in])
     draw_panel_a_anatomy(ax_a)
-    add_panel_label(ax_a, "A", x=-0.022, y=0.98)
+    _scale_axis_fonts(ax_a, 1.15)
+    _place_label("A", y_a_in + h_a_in)
 
-    ax_b = fig.add_subplot(gs[1, 0])
+    ax_b = fig.add_axes([pad_x_in / w_fig_in, y_b_in / h_fig_in, w_content_in / w_fig_in, h_b_in / h_fig_in])
     draw_panel_b_lifecycle(ax_b)
-    add_panel_label(ax_b, "B", x=-0.022, y=0.98)
+    _scale_axis_fonts(ax_b, 1.15)
+    _place_label("B", y_b_in + h_b_in)
 
-    ax_c = fig.add_subplot(gs[2, 0])
+    ax_c = fig.add_axes([pad_x_in / w_fig_in, y_c_in / h_fig_in, w_content_in / w_fig_in, h_c_in / h_fig_in])
     draw_panel_c_mcp_workflow(ax_c)
-    add_panel_label(ax_c, "C", x=-0.022, y=0.98)
+    _scale_axis_fonts(ax_c, 1.15)
+    _place_label("C", y_c_in + h_c_in)
 
     out_dir = REPO_ROOT / "paper" / "figures"
     out_dir.mkdir(parents=True, exist_ok=True)
     png_path = out_dir / "extended_data_figure_1_1.png"
     svg_path = out_dir / "extended_data_figure_1_1.svg"
 
-    fig.savefig(png_path, dpi=600, bbox_inches="tight", facecolor="white")
+    fig.savefig(png_path, dpi=600, facecolor="white")
     with plt.rc_context({"svg.fonttype": "none"}):
-        fig.savefig(svg_path, bbox_inches="tight", facecolor="white")
+        fig.savefig(svg_path, facecolor="white")
     plt.close(fig)
     print(f"Saved {png_path} and {svg_path}")
 

@@ -48,6 +48,8 @@ from figure_01_panel_a import (  # noqa: E402
     INK,
     OCHRE,
     OCHRE_SOFT,
+    PANEL_A_XLIM,
+    PANEL_A_YLIM,
     SAGE,
     SAGE_SOFT,
     SLATE,
@@ -56,7 +58,7 @@ from figure_01_panel_a import (  # noqa: E402
     draw_panel_a,
     save_panel_a_svg,
 )
-from plot_utils import ENEURO_TWO_COL_IN, add_panel_label, set_paper_styles  # noqa: E402
+from plot_utils import ENEURO_TWO_COL_IN, PANEL_LABEL_SIZE, set_paper_styles  # noqa: E402
 from PySide6.QtCore import QBuffer, QIODevice, QLocale, Qt  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -114,19 +116,6 @@ def _grab_to_numpy(widget) -> np.ndarray:
     return mpimg.imread(io.BytesIO(raw), format="png")
 
 
-def _match_aspect_crop(img: np.ndarray, target_aspect: float) -> np.ndarray:
-    """Trim symmetric or bottom/right excess margin so two side-by-side panels share exact height."""
-    h, w = img.shape[:2]
-    cur = w / max(float(h), 1.0)
-    if abs(cur - target_aspect) < 0.015:
-        return img
-    if cur < target_aspect:
-        new_h = int(round(w / target_aspect))
-        return img[: max(1, min(h, new_h)), :]
-    new_w = int(round(h * target_aspect))
-    return img[:, : max(1, min(w, new_w))]
-
-
 def _callout_badge(
     ax,
     xy_target: Tuple[float, float],
@@ -148,7 +137,12 @@ def _callout_badge(
         color=color,
         ha="center",
         va="center",
-        bbox={"boxstyle": "round,pad=0.26,rounding_size=0.35", "facecolor": soft, "edgecolor": color, "linewidth": 0.75},
+        bbox={
+            "boxstyle": "round,pad=0.26,rounding_size=0.35",
+            "facecolor": soft,
+            "edgecolor": color,
+            "linewidth": 0.75,
+        },
         arrowprops={"arrowstyle": "-|>", "color": color, "lw": 0.85, "shrinkA": 2, "shrinkB": 3},
         zorder=8,
     )
@@ -166,7 +160,13 @@ def _build_exporter_rows(data_dir: Path) -> List[Dict[str, Any]]:
 
     df_spk = engine.run_batch(
         [abf_21],
-        [{"analysis": "spike_detection", "scope": "all_trials", "params": {"threshold": -20.0, "refractory_period": 0.002}}],
+        [
+            {
+                "analysis": "spike_detection",
+                "scope": "all_trials",
+                "params": {"threshold": -20.0, "refractory_period": 0.002},
+            }
+        ],
     ).sort_values("trial_index")
     t18_metrics = df_spk.loc[df_spk["trial_index"] == SPIKING_SWEEP_0BASED].iloc[0].to_dict()
     rows.append(
@@ -377,7 +377,7 @@ def _focus_spike_tab_controls(app: QApplication, spike_tab) -> None:
         spike_tab.preprocessing_widget.setVisible(False)
     for sp in spike_tab.findChildren(QSplitter):
         if sp.orientation() == Qt.Orientation.Horizontal and sp.count() == 2:
-            sp.setSizes([320, 810])
+            sp.setSizes([320, 910])
     _select_trial_in_combobox(spike_tab, SPIKING_SWEEP_0BASED)
     _pump(app, 15)
     if hasattr(spike_tab, "_trigger_analysis"):
@@ -397,7 +397,7 @@ def _focus_spike_tab_controls(app: QApplication, spike_tab) -> None:
 
 def _capture_analyser_panel(app: QApplication, win: MainWindow) -> np.ndarray:
     """Capture Panel D: full-width Analyser view on Trial 18 with unclipped controls and plot."""
-    win.resize(1160, 582)
+    win.resize(1260, 642)
     win.tab_widget.setCurrentIndex(1)
     _pump(app, 12)
     spike_tab = None
@@ -412,15 +412,14 @@ def _capture_analyser_panel(app: QApplication, win: MainWindow) -> np.ndarray:
     return _grab_to_numpy(win.analyser_tab.sub_tab_widget)
 
 
-def _style_image_panel(ax, img: np.ndarray, label: str, label_x: float = -0.03) -> None:
-    ax.imshow(img, interpolation="lanczos")
+def _style_image_panel(ax, img: np.ndarray, aspect_mode: str = "equal") -> None:
+    ax.imshow(img, interpolation="lanczos", aspect=aspect_mode)
     ax.set_xticks([])
     ax.set_yticks([])
     for sp in ax.spines.values():
         sp.set_visible(True)
         sp.set_edgecolor(HAIRLINE)
         sp.set_linewidth(0.75)
-    add_panel_label(ax, label, x=label_x, y=1.02)
 
 
 def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
@@ -446,8 +445,12 @@ def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
     loupe.set_ylim(-74.0, 52.0)
 
     # Biophysical landmark labels matching live GUI markers (Thr = orange/ochre square, AHP = blue/slate diamond)
-    loupe.text(lm["t_thr"] * 1000.0 - 0.18, lm["v_thr"] + 5.0, "Thr", fontsize=4.6, fontweight="bold", color=OCHRE, ha="right")
-    loupe.text(lm["t_pk"] * 1000.0 - 0.24, lm["v_pk"] - 1.5, "Peak", fontsize=4.6, fontweight="bold", color=CORAL, ha="right")
+    loupe.text(
+        lm["t_thr"] * 1000.0 - 0.18, lm["v_thr"] + 5.0, "Thr", fontsize=4.6, fontweight="bold", color=OCHRE, ha="right"
+    )
+    loupe.text(
+        lm["t_pk"] * 1000.0 - 0.24, lm["v_pk"] - 1.5, "Peak", fontsize=4.6, fontweight="bold", color=CORAL, ha="right"
+    )
     loupe.text(
         lm["t_hw2"] * 1000.0 + 0.18,
         lm["v_half"] + 1.0,
@@ -459,7 +462,14 @@ def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
         va="center",
     )
     loupe.text(
-        lm["t_ahp"] * 1000.0, lm["v_ahp"] - 6.5, "AHP", fontsize=4.6, fontweight="bold", color=SLATE, ha="center", va="top"
+        lm["t_ahp"] * 1000.0,
+        lm["v_ahp"] - 6.5,
+        "AHP",
+        fontsize=4.6,
+        fontweight="bold",
+        color=SLATE,
+        ha="center",
+        va="top",
     )
 
     # Miniature 1 ms / 20 mV calibration scale bar placed in open right whitespace
@@ -525,43 +535,76 @@ def build_figure_01() -> None:
     set_paper_styles()
     plt.rcParams["svg.fonttype"] = "none"
 
-    fig = plt.figure(figsize=(ENEURO_TWO_COL_IN, 9.95), facecolor="white")
-    gs = fig.add_gridspec(
-        3,
-        2,
-        height_ratios=[2.29, 1.08, 1.56],
-        hspace=0.12,
-        wspace=0.065,
-    )
+    # Analytical full two-column geometry (exact 6.93 in = 4158 px width, zero aspect distortion)
+    w_fig_in = ENEURO_TWO_COL_IN
+    pad_x_in = 0.05
+    w_content_in = w_fig_in - 2.0 * pad_x_in
+
+    ar_a = (PANEL_A_XLIM[1] - PANEL_A_XLIM[0]) / (PANEL_A_YLIM[1] - PANEL_A_YLIM[0])
+    h_a_in = w_content_in / ar_a
+
+    gap_bc_in = 0.14
+    w_half_in = (w_content_in - gap_bc_in) / 2.0
+    h_bc_in = w_half_in / aspect_b
+
+    aspect_d = img_d.shape[1] / float(img_d.shape[0])
+    h_d_in = w_content_in / aspect_d
+
+    bot_pad_in = 0.05
+    row_gap_in = 0.24
+    top_pad_in = 0.21
+    h_fig_in = bot_pad_in + h_d_in + row_gap_in + h_bc_in + row_gap_in + h_a_in + top_pad_in
+
+    y_d_in = bot_pad_in
+    y_bc_in = y_d_in + h_d_in + row_gap_in
+    y_a_in = y_bc_in + h_bc_in + row_gap_in
+    x_c_in = pad_x_in + w_half_in + gap_bc_in
+
+    fig = plt.figure(figsize=(w_fig_in, h_fig_in), facecolor="white")
+
+    def _place_label(letter: str, x_in: float, y_top_in: float) -> None:
+        fig.text(
+            x_in / w_fig_in,
+            (y_top_in + 0.032) / h_fig_in,
+            letter,
+            fontsize=PANEL_LABEL_SIZE,
+            fontweight="bold",
+            color="#000000",
+            ha="left",
+            va="bottom",
+        )
 
     # Panel A (Top, full two-column width)
-    ax_a = fig.add_subplot(gs[0, :])
-    draw_panel_a(ax_a, font_scale=1.0)
-    add_panel_label(ax_a, "A", x=-0.015, y=1.00)
+    ax_a = fig.add_axes([pad_x_in / w_fig_in, y_a_in / h_fig_in, w_content_in / w_fig_in, h_a_in / h_fig_in])
+    draw_panel_a(ax_a, font_scale=1.12)
+    _place_label("A", pad_x_in, y_a_in + h_a_in)
 
     # Panel B (Middle-Left: Explorer)
-    ax_b = fig.add_subplot(gs[1, 0])
-    _style_image_panel(ax_b, img_b, "B", label_x=-0.035)
-    _callout_badge(ax_b, (0.33, 0.72), (0.455, 0.78), "20 overlaid\nsweeps", SLATE, SLATE_SOFT, fs=5.1)
-    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Analysis Set (2 files)", SAGE, SAGE_SOFT, fs=5.3)
+    ax_b = fig.add_axes([pad_x_in / w_fig_in, y_bc_in / h_fig_in, w_half_in / w_fig_in, h_bc_in / h_fig_in])
+    _style_image_panel(ax_b, img_b, aspect_mode="auto")
+    _callout_badge(ax_b, (0.33, 0.72), (0.455, 0.78), "20 overlaid\nsweeps", SLATE, SLATE_SOFT, fs=5.5)
+    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Analysis Set (2 files)", SAGE, SAGE_SOFT, fs=5.6)
+    _place_label("B", pad_x_in, y_bc_in + h_bc_in)
 
-    # Panel C (Middle-Right: Exporter, aspect-matched to Panel B so top & bottom edges align flush)
-    ax_c = fig.add_subplot(gs[1, 1])
-    _style_image_panel(ax_c, img_c, "C", label_x=-0.035)
-    _callout_badge(ax_c, (0.48, 0.94), (0.76, 0.94), "NWB 2.x & CSV export", OCHRE, OCHRE_SOFT, fs=5.4)
-    _callout_badge(ax_c, (0.49, 0.56), (0.49, 0.67), "6-module batch summary", SAGE, SAGE_SOFT, fs=5.4)
+    # Panel C (Middle-Right: Exporter, aspect-matched to Panel B so top, bottom & outer right edges align flush)
+    ax_c = fig.add_axes([x_c_in / w_fig_in, y_bc_in / h_fig_in, w_half_in / w_fig_in, h_bc_in / h_fig_in])
+    _style_image_panel(ax_c, img_c, aspect_mode="auto")
+    _callout_badge(ax_c, (0.48, 0.94), (0.76, 0.94), "NWB 2.x & CSV export", OCHRE, OCHRE_SOFT, fs=5.6)
+    _callout_badge(ax_c, (0.49, 0.56), (0.49, 0.67), "6-module batch summary", SAGE, SAGE_SOFT, fs=5.6)
+    _place_label("C", x_c_in, y_bc_in + h_bc_in)
 
     # Panel D (Bottom, full two-column width: Analyser on Trial 18 + Single-AP Zoom Loupe)
-    ax_d = fig.add_subplot(gs[2, :])
-    _style_image_panel(ax_d, img_d, "D", label_x=-0.015)
-    _callout_badge(ax_d, (0.285, 0.76), (0.44, 0.90), "Metadata-generated Qt controls", SLATE, SLATE_SOFT, fs=5.7)
-    _callout_badge(ax_d, (0.62, 0.77), (0.78, 0.90), "Detected AP peaks & thresholds", CORAL, CORAL_SOFT, fs=5.7)
+    ax_d = fig.add_axes([pad_x_in / w_fig_in, y_d_in / h_fig_in, w_content_in / w_fig_in, h_d_in / h_fig_in])
+    _style_image_panel(ax_d, img_d, aspect_mode="auto")
+    _callout_badge(ax_d, (0.275, 0.76), (0.43, 0.90), "Metadata-generated Qt controls", SLATE, SLATE_SOFT, fs=6.0)
+    _callout_badge(ax_d, (0.62, 0.77), (0.78, 0.90), "Detected AP peaks & thresholds", CORAL, CORAL_SOFT, fs=6.0)
     _overlay_ap_loupe(ax_d, data_dir)
+    _place_label("D", pad_x_in, y_d_in + h_d_in)
 
     final_png = out_dir / "figure_01.png"
     final_svg = out_dir / "figure_01.svg"
-    fig.savefig(final_png, dpi=600, bbox_inches="tight", facecolor="white")
-    fig.savefig(final_svg, dpi=600, bbox_inches="tight", facecolor="white")
+    fig.savefig(final_png, dpi=600, facecolor="white")
+    fig.savefig(final_svg, dpi=600, facecolor="white")
     plt.close(fig)
     print(f"Saved {final_png} and {final_svg}")
 
