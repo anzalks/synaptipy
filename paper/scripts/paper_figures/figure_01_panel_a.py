@@ -1818,9 +1818,9 @@ def _draw_center_column(
     ax.text(
         33.4,
         6.3,
-        "ui_params, plots",
+        "inputs & overlays",
         fontsize=3.55 * fs,
-        family="monospace",
+        fontstyle="italic",
         color=MUTED,
         ha="center",
         va="center",
@@ -1842,7 +1842,7 @@ def _draw_center_column(
     ax.text(
         50.3,
         6.15,
-        "+ Headless Batch parity",
+        "+ Automated Batch",
         fontsize=3.6 * fs,
         fontstyle="italic",
         color=MUTED,
@@ -2033,24 +2033,24 @@ def _draw_right_column(
         zorder=3.2,
     )
     ax.add_patch(jdoc)
-    ax.text(
-        jx + 1.8,
-        jy + 2.2,
-        "{ }",
-        fontsize=4.2 * fs,
-        family="monospace",
-        fontweight="bold",
-        color=CHARCOAL,
-        ha="center",
-        va="center",
-        zorder=3.6,
-    )
+    for k_sl, sl_pos in enumerate((0.68, 0.32, 0.55)):
+        yy_sl = jy + 3.35 - k_sl * 1.05
+        ax.plot([jx + 0.65, jx + 2.85], [yy_sl, yy_sl], color=CHARCOAL, linewidth=0.45, zorder=3.5)
+        ax.add_patch(
+            Circle(
+                (jx + 0.65 + 2.20 * sl_pos, yy_sl),
+                radius=0.22,
+                facecolor="white",
+                edgecolor=SLATE,
+                linewidth=0.48,
+                zorder=3.7,
+            )
+        )
     ax.text(
         74.0,
         36.8,
-        "pipeline.json",
+        "Saved settings",
         fontsize=4.9 * fs,
-        family="monospace",
         fontweight="bold",
         color=INK,
         ha="left",
@@ -2060,7 +2060,7 @@ def _draw_right_column(
     ax.text(
         74.0,
         34.1,
-        "serialised parameters  (GUI = Batch)",
+        "parameter preset  (GUI = Batch)",
         fontsize=3.95 * fs,
         fontstyle="italic",
         color=MUTED,
@@ -2078,7 +2078,7 @@ def _draw_right_column(
     ax.text(
         x0 + w / 2.0,
         25.6,
-        "Headless Batch & Export",
+        "Automated Batch & Export",
         fontsize=6.0 * fs,
         fontweight="bold",
         color=INK,
@@ -2134,8 +2134,8 @@ def _draw_right_column(
     ax.text(
         tx + tw_o / 2.0,
         ty + th_o - 1.0,
-        "Tidy CSV Matrix",
-        fontsize=4.2 * fs,
+        "Summary Table (CSV)",
+        fontsize=4.05 * fs,
         fontweight="bold",
         color=INK,
         ha="center",
