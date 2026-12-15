@@ -254,6 +254,8 @@ Zimmermann D, Kress M, Zeidler M (2024) Biophysical essentials: a full stack ope
 
 # Extended Data Legends
 
+![Extended Data Figure 1-1](figures/extended_data_figure_1_1.png)
+
 **Extended Data Figure 1-1.** Metadata-driven plugin registration, GUI-to-batch execution, and natural-language plugin drafting. **(A)** A registered Python plugin (`@AnalysisRegistry.register`) maps typed `ui_params` entries to bounded PySide6 controls and `plots` specifications to interactive PyQtGraph overlays on an interface-independent NumPy function. **(B)** Interactive parameter and region updates save to JSON (`pipeline.json`), allowing `BatchAnalysisEngine` to run the same function across multi-file cohorts for CSV and NWB 2.x export. **(C)** Optional natural-language plugin-drafting workflow (`synaptipy-mcp`). A local MCP-compatible assistant drafts a plugin from a measurement prompt and tests it offline against synthetic waveforms across GUI and batch paths before in-app code review and activation.
 
 **Extended Data 1.** SynaptiPy source code (ZIP archive). Complete source code for SynaptiPy (`v0.1.11`), including all analysis modules, GUI components, `@AnalysisRegistry` plugin architecture, `BatchAnalysisEngine`, and manuscript reproduction scripts.

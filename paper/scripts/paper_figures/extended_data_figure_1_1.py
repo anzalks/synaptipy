@@ -291,81 +291,84 @@ def _draw_cursor_pointer(ax, tip_x: float, tip_y: float, scale: float = 1.0, zor
 
 
 def _draw_neuron_pipette_glyph(ax, x: float, y: float, scale: float = 1.0) -> None:
-    """Draw a miniature pyramidal soma + recording micropipette scientific emblem."""
-    # Apical and basal dendrites
-    ax.plot([x, x], [y + 0.9 * scale, y + 2.3 * scale], color=OCHRE, linewidth=0.75, zorder=4.2)
-    ax.plot([x, x - 0.7 * scale], [y + 1.8 * scale, y + 2.4 * scale], color=OCHRE, linewidth=0.55, zorder=4.2)
-    ax.plot([x, x + 0.7 * scale], [y + 1.7 * scale, y + 2.3 * scale], color=OCHRE, linewidth=0.55, zorder=4.2)
+    """Draw a miniature BioRender tissue-colored pyramidal soma + dendrites + patch micropipette emblem."""
+    ax.plot([x, x], [y + 0.85 * scale, y + 2.25 * scale], color="#8F4738", linewidth=0.75, zorder=4.2)
+    ax.plot([x, x - 0.65 * scale], [y + 1.80 * scale, y + 2.38 * scale], color="#8F4738", linewidth=0.52, zorder=4.2)
+    ax.plot([x, x + 0.65 * scale], [y + 1.70 * scale, y + 2.28 * scale], color="#8F4738", linewidth=0.52, zorder=4.2)
     ax.plot(
-        [x - 0.55 * scale, x - 1.15 * scale],
-        [y - 0.6 * scale, y - 1.25 * scale],
-        color=OCHRE,
-        linewidth=0.55,
+        [x - 0.50 * scale, x - 1.15 * scale],
+        [y - 0.52 * scale, y - 1.18 * scale],
+        color="#8F4738",
+        linewidth=0.52,
         zorder=4.2,
     )
     ax.plot(
-        [x + 0.55 * scale, x + 1.15 * scale],
-        [y - 0.6 * scale, y - 1.25 * scale],
-        color=OCHRE,
-        linewidth=0.55,
+        [x + 0.50 * scale, x + 1.15 * scale],
+        [y - 0.52 * scale, y - 1.18 * scale],
+        color="#8F4738",
+        linewidth=0.52,
         zorder=4.2,
     )
     soma = Polygon(
-        [(x - 0.85 * scale, y - 0.7 * scale), (x + 0.85 * scale, y - 0.7 * scale), (x, y + 1.05 * scale)],
+        [(x - 0.68 * scale, y - 0.62 * scale), (x + 0.68 * scale, y - 0.62 * scale), (x, y + 0.98 * scale)],
         closed=True,
-        facecolor=OCHRE_SOFT,
-        edgecolor=OCHRE,
-        linewidth=0.7,
+        facecolor="#F3C5B8",
+        edgecolor="#8F4738",
+        linewidth=0.65,
+        joinstyle="round",
         zorder=4.4,
     )
     ax.add_patch(soma)
-    # Glass patch pipette approaching soma from upper-left
     pip = Polygon(
         [
-            (x - 2.1 * scale, y + 1.9 * scale),
-            (x - 1.65 * scale, y + 2.25 * scale),
-            (x - 0.22 * scale, y + 0.25 * scale),
-            (x - 0.38 * scale, y + 0.05 * scale),
+            (x - 1.95 * scale, y + 1.80 * scale),
+            (x - 1.55 * scale, y + 2.12 * scale),
+            (x - 0.20 * scale, y + 0.22 * scale),
+            (x - 0.35 * scale, y + 0.04 * scale),
         ],
         closed=True,
         facecolor="white",
         edgecolor=CHARCOAL,
-        linewidth=0.55,
+        linewidth=0.52,
         zorder=4.6,
     )
     ax.add_patch(pip)
 
 
 def _draw_spinbox_icon(ax, x: float, y: float, w: float, h: float, text: str) -> None:
-    """Draw a tactile technical illustration of a numeric spinbox control."""
-    _soft_card(ax, x, y, w, h, fc="white", ec=SLATE_MID, lw=0.7, r=0.35, zorder=3.2)
+    """Draw a clean white technical illustration of a numeric spinbox control."""
+    _soft_card(ax, x, y, w, h, fc="white", ec="#94A3B8", lw=0.60, r=0.16, zorder=3.2)
     bx = x + w - 2.15
-    ax.add_patch(Rectangle((bx, y + 0.08), 2.07, h - 0.16, facecolor=SURFACE, edgecolor="none", zorder=3.3))
     ax.plot([bx, bx], [y, y + h], color=HAIRLINE, linewidth=0.55, zorder=3.5)
     ax.plot([bx, x + w], [y + h / 2.0, y + h / 2.0], color=HAIRLINE, linewidth=0.55, zorder=3.5)
     ax.text(x + 0.85, y + h / 2.0, text, fontsize=5.2, family="monospace", color=INK, va="center", zorder=4)
     cx = (bx + x + w) / 2.0
     uy, dy = y + h * 0.73, y + h * 0.27
-    ax.add_patch(Polygon([(cx - 0.42, uy - 0.26), (cx + 0.42, uy - 0.26), (cx, uy + 0.34)], facecolor=SLATE, zorder=4))
-    ax.add_patch(Polygon([(cx - 0.42, dy + 0.26), (cx + 0.42, dy + 0.26), (cx, dy - 0.34)], facecolor=SLATE, zorder=4))
+    ax.add_patch(
+        Polygon([(cx - 0.40, uy - 0.24), (cx + 0.40, uy - 0.24), (cx, uy + 0.32)], facecolor=CHARCOAL, zorder=4)
+    )
+    ax.add_patch(
+        Polygon([(cx - 0.40, dy + 0.24), (cx + 0.40, dy + 0.24), (cx, dy - 0.32)], facecolor=CHARCOAL, zorder=4)
+    )
 
 
 def _draw_combo_icon(ax, x: float, y: float, w: float, h: float, text: str, show_menu: bool = False) -> None:
-    """Draw a tactile technical illustration of a dropdown selector (optionally unfolded)."""
-    _soft_card(ax, x, y, w, h, fc="white", ec=SLATE_MID, lw=0.7, r=0.35, zorder=4.0)
+    """Draw a clean white technical illustration of a dropdown selector."""
+    _soft_card(ax, x, y, w, h, fc="white", ec="#94A3B8", lw=0.60, r=0.16, zorder=4.0)
     bx = x + w - 2.15
-    ax.add_patch(Rectangle((bx, y + 0.08), 2.07, h - 0.16, facecolor=SURFACE, edgecolor="none", zorder=4.1))
     ax.plot([bx, bx], [y, y + h], color=HAIRLINE, linewidth=0.55, zorder=4.2)
     ax.text(x + 0.85, y + h / 2.0, text, fontsize=5.2, family="monospace", color=INK, va="center", zorder=4.5)
     cx, cy = (bx + x + w) / 2.0, y + h / 2.0
     ax.add_patch(
-        Polygon([(cx - 0.46, cy + 0.26), (cx + 0.46, cy + 0.26), (cx, cy - 0.36)], facecolor=SLATE, zorder=4.5)
+        Polygon([(cx - 0.42, cy + 0.24), (cx + 0.42, cy + 0.24), (cx, cy - 0.34)], facecolor=CHARCOAL, zorder=4.5)
     )
     if show_menu:
         mh = 3.7
-        _soft_card(ax, x, y - mh - 0.15, w - 0.4, mh, fc="white", ec=HAIRLINE, lw=0.55, r=0.3, zorder=3.2)
-        ax.add_patch(Rectangle((x + 0.2, y - 1.95), w - 0.8, 1.65, facecolor=SLATE_SOFT, edgecolor="none", zorder=3.3))
-        ax.plot([x + 0.65, x + 0.95, x + 1.45], [y - 1.12, y - 1.38, y - 0.85], color=SLATE, linewidth=0.75, zorder=3.9)
+        _soft_card(ax, x, y - mh - 0.15, w - 0.4, mh, fc="white", ec="#94A3B8", lw=0.52, r=0.16, zorder=3.2)
+        ax.plot([x + 0.2, x + w - 0.6], [y - 2.05, y - 2.05], color=HAIRLINE, linewidth=0.45, zorder=3.4)
+        ax.plot(
+            [x + 0.65, x + 0.95, x + 1.45], [y - 1.12, y - 1.38, y - 0.85], color=CHARCOAL, linewidth=0.75, zorder=3.9
+        )
         ax.text(
             x + 1.85,
             y - 1.1,
@@ -373,7 +376,7 @@ def _draw_combo_icon(ax, x: float, y: float, w: float, h: float, text: str, show
             fontsize=4.55,
             family="monospace",
             fontweight="bold",
-            color=SLATE,
+            color=INK,
             va="center",
             zorder=3.8,
         )
@@ -381,62 +384,29 @@ def _draw_combo_icon(ax, x: float, y: float, w: float, h: float, text: str, show
 
 
 def _draw_checkbox_icon(ax, x: float, y: float, s: float, label: str, fs: float = 5.4) -> None:
-    """Draw a pleasant filled-slate boolean checkbox control with crisp white checkmark."""
-    _soft_card(ax, x, y, s, s, fc=SLATE, ec=SLATE, lw=0.65, r=0.32, zorder=3.5)
+    """Draw a clean white boolean checkbox control with dark checkmark."""
+    _soft_card(ax, x, y, s, s, fc="white", ec=CHARCOAL, lw=0.60, r=0.16, zorder=3.5)
     ax.plot(
         [x + 0.38, x + s * 0.44, x + s - 0.34],
         [y + s * 0.50, y + 0.36, y + s - 0.36],
-        color="white",
-        linewidth=0.95,
+        color=INK,
+        linewidth=0.90,
         zorder=4.2,
     )
     ax.text(x + s + 0.95, y + s / 2.0, label, fontsize=fs, color=INK, va="center", zorder=4)
 
 
-def _draw_callout_badge(
-    ax, x_right: float, x_dot: float, y: float, label: str, color: str, tint: str, glyph: str
-) -> None:
-    """Draw an illustrated anatomical callout pill + glyph + dot-leader (pill ---•)."""
-    ax.plot([x_right + 0.35, x_dot], [y, y], color=color, linewidth=0.65, zorder=4)
-    ax.add_patch(Circle((x_dot, y), radius=0.35, facecolor=color, edgecolor="white", linewidth=0.4, zorder=5))
-
-    # Mini circular emblem on the left of the callout label
-    gx = 1.65
-    ax.add_patch(Circle((gx, y), radius=1.15, facecolor=tint, edgecolor=color, linewidth=0.6, zorder=4.2))
-    if glyph == "REG":
-        ax.add_patch(
-            Rectangle(
-                (gx - 0.52, y - 0.48),
-                1.04,
-                0.96,
-                facecolor="white",
-                edgecolor=color,
-                linewidth=0.55,
-                linestyle="--",
-                zorder=4.8,
-            )
-        )
-    else:
-        fs_g = 5.4 if glyph == "f" else 4.5
-        st_g = "italic" if glyph == "f" else "normal"
-        ax.text(
-            gx,
-            y,
-            glyph,
-            fontsize=fs_g,
-            fontstyle=st_g,
-            fontweight="bold",
-            color=color,
-            ha="center",
-            va="center",
-            zorder=4.8,
-        )
+def _draw_callout_bracket(ax, x_right: float, x_brk: float, y0_b: float, y1_b: float, label: str, color: str) -> None:
+    """Draw an editorial manuscript bracket callout (`label --- [`) with zero circular icon badges."""
+    ym = 0.5 * (y0_b + y1_b)
+    ax.plot([x_brk + 0.55, x_brk, x_brk, x_brk + 0.55], [y1_b, y1_b, y0_b, y0_b], color=color, linewidth=0.70, zorder=4)
+    ax.plot([x_right + 0.35, x_brk], [ym, ym], color=color, linewidth=0.60, zorder=4)
     ax.text(
         x_right,
-        y,
+        ym,
         label,
-        fontsize=5.15,
-        color=color,
+        fontsize=5.0,
+        color=INK,
         fontweight="bold",
         ha="right",
         va="center",
@@ -446,23 +416,23 @@ def _draw_callout_badge(
 
 
 def _draw_folded_doc(
-    ax, x: float, y: float, w: float, h: float, fold: float = 1.75, fc: str = "white", ec: str = SLATE
+    ax, x: float, y: float, w: float, h: float, fold: float = 1.75, fc: str = "white", ec: str = CHARCOAL
 ) -> None:
-    """Draw a vector folded-corner specification sheet."""
+    """Draw a vector folded-corner specification sheet on pure white."""
     body = Polygon(
         [(x, y), (x + w, y), (x + w, y + h - fold), (x + w - fold, y + h), (x, y + h)],
         closed=True,
         facecolor=fc,
         edgecolor=ec,
-        linewidth=0.7,
+        linewidth=0.65,
         zorder=3,
     )
     flap = Polygon(
         [(x + w - fold, y + h), (x + w - fold, y + h - fold), (x + w, y + h - fold)],
         closed=True,
-        facecolor=SLATE_SOFT,
+        facecolor="white",
         edgecolor=ec,
-        linewidth=0.6,
+        linewidth=0.55,
         zorder=3.5,
     )
     ax.add_patch(body)
@@ -476,30 +446,24 @@ PANEL_1_1_C_YLIM = (0.8, 34.2)
 
 
 def draw_panel_a_anatomy(ax) -> None:
-    """Draw Panel A: anatomical dissection of a plugin & visual schema-to-widget synthesis."""
+    """Draw Panel A: clean white editorial code anatomy and schema-to-widget synthesis."""
     ax.set_xlim(*PANEL_1_1_XLIM)
     ax.set_ylim(*PANEL_1_1_A_YLIM)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    # Subtle background mist zones grouping left & right halves symmetrically across [0.2, 99.8]
-    _soft_card(ax, 0.2, 0.6, 49.2, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
-    _soft_card(ax, 50.6, 0.6, 49.2, 35.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
+    _soft_card(ax, 0.2, 0.6, 49.2, 35.4, fc="white", ec="#CBD5E1", lw=0.60, r=0.25, zorder=0.5, clip_on=False)
+    _soft_card(ax, 50.6, 0.6, 49.2, 35.4, fc="white", ec="#CBD5E1", lw=0.60, r=0.25, zorder=0.5, clip_on=False)
 
     ax.text(1.6, 33.5, "Declarative plugin anatomy", fontsize=7.1, fontweight="bold", color=INK, va="center")
-
     ax.text(52.2, 33.5, "Automatic schema-to-widget synthesis", fontsize=7.1, fontweight="bold", color=INK, va="center")
 
-    # --- Left half: Illustrated script editor card + semantic tints + callout badges ---
-    sx, sy, sw, sh = 16.0, 1.6, 32.7, 29.8
-    _soft_card(ax, sx, sy, sw, sh, fc="white", ec=HAIRLINE, lw=0.7, r=0.7, zorder=1.5)
-    # Editor top filename bar
-    ax.add_patch(Rectangle((sx + 0.1, sy + sh - 2.5), sw - 0.2, 2.4, facecolor=SURFACE, edgecolor="none", zorder=1.7))
+    # --- Left half: Clean white script listing + subtle vertical accent bars + bracket callouts ---
+    sx, sy, sw, sh = 15.8, 1.6, 32.9, 29.8
+    _soft_card(ax, sx, sy, sw, sh, fc="white", ec="#94A3B8", lw=0.60, r=0.20, zorder=1.5)
     ax.plot([sx, sx + sw], [sy + sh - 2.5, sy + sh - 2.5], color=HAIRLINE, linewidth=0.55, zorder=1.9)
-    for dx, dc in ((1.1, "#E29587"), (2.1, "#E6C786"), (3.1, "#8CC0B4")):
-        ax.add_patch(Circle((sx + dx, sy + sh - 1.3), radius=0.32, facecolor=dc, edgecolor="none", zorder=2.2))
     ax.text(
-        sx + 4.3,
+        sx + 1.0,
         sy + sh - 1.3,
         "~/.synaptipy/plugins/rms_noise.py",
         fontsize=4.55,
@@ -509,15 +473,16 @@ def draw_panel_a_anatomy(ax) -> None:
         zorder=2.2,
     )
 
-    # Line-number gutter
-    ax.add_patch(Rectangle((sx + 0.1, sy + 0.1), 2.3, sh - 2.6, facecolor="#FAFBFD", edgecolor="none", zorder=1.6))
-    ax.plot([sx + 2.4, sx + 2.4], [sy, sy + sh - 2.5], color="#EDF1F5", linewidth=0.5, zorder=1.8)
+    ax.plot([sx + 2.4, sx + 2.4], [sy, sy + sh - 2.5], color="#E2E8F0", linewidth=0.50, zorder=1.8)
 
-    # Semantic highlight bands inside editor body
-    _soft_card(ax, sx + 2.7, 24.4, sw - 3.1, 2.1, fc=SURFACE, ec="none", lw=0.0, r=0.35, zorder=1.8)
-    _soft_card(ax, sx + 2.7, 13.0, sw - 3.1, 10.9, fc=SLATE_SOFT, ec="none", lw=0.0, r=0.4, zorder=1.8)
-    _soft_card(ax, sx + 2.7, 8.3, sw - 3.1, 4.2, fc=CORAL_SOFT, ec="none", lw=0.0, r=0.4, zorder=1.8)
-    _soft_card(ax, sx + 2.7, 2.3, sw - 3.1, 5.4, fc=SAGE_SOFT, ec="none", lw=0.0, r=0.4, zorder=1.8)
+    # Thin vertical color-indicator rules in code gutter instead of full-width pastel background blocks
+    for y_b0, y_b1, b_col in (
+        (24.7, 28.2, CHARCOAL),
+        (13.0, 23.4, SLATE),
+        (8.6, 11.8, CORAL),
+        (3.1, 6.7, SAGE),
+    ):
+        ax.plot([sx + 2.65, sx + 2.65], [y_b0, y_b1], color=b_col, linewidth=1.35, solid_capstyle="butt", zorder=2.4)
 
     blueprint_lines = [
         ("@AnalysisRegistry.register(", INK, "bold", 27.6),
@@ -545,20 +510,18 @@ def draw_panel_a_anatomy(ax) -> None:
             va="center",
             zorder=2.5,
         )
-        ax.text(sx + 2.9, yy, txt, fontsize=4.35, family="monospace", fontweight=wt, color=col, va="center", zorder=3)
+        ax.text(sx + 3.05, yy, txt, fontsize=4.35, family="monospace", fontweight=wt, color=col, va="center", zorder=3)
 
-    # Illustrated anatomical callouts with mini glyphs in left margin
-    _draw_callout_badge(ax, 14.3, 16.3, 25.4, "Registry ID &\nGUI tab label", CHARCOAL, SURFACE, "ID")
-    _draw_callout_badge(ax, 14.3, 16.3, 18.4, "Typed widget\nschema", SLATE, SLATE_SOFT, "UI")
-    _draw_callout_badge(ax, 14.3, 16.3, 10.3, "Interactive plot\nbinding", CORAL, CORAL_SOFT, "REG")
-    _draw_callout_badge(ax, 14.3, 16.3, 5.0, "Pure-Python\narray kernel", SAGE, SAGE_SOFT, "f")
+    _draw_callout_bracket(ax, 13.8, 15.0, 24.7, 28.2, "Registry ID &\nGUI tab label", CHARCOAL)
+    _draw_callout_bracket(ax, 13.8, 15.0, 13.0, 23.4, "Typed widget\nschema", SLATE)
+    _draw_callout_bracket(ax, 13.8, 15.0, 8.6, 11.8, "Interactive plot\nbinding", CORAL)
+    _draw_callout_bracket(ax, 13.8, 15.0, 3.1, 6.7, "Pure-Python\narray kernel", SAGE)
 
-    # --- Right half: 4 illustrated schema chips -> tactile vector controls ---
+    # --- Right half: 4 clean white schema boxes -> crisp vector controls ---
     for div_y in (24.0, 15.6, 9.5):
-        ax.plot([52.2, 98.4], [div_y, div_y], color="#E4EAF0", linewidth=0.55, zorder=1)
+        ax.plot([52.2, 98.4], [div_y, div_y], color="#E4EAF0", linewidth=0.50, zorder=1)
 
-    # Row 1: Bounded numeric spinbox + visual slider track
-    _soft_card(ax, 52.2, 25.4, 20.6, 5.4, fc="white", ec=SLATE_MID, lw=0.55, r=0.5, zorder=2)
+    _soft_card(ax, 52.2, 25.4, 20.6, 5.4, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=2)
     ax.text(
         53.1,
         29.1,
@@ -566,24 +529,22 @@ def draw_panel_a_anatomy(ax) -> None:
         fontsize=4.95,
         family="monospace",
         fontweight="bold",
-        color=SLATE,
+        color=INK,
         va="center",
         zorder=3,
     )
     ax.text(
         53.1, 26.8, "min, max, step, default", fontsize=4.85, fontstyle="italic", color=MUTED, va="center", zorder=3
     )
-    _arrow(ax, (73.3, 28.2), (76.8, 28.2), color=SLATE, lw=0.8)
+    _arrow(ax, (73.3, 28.2), (76.8, 28.2), color=CHARCOAL, lw=0.75)
     _draw_spinbox_icon(ax, 77.6, 27.6, 12.2, 2.9, "0.05 s")
-    # Bounded range slider visual underneath spinbox
-    ax.plot([78.0, 89.4], [25.6, 25.6], color=HAIRLINE, linewidth=1.2, solid_capstyle="round", zorder=3)
-    ax.plot([78.0, 81.4], [25.6, 25.6], color=SLATE, linewidth=1.4, solid_capstyle="round", zorder=3.5)
-    ax.add_patch(Circle((81.4, 25.6), radius=0.48, facecolor="white", edgecolor=SLATE, linewidth=0.9, zorder=4))
-    ax.text(90.8, 29.0, "SpinBox", fontsize=5.1, fontweight="bold", color=SLATE, va="center")
+    ax.plot([78.0, 89.4], [25.6, 25.6], color=HAIRLINE, linewidth=1.1, solid_capstyle="round", zorder=3)
+    ax.plot([78.0, 81.4], [25.6, 25.6], color=SLATE, linewidth=1.3, solid_capstyle="round", zorder=3.5)
+    ax.add_patch(Circle((81.4, 25.6), radius=0.45, facecolor="white", edgecolor=SLATE, linewidth=0.85, zorder=4))
+    ax.text(90.8, 29.0, "SpinBox", fontsize=5.1, fontweight="bold", color=INK, va="center")
     ax.text(90.8, 25.6, "[0.0, 0.5]", fontsize=4.65, family="monospace", color=MUTED, va="center")
 
-    # Row 2: Choice dropdown with highlighted open menu
-    _soft_card(ax, 52.2, 17.5, 20.6, 5.2, fc="white", ec=SLATE_MID, lw=0.55, r=0.5, zorder=2)
+    _soft_card(ax, 52.2, 17.5, 20.6, 5.2, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=2)
     ax.text(
         53.1,
         21.1,
@@ -591,19 +552,18 @@ def draw_panel_a_anatomy(ax) -> None:
         fontsize=4.95,
         family="monospace",
         fontweight="bold",
-        color=SLATE,
+        color=INK,
         va="center",
         zorder=3,
     )
     ax.text(
         53.1, 18.8, 'choices: ["linear", "mean"]', fontsize=4.75, fontstyle="italic", color=MUTED, va="center", zorder=3
     )
-    _arrow(ax, (73.3, 20.8), (76.8, 20.8), color=SLATE, lw=0.8)
+    _arrow(ax, (73.3, 20.8), (76.8, 20.8), color=CHARCOAL, lw=0.75)
     _draw_combo_icon(ax, 77.6, 20.1, 12.2, 2.75, "linear", show_menu=True)
-    ax.text(90.8, 21.4, "ComboBox", fontsize=5.1, fontweight="bold", color=SLATE, va="center")
+    ax.text(90.8, 21.4, "ComboBox", fontsize=5.1, fontweight="bold", color=INK, va="center")
 
-    # Row 3: Boolean toggle checkbox
-    _soft_card(ax, 52.2, 10.4, 20.6, 4.3, fc="white", ec=SLATE_MID, lw=0.55, r=0.5, zorder=2)
+    _soft_card(ax, 52.2, 10.4, 20.6, 4.3, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=2)
     ax.text(
         53.1,
         13.3,
@@ -611,17 +571,16 @@ def draw_panel_a_anatomy(ax) -> None:
         fontsize=4.95,
         family="monospace",
         fontweight="bold",
-        color=SLATE,
+        color=INK,
         va="center",
         zorder=3,
     )
     ax.text(53.1, 11.4, "default: True | False", fontsize=4.85, fontstyle="italic", color=MUTED, va="center", zorder=3)
-    _arrow(ax, (73.3, 12.5), (76.8, 12.5), color=SLATE, lw=0.8)
+    _arrow(ax, (73.3, 12.5), (76.8, 12.5), color=CHARCOAL, lw=0.75)
     _draw_checkbox_icon(ax, 77.6, 11.4, 2.2, "Peak-to-peak", fs=5.25)
-    ax.text(90.8, 12.5, "CheckBox", fontsize=5.1, fontweight="bold", color=SLATE, va="center")
+    ax.text(90.8, 12.5, "CheckBox", fontsize=5.1, fontweight="bold", color=INK, va="center")
 
-    # Row 4: Mini chart card with draggable region handles & cursor pointer
-    _soft_card(ax, 52.2, 2.2, 20.6, 6.2, fc="white", ec=CORAL_MID, lw=0.55, r=0.5, zorder=2)
+    _soft_card(ax, 52.2, 2.2, 20.6, 6.2, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=2)
     ax.text(
         53.1,
         6.4,
@@ -629,16 +588,16 @@ def draw_panel_a_anatomy(ax) -> None:
         fontsize=4.95,
         family="monospace",
         fontweight="bold",
-        color=CORAL,
+        color=INK,
         va="center",
         zorder=3,
     )
     ax.text(
         53.1, 4.0, "interactive_region, hlines", fontsize=4.85, fontstyle="italic", color=MUTED, va="center", zorder=3
     )
-    _arrow(ax, (73.3, 5.3), (76.8, 5.3), color=CORAL, lw=0.8)
+    _arrow(ax, (73.3, 5.3), (76.8, 5.3), color=CHARCOAL, lw=0.75)
 
-    _soft_card(ax, 77.6, 1.8, 20.8, 6.9, fc="white", ec=HAIRLINE, lw=0.6, r=0.45, zorder=2)
+    _soft_card(ax, 77.6, 1.8, 20.8, 6.9, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=2)
     tw = np.linspace(0.0, 1.0, 180)
     vw = _idealized_ap_burst(tw)
     ax.add_patch(Rectangle((78.7, 2.2), 4.5, 6.1, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.3))
@@ -665,7 +624,7 @@ def _draw_gui_wireframe(ax) -> None:
     """Draw left stage of Panel B: pleasant vector desktop GUI illustration."""
     wx, wy, ww, wh = 1.4, 5.2, 32.6, 28.6
     tab_y, tab_h = wy + wh - 3.1, 3.1
-    _soft_card(ax, wx, wy, ww, wh - tab_h + 0.4, fc="white", ec=CHARCOAL, lw=0.75, r=0.55, zorder=2)
+    _soft_card(ax, wx, wy, ww, wh - tab_h + 0.4, fc="white", ec=CHARCOAL, lw=0.65, r=0.20, zorder=2)
 
     tabs = [
         (wx, 7.5, "Intrinsic", False),
@@ -674,13 +633,22 @@ def _draw_gui_wireframe(ax) -> None:
         (wx + 21.0, 11.6, "+ RMS Noise", True),
     ]
     for tx, tw_i, tlabel, active in tabs:
-        fc = "white" if active else SURFACE
-        tc = SLATE if active else MUTED
+        tc = INK if active else MUTED
         wt = "bold" if active else "normal"
-        ax.add_patch(Rectangle((tx, tab_y), tw_i, tab_h, facecolor=fc, edgecolor=CHARCOAL, linewidth=0.6, zorder=2.5))
+        ax.add_patch(
+            Rectangle(
+                (tx, tab_y),
+                tw_i,
+                tab_h,
+                facecolor="white",
+                edgecolor=CHARCOAL if active else HAIRLINE,
+                linewidth=0.55,
+                zorder=2.5,
+            )
+        )
         if active:
             ax.plot([tx + 0.15, tx + tw_i - 0.15], [tab_y, tab_y], color="white", linewidth=1.2, zorder=2.8)
-            ax.plot([tx, tx + tw_i], [tab_y + tab_h, tab_y + tab_h], color=SLATE, linewidth=1.5, zorder=3)
+            ax.plot([tx, tx + tw_i], [tab_y + tab_h, tab_y + tab_h], color=INK, linewidth=1.2, zorder=3)
         ax.text(
             tx + tw_i / 2.0,
             tab_y + tab_h / 2.0,
@@ -693,28 +661,24 @@ def _draw_gui_wireframe(ax) -> None:
             zorder=3.5,
         )
 
-    # Left control sidebar card
-    _soft_card(ax, wx + 0.8, wy + 0.9, 11.0, wh - tab_h - 1.8, fc=PANEL_MIST, ec=HAIRLINE, lw=0.55, r=0.45, zorder=2.3)
+    _soft_card(ax, wx + 0.8, wy + 0.9, 11.0, wh - tab_h - 1.8, fc="white", ec=HAIRLINE, lw=0.50, r=0.18, zorder=2.3)
     ax.text(
-        wx + 1.4, 27.6, "t0", fontsize=4.65, family="monospace", fontweight="bold", color=SLATE, va="center", zorder=3
+        wx + 1.4, 27.6, "t0", fontsize=4.65, family="monospace", fontweight="bold", color=INK, va="center", zorder=3
     )
     _draw_spinbox_icon(ax, wx + 3.7, 26.4, 7.4, 2.3, "0.00")
     ax.text(
-        wx + 1.4, 24.1, "t1", fontsize=4.65, family="monospace", fontweight="bold", color=SLATE, va="center", zorder=3
+        wx + 1.4, 24.1, "t1", fontsize=4.65, family="monospace", fontweight="bold", color=INK, va="center", zorder=3
     )
     _draw_spinbox_icon(ax, wx + 3.7, 22.9, 7.4, 2.3, "0.05")
     ax.text(
-        wx + 1.4, 20.6, "mode", fontsize=4.4, family="monospace", fontweight="bold", color=SLATE, va="center", zorder=3
+        wx + 1.4, 20.6, "mode", fontsize=4.4, family="monospace", fontweight="bold", color=INK, va="center", zorder=3
     )
     _draw_combo_icon(ax, wx + 4.6, 19.4, 6.5, 2.3, "lin")
     _draw_checkbox_icon(ax, wx + 1.5, 16.0, 1.75, "Peak-to-peak", fs=4.45)
 
-    # Tactile Save JSON button
-    _soft_card(ax, wx + 1.4, 7.2, 9.8, 3.0, fc=SLATE_SOFT, ec=SLATE, lw=0.7, r=0.4, zorder=3)
-    ax.text(
-        wx + 5.8, 8.7, "Save JSON", fontsize=4.75, fontweight="bold", color=SLATE, ha="center", va="center", zorder=4
-    )
-    ax.add_patch(Polygon([(wx + 9.7, 9.1), (wx + 9.7, 8.3), (wx + 10.35, 8.7)], facecolor=SLATE, zorder=4.2))
+    _soft_card(ax, wx + 1.4, 7.2, 9.8, 3.0, fc="white", ec=CHARCOAL, lw=0.60, r=0.18, zorder=3)
+    ax.text(wx + 5.8, 8.7, "Save JSON", fontsize=4.75, fontweight="bold", color=INK, ha="center", va="center", zorder=4)
+    ax.add_patch(Polygon([(wx + 9.7, 9.1), (wx + 9.7, 8.3), (wx + 10.35, 8.7)], facecolor=CHARCOAL, zorder=4.2))
 
     # Right interactive waveform plot canvas with subtle grid, ghost sweep, and mini scale bar
     cx, cy, cw, ch_h = wx + 12.5, wy + 1.3, 19.2, wh - tab_h - 2.8
@@ -774,14 +738,13 @@ def _draw_gui_wireframe(ax) -> None:
 
 
 def _draw_batch_and_outputs(ax) -> None:
-    """Draw middle & right stages of Panel B: JSON state, multi-file cohort, Sage shared kernel, outputs."""
-    # Lower path: Save JSON -> folded pipeline.json specification sheet
-    _arrow(ax, (12.6, 8.7), (39.0, 8.7), color=SLATE, lw=0.8)
-    ax.text(36.65, 10.1, "serialise", fontsize=4.35, fontweight="bold", fontstyle="italic", color=SLATE, ha="center")
+    """Draw middle & right stages of Panel B on pure white without pastel boxes."""
+    _arrow(ax, (12.6, 8.7), (39.0, 8.7), color=CHARCOAL, lw=0.75)
+    ax.text(36.65, 10.1, "serialise", fontsize=4.35, fontstyle="italic", color=MUTED, ha="center")
 
-    _draw_folded_doc(ax, 39.3, 4.7, 12.0, 11.0, fold=1.55, fc="white", ec=SLATE)
+    _draw_folded_doc(ax, 39.3, 4.7, 12.0, 11.0, fold=1.55, fc="white", ec=CHARCOAL)
     ax.add_patch(
-        Rectangle((39.85, 12.9), 2.0, 1.55, facecolor=SLATE_SOFT, edgecolor=SLATE_MID, linewidth=0.45, zorder=3.8)
+        Rectangle((39.85, 12.9), 2.0, 1.55, facecolor="white", edgecolor="#94A3B8", linewidth=0.45, zorder=3.8)
     )
     ax.text(
         40.85,
@@ -790,13 +753,13 @@ def _draw_batch_and_outputs(ax) -> None:
         fontsize=4.05,
         family="monospace",
         fontweight="bold",
-        color=SLATE,
+        color=CHARCOAL,
         ha="center",
         va="center",
         zorder=4.2,
     )
     ax.text(
-        42.15, 13.68, "pipeline.json", fontsize=4.25, fontweight="bold", color=SLATE, ha="left", va="center", zorder=4
+        42.15, 13.68, "pipeline.json", fontsize=4.25, fontweight="bold", color=INK, ha="left", va="center", zorder=4
     )
     ax.text(
         40.0,
@@ -812,29 +775,27 @@ def _draw_batch_and_outputs(ax) -> None:
     ax.text(40.0, 8.8, "t0: 0.00", fontsize=4.3, family="monospace", color=CHARCOAL, va="center", zorder=4)
     ax.text(40.0, 6.8, "t1: 0.05", fontsize=4.3, family="monospace", color=CHARCOAL, va="center", zorder=4)
 
-    # Multi-recording cohort stack + neuron/pipette emblem + format tabs (x = 53.6..65.8)
-    _arrow(ax, (51.5, 9.8), (53.4, 9.8), color=SLATE, lw=0.8)
-    fmt_badges = [("NWB", 1.3, OCHRE_SOFT), ("WCP", 0.65, "#F5EFE4"), ("ABF", 0.0, "white")]
-    for fmt_lbl, off, c_fc in fmt_badges:
+    _arrow(ax, (51.5, 9.8), (53.4, 9.8), color=CHARCOAL, lw=0.75)
+    for off, ec_c in ((1.3, HAIRLINE), (0.65, HAIRLINE), (0.0, "#94A3B8")):
         rx, ry = 53.7 + off, 5.0 + off
-        _soft_card(ax, rx, ry, 10.6, 10.3, fc=c_fc, ec=OCHRE, lw=0.65, r=0.4, zorder=3.0 + (1.3 - off))
+        _soft_card(ax, rx, ry, 10.6, 10.3, fc="white", ec=ec_c, lw=0.55, r=0.18, zorder=3.0 + (1.3 - off))
 
-    # Format mini-pills + neuron-pipette emblem + multi-sweep traces on front card
     for idx, tag in enumerate(("ABF", "WCP", "NWB")):
         bx = 54.25 + idx * 3.2
         ax.add_patch(
-            Rectangle((bx, 13.2), 2.9, 1.5, facecolor=OCHRE_SOFT, edgecolor=OCHRE_MID, linewidth=0.45, zorder=4.8)
+            Rectangle((bx, 13.2), 2.9, 1.5, facecolor="white", edgecolor="#94A3B8", linewidth=0.45, zorder=4.8)
         )
-        ax.text(bx + 1.45, 13.95, tag, fontsize=3.9, fontweight="bold", color=OCHRE, ha="center", va="center", zorder=5)
+        ax.text(
+            bx + 1.45, 13.95, tag, fontsize=3.9, fontweight="bold", color=CHARCOAL, ha="center", va="center", zorder=5
+        )
 
     _draw_neuron_pipette_glyph(ax, 55.6, 9.9, scale=0.83)
     tm = np.linspace(0.0, 1.0, 110)
     ax.plot(57.2 + 6.4 * tm, 9.1 + 3.3 * _idealized_ap_burst(tm), color=INK, linewidth=0.7, zorder=4.8)
-    ax.plot(57.2 + 6.4 * tm, 8.4 + 2.5 * _idealized_subthreshold(tm), color=OCHRE_MID, linewidth=0.55, zorder=4.6)
-    ax.text(59.0, 6.1, "N files × n sweeps", fontsize=4.3, fontstyle="italic", color=OCHRE, ha="center", zorder=4.9)
+    ax.plot(57.2 + 6.4 * tm, 8.4 + 2.5 * _idealized_subthreshold(tm), color="#94A3B8", linewidth=0.55, zorder=4.6)
+    ax.text(59.0, 6.1, "N files × n sweeps", fontsize=4.3, fontstyle="italic", color=MUTED, ha="center", zorder=4.9)
     ax.text(59.5, 2.3, "BatchAnalysisEngine", fontsize=5.35, fontweight="bold", color=INK, ha="center")
 
-    # Parallel non-crossing upper lanes between GUI and Shared Kernel
     _arrow(ax, (66.7, 26.0), (34.3, 27.1), color=CORAL, lw=0.7, ls="--", rad=0.04)
     ax.text(
         50.5,
@@ -847,39 +808,36 @@ def _draw_batch_and_outputs(ax) -> None:
         ha="center",
     )
 
-    _arrow(ax, (34.3, 23.2), (66.7, 22.1), color=SAGE, lw=0.85)
+    _arrow(ax, (34.3, 23.2), (66.7, 22.1), color=CHARCOAL, lw=0.80)
     ax.text(
-        50.5, 20.6, "live preview (single / averaged sweep)", fontsize=4.8, fontstyle="italic", color=SAGE, ha="center"
+        50.5, 20.6, "live preview (single / averaged sweep)", fontsize=4.8, fontstyle="italic", color=MUTED, ha="center"
     )
 
-    # Parallel worker arrows from BatchAnalysisEngine into Shared Kernel
-    _arrow(ax, (65.9, 11.4), (66.9, 18.0), color=SAGE, lw=0.85, rad=-0.12)
-    ax.text(65.6, 17.8, "workers", fontsize=4.25, fontstyle="italic", color=SAGE, ha="right")
+    _arrow(ax, (65.9, 11.4), (66.9, 18.0), color=CHARCOAL, lw=0.80, rad=-0.12)
+    ax.text(65.6, 17.8, "workers", fontsize=4.25, fontstyle="italic", color=MUTED, ha="right")
 
-    # Central Shared Python Kernel (Botanical Sage computational core)
     kx, ky, kw, kh = 67.0, 14.8, 17.2, 12.6
-    _soft_card(ax, kx, ky, kw, kh, fc=SAGE_SOFT, ec=SAGE, lw=1.0, r=0.75, zorder=3.5)
+    _soft_card(ax, kx, ky, kw, kh, fc="white", ec=CHARCOAL, lw=0.75, r=0.22, zorder=3.5)
     ax.add_patch(
-        Circle((kx + 2.1, ky + kh - 2.2), radius=1.1, facecolor="white", edgecolor=SAGE, linewidth=0.65, zorder=4)
+        Circle((kx + 2.1, ky + kh - 2.2), radius=1.0, facecolor="white", edgecolor=CHARCOAL, linewidth=0.60, zorder=4)
     )
     ax.text(
         kx + 2.1,
         ky + kh - 2.2,
         "f",
-        fontsize=5.6,
+        fontsize=5.4,
         fontstyle="italic",
         fontweight="bold",
-        color=SAGE,
+        color=INK,
         ha="center",
         va="center",
         zorder=4.5,
     )
     ax.text(
-        kx + 3.7, ky + kh - 2.2, "Shared Kernel", fontsize=5.35, fontweight="bold", color=SAGE, va="center", zorder=4.5
+        kx + 3.7, ky + kh - 2.2, "Shared Kernel", fontsize=5.35, fontweight="bold", color=INK, va="center", zorder=4.5
     )
 
-    # White inner code pill + vector check mark
-    _soft_card(ax, kx + 0.85, ky + 4.3, kw - 1.7, 3.5, fc="white", ec=SAGE_MID, lw=0.55, r=0.4, zorder=3.8)
+    _soft_card(ax, kx + 0.85, ky + 4.3, kw - 1.7, 3.5, fc="white", ec=HAIRLINE, lw=0.55, r=0.16, zorder=3.8)
     ax.text(
         kx + kw / 2.0,
         ky + 6.05,
@@ -900,34 +858,28 @@ def _draw_batch_and_outputs(ax) -> None:
         "1 code path (GUI = Batch)",
         fontsize=4.05,
         fontweight="bold",
-        color=SAGE,
+        color=CHARCOAL,
         ha="left",
         va="center",
         zorder=4.2,
     )
 
-    # Output 1 (Top-Right): Illustrated Zebra-Striped Tidy CSV Data Table
-    _arrow(ax, (84.5, 23.0), (86.7, 26.8), color=OCHRE, lw=0.8)
+    _arrow(ax, (84.5, 23.0), (86.7, 26.8), color=CHARCOAL, lw=0.75)
     tx, ty, tw_o, th_o = 87.0, 22.0, 12.2, 11.0
-    _soft_card(ax, tx, ty, tw_o, th_o, fc="white", ec=OCHRE, lw=0.7, r=0.45, zorder=3)
-    ax.add_patch(
-        Rectangle((tx + 0.1, ty + th_o - 2.5), tw_o - 0.2, 2.4, facecolor=OCHRE_SOFT, edgecolor="none", zorder=3.1)
-    )
-    ax.plot([tx, tx + tw_o], [ty + th_o - 2.5, ty + th_o - 2.5], color=OCHRE_MID, linewidth=0.55, zorder=3.3)
+    _soft_card(ax, tx, ty, tw_o, th_o, fc="white", ec="#94A3B8", lw=0.60, r=0.20, zorder=3)
+    ax.plot([tx, tx + tw_o], [ty + th_o - 2.5, ty + th_o - 2.5], color=HAIRLINE, linewidth=0.55, zorder=3.3)
     ax.text(
         tx + tw_o / 2.0,
         ty + th_o - 1.3,
         "Tidy CSV table",
         fontsize=4.8,
         fontweight="bold",
-        color=OCHRE,
+        color=INK,
         ha="center",
         va="center",
         zorder=4,
     )
 
-    ax.add_patch(Rectangle((tx + 0.15, ty + 4.3), tw_o - 0.3, 2.0, facecolor=PANEL_MIST, edgecolor="none", zorder=3.1))
-    ax.add_patch(Rectangle((tx + 0.15, ty + 0.3), tw_o - 0.3, 2.0, facecolor=PANEL_MIST, edgecolor="none", zorder=3.1))
     for ry in (ty + 2.3, ty + 4.3, ty + 6.3):
         ax.plot([tx, tx + tw_o], [ry, ry], color=HAIRLINE, linewidth=0.45, zorder=3.3)
     for cx_l in (tx + 4.4, tx + 7.8):
@@ -980,25 +932,21 @@ def _draw_batch_and_outputs(ax) -> None:
             zorder=4,
         )
 
-    # Output 2 (Bottom-Right): Illustrated NWB 2.x Layered HDF5 Container
-    _arrow(ax, (84.5, 18.8), (86.7, 13.8), color=OCHRE, lw=0.8)
+    _arrow(ax, (84.5, 18.8), (86.7, 13.8), color=CHARCOAL, lw=0.75)
     nx, ny, nw, nh = 87.0, 5.6, 12.2, 11.8
-    _soft_card(ax, nx, ny, nw, nh, fc="white", ec=OCHRE, lw=0.7, r=0.45, zorder=3)
-    ax.add_patch(
-        Rectangle((nx + 0.1, ny + nh - 3.3), nw - 0.2, 3.2, facecolor=OCHRE_SOFT, edgecolor="none", zorder=3.1)
-    )
-    ax.plot([nx, nx + nw], [ny + nh - 3.3, ny + nh - 3.3], color=OCHRE_MID, linewidth=0.55, zorder=3.2)
+    _soft_card(ax, nx, ny, nw, nh, fc="white", ec="#94A3B8", lw=0.60, r=0.20, zorder=3)
+    ax.plot([nx, nx + nw], [ny + nh - 3.3, ny + nh - 3.3], color=HAIRLINE, linewidth=0.55, zorder=3.2)
 
     ax.add_patch(
-        Rectangle((nx + 1.0, ny + 9.3), 2.1, 1.4, facecolor="white", edgecolor=OCHRE, linewidth=0.55, zorder=3.5)
+        Rectangle((nx + 1.0, ny + 9.3), 2.1, 1.4, facecolor="white", edgecolor=CHARCOAL, linewidth=0.50, zorder=3.5)
     )
     ax.add_patch(
-        Ellipse((nx + 2.05, ny + 10.7), 2.1, 0.65, facecolor=OCHRE_SOFT, edgecolor=OCHRE, linewidth=0.55, zorder=3.8)
+        Ellipse((nx + 2.05, ny + 10.7), 2.1, 0.65, facecolor="white", edgecolor=CHARCOAL, linewidth=0.50, zorder=3.8)
     )
     ax.add_patch(
-        Ellipse((nx + 2.05, ny + 9.3), 2.1, 0.65, facecolor="white", edgecolor=OCHRE, linewidth=0.55, zorder=3.4)
+        Ellipse((nx + 2.05, ny + 9.3), 2.1, 0.65, facecolor="white", edgecolor=CHARCOAL, linewidth=0.50, zorder=3.4)
     )
-    ax.text(nx + 3.9, ny + 10.0, "NWB 2.x", fontsize=4.8, fontweight="bold", color=OCHRE, va="center", zorder=4)
+    ax.text(nx + 3.9, ny + 10.0, "NWB 2.x", fontsize=4.8, fontweight="bold", color=INK, va="center", zorder=4)
 
     ax.plot([nx + 1.4, nx + 1.4, nx + 2.55], [ny + 7.6, ny + 5.7, ny + 5.7], color=CHARCOAL, linewidth=0.55, zorder=3.6)
     ax.plot([nx + 1.4, nx + 1.4, nx + 2.55], [ny + 5.7, ny + 2.5, ny + 2.5], color=CHARCOAL, linewidth=0.55, zorder=3.6)
@@ -1032,19 +980,19 @@ def _draw_vector_check(ax, x: float, y: float, color: str = SAGE, lw: float = 0.
 
 
 def _draw_assistant_header_block(ax, x: float, y: float, w: float, h: float) -> None:
-    """Draw a single vendor-neutral MCP-compatible coding assistant header block."""
-    _soft_card(ax, x, y, w, h, fc=SLATE_SOFT, ec=SLATE_MID, lw=0.6, r=0.42, zorder=3.0)
+    """Draw a clean white vendor-neutral MCP-compatible coding assistant header block."""
+    _soft_card(ax, x, y, w, h, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=3.0)
     gx, gy = x + 1.5, y + h / 2.0
-    _soft_card(ax, gx - 0.8, gy - 0.65, 1.6, 1.3, fc="white", ec=SLATE, lw=0.6, r=0.22, zorder=4.0)
-    ax.plot([gx - 0.35, gx - 0.02, gx - 0.35], [gy + 0.28, gy, gy - 0.28], color=SLATE, linewidth=0.7, zorder=4.4)
-    ax.plot([gx + 0.10, gx + 0.44], [gy - 0.28, gy - 0.28], color=SLATE, linewidth=0.7, zorder=4.4)
+    _soft_card(ax, gx - 0.8, gy - 0.65, 1.6, 1.3, fc="white", ec=CHARCOAL, lw=0.55, r=0.15, zorder=4.0)
+    ax.plot([gx - 0.35, gx - 0.02, gx - 0.35], [gy + 0.28, gy, gy - 0.28], color=CHARCOAL, linewidth=0.65, zorder=4.4)
+    ax.plot([gx + 0.10, gx + 0.44], [gy - 0.28, gy - 0.28], color=CHARCOAL, linewidth=0.65, zorder=4.4)
     ax.text(
         x + 3.0,
         gy,
         "Local MCP-compatible assistant",
         fontsize=4.15,
         fontweight="bold",
-        color=SLATE,
+        color=INK,
         ha="left",
         va="center",
         zorder=4.5,
@@ -1052,15 +1000,13 @@ def _draw_assistant_header_block(ax, x: float, y: float, w: float, h: float) -> 
 
 
 def _draw_mcp_draft_stage(ax) -> None:
-    """Draw Stage 1 (Left) of Panel C: vendor-neutral MCP client + plain-English researcher prompt."""
-    _soft_card(ax, 1.4, 2.8, 28.3, 26.8, fc="white", ec=SLATE_MID, lw=0.7, r=0.6, zorder=2.0)
-    ax.text(2.4, 27.6, "1. Plain-language prompt", fontsize=5.05, fontweight="bold", color=SLATE, va="center", zorder=4)
+    """Draw Stage 1 (Left) of Panel C on pure white."""
+    _soft_card(ax, 1.4, 2.8, 28.3, 26.8, fc="white", ec="#94A3B8", lw=0.60, r=0.22, zorder=2.0)
+    ax.text(2.4, 27.6, "1. Plain-language prompt", fontsize=5.05, fontweight="bold", color=INK, va="center", zorder=4)
 
-    # Single vendor-neutral MCP assistant block
     _draw_assistant_header_block(ax, 2.3, 23.0, 26.5, 2.9)
 
-    # Natural-language researcher prompt bubble
-    _soft_card(ax, 2.3, 7.6, 26.5, 14.5, fc=PANEL_MIST, ec=HAIRLINE, lw=0.55, r=0.45, zorder=2.5)
+    _soft_card(ax, 2.3, 7.6, 26.5, 14.5, fc="white", ec=HAIRLINE, lw=0.50, r=0.18, zorder=2.5)
     ax.text(3.2, 20.1, "Researcher prompt:", fontsize=4.05, fontweight="bold", color=CHARCOAL, va="center", zorder=4)
     prompt_lines = [
         '"Draft a Synaptipy plugin that',
@@ -1070,26 +1016,16 @@ def _draw_mcp_draft_stage(ax) -> None:
         ' test -65 to -59 mV (+6.0 mV)."',
     ]
     for idx, line in enumerate(prompt_lines):
-        ax.text(
-            3.1,
-            17.7 - idx * 2.15,
-            line,
-            fontsize=4.05,
-            fontstyle="italic",
-            color=INK,
-            va="center",
-            zorder=4,
-        )
+        ax.text(3.1, 17.7 - idx * 2.15, line, fontsize=4.05, fontstyle="italic", color=INK, va="center", zorder=4)
 
-    # Subtle 1-time local MCP link pill at bottom of prompt stage
-    _soft_card(ax, 2.3, 3.8, 26.5, 2.7, fc=SLATE_SOFT, ec=SLATE_MID, lw=0.5, r=0.35, zorder=2.6)
+    _soft_card(ax, 2.3, 3.8, 26.5, 2.7, fc="white", ec=HAIRLINE, lw=0.48, r=0.16, zorder=2.6)
     ax.text(
         15.55,
         5.15,
         "1-time MCP setup: synaptipy-mcp",
         fontsize=3.7,
         family="monospace",
-        color=SLATE,
+        color=CHARCOAL,
         ha="center",
         va="center",
         zorder=4,
@@ -1097,19 +1033,19 @@ def _draw_mcp_draft_stage(ax) -> None:
 
 
 def _draw_docker_validator_stage(ax) -> None:
-    """Draw Stage 2 (Centre) of Panel C: automated behind-the-scenes container validation."""
-    _arrow(ax, (30.0, 15.6), (32.8, 15.6), color=SAGE, lw=0.85)
-    ax.text(31.4, 17.3, "auto", fontsize=3.9, fontstyle="italic", color=SAGE, ha="center")
+    """Draw Stage 2 (Centre) of Panel C on pure white."""
+    _arrow(ax, (30.0, 15.6), (32.8, 15.6), color=CHARCOAL, lw=0.80)
+    ax.text(31.4, 17.3, "auto", fontsize=3.9, fontstyle="italic", color=MUTED, ha="center")
 
     dx, dy, dw, dh = 33.1, 2.8, 33.4, 26.8
-    _soft_card(ax, dx, dy, dw, dh, fc=SAGE_SOFT, ec=SAGE, lw=0.9, r=0.7, zorder=2.0)
+    _soft_card(ax, dx, dy, dw, dh, fc="white", ec="#94A3B8", lw=0.60, r=0.22, zorder=2.0)
     ax.text(
         dx + 1.2,
         dy + dh - 2.0,
         "2. Automated sandbox check",
         fontsize=4.95,
         fontweight="bold",
-        color=SAGE,
+        color=INK,
         va="center",
         zorder=4,
     )
@@ -1125,16 +1061,14 @@ def _draw_docker_validator_stage(ax) -> None:
         zorder=4,
     )
 
-    # Inner synthetic waveform card with mathematically computed step (-65 mV -> -59 mV)
     px, py, pw, ph = dx + 1.2, dy + 11.6, dw - 2.4, 12.0
-    _soft_card(ax, px, py, pw, ph, fc="white", ec=SAGE_MID, lw=0.55, r=0.45, zorder=2.5)
+    _soft_card(ax, px, py, pw, ph, fc="white", ec=HAIRLINE, lw=0.52, r=0.18, zorder=2.5)
     ts = np.linspace(0.0, 1.0, 240)
     vs = np.where((ts >= 0.42) & (ts < 0.72), -59.0, -65.0)
     plot_w = pw - 8.2
     tx_map = px + 1.4 + plot_w * ts
     vy_map = py + 2.8 + (vs + 65.0) / 6.0 * 5.6
 
-    # Shaded baseline [0.10, 0.24] and response [0.50, 0.64] test windows
     bx0 = px + 1.4 + plot_w * 0.10
     bx1 = px + 1.4 + plot_w * 0.24
     rx0 = px + 1.4 + plot_w * 0.50
@@ -1145,7 +1079,6 @@ def _draw_docker_validator_stage(ax) -> None:
     ax.plot([rx0, rx1], [py + 8.4, py + 8.4], color=CORAL, linestyle="--", linewidth=0.7, zorder=3.4)
     ax.plot(tx_map, vy_map, color=INK, linewidth=0.95, zorder=3.6)
 
-    # Delta V bracket cleanly in right margin + L-scale bar
     brk_x = px + 1.4 + plot_w + 0.8
     ax.plot([rx1, brk_x + 0.3], [py + 8.4, py + 8.4], color=CORAL_MID, linestyle=":", linewidth=0.55, zorder=3.2)
     ax.plot(
@@ -1165,8 +1098,7 @@ def _draw_docker_validator_stage(ax) -> None:
     ax.plot([sbx, sbx + 2.0], [sby, sby], color=CHARCOAL, linewidth=0.8, zorder=4)
     ax.plot([sbx, sbx], [sby, sby + 1.8], color=CHARCOAL, linewidth=0.8, zorder=4)
 
-    # Verification checklist pill inside container (plain user-readable outcomes)
-    _soft_card(ax, px, dy + 1.1, pw, 9.5, fc="white", ec=SAGE_MID, lw=0.55, r=0.45, zorder=2.5)
+    _soft_card(ax, px, dy + 1.1, pw, 9.5, fc="white", ec=HAIRLINE, lw=0.52, r=0.18, zorder=2.5)
     checks = [
         ("Expected +6.00 mV = GUI & Batch (+6.00 mV)", dy + 8.3),
         ("Null control: 0.00 mV when windows overlap", dy + 5.7),
@@ -1178,12 +1110,12 @@ def _draw_docker_validator_stage(ax) -> None:
 
 
 def _draw_gui_review_stage(ax) -> None:
-    """Draw Stage 3 (Right) of Panel C: 1-click researcher approval in Help > Review Plugin Drafts."""
-    _arrow(ax, (66.8, 15.6), (69.8, 15.6), color=SAGE, lw=0.85)
-    ax.text(68.3, 17.3, "report", fontsize=3.9, fontstyle="italic", color=SAGE, ha="center")
+    """Draw Stage 3 (Right) of Panel C on pure white."""
+    _arrow(ax, (66.8, 15.6), (69.8, 15.6), color=CHARCOAL, lw=0.80)
+    ax.text(68.3, 17.3, "report", fontsize=3.9, fontstyle="italic", color=MUTED, ha="center")
 
     rx, ry, rw, rh = 70.1, 9.4, 28.5, 20.2
-    _soft_card(ax, rx, ry, rw, rh, fc="white", ec=CHARCOAL, lw=0.75, r=0.55, zorder=2.5)
+    _soft_card(ax, rx, ry, rw, rh, fc="white", ec=CHARCOAL, lw=0.65, r=0.22, zorder=2.5)
     ax.text(
         rx + 1.2,
         ry + rh - 2.0,
@@ -1195,7 +1127,6 @@ def _draw_gui_review_stage(ax) -> None:
         zorder=4,
     )
 
-    # Dialog tabs: Definition | Source | Validation (active)
     tab_specs = [
         (rx + 1.1, 8.2, "Definition", False),
         (rx + 9.5, 7.2, "Source", False),
@@ -1208,27 +1139,27 @@ def _draw_gui_review_stage(ax) -> None:
                 (tx_i, ty),
                 tw_i,
                 2.2,
-                facecolor="white" if act else SURFACE,
-                edgecolor=HAIRLINE,
+                facecolor="white",
+                edgecolor=CHARCOAL if act else HAIRLINE,
                 linewidth=0.55,
                 zorder=3.0,
             )
         )
         if act:
-            ax.plot([tx_i, tx_i + tw_i], [ty + 2.2, ty + 2.2], color=SAGE, linewidth=1.3, zorder=3.5)
+            ax.plot([tx_i, tx_i + tw_i], [ty + 2.2, ty + 2.2], color=INK, linewidth=1.2, zorder=3.5)
         ax.text(
             tx_i + tw_i / 2.0,
             ty + 1.1,
             tlbl,
             fontsize=4.05,
             fontweight="bold" if act else "normal",
-            color=SAGE if act else MUTED,
+            color=INK if act else MUTED,
             ha="center",
             va="center",
             zorder=4,
         )
 
-    _soft_card(ax, rx + 1.1, ry + 4.8, rw - 2.2, 9.8, fc=PANEL_MIST, ec=HAIRLINE, lw=0.5, r=0.35, zorder=2.8)
+    _soft_card(ax, rx + 1.1, ry + 4.8, rw - 2.2, 9.8, fc="white", ec=HAIRLINE, lw=0.50, r=0.18, zorder=2.8)
     ax.text(
         rx + 1.9,
         ry + 12.4,
@@ -1257,45 +1188,43 @@ def _draw_gui_review_stage(ax) -> None:
         va="center",
     )
 
-    # Install Reviewed Revision button
-    _soft_card(ax, rx + 3.8, ry + 1.0, rw - 7.6, 2.8, fc=SLATE_SOFT, ec=SLATE, lw=0.7, r=0.4, zorder=3.2)
+    _soft_card(ax, rx + 3.8, ry + 1.0, rw - 7.6, 2.8, fc="white", ec=CHARCOAL, lw=0.60, r=0.18, zorder=3.2)
     ax.text(
         rx + rw / 2.0,
         ry + 2.4,
         "Install Reviewed Revision",
         fontsize=4.35,
         fontweight="bold",
-        color=SLATE,
+        color=INK,
         ha="center",
         va="center",
         zorder=4,
     )
     _draw_cursor_pointer(ax, rx + rw - 4.7, ry + 1.5, scale=0.72, zorder=6)
 
-    # Ready in Analyser & Batch
-    _arrow(ax, (rx + rw / 2.0, ry + 0.8), (rx + rw / 2.0, 6.8), color=OCHRE, lw=0.8)
-    _soft_card(ax, rx + 1.1, 2.8, rw - 2.2, 3.8, fc=OCHRE_SOFT, ec=OCHRE, lw=0.65, r=0.45, zorder=2.8)
-    _draw_vector_check(ax, rx + 2.0, 4.7, color=OCHRE, lw=0.85)
+    _arrow(ax, (rx + rw / 2.0, ry + 0.8), (rx + rw / 2.0, 6.8), color=CHARCOAL, lw=0.75)
+    _soft_card(ax, rx + 1.1, 2.8, rw - 2.2, 3.8, fc="white", ec="#94A3B8", lw=0.55, r=0.18, zorder=2.8)
+    _draw_vector_check(ax, rx + 2.0, 4.7, color=SAGE, lw=0.85)
     ax.text(
         rx + 3.3,
         4.7,
         "Live in Analyser tab & Batch (A, B)",
         fontsize=4.05,
         fontweight="bold",
-        color=OCHRE,
+        color=INK,
         va="center",
         zorder=4,
     )
 
 
 def draw_panel_c_mcp_workflow(ax) -> None:
-    """Draw Panel C: user-facing natural-language MCP drafting, automated synthetic validation, and GUI review."""
+    """Draw Panel C on pure white without pastel outer container."""
     ax.set_xlim(*PANEL_1_1_XLIM)
     ax.set_ylim(*PANEL_1_1_C_YLIM)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    _soft_card(ax, 0.2, 0.8, 99.6, 33.4, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
+    _soft_card(ax, 0.2, 0.8, 99.6, 33.4, fc="white", ec="#CBD5E1", lw=0.60, r=0.25, zorder=0.5, clip_on=False)
     ax.text(
         1.6,
         31.9,
@@ -1312,13 +1241,13 @@ def draw_panel_c_mcp_workflow(ax) -> None:
 
 
 def draw_panel_b_lifecycle(ax) -> None:
-    """Draw Panel B: illustrated end-to-end interactive and headless batch execution lifecycle."""
+    """Draw Panel B on pure white without pastel outer container."""
     ax.set_xlim(*PANEL_1_1_XLIM)
     ax.set_ylim(*PANEL_1_1_B_YLIM)
     ax.set_aspect("equal")
     ax.axis("off")
 
-    _soft_card(ax, 0.2, 0.6, 99.6, 38.2, fc=PANEL_MIST, ec="#E3E9F0", lw=0.6, r=1.0, zorder=0.5, clip_on=False)
+    _soft_card(ax, 0.2, 0.6, 99.6, 38.2, fc="white", ec="#CBD5E1", lw=0.60, r=0.25, zorder=0.5, clip_on=False)
 
     ax.text(
         1.6,

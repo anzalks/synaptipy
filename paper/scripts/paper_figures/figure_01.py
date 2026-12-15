@@ -125,7 +125,8 @@ def _callout_badge(
     soft: str,
     fs: float = 5.8,
 ) -> None:
-    """Overlay a clean editorial callout badge with pointer arrow in axes-fraction coordinates."""
+    """Overlay a clean white-backed editorial callout label with crisp charcoal pointer arrow (no pastel pills)."""
+    del color, soft
     ax.annotate(
         text,
         xy=xy_target,
@@ -134,16 +135,17 @@ def _callout_badge(
         textcoords="axes fraction",
         fontsize=fs,
         fontweight="bold",
-        color=color,
+        color=INK,
         ha="center",
         va="center",
         bbox={
-            "boxstyle": "round,pad=0.26,rounding_size=0.35",
-            "facecolor": soft,
-            "edgecolor": color,
-            "linewidth": 0.75,
+            "boxstyle": "square,pad=0.20",
+            "facecolor": "#FFFFFF",
+            "edgecolor": "#94A3B8",
+            "linewidth": 0.55,
+            "alpha": 0.95,
         },
-        arrowprops={"arrowstyle": "-|>", "color": color, "lw": 0.85, "shrinkA": 2, "shrinkB": 3},
+        arrowprops={"arrowstyle": "-|>", "color": INK, "lw": 0.80, "shrinkA": 2, "shrinkB": 3},
         zorder=8,
     )
 
@@ -484,7 +486,7 @@ def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
         transform=loupe.transAxes,
         fontsize=5.0,
         fontweight="bold",
-        color=CORAL,
+        color=INK,
         ha="right",
         va="top",
     )
@@ -493,8 +495,8 @@ def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
     loupe.set_yticks([])
     for sp in loupe.spines.values():
         sp.set_visible(True)
-        sp.set_edgecolor(CORAL)
-        sp.set_linewidth(0.85)
+        sp.set_edgecolor("#475569")
+        sp.set_linewidth(0.75)
 
 
 def build_figure_01() -> None:
