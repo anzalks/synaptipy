@@ -1253,20 +1253,12 @@ def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     n_sweeps = len(cmp_df)
     n_cells = int(cmp_df["cell_id"].nunique()) if "cell_id" in cmp_df.columns and not cmp_df.empty else 0
     md += (
-        f"\n*Pooled sweep-level Pearson r and cell-averaged Pearson r_cell with two-sided cell-level p_cell "
-        f"(df = N - 2) are reported across up to n = {n_sweeps} suprathreshold Long Square sweeps nested within "
-        f"N = {n_cells} mouse visual cortex cells (VISp, N = 5; VISpl, N = 1; 200 kHz [N = 4] or 50 kHz [N = 2]; "
-        f"3-11 sweeps/cell; cell-cluster 95% bias CIs and Spearman rho are reported in the Statistical Table). "
-        f"Bias = mean signed difference (SynaptiPy minus benchmark, per-sweep means). RM-LoA = repeated-measures "
-        f"95% Bland-Altman limits of agreement accounting for between- and within-cell variance components "
-        f"(Bland and Altman, 2007). SynaptiPy: BatchAnalysisEngine spike_detection (5 kHz 4-pole Butterworth "
-        f"peak-detection filter, -20 mV peak threshold, 2 ms refractory period; 9.9 kHz 4-pole zero-phase Bessel "
-        f"onset filter with sub-sample interpolation at dV/dt = 20 V/s; 0.1 ms moving-average smoothing on "
-        f"unfiltered central differences for max/min dV/dt). eFEL: BlueBrain eFEL (v5.7.24, DerivativeThreshold "
-        f"20 V/s, interp_step = max(dt, 0.02 ms), stimulus-window firing rate via Spikecount_stimint). IPFX: Allen "
-        f"IPFX SpikeFeatureExtractor (v2.1.2, 9.9 kHz 4-pole zero-phase Bessel filter, dV/dt >= 20 V/s detection "
-        f"with 5%-of-upstroke threshold refinement). Superscript letters refer to the Statistical Table. "
-        f"N/A = insufficient independent cells (N < 3) or no direct benchmark equivalent.*"
+        f"\n*Pooled sweep Pearson r and cell-averaged Pearson r_cell with two-sided p_cell (df = N - 2) "
+        f"across up to n = {n_sweeps} depolarising sweeps nested within N = {n_cells} cells (95% bias "
+        f"confidence intervals and Spearman rho in the Statistical Table). Bias: mean signed difference "
+        f"(SynaptiPy minus reference). RM-LoA: repeated-measures 95% Bland-Altman limits of agreement "
+        f"(Bland and Altman, 2007). Superscripts refer to the Statistical Table. N/A indicates N < 3 cells "
+        f"or no equivalent output.*"
     )
     return md
 
@@ -1306,16 +1298,10 @@ def make_table2_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     n_sweeps = len(cmp_df)
     n_cells = int(cmp_df["cell_id"].nunique()) if "cell_id" in cmp_df.columns and not cmp_df.empty else 0
     md += (
-        f"\n*Pooled sweep-level Pearson r and cell-averaged Pearson r_cell with two-sided cell-level p_cell "
-        f"(df = N - 2) are reported across n = {n_sweeps} hyperpolarising Long Square sweeps nested within "
-        f"N = {n_cells} mouse visual cortex cells (VISp, N = 5; VISpl, N = 1; 4-11 sweeps/cell; cell-cluster 95% "
-        f"bias CIs and Spearman rho are reported in the Statistical Table). RM-LoA = repeated-measures 95% "
-        f"Bland-Altman limits of agreement (Bland and Altman, 2007). Steady-State Rin compares SynaptiPy terminal "
-        f"20% step-window deflection (rin_steady_state_mohm, 0.5 ms step-onset Rs blanking) against eFEL "
-        f"ohmic_input_resistance_vb_ssse (IPFX subthresh_features provides only peak trough deflection and is "
-        f"marked N/A). Peak Rin compares SynaptiPy maximum step-window deflection (rin_peak_mohm, 0.5 ms step-onset "
-        f"Rs blanking) against IPFX voltage_deflection('min') (eFEL provides only steady-state Rin and is marked "
-        f"N/A). Superscript letters refer to the Statistical Table.*"
+        f"\n*Statistics and abbreviations as in Table 2-1 across n = {n_sweeps} hyperpolarising sweeps nested "
+        f"within N = {n_cells} cells. Steady-state input resistance compares terminal-20% step deflection "
+        f"against eFEL (not reported by IPFX, N/A). Peak input resistance compares maximum hyperpolarising "
+        f"deflection against IPFX (not reported by eFEL, N/A). Superscripts refer to the Statistical Table.*"
     )
     return md
 
