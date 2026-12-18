@@ -1294,7 +1294,8 @@ def make_table2_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
         ("Sag percentage (%)", "syn_sag_pct", "efel_sag_pct", "ipfx_sag_pct", "%"),
     ]
     md = (
-        "**Table 2: Comparison of subthreshold passive measurements on hyperpolarising steps across SynaptiPy, IPFX and eFEL.**\n\n"
+        "**Table 2: Comparison of subthreshold passive measurements on hyperpolarising steps "
+        "across SynaptiPy, IPFX and eFEL.**\n\n"
         "| Metric | Valid (*N*, *n*) | "
         "SynaptiPy vs IPFX (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs IPFX | RM-LoA vs IPFX | "
         "SynaptiPy vs eFEL (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs eFEL | RM-LoA vs eFEL |\n"
@@ -1343,7 +1344,7 @@ def make_table3_md() -> str:
     import synaptipy
     from synaptipy.infrastructure.file_readers.format_support import _VALIDATED
 
-    ver = getattr(synaptipy, "__version__", "0.1.11")
+    ver = getattr(synaptipy, "__version__", "0.1.12")
     n_exts = len(_VALIDATED)
     rows = [
         (
@@ -1354,15 +1355,19 @@ def make_table3_md() -> str:
                 "trial exclusion and cross-file trace averaging "
                 "(current- & voltage-clamp, extracellular and 1-D optical)"
             ),
-            "In-GUI, CLI and parallel file/sweep headless `BatchAnalysisEngine` from saved parameter presets",
+            (
+                "In-GUI, CLI, Qt-free Python/MCP headless runtime and parallel file/sweep "
+                "`BatchAnalysisEngine` from saved parameter presets"
+            ),
             (
                 f"Validated across {n_exts} extensions (`.abf`, HEKA `.dat`/`.pul` series-split, `.wcp`, `.edr`, "
-                "`.axgx`/`.axgd`, `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, `.pkl`/`.pickle`, NWB v1 protocol-split, "
-                "NWB v2 `icephys`/`ophys` and `.csv`/`.tsv`/`.asc`/`.txt`), plus remaining Neo formats; "
+                "`.axgx`/`.axgd`, `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, opt-in `.pkl`/`.pickle`, "
+                "NWB v1 protocol-split, NWB v2 `icephys`/`ophys` and `.csv`/`.tsv`/`.asc`/`.txt`), "
+                "plus remaining Neo formats; "
                 "exports CSV, XLSX, Prism tables and validated NWB 2.x"
             ),
             (
-                "Single `@AnalysisRegistry` function drives GUI controls, trace overlays and headless batch "
+                "Single opt-in `@AnalysisRegistry` function drives GUI controls, trace overlays and headless batch/MCP "
                 "(includes `miniML` and `SpikeInterface` plugins); optional local plain-language plugin drafting "
                 "with offline synthetic-trace test and in-app code review"
             ),
@@ -1475,7 +1480,7 @@ def make_table3_md() -> str:
     for r in rows:
         md += "| " + " | ".join(r) + " |\n"
     md += (
-        "\n***Batch Processing** distinguishes in-GUI multi-file runs from headless CLI or Python execution "
+        "\n***Batch Processing** distinguishes in-GUI multi-file runs from headless CLI, Python or MCP execution "
         "using GUI-saved settings. **Multi-Format Loading & NWB 2.x Export** denotes direct reading of at least "
         "two vendor formats or archival standards without external conversion; all listed packages export tabular "
         "or text summaries, and the column additionally notes standardised NWB 2.x export. "

@@ -1842,8 +1842,8 @@ def _draw_center_column(
     ax.text(
         50.3,
         6.15,
-        "+ Automated Batch",
-        fontsize=3.6 * fs,
+        "+ Headless Batch & MCP",
+        fontsize=3.5 * fs,
         fontstyle="italic",
         color=MUTED,
         ha="center",
@@ -2060,8 +2060,8 @@ def _draw_right_column(
     ax.text(
         74.0,
         34.1,
-        "parameter preset  (GUI = Batch)",
-        fontsize=3.95 * fs,
+        "parameter preset  (GUI = Headless)",
+        fontsize=3.85 * fs,
         fontstyle="italic",
         color=MUTED,
         ha="left",
@@ -2077,14 +2077,31 @@ def _draw_right_column(
     _card(ax, x0, 2.6, w, 25.4, fc="white", ec="#94A3B8", lw=0.65, r=0.25, zorder=1, clip_on=False)
     ax.text(
         x0 + w / 2.0,
-        25.6,
-        "Automated Batch & Export",
-        fontsize=6.0 * fs,
+        26.1,
+        "Headless Batch & Export",
+        fontsize=5.95 * fs,
         fontweight="bold",
         color=INK,
         ha="center",
         va="center",
     )
+    for rx_tag, rw_tag, r_lbl in (
+        (66.8, 9.2, "Batch CLI"),
+        (77.1, 9.8, "Python API"),
+        (88.0, 9.6, "Local MCP"),
+    ):
+        _card(ax, rx_tag, 22.45, rw_tag, 1.65, fc="white", ec=HAIRLINE, lw=0.45, r=0.14, zorder=2.8)
+        ax.text(
+            rx_tag + rw_tag / 2.0,
+            23.27,
+            r_lbl,
+            fontsize=3.25 * fs,
+            fontweight="bold",
+            color=CHARCOAL,
+            ha="center",
+            va="center",
+            zorder=3.6,
+        )
 
     for k, off in enumerate((1.1, 0.55, 0.0)):
         _card(

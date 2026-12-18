@@ -89,7 +89,9 @@ def verify_live_architecture_contract() -> None:
         plots=[{"type": "interactive_region", "data": ["t0", "t1"]}],
     )
     def _rms_kernel(data: np.ndarray, time_arr: np.ndarray, sampling_rate: float, **params) -> Dict[str, Any]:
-        seg = data[(time_arr >= float(params.get("t0", 0.0))) & (time_arr <= float(params.get("t1", 0.05)))]
+        seg = np.asarray(data, dtype=float)[
+            (time_arr >= float(params.get("t0", 0.0))) & (time_arr <= float(params.get("t1", 0.05)))
+        ]
         if seg.size == 0:
             return {"rms_mv": float("nan")}
         trend = np.linspace(seg[0], seg[-1], seg.size) if params.get("mode") == "linear" else float(np.mean(seg))
@@ -126,6 +128,24 @@ def verify_live_architecture_contract() -> None:
     batch_val = float(batch_df.loc[17, "rms_mv"])
     if abs(gui_val - batch_val) > 1e-12:
         raise AssertionError(f"Parity check failed: GUI={gui_val} vs Batch={batch_val}")
+
+    from synaptipy.application.headless.workspace import HeadlessWorkspace
+
+    ws = HeadlessWorkspace(allowed_roots=[abf_path.parent], require_explicit_plugin_trust=False)
+    rec_info = ws.open_recording(abf_path)
+    ch_id = next(iter(rec.channels.keys()))
+    hl_res = ws.run_analysis(
+        rec_info["recording_id"],
+        "rms_noise_supp_check",
+        ch_id,
+        scope="specific_trial",
+        trial_index=17,
+        params=dict(gui_params),
+    )
+    hl_val = float(hl_res["metrics"]["rms_mv"])
+    if abs(gui_val - hl_val) > 1e-12:
+        raise AssertionError(f"HeadlessWorkspace parity check failed: GUI={gui_val} vs Headless={hl_val}")
+    ws.close_all()
 
     tab.close()
     app.processEvents()
@@ -669,7 +689,7 @@ def _draw_plugin_stage_b(ax) -> None:
         )
 
     _draw_vector_check(ax, px + 2.2, py + 2.9, color=SAGE, lw=0.85)
-    ax.text(px + 3.5, py + 2.9, "Written once in Python", fontsize=4.1, color=CHARCOAL, va="center")
+    ax.text(px + 3.5, py + 2.9, "Written once · opt-in enabled", fontsize=3.95, color=CHARCOAL, va="center")
 
 
 def _draw_saved_settings_stage_b(ax) -> None:
@@ -820,15 +840,23 @@ def _draw_parallel_modes_stage_b(ax) -> None:
     ax.plot([sbx, sbx + 1.9], [sby, sby], color=CHARCOAL, linewidth=0.75, zorder=4)
     ax.plot([sbx, sbx], [sby, sby + 1.7], color=CHARCOAL, linewidth=0.75, zorder=4)
 
-    # --- Bottom branch: Automated batch -> Summary table & NWB ---
+    # --- Bottom branch: Headless batch, CLI & MCP -> Summary table & NWB ---
     bx, by, bw, bh = 54.2, 3.2, 44.0, 13.0
     _soft_card(ax, bx, by, bw, bh, fc="white", ec=CHARCOAL, lw=0.60, r=0.22, zorder=2.0)
-    ax.text(bx + 1.4, by + bh - 1.85, "Automated batch", fontsize=5.15, fontweight="bold", color=INK, va="center")
+    ax.text(
+        bx + 1.4,
+        by + bh - 1.85,
+        "Headless batch, CLI & MCP",
+        fontsize=5.0,
+        fontweight="bold",
+        color=INK,
+        va="center",
+    )
     ax.text(
         bx + bw - 1.4,
         by + bh - 1.85,
-        "multi-file run & export",
-        fontsize=4.05,
+        "Qt-free runtime & export",
+        fontsize=4.0,
         fontstyle="italic",
         color=MUTED,
         ha="right",
@@ -999,8 +1027,8 @@ def _draw_mcp_draft_stage(ax) -> None:
     ax.text(
         15.55,
         5.15,
-        "1-time MCP setup: synaptipy-mcp",
-        fontsize=3.7,
+        "synaptipy-mcp: headless analysis & drafting",
+        fontsize=3.5,
         family="monospace",
         color=CHARCOAL,
         ha="center",
@@ -1185,8 +1213,8 @@ def _draw_gui_review_stage(ax) -> None:
     ax.text(
         rx + 3.3,
         4.7,
-        "Ready in Interactive GUI & Batch (A, B)",
-        fontsize=4.0,
+        "Opt-in active in GUI, Batch & MCP (A, B)",
+        fontsize=3.85,
         fontweight="bold",
         color=INK,
         va="center",
@@ -1229,7 +1257,7 @@ def draw_panel_b_lifecycle(ax) -> None:
     ax.text(
         1.8,
         33.6,
-        "Same plugin runs in interactive GUI and automated batch",
+        "Same plugin runs in interactive GUI and Qt-free headless workflows",
         fontsize=7.0,
         fontweight="bold",
         color=INK,
