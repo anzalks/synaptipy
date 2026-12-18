@@ -689,7 +689,7 @@ def _draw_plugin_stage_b(ax) -> None:
         )
 
     _draw_vector_check(ax, px + 2.2, py + 2.9, color=SAGE, lw=0.85)
-    ax.text(px + 3.5, py + 2.9, "Written once · opt-in enabled", fontsize=3.95, color=CHARCOAL, va="center")
+    ax.text(px + 3.5, py + 2.9, "Written once · user-enabled", fontsize=3.95, color=CHARCOAL, va="center")
 
 
 def _draw_saved_settings_stage_b(ax) -> None:
@@ -855,7 +855,7 @@ def _draw_parallel_modes_stage_b(ax) -> None:
     ax.text(
         bx + bw - 1.4,
         by + bh - 1.85,
-        "Qt-free runtime & export",
+        "scripts & automated export",
         fontsize=4.0,
         fontstyle="italic",
         color=MUTED,
@@ -1213,7 +1213,7 @@ def _draw_gui_review_stage(ax) -> None:
     ax.text(
         rx + 3.3,
         4.7,
-        "Opt-in active in GUI, Batch & MCP (A, B)",
+        "Enabled in GUI, Batch & MCP (A, B)",
         fontsize=3.85,
         fontweight="bold",
         color=INK,
@@ -1257,7 +1257,7 @@ def draw_panel_b_lifecycle(ax) -> None:
     ax.text(
         1.8,
         33.6,
-        "Same plugin runs in interactive GUI and Qt-free headless workflows",
+        "Same plugin runs in the GUI and in headless workflows",
         fontsize=7.0,
         fontweight="bold",
         color=INK,

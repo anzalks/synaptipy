@@ -4132,9 +4132,7 @@ def characterize_detected_events(  # noqa: C901
             win_ends_s.append(float(time[max(on_idx, end_idx)]))
             if include_overlays:
                 ref_ext_arr = (
-                    ref_curve[fit_idx_arr]
-                    if ref_curve is not None
-                    else np.full(len(fit_idx_arr), bl_val, dtype=float)
+                    ref_curve[fit_idx_arr] if ref_curve is not None else np.full(len(fit_idx_arr), bl_val, dtype=float)
                 )
                 sub_int_pos = len(int_y_list)
                 int_x_list.append(ft_seg)

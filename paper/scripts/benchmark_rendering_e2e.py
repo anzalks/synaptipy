@@ -114,7 +114,7 @@ def _make_sync_painter(graphics_view):
     return _paint
 
 
-def _child_raw_rendering(mode: str) -> None:
+def _child_raw_rendering(mode: str) -> None:  # noqa: C901
     """Run the raw pyqtgraph rendering benchmark in-process. Print JSON."""
     _nap_token = _disable_macos_app_nap()  # noqa: F841
     use_opengl = mode.startswith("opengl")
@@ -147,7 +147,6 @@ def _child_raw_rendering(mode: str) -> None:
     app = QApplication.instance() or QApplication(sys.argv)
 
     from synaptipy.application.gui.explorer.plot_canvas import ExplorerPlotCanvas
-    from synaptipy.core.data_model import Channel, Recording
     from synaptipy.infrastructure.file_readers import NeoAdapter
 
     adapter = NeoAdapter()
@@ -238,7 +237,7 @@ def _child_raw_rendering(mode: str) -> None:
 # ===========================================================================
 
 
-def _child_e2e(mode: str) -> None:
+def _child_e2e(mode: str) -> None:  # noqa: C901
     """Boot the full MainWindow, load ABF, time _update_plot(). Print JSON."""
     _nap_token = _disable_macos_app_nap()  # noqa: F841
     use_opengl = mode.startswith("opengl")

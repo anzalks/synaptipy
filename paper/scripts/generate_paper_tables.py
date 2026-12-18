@@ -1356,22 +1356,23 @@ def make_table3_md() -> str:
                 "(current- & voltage-clamp, extracellular and 1-D optical)"
             ),
             (
-                "In-GUI, CLI, Qt-free Python/MCP headless runtime and parallel file/sweep "
+                "In-GUI, CLI, headless Python/MCP and parallel file/sweep "
                 "`BatchAnalysisEngine` from saved parameter presets"
             ),
             (
                 f"Validated across {n_exts} extensions (`.abf`, HEKA `.dat`/`.pul` series-split, `.wcp`, `.edr`, "
-                "`.axgx`/`.axgd`, `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, opt-in `.pkl`/`.pickle`, "
+                "`.axgx`/`.axgd`, `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, user-enabled `.pkl`/`.pickle`, "
                 "NWB v1 protocol-split, NWB v2 `icephys`/`ophys` and `.csv`/`.tsv`/`.asc`/`.txt`), "
                 "plus remaining Neo formats; "
                 "exports CSV, XLSX, Prism tables and validated NWB 2.x"
             ),
             (
-                "Single opt-in `@AnalysisRegistry` function drives GUI controls, trace overlays and headless batch/MCP "
-                "(includes `miniML` and `SpikeInterface` plugins); optional local plain-language plugin drafting "
+                "Single user-enabled `@AnalysisRegistry` function drives GUI controls, trace overlays "
+                "and headless batch/MCP (includes `miniML` and `SpikeInterface` plugins); "
+                "optional local plain-language plugin drafting "
                 "with offline synthetic-trace test and in-app code review"
             ),
-            "Windows, macOS (`arm64`/`x86_64`), Linux (`pip` and standalone installers)",
+            "Windows, macOS (`arm64`/`x86_64`), Linux (`pip` and standalone installers bundling GUI, CLI and MCP)",
         ),
         (
             "**Clampfit (`pCLAMP 11.2`)**",
