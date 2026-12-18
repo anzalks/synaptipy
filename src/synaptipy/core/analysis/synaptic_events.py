@@ -3022,6 +3022,7 @@ def _build_full_event_fit_curve(  # noqa: C901
     bi_params: Optional[Tuple[float, float, float, float]] = None,
     y_rise_obs: Optional[np.ndarray] = None,
     y_dec_obs: Optional[np.ndarray] = None,
+    include_overlays: bool = True,
 ) -> Tuple[List[float], List[float], float, Optional[np.ndarray], Optional[np.ndarray], float, float]:
     """Assemble C1-smooth sigmoidal-foot rising + rounded-crest decaying curve capped at ``<= 1.001 * amp``."""
     nan = float("nan")
@@ -3169,6 +3170,8 @@ def _build_full_event_fit_curve(  # noqa: C901
         y_pos_full = y_dec_pos
 
     y_pos_full = np.clip(y_pos_full, 0.0, amp_ceiling)
+    if not include_overlays:
+        return ([], [], fit_amp_pos, full_idx, y_pos_full, rem_tail_auc_ms, refined_tau_d)
     base_seg = ref_curve[full_idx] if ref_curve is not None else np.full(len(full_idx), bl_val, dtype=float)
     fit_abs = (base_seg - y_pos_full) if is_neg else (base_seg + y_pos_full)
     return (
@@ -3258,11 +3261,16 @@ def _clamp_state_to_live_envelope(
     rem_ms = float(g_new[-1] * td_rem) if (len(g_new) > 0 and int(ext_idx[-1]) == len(time) - 1) else 0.0
     new_auc = float(np.trapezoid(g_new, t_seg) * 1000.0 + rem_ms)
     new_chg = (-new_auc if is_neg else new_auc) / 1000.0
-    new_list = fit_abs.tolist()
 
     p_fit_pos = state.get("fit_list_pos")
     p_int_pos = state.get("int_list_pos")
     p_ev_k = int(state["ev_k"])
+    need_list = (
+        (p_fit_pos is not None and 0 <= p_fit_pos < len(fit_vals_list))
+        or (p_int_pos is not None and 0 <= p_int_pos < len(int_y_list))
+        or bool(reconstructed_map and p_ev_k in reconstructed_map)
+    )
+    new_list = fit_abs.tolist() if need_list else []
     if p_fit_pos is not None and 0 <= p_fit_pos < len(fit_vals_list):
         fit_vals_list[p_fit_pos] = new_list
     if p_int_pos is not None and 0 <= p_int_pos < len(int_y_list):
@@ -3322,11 +3330,16 @@ def _pull_live_baseline_and_prior_fit_to_trough(
     rem_ms = float(g_new[-1] * td_rem) if (len(g_new) > 0 and int(ext_idx[-1]) == len(time) - 1) else 0.0
     new_auc = float(np.trapezoid(g_new, t_seg) * 1000.0 + rem_ms)
     new_chg = (-new_auc if is_neg else new_auc) / 1000.0
-    new_list = fit_abs.tolist()
 
     p_fit_pos = prev_state.get("fit_list_pos")
     p_int_pos = prev_state.get("int_list_pos")
     p_ev_k = int(prev_state["ev_k"])
+    need_list = (
+        (p_fit_pos is not None and 0 <= p_fit_pos < len(fit_vals_list))
+        or (p_int_pos is not None and 0 <= p_int_pos < len(int_y_list))
+        or bool(reconstructed_map and p_ev_k in reconstructed_map)
+    )
+    new_list = fit_abs.tolist() if need_list else []
     if p_fit_pos is not None and 0 <= p_fit_pos < len(fit_vals_list):
         fit_vals_list[p_fit_pos] = new_list
     if p_int_pos is not None and 0 <= p_int_pos < len(int_y_list):
@@ -3746,25 +3759,29 @@ class _LiveExtrapSynchronizer:
         }
         self.history_states.append(self.prev_state)
 
-    def finalize(self) -> None:
+    def finalize(self, include_overlays: bool = True) -> None:
         n_data = len(self.data)
         self._advance_unclaimed_spikes_before(n_data)
         if self.seg_cursor < n_data:
             self.cont_bl[self.seg_cursor :] = self.live_bl[self.seg_cursor :]
-        seg_bx, seg_by = _build_extrapolated_baseline_segments(
-            self.data,
-            self.time,
-            self.fs,
-            self.idx_arr,
-            self.v_rest,
-            self.is_neg,
-            self.bundle["baseline_curves"],
-            self.event_sp_ov,
-            self.excl_arr,
-        )
         self.bundle["continuous_baseline"] = self.cont_bl
-        self.bundle["_baseline_curve_x"] = seg_bx
-        self.bundle["_baseline_curve_y"] = seg_by
+        if include_overlays:
+            seg_bx, seg_by = _build_extrapolated_baseline_segments(
+                self.data,
+                self.time,
+                self.fs,
+                self.idx_arr,
+                self.v_rest,
+                self.is_neg,
+                self.bundle["baseline_curves"],
+                self.event_sp_ov,
+                self.excl_arr,
+            )
+            self.bundle["_baseline_curve_x"] = seg_bx
+            self.bundle["_baseline_curve_y"] = seg_by
+        else:
+            self.bundle["_baseline_curve_x"] = None
+            self.bundle["_baseline_curve_y"] = None
 
 
 def characterize_detected_events(  # noqa: C901
@@ -3784,6 +3801,7 @@ def characterize_detected_events(  # noqa: C901
     extend_to_baseline: bool = False,
     reconstructed_map: Optional[Dict[int, Dict[str, Any]]] = None,
     baseline_bundle: Optional[Dict[str, Any]] = None,
+    include_overlays: bool = True,
 ) -> Dict[str, Any]:
     """Compute complete per-event kinetics, AUCs, and Matplotlib Orange overlay segments.
 
@@ -3891,17 +3909,22 @@ def characterize_detected_events(  # noqa: C901
         if reconstructed_map and k in reconstructed_map:
             rec = reconstructed_map[k]
             st_s, st_to_pk = _resolve_event_stim_onset(k, float(rec["peak_time_s"]), stim_arr, paired_stim)
-            fit_pos_k = len(fit_vals_list)
-            fit_times_list.append(rec["fit_times"])
-            fit_vals_list.append(rec["fit_values"])
+            fit_pos_k: Optional[int] = None
             int_pos_k: Optional[int] = None
-            if len(rec["fit_times"]) >= 2:
-                int_pos_k = len(int_y_list)
+            if include_overlays:
+                fit_pos_k = len(fit_vals_list)
+                fit_times_list.append(rec["fit_times"])
+                fit_vals_list.append(rec["fit_values"])
+                if len(rec["fit_times"]) >= 2:
+                    int_pos_k = len(int_y_list)
+                    win_starts_s.append(float(rec["fit_times"][0]))
+                    win_ends_s.append(float(rec["fit_times"][-1]))
+                    int_x_list.append(rec["fit_times"])
+                    int_y_list.append(rec["fit_values"])
+                    int_base_list.append(rec["base_values"])
+            elif len(rec["fit_times"]) >= 2:
                 win_starts_s.append(float(rec["fit_times"][0]))
                 win_ends_s.append(float(rec["fit_times"][-1]))
-                int_x_list.append(rec["fit_times"])
-                int_y_list.append(rec["fit_values"])
-                int_base_list.append(rec["base_values"])
             ev_times.append(float(rec["peak_time_s"]))
             ev_peaks.append(float(rec["peak_value"]))
             ev_baselines.append(float(rec["baseline"]))
@@ -4078,11 +4101,12 @@ def characterize_detected_events(  # noqa: C901
             bi_params=bi_p,
             y_rise_obs=(y_rise if (use_nonlinear_fits or n_ev <= 200) else None),
             y_dec_obs=(y_dec if use_nonlinear_fits else None),
+            include_overlays=include_overlays,
         )
         if np.isfinite(refined_td) and refined_td > 0.0:
             tau_curve = float(refined_td)
         sub_fit_pos: Optional[int] = None
-        if ft_seg:
+        if include_overlays and ft_seg:
             sub_fit_pos = len(fit_vals_list)
             fit_times_list.append(ft_seg)
             fit_vals_list.append(fv_seg)
@@ -4101,18 +4125,21 @@ def characterize_detected_events(  # noqa: C901
         sub_int_pos: Optional[int] = None
         if extend_to_baseline and fit_idx_arr is not None and fit_ypos_arr is not None and len(fit_idx_arr) >= 2:
             t_ext_arr = time[fit_idx_arr]
-            ref_ext_arr = (
-                ref_curve[fit_idx_arr] if ref_curve is not None else np.full(len(fit_idx_arr), bl_val, dtype=float)
-            )
             auc_pos_ms = float(np.trapezoid(fit_ypos_arr, t_ext_arr) * 1000.0 + rem_tail_ms)
             signed_charge_s = (-auc_pos_ms if is_neg else auc_pos_ms) / 1000.0
             end_t = float(t_ext_arr[-1])
-            sub_int_pos = len(int_y_list)
             win_starts_s.append(float(time[min(on_idx, end_idx)]))
             win_ends_s.append(float(time[max(on_idx, end_idx)]))
-            int_x_list.append(ft_seg)
-            int_y_list.append(fv_seg)
-            int_base_list.append(ref_ext_arr.tolist())
+            if include_overlays:
+                ref_ext_arr = (
+                    ref_curve[fit_idx_arr]
+                    if ref_curve is not None
+                    else np.full(len(fit_idx_arr), bl_val, dtype=float)
+                )
+                sub_int_pos = len(int_y_list)
+                int_x_list.append(ft_seg)
+                int_y_list.append(fv_seg)
+                int_base_list.append(ref_ext_arr.tolist())
         else:
             s_i = min(on_idx, end_idx)
             e_i = max(s_i + 1, min(n_data - 1, end_idx))
@@ -4125,9 +4152,10 @@ def characterize_detected_events(  # noqa: C901
                 auc_pos_ms = float(np.trapezoid(np.maximum(0.0, seg_y_pos), seg_t) * 1000.0)
                 win_starts_s.append(float(seg_t[0]))
                 win_ends_s.append(float(seg_t[-1]))
-                int_x_list.append(seg_t.tolist())
-                int_y_list.append(seg_raw.tolist())
-                int_base_list.append(seg_ref.tolist())
+                if include_overlays:
+                    int_x_list.append(seg_t.tolist())
+                    int_y_list.append(seg_raw.tolist())
+                    int_base_list.append(seg_ref.tolist())
             else:
                 signed_charge_s, auc_pos_ms = 0.0, 0.0
 
@@ -4157,7 +4185,7 @@ def characterize_detected_events(  # noqa: C901
             )
 
     if sync_engine.active:
-        sync_engine.finalize()
+        sync_engine.finalize(include_overlays=include_overlays)
 
     m_rise, sd_rise = _finite_mean_sd(ev_rise_ms)
     m_trise, sd_trise = _finite_mean_sd(ev_tau_rise_ms)
@@ -5942,6 +5970,7 @@ def run_event_detection_threshold_wrapper(
         )
     bl_bundle["_removal_mode"] = sp_mode
     local_baselines = bl_bundle["local_baselines"]
+    include_ov = not bool(kwargs.get("_skip_plot_overlays", False))
     char = characterize_detected_events(
         data=work_data,
         time=time,
@@ -5956,19 +5985,29 @@ def run_event_detection_threshold_wrapper(
         extend_to_baseline=extend_bl,
         reconstructed_map=rec_map,
         baseline_bundle=bl_bundle,
+        include_overlays=include_ov,
     )
-    blanked_ov = build_blanked_spike_overlays(
-        work_data,
-        time,
-        spike_eps if ignore_sp else None,
-        rec_map,
-        sampling_rate=sampling_rate,
-        polarity=direction,
-        spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
-        stim_onsets_s=stim_arr,
-        baseline_bundle=bl_bundle,
-        removal_mode=sp_mode,
-        event_onsets_s=char["arrays"]["event_onset_times_s"],
+    blanked_ov = (
+        build_blanked_spike_overlays(
+            work_data,
+            time,
+            spike_eps if ignore_sp else None,
+            rec_map,
+            sampling_rate=sampling_rate,
+            polarity=direction,
+            spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
+            stim_onsets_s=stim_arr,
+            baseline_bundle=bl_bundle,
+            removal_mode=sp_mode,
+            event_onsets_s=char["arrays"]["event_onset_times_s"],
+        )
+        if include_ov
+        else {
+            "_blanked_spike_x": None,
+            "_blanked_spike_y": None,
+            "_blanked_spike_base": None,
+            "_blanked_spike_spans": [],
+        }
     )
 
     event_charges = (
@@ -6641,6 +6680,7 @@ def run_event_detection_template_wrapper(
             exclusion_mask=combined_mask,
         )
     bl_bundle["_removal_mode"] = sp_mode
+    include_ov = not bool(kwargs.get("_skip_plot_overlays", False))
     char = characterize_detected_events(
         data=work_data,
         time=time,
@@ -6655,19 +6695,29 @@ def run_event_detection_template_wrapper(
         extend_to_baseline=extend_bl,
         reconstructed_map=rec_map,
         baseline_bundle=bl_bundle,
+        include_overlays=include_ov,
     )
-    blanked_ov = build_blanked_spike_overlays(
-        work_data,
-        time,
-        spike_eps if ignore_sp else None,
-        rec_map,
-        sampling_rate=sampling_rate,
-        polarity=direction,
-        spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
-        stim_onsets_s=stim_arr,
-        baseline_bundle=bl_bundle,
-        removal_mode=sp_mode,
-        event_onsets_s=char["arrays"]["event_onset_times_s"],
+    blanked_ov = (
+        build_blanked_spike_overlays(
+            work_data,
+            time,
+            spike_eps if ignore_sp else None,
+            rec_map,
+            sampling_rate=sampling_rate,
+            polarity=direction,
+            spike_cutoff=float(kwargs.get("spike_cutoff", -20.0)),
+            stim_onsets_s=stim_arr,
+            baseline_bundle=bl_bundle,
+            removal_mode=sp_mode,
+            event_onsets_s=char["arrays"]["event_onset_times_s"],
+        )
+        if include_ov
+        else {
+            "_blanked_spike_x": None,
+            "_blanked_spike_y": None,
+            "_blanked_spike_base": None,
+            "_blanked_spike_spans": [],
+        }
     )
     meas_tr = char["summary"]["mean_tau_rise_ms"]
     meas_td = char["summary"]["mean_tau_decay_ms"]

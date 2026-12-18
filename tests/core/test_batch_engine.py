@@ -1272,3 +1272,25 @@ class TestBatchAllAnalysisTypes:
         # All expected must be registered
         missing_from_registry = expected_analyses - registered
         assert not missing_from_registry, f"Expected analyses not registered: {missing_from_registry}"
+
+    def test_batch_event_detection_skips_gui_overlays_with_exact_metric_parity(self):
+        """Batch event detection strips GUI-only overlay curves while matching direct scalar metrics."""
+        fs = 10000.0
+        t = np.arange(0, 1.0, 1.0 / fs)
+        trace = np.zeros_like(t)
+        for onset in (0.2, 0.5, 0.8):
+            dt_ev = np.maximum(0.0, t - onset)
+            mask = t >= onset
+            trace[mask] -= 45.0 * (1.0 - np.exp(-dt_ev[mask] / 0.0015)) * np.exp(-dt_ev[mask] / 0.012)
+
+        params = {"threshold": 15.0, "direction": "negative", "refractory_period": 0.005}
+        direct = AnalysisRegistry.execute("event_detection_threshold", trace, t, fs, **params)
+        direct_payload = {**direct.metrics, **direct.plot_payload}
+        assert "_event_fit_times" in direct_payload and len(direct_payload["_event_fit_times"]) == 3
+
+        df = self._run_batch_single("event_detection_threshold", "first_trial", params, [trace], units="pA")
+        assert len(df) == 1
+        for gui_key in BatchAnalysisEngine._GUI_ONLY_OVERLAY_KEYS:
+            assert gui_key not in df.columns
+        for metric_key in ("event_count", "mean_amplitude", "mean_tau_rise_ms", "mean_tau_decay_ms", "mean_auc"):
+            assert float(df.iloc[0][metric_key]) == pytest.approx(float(direct.metrics[metric_key]), abs=1e-12)

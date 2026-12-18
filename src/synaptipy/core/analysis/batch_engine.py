@@ -296,6 +296,16 @@ def _ensure_worker_registry_loaded(require_explicit_trust: bool = True) -> None:
     _WORKER_PLUGINS_LOADED = True
 
 
+def _inject_batch_overlay_skip(analysis_func: Optional[Callable], params_dict: Dict[str, Any]) -> None:
+    """Signal built-in core analyses to omit multi-megabyte GUI plot-overlay curve lists during batch runs."""
+    if analysis_func is None or "_skip_plot_overlays" in params_dict:
+        return
+    if getattr(analysis_func, "__module__", "").startswith("synaptipy.core.analysis.") and _func_accepts_var_kw(
+        analysis_func
+    ):
+        params_dict["_skip_plot_overlays"] = True
+
+
 def _func_accepts_var_kw(func: Callable) -> bool:
     """Return True if *func* accepts arbitrary ``**kwargs``."""
     try:
@@ -931,6 +941,26 @@ class BatchAnalysisEngine:
         }
     )
 
+    _GUI_ONLY_OVERLAY_KEYS: frozenset = frozenset(
+        {
+            "_cleaned_trace_bundle",
+            "_artifact_cleaned_trace",
+            "_event_fit_times",
+            "_event_fit_values",
+            "_event_int_x",
+            "_event_int_y",
+            "_event_int_base",
+            "_ppr_fit_times",
+            "_ppr_fit_values",
+            "_baseline_curve_x",
+            "_baseline_curve_y",
+            "_blanked_spike_x",
+            "_blanked_spike_y",
+            "_blanked_spike_base",
+            "_result_obj",
+        }
+    )
+
     @staticmethod
     def _sanitise_result_for_export(result: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -947,14 +977,15 @@ class BatchAnalysisEngine:
         2. All other non-scalar values are summarised as strings and the raw
            object moved to a ``_``-prefixed key (existing behaviour).
         3. Human-readable aliases are added for cryptic algorithm names.
-        4. Private ``_``-prefixed keys are left untouched.
+        4. Transient GUI-only plot-curve overlay buffers are stripped so
+           multi-worker IPC and batch DataFrames stay compact.
 
         Returns:
             Cleaned result dict (modified in-place for efficiency).
         """
         raw_arrays: Dict[str, Any] = result.get("_raw_arrays", {})  # may already exist
-        result.pop("_cleaned_trace_bundle", None)
-        result.pop("_artifact_cleaned_trace", None)
+        for transient_key in BatchAnalysisEngine._GUI_ONLY_OVERLAY_KEYS:
+            result.pop(transient_key, None)
         keys_to_add: Dict[str, Any] = {}
 
         for key, value in list(result.items()):
@@ -1682,6 +1713,7 @@ class BatchAnalysisEngine:
             if secondary_key and master_secondary_trace is not None and secondary_key not in clean_params:
                 clean_params[secondary_key] = master_secondary_trace
             _inject_channel_units_param(analysis_func, analysis_name, clean_params, units)
+            _inject_batch_overlay_skip(analysis_func, clean_params)
             meta = {
                 "file_name": "CROSS_FILE_MASTER_AVERAGE",
                 "file_path": f"CROSS_FILE_PROTOCOL_AVERAGE ({len(per_file_traces)} files)",
@@ -2718,6 +2750,7 @@ class BatchAnalysisEngine:
                     p.pop("trial_index", None)
                     p.pop("trial_indices", None)
                     _inject_channel_units_param(analysis_func, analysis_name, p, channel_units)
+                    _inject_batch_overlay_skip(analysis_func, p)
                     if _recording_has_ljp_applied(recording, context) and _func_accepts_var_kw(analysis_func):
                         p.setdefault("_ljp_already_applied", True)
                     if secondary_channel is not None:
@@ -2807,6 +2840,7 @@ class BatchAnalysisEngine:
                         list_params.pop("trial_indices", None)
                         list_params.pop("trial_index", None)
                         _inject_channel_units_param(analysis_func, analysis_name, list_params, channel_units)
+                        _inject_batch_overlay_skip(analysis_func, list_params)
                         _inject_multi_trial_context_params(
                             analysis_func, list_params, recording, channel, selected_trial_indices, context=context
                         )
@@ -2959,6 +2993,7 @@ class BatchAnalysisEngine:
         base_params.pop("trial_index", None)
         base_params.pop("trial_indices", None)
         _inject_channel_units_param(analysis_func, analysis_name, base_params, channel_units)
+        _inject_batch_overlay_skip(analysis_func, base_params)
 
         work_items, prebuilt_rows, max_item_bytes, ens_by_len = _build_sweep_work_items(
             data=data,
