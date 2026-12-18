@@ -5,7 +5,7 @@ Assembles the publication-ready eNeuro two-column Figure 1:
       inputs, SynaptiPy analytical core, and dual-mode GUI/batch execution
       (`figure_01_panel_a.draw_panel_a`).
   (B) Middle-left: Focused live capture of the `Explorer` tab displaying
-      overlaid current-clamp sweeps (`2023_04_11_0021.abf`) and the queued
+      overlaid current-clamp sweeps (`step_current_spiking.abf`) and the queued
       multi-file `Analysis Set`, with editorial callout annotations.
   (C) Middle-right (aspect-matched to B): Focused live capture of the
       `Exporter` tab displaying saved measurements collected across files and
@@ -153,9 +153,9 @@ def _callout_badge(
 
 def _build_exporter_rows(data_dir: Path) -> List[Dict[str, Any]]:
     """Compute real multi-file, multi-module summary rows via BatchAnalysisEngine."""
-    abf_19 = data_dir / "2023_04_11_0019.abf"
-    abf_21 = data_dir / "2023_04_11_0021.abf"
-    abf_22 = data_dir / "2023_04_11_0022.abf"
+    abf_19 = data_dir / "passive_step_current.abf"
+    abf_21 = data_dir / "step_current_spiking.abf"
+    abf_22 = data_dir / "optical_evoked_multichannel.abf"
 
     engine = BatchAnalysisEngine(max_workers=1)
     stamp = "14:30:00"
@@ -285,8 +285,8 @@ def _trim_explorer_chrome(explorer_tab) -> None:
 
 def _capture_explorer_panel(app: QApplication, win: MainWindow, data_dir: Path) -> np.ndarray:
     """Capture Panel B: cropped Explorer view showing overlaid sweeps, bold grand average, and right sidebar."""
-    abf_19 = data_dir / "2023_04_11_0019.abf"
-    abf_21 = data_dir / "2023_04_11_0021.abf"
+    abf_19 = data_dir / "passive_step_current.abf"
+    abf_21 = data_dir / "step_current_spiking.abf"
     file_list = [p for p in sorted(data_dir.glob("*")) if p.suffix.lower() in {".abf", ".wcp"}]
     idx_21 = file_list.index(abf_21)
 
@@ -439,7 +439,7 @@ def _style_image_panel(ax, img: np.ndarray, aspect_mode: str = "equal") -> None:
 
 def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
     """Draw a crisp vector Single-AP Landmark Zoom Loupe inside the open post-step space of Panel D."""
-    rec = NeoAdapter().read_recording(data_dir / "2023_04_11_0021.abf")
+    rec = NeoAdapter().read_recording(data_dir / "step_current_spiking.abf")
     ch = next(iter(rec.channels.values()))
     t_ap, v_ap, _, lm = _extract_upsampled_real_ap(
         ch.get_relative_time_vector(SPIKING_SWEEP_0BASED), ch.get_data(SPIKING_SWEEP_0BASED)

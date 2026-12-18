@@ -469,7 +469,7 @@ class TestParallelDeterminism:
     def test_single_file_sweep_parallel_matches_sequential_exactly(self):
         """Single-file multi-sweep run with parallelize_sweeps=True must match sequential bit-for-bit."""
         repo_root = Path(__file__).resolve().parents[2]
-        sample_abf = repo_root / "examples" / "data" / "2023_04_11_0021.abf"
+        sample_abf = repo_root / "examples" / "data" / "step_current_spiking.abf"
         assert sample_abf.is_file()
 
         pipeline = [
@@ -520,7 +520,7 @@ class TestParallelDeterminism:
         from synaptipy.application.cli.main import main as cli_main
 
         repo_root = Path(__file__).resolve().parents[2]
-        sample_abf = repo_root / "examples" / "data" / "2023_04_11_0021.abf"
+        sample_abf = repo_root / "examples" / "data" / "step_current_spiking.abf"
         pipe_json = tmp_path / "pipeline.json"
         pipe_json.write_text(
             json.dumps(
@@ -576,7 +576,7 @@ class TestParallelDeterminism:
         import shutil
 
         repo_root = Path(__file__).resolve().parents[2]
-        sample_abf = repo_root / "examples" / "data" / "2023_04_11_0021.abf"
+        sample_abf = repo_root / "examples" / "data" / "step_current_spiking.abf"
         assert sample_abf.is_file()
 
         f1 = tmp_path / "cell_a.abf"

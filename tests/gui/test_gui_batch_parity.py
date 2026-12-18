@@ -539,12 +539,12 @@ def test_channel_units_and_ljp_parity_across_microvolt_and_current_channels(qtbo
     np.testing.assert_allclose(pairs_rin["rin_mohm"][0], pairs_rin["rin_mohm"][1], rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.skipif(not (DATA_DIR / "2023_04_11_0021.abf").exists(), reason="Example ABF file not available")
+@pytest.mark.skipif(not (DATA_DIR / "step_current_spiking.abf").exists(), reason="Example ABF file not available")
 def test_real_abf_preprocessing_plus_spike_detection_gui_vs_batch_parity(qtbot):
     """Real cortical ABF recording (Trial 18) with lowpass preprocessing matches between GUI and Batch."""
     from synaptipy.infrastructure.file_readers import NeoAdapter
 
-    abf_path = DATA_DIR / "2023_04_11_0021.abf"
+    abf_path = DATA_DIR / "step_current_spiking.abf"
     rec = NeoAdapter().read_recording(abf_path)
     trial_idx = 17  # 1-based Trial 18
 

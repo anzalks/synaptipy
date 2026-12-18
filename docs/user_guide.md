@@ -182,11 +182,11 @@ A set of example recordings may be downloaded automatically for testing purposes
 
    | File | Format | Description |
    |------|--------|-------------|
-   | `2023_04_11_0018.abf` | ABF v2 | Whole-cell current-clamp, step protocol |
-   | `2023_04_11_0019.abf` | ABF v2 | Whole-cell current-clamp, ramp protocol |
-   | `2023_04_11_0021.abf` | ABF v2 | Voltage-clamp, IV curve |
-   | `2023_04_11_0022.abf` | ABF v2 | Optogenetic stimulation protocol |
-   | `240326_003.wcp` | WinWCP | WinWCP current-clamp recording |
+   | `rmp_gap_free.abf` | ABF v2 | Whole-cell current-clamp, 60 s gap-free resting membrane potential |
+   | `passive_step_current.abf` | ABF v2 | Whole-cell current-clamp, 5-trial hyperpolarizing step (`-20 pA`) |
+   | `step_current_spiking.abf` | ABF v2 | Whole-cell current-clamp, 20-trial step current evoking action potentials |
+   | `optical_evoked_multichannel.abf` | ABF v2 | Four-channel optogenetic stimulation protocol (`IN0`, `FrameTTL`, `Photodiode`, `Field`) |
+   | `voltage_clamp_trials.wcp` | WinWCP | Whole-cell voltage-clamp recording (`Im0` in `pA`, 42 trials) |
 
 3. Upon completion, the banner closes and the first ABF file is opened in
    the **Explorer Tab**.

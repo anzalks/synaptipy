@@ -157,18 +157,26 @@ def build_archive(output_path: Path, archive_prefix: str = "SynaptiPy_Extended_D
     return count
 
 
+BINARY_HEADER_EXTENSIONS = {".abf", ".wcp"}
+BINARY_FORBIDDEN_TOKENS = FORBIDDEN_TOKENS + ("anzal_upi", "anzal", "20230411")
+
+
 def verify_archive(output_path: Path) -> list[str]:
-    """Scan all text entries in *output_path* for residual identifying tokens."""
+    """Scan text entries and binary recording headers in *output_path* for residual identifying tokens."""
     leaks: list[str] = []
     with zipfile.ZipFile(output_path, "r") as zf:
         for info in zf.infolist():
             suffix = Path(info.filename).suffix.lower()
-            if suffix not in TEXT_EXTENSIONS:
-                continue
-            text = zf.read(info.filename).decode("utf-8", errors="ignore").lower()
-            for token in FORBIDDEN_TOKENS:
-                if token in text:
-                    leaks.append(f"{info.filename}: contains '{token}'")
+            if suffix in TEXT_EXTENSIONS:
+                text = zf.read(info.filename).decode("utf-8", errors="ignore").lower()
+                for token in FORBIDDEN_TOKENS:
+                    if token in text:
+                        leaks.append(f"{info.filename}: contains '{token}'")
+            elif suffix in BINARY_HEADER_EXTENSIONS:
+                hdr_text = zf.read(info.filename)[:16384].decode("latin1", errors="ignore").lower()
+                for token in BINARY_FORBIDDEN_TOKENS:
+                    if token in hdr_text:
+                        leaks.append(f"{info.filename} (binary header): contains '{token}'")
     return leaks
 
 

@@ -5,10 +5,10 @@ Reproducible firsthand workflow audit for PatchView (patchview 0.3.7, official P
 Runs under PatchView's native `MPLBACKEND=QtCairo` backend without Matplotlib monkey-patching.
 
 Canonical files tested (shared across all four softwares):
-  1. examples/data/2023_04_11_0021.abf          (20 sweeps, 500 ms @ 20 kHz; 0-based Sweep 17 / Sweep18)
-  2. examples/data/240326_003.wcp               (42 sweeps, voltage-clamp Im0)
+  1. examples/data/step_current_spiking.abf          (20 sweeps, 500 ms @ 20 kHz; 0-based Sweep 17 / Sweep18)
+  2. examples/data/voltage_clamp_trials.wcp               (42 sweeps, voltage-clamp Im0)
   3. paper/data/allen_cache/cell_323865917.nwb  (Allen Cell Types VISp NWB v1 from paper/data_manifest.json)
-  4. /tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb (NWB 2.x control export)
+  4. /tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb (NWB 2.x control export)
 """
 
 import json
@@ -35,10 +35,10 @@ OUT_DIR = ROOT / "paper" / "metadata" / "alternative_options_workflow_audit"
 SHOT_DIR = OUT_DIR / "screenshots"
 SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
-ABF_FILE = ROOT / "examples" / "data" / "2023_04_11_0021.abf"
-WCP_FILE = ROOT / "examples" / "data" / "240326_003.wcp"
+ABF_FILE = ROOT / "examples" / "data" / "step_current_spiking.abf"
+WCP_FILE = ROOT / "examples" / "data" / "voltage_clamp_trials.wcp"
 NWB_FILE = ROOT / "paper" / "data" / "allen_cache" / "cell_323865917.nwb"
-NWB2_FILE = Path("/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb")
+NWB2_FILE = Path("/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb")
 
 # Consistent spiking sweep across all softwares: 0-based Sweep 17 (1-based Sweep18 / Trial 18)
 SPIKING_SWEEP_0BASED = 17

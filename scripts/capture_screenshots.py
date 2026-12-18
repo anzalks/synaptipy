@@ -14,12 +14,12 @@ Each run:
 
 Example data used
 -----------------
-- ``2023_04_11_0021.abf`` -- single-channel current-clamp, 20 trials, 500 ms,
+- ``step_current_spiking.abf`` -- single-channel current-clamp, 20 trials, 500 ms,
   action potentials; used for spike analysis, excitability, phase plane.
-- ``2023_04_11_0022.abf`` -- four channels (IN0, FrameTTL, Photodiode, Field),
+- ``optical_evoked_multichannel.abf`` -- four channels (IN0, FrameTTL, Photodiode, Field),
   3 trials, 17.1 s; used for evoked-response (optogenetics) and synaptic-event
   screenshots.
-- ``240326_003.wcp``      -- single-channel voltage-clamp (Im0, pA), 42 trials,
+- ``voltage_clamp_trials.wcp`` -- single-channel voltage-clamp (Im0, pA), 42 trials,
   981.7 ms; used for intrinsic-property screenshots (Rin, tau, capacitance,
   I-V curve, baseline RMP).
 
@@ -61,10 +61,10 @@ _WINDOW_W = 1280
 _WINDOW_H = 800
 
 # Paths to example recordings bundled with the repository.
-_ABF19 = _EXAMPLES_DATA / "2023_04_11_0019.abf"  # current-clamp, -20 pA hyperpolarising step
-_ABF21 = _EXAMPLES_DATA / "2023_04_11_0021.abf"  # current-clamp, action potentials
-_ABF22 = _EXAMPLES_DATA / "2023_04_11_0022.abf"  # multichannel, optogenetics
-_WCP03 = _EXAMPLES_DATA / "240326_003.wcp"  # voltage-clamp, intrinsic properties
+_ABF19 = _EXAMPLES_DATA / "passive_step_current.abf"  # current-clamp, -20 pA hyperpolarising step
+_ABF21 = _EXAMPLES_DATA / "step_current_spiking.abf"  # current-clamp, action potentials
+_ABF22 = _EXAMPLES_DATA / "optical_evoked_multichannel.abf"  # multichannel, optogenetics
+_WCP03 = _EXAMPLES_DATA / "voltage_clamp_trials.wcp"  # voltage-clamp, intrinsic properties
 
 # Chan IDs as returned by NeoAdapter (numeric string keys, zero-indexed):
 #   ABF21: '0' = IN0 (mV)
@@ -1855,28 +1855,28 @@ def _capture_exporter_workflows(window: Any, output_dir: Path) -> List[str]:
     sample_rows = [
         {
             "analysis_type": "Baseline (RMP)",
-            "source_file_name": "2023_04_11_0019.abf",
+            "source_file_name": "passive_step_current.abf",
             "data_source_used": "Average (All Trials)",
             "metrics": {"rmp_mv": -65.28, "rmp_std": 0.14},
             "value": "-65.28 mV",
         },
         {
             "analysis_type": "Input Resistance",
-            "source_file_name": "2023_04_11_0019.abf",
+            "source_file_name": "passive_step_current.abf",
             "data_source_used": "Average (All Trials)",
             "metrics": {"rin_mohm": 103.98, "conductance_us": 0.00962},
             "value": "103.98 MOhm",
         },
         {
             "analysis_type": "Spike Detection",
-            "source_file_name": "2023_04_11_0021.abf",
+            "source_file_name": "step_current_spiking.abf",
             "data_source_used": "Trial 18",
             "metrics": {"spike_count": 11, "mean_freq_hz": 44.85, "ap_threshold_mean": -46.82},
             "value": "11 spikes (44.85 Hz)",
         },
         {
             "analysis_type": "Excitability (F-I)",
-            "source_file_name": "2023_04_11_0021.abf",
+            "source_file_name": "step_current_spiking.abf",
             "data_source_used": "Channel Set (20 sweeps)",
             "metrics": {"rheobase_pa": 70.0, "fi_slope": 0.281, "fi_r_squared": 0.880},
             "value": "0.281 Hz/pA (Rheobase 70 pA)",
@@ -1889,7 +1889,7 @@ def _capture_exporter_workflows(window: Any, output_dir: Path) -> List[str]:
     window.tab_widget.setCurrentIndex(2)
     exporter.update_state()
     if exporter.nwb_output_path_edit is not None:
-        exporter.nwb_output_path_edit.setText("~/Exports/2023_04_11_0021_session.nwb")
+        exporter.nwb_output_path_edit.setText("~/Exports/step_current_spiking_session.nwb")
     exporter.sub_tab_widget.setCurrentIndex(0)
     _pump(10)
     _grab(window, output_dir / "exporter_tab.png")
@@ -2153,15 +2153,15 @@ def _capture_support_and_session_dialogs(window: Any, output_dir: Path) -> List[
 
     sess_rows = [
         {
-            "source_label": "Cell_01 (2023_04_11_0019.abf)",
+            "source_label": "Cell_01 (passive_step_current.abf)",
             "metrics": {"rin_mohm": 103.98, "tau_ms": 47.71, "rmp_mv": -65.28},
         },
         {
-            "source_label": "Cell_02 (2023_04_11_0021.abf)",
+            "source_label": "Cell_02 (step_current_spiking.abf)",
             "metrics": {"rin_mohm": 131.24, "tau_ms": 38.40, "rmp_mv": -66.15},
         },
         {
-            "source_label": "Cell_03 (2023_04_11_0022.abf)",
+            "source_label": "Cell_03 (optical_evoked_multichannel.abf)",
             "metrics": {"rin_mohm": 118.60, "tau_ms": 42.15, "rmp_mv": -65.72},
         },
     ]

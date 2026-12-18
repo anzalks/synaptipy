@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (  # noqa: E402 - offscreen environment must prece
 from synaptipy.application.gui.main_window import MainWindow  # noqa: E402 - offscreen environment must be set first
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_ABF21 = _PROJECT_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+_ABF21 = _PROJECT_ROOT / "examples" / "data" / "step_current_spiking.abf"
 _OUTPUT_DIR = _PROJECT_ROOT / "docs" / "tutorial"
 
 global_vg = None

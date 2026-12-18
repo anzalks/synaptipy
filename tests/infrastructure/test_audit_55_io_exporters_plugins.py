@@ -587,7 +587,7 @@ class TestPluginsNotebookHelpAndToolingE1E2E4:
         assert len(ppr_res["metrics"]["_window_starts_s"]) == 2
         assert len(stp_res["metrics"]["_window_starts_s"]) == 3
 
-        rec = Recording(source_file=PROJECT_ROOT / "examples" / "data" / "2023_04_11_0022.abf")
+        rec = Recording(source_file=PROJECT_ROOT / "examples" / "data" / "optical_evoked_multichannel.abf")
         rec.sampling_rate = fs
         rec.duration = 0.6
         rec.channels = {

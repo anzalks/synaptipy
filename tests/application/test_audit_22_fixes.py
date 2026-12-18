@@ -344,7 +344,7 @@ def test_sci01_lazy_nwb_preserves_coalesced_sweeps_and_stimulus_command_waveform
         rec_eager.close()
         rec_lazy.close()
 
-    abf_0021 = _REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+    abf_0021 = _REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
     if abf_0021.is_file():
         abf_eager = adapter.read_recording(abf_0021, lazy=False)
         abf_lazy = adapter.read_recording(abf_0021, lazy=True)
@@ -704,3 +704,44 @@ def test_con03_datacache_invalidates_modified_virtual_protocol_paths(tmp_path):
         assert cache.get(virtual_key) is None
     finally:
         DataCache.reset_instance()
+
+
+def test_example_data_protocol_filenames_and_scrubbed_headers(tmp_path):
+    """Example recordings use protocol-descriptive names and zero identifying/date header metadata."""
+    import re
+    import struct
+
+    from synaptipy.application.gui import welcome_screen as ws_mod
+
+    expected_files = [
+        "rmp_gap_free.abf",
+        "passive_step_current.abf",
+        "step_current_spiking.abf",
+        "optical_evoked_multichannel.abf",
+        "voltage_clamp_trials.wcp",
+    ]
+    assert ws_mod._DEMO_FILES == expected_files
+
+    data_dir = _REPO_ROOT / "examples" / "data"
+    actual = sorted(p.name for p in data_dir.iterdir() if not p.name.startswith("."))
+    assert actual == sorted(expected_files)
+
+    for fname in expected_files:
+        assert not re.search(r"\d{4}", fname), f"Unexpected numeric date/index in {fname}"
+        raw = (data_dir / fname).read_bytes()
+        hdr = raw[:16384].lower()
+        assert b"anzal" not in hdr
+        assert b"20230411" not in hdr
+        assert b"26/03/2024" not in hdr
+        if fname.endswith(".abf"):
+            u_date, u_time = struct.unpack_from("<II", raw, 16)
+            assert u_date == 20000101
+            assert u_time == 0
+
+    downloader = ws_mod.DemoDataDownloader()
+    dest = tmp_path / "demo_copy"
+    dest.mkdir()
+    first_abf, err = downloader._download_all(dest)
+    assert err is None
+    assert first_abf == dest / "rmp_gap_free.abf"
+    assert all((dest / f).is_file() for f in expected_files)

@@ -2,7 +2,7 @@
 
 Every electrophysiological waveform, curve fit, derivative trajectory, and
 measurement landmark in Figure 1A is computed mathematically from real
-patch-clamp recordings (`examples/data/2023_04_11_0021.abf`) or biophysical
+patch-clamp recordings (`examples/data/step_current_spiking.abf`) or biophysical
 differential equations paired with SciPy filtering and least-squares fitting:
   - Multi-Modality Inputs (left): organic pear-shaped pyramidal neuron with
     whole-cell micropipette and 470 nm optical fiber; staggered dual-column
@@ -70,8 +70,8 @@ OCHRE_SOFT = "#FBF3E3"
 
 
 def _load_real_cortical_recording() -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Load canonical cortical whole-cell current-clamp sweeps from 2023_04_11_0021.abf."""
-    abf_path = REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+    """Load canonical cortical whole-cell current-clamp sweeps from step_current_spiking.abf."""
+    abf_path = REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
     rec = NeoAdapter().read_recording(abf_path)
     ch = next(iter(rec.channels.values()))
     t_s = ch.get_relative_time_vector(17)

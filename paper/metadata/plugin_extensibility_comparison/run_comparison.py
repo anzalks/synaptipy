@@ -5,11 +5,11 @@
 1. Counts non-comment, non-docstring, non-blank lines of code (LOC) and explicit
    GUI/Qt widget boilerplate lines across the SynaptiPy, SanPy, and Spyke Viewer
    implementations of the identical 3-parameter ``window_deflection_auc`` analysis.
-2. Executes the SynaptiPy plugin on ``examples/data/2023_04_11_0021.abf`` Trial 18
+2. Executes the SynaptiPy plugin on ``examples/data/step_current_spiking.abf`` Trial 18
    (0-based Sweep 17) both directly and via ``BatchAnalysisEngine``.
 3. When ``/tmp/alternative_options_audit/sanpy_py313_env`` is available, executes
    both SanPy classes (``windowDeflectionUserAnalysis`` and ``windowDeflectionGuiPlugin``)
-   on the same ``2023_04_11_0021.abf`` Sweep 17 and asserts numerical parity.
+   on the same ``step_current_spiking.abf`` Sweep 17 and asserts numerical parity.
 4. Writes ``comparison_results.json`` in this directory.
 """
 
@@ -197,7 +197,7 @@ def run_sanpy_verification(abf_path: Path) -> dict:
 
 
 def main() -> None:
-    abf_path = _REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+    abf_path = _REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
     code_metrics = {
         "synaptipy": analyze_source_metrics(_DIR / "synaptipy_window_auc_plugin.py"),
         "sanpy": analyze_source_metrics(_DIR / "sanpy_window_auc_plugin.py"),
@@ -207,7 +207,7 @@ def main() -> None:
     san_out = run_sanpy_verification(abf_path)
 
     summary = {
-        "canonical_recording": "examples/data/2023_04_11_0021.abf (Trial 18 / 0-based Sweep 17)",
+        "canonical_recording": "examples/data/step_current_spiking.abf (Trial 18 / 0-based Sweep 17)",
         "parameters": {"baseline_end_s": 0.04, "window_start_s": 0.05, "window_end_s": 0.45},
         "code_metrics": code_metrics,
         "synaptipy_execution": syn_out,

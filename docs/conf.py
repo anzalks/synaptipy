@@ -127,7 +127,7 @@ myst_heading_anchors = 3
 # Suppress false-positive warnings for same-page #anchor links in ToC lists.
 # MyST validates '#anchor' hrefs as cross-document references during parse before
 # heading IDs are assigned; the links are correct in the rendered HTML.
-suppress_warnings = ["myst.xref_missing"]
+suppress_warnings = ["myst.xref_missing", "intersphinx.external"]
 
 # Source suffixes
 source_suffix = {
@@ -136,6 +136,7 @@ source_suffix = {
 }
 
 # Intersphinx mapping
+intersphinx_timeout = 10
 intersphinx_mapping = {
     "python": ("https://docs.python.org/3", None),
     "numpy": ("https://numpy.org/doc/stable/", None),

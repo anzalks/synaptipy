@@ -28,9 +28,9 @@ import pytest
 _REPO_ROOT = pathlib.Path(__file__).parent.parent.parent
 _DATA_DIR = _REPO_ROOT / "examples" / "data"
 
-_ABF_0019 = _DATA_DIR / "2023_04_11_0019.abf"  # passive properties, -20 pA at 200-300 ms
-_ABF_0021 = _DATA_DIR / "2023_04_11_0021.abf"  # firing / I-V curve
-_ABF_0022 = _DATA_DIR / "2023_04_11_0022.abf"  # RMP + Rin, -20 pA at 15.95-16.35 s
+_ABF_0019 = _DATA_DIR / "passive_step_current.abf"  # passive properties, -20 pA at 200-300 ms
+_ABF_0021 = _DATA_DIR / "step_current_spiking.abf"  # firing / I-V curve
+_ABF_0022 = _DATA_DIR / "optical_evoked_multichannel.abf"  # RMP + Rin, -20 pA at 15.95-16.35 s
 
 _MISSING_DATA = not (_ABF_0019.exists() and _ABF_0021.exists() and _ABF_0022.exists())
 _SKIP_REASON = "Example ABF data files not found - skipping golden master tests"
@@ -51,19 +51,19 @@ def neo_adapter():
 
 @pytest.fixture(scope="module")
 def rec_0019(neo_adapter):
-    """Recording from 0019.abf - passive properties file."""
+    """Recording from passive_step_current.abf - passive properties file."""
     return neo_adapter.read_recording(str(_ABF_0019))
 
 
 @pytest.fixture(scope="module")
 def rec_0021(neo_adapter):
-    """Recording from 0021.abf - firing / I-V curve file."""
+    """Recording from step_current_spiking.abf - firing / I-V curve file."""
     return neo_adapter.read_recording(str(_ABF_0021))
 
 
 @pytest.fixture(scope="module")
 def rec_0022(neo_adapter):
-    """Recording from 0022.abf - synaptic / long-protocol file."""
+    """Recording from optical_evoked_multichannel.abf - synaptic / long-protocol file."""
     return neo_adapter.read_recording(str(_ABF_0022))
 
 
@@ -122,7 +122,7 @@ def _make_opto_trace(sampling_rate: float = 10_000.0, duration_s: float = 1.0):
 
 @pytest.mark.skipif(_MISSING_DATA, reason=_SKIP_REASON)
 class TestGoldenMaster0019:
-    """Golden master values for 2023_04_11_0019.abf (passive properties)."""
+    """Golden master values for passive_step_current.abf (passive properties)."""
 
     def test_recording_structure(self, rec_0019):
         """File should have 1 channel and 5 trials, 1 s each."""
@@ -189,7 +189,7 @@ class TestGoldenMaster0019:
 
 @pytest.mark.skipif(_MISSING_DATA, reason=_SKIP_REASON)
 class TestGoldenMaster0022:
-    """Golden master values for 2023_04_11_0022.abf (long synaptic protocol)."""
+    """Golden master values for optical_evoked_multichannel.abf (long synaptic protocol)."""
 
     def test_recording_structure(self, rec_0022):
         """File should have 4 channels and 3 trials."""
@@ -237,7 +237,7 @@ class TestGoldenMaster0022:
 
 @pytest.mark.skipif(_MISSING_DATA, reason=_SKIP_REASON)
 class TestGoldenMaster0021:
-    """Golden master values for 2023_04_11_0021.abf (firing properties)."""
+    """Golden master values for step_current_spiking.abf (firing properties)."""
 
     def test_recording_structure(self, rec_0021):
         """File should have 1 channel and 20 trials, 0.5 s each."""

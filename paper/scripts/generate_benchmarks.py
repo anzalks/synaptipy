@@ -10,9 +10,9 @@ Synaptipy manuscript.  To regenerate the figure::
 
 Two recording types are benchmarked separately:
 
-  Dataset A  2023_04_11_0021.abf  spike_detection, all_trials, threshold=-20 mV
+  Dataset A  step_current_spiking.abf          spike_detection, all_trials, threshold=-20 mV
              Single channel (IN0), 20 trials x 10 000 samples @ 20 kHz (0.5 s/trial).
-  Dataset B  2023_04_11_0022.abf  event_detection_threshold, all_trials,
+  Dataset B  optical_evoked_multichannel.abf   event_detection_threshold, all_trials,
              threshold=2.0 mV.  Four channels, 3 trials x 342 000 samples @ 20 kHz (17.1 s/trial).
 
 10 copies of each file are written to a temporary directory.
@@ -73,8 +73,8 @@ from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E4
 # ---------------------------------------------------------------------------
 # Source recordings and analysis pipelines
 # ---------------------------------------------------------------------------
-_ABF_0021 = _REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
-_ABF_0022 = _REPO_ROOT / "examples" / "data" / "2023_04_11_0022.abf"
+_ABF_0021 = _REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
+_ABF_0022 = _REPO_ROOT / "examples" / "data" / "optical_evoked_multichannel.abf"
 
 # spike_detection on every individual trial (1 channel, 20 trials x 10 000 samples @ 20 kHz)
 _PIPELINE_0021 = [
@@ -237,8 +237,14 @@ def _save_plot(results: list, output_path: Path) -> None:
         return
 
     datasets = list(dict.fromkeys(r["dataset"] for r in results))
-    colors = {"0021 spike_detection": "#1565C0", "0022 event_detection": "#B71C1C"}
-    markers = {"0021 spike_detection": "o", "0022 event_detection": "s"}
+    colors = {
+        "step_current_spiking spike_detection": "#1565C0",
+        "optical_evoked_multichannel event_detection": "#B71C1C",
+    }
+    markers = {
+        "step_current_spiking spike_detection": "o",
+        "optical_evoked_multichannel event_detection": "s",
+    }
     panel_labels = ["A", "B", "C", "D"]
 
     fig, axes = plt.subplots(2, 2, figsize=(12, 9))
@@ -331,11 +337,11 @@ def main(output_dir: Path) -> None:
         print(f"Building {_N_FILES}-file dataset from: {_ABF_0022.name}")
         files_0022 = _build_file_list(_ABF_0022, tmp_path)
 
-        print("\n--- Dataset A: spike detection (0021) ---")
-        all_results += _run_dataset("0021 spike_detection", files_0021, _PIPELINE_0021)
+        print("\n--- Dataset A: spike detection (step_current_spiking) ---")
+        all_results += _run_dataset("step_current_spiking spike_detection", files_0021, _PIPELINE_0021)
 
-        print("\n--- Dataset B: event detection threshold (0022) ---")
-        all_results += _run_dataset("0022 event_detection", files_0022, _PIPELINE_0022)
+        print("\n--- Dataset B: event detection threshold (optical_evoked_multichannel) ---")
+        all_results += _run_dataset("optical_evoked_multichannel event_detection", files_0022, _PIPELINE_0022)
 
     _save_csv(all_results, output_dir / f"benchmark_results_{_OS_TAG}.csv")
     pass

@@ -42,7 +42,7 @@ _OS_TAG = {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform
 
 
 def _get_abf_path() -> Path:
-    target = _REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+    target = _REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
     if target.exists():
         return target
     data_dir = _REPO_ROOT / "examples" / "data"

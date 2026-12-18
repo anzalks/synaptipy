@@ -33,9 +33,9 @@ OUT_DIR = REPO_ROOT / "paper" / "results"
 
 # ── Files to analyse ─────────────────────────────────────────────────────────
 FILES = [
-    DATA_DIR / "2023_04_11_0018.abf",
-    DATA_DIR / "2023_04_11_0019.abf",
-    DATA_DIR / "2023_04_11_0021.abf",
+    DATA_DIR / "rmp_gap_free.abf",
+    DATA_DIR / "passive_step_current.abf",
+    DATA_DIR / "step_current_spiking.abf",
 ]
 
 # ── Pipeline: registered analysis names + their documented params ─────────────

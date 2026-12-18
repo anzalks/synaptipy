@@ -453,7 +453,7 @@ from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
 from synaptipy.core.analysis.passive_properties import calculate_rmp
 
 adapter = NeoAdapter()
-rec = adapter.read_recording(Path('examples/data/2023_04_11_0018.abf'))
+rec = adapter.read_recording(Path('examples/data/rmp_gap_free.abf'))
 ch = list(rec.channels.values())[0]
 v = ch.get_data(0)
 t = ch.get_relative_time_vector(0)

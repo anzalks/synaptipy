@@ -114,7 +114,7 @@ def verify_live_architecture_contract() -> None:
             raise AssertionError(f"Widget synthesis check failed for '{name}': expected {cls.__name__}")
 
     gui_params = tab.param_generator.gather_params()
-    abf_path = REPO_ROOT / "examples" / "data" / "2023_04_11_0021.abf"
+    abf_path = REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
     rec = adapter.read_recording(abf_path)
     ch = next(iter(rec.channels.values()))
     gui_val = _rms_kernel(ch.get_data(17), ch.get_relative_time_vector(17), ch.sampling_rate, **gui_params)["rms_mv"]
@@ -454,8 +454,8 @@ def _bezier_leader(
     zorder: float = 4.5,
 ) -> None:
     """Draw a smooth S-curve connector with a small origin dot and terminal arrowhead."""
-    from matplotlib.path import Path as MplPath
     from matplotlib.patches import PathPatch
+    from matplotlib.path import Path as MplPath
 
     xm = 0.5 * (p0[0] + p1[0])
     verts = [p0, (xm, p0[1]), (xm, p1[1]), (p1[0] - 0.55, p1[1])]

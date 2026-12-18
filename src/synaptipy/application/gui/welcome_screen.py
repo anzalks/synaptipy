@@ -303,11 +303,11 @@ _MAX_DEMO_DOWNLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB per demo recording
 #: All example data files to be downloaded.  The first ``.abf`` entry is
 #: opened automatically in the Explorer Tab once the download completes.
 _DEMO_FILES = [
-    "2023_04_11_0018.abf",
-    "2023_04_11_0019.abf",
-    "2023_04_11_0021.abf",
-    "2023_04_11_0022.abf",
-    "240326_003.wcp",
+    "rmp_gap_free.abf",
+    "passive_step_current.abf",
+    "step_current_spiking.abf",
+    "optical_evoked_multichannel.abf",
+    "voltage_clamp_trials.wcp",
 ]
 
 #: Destination folder inside the user's Documents directory.
@@ -327,6 +327,19 @@ _PLUGIN_FILES = [
 
 #: Destination folder for downloaded example plugins.
 _PLUGIN_DEST_DIR = Path.home() / ".synaptipy" / "plugins"
+
+
+def _get_bundled_demo_dir() -> Optional[Path]:
+    """Return local ``examples/data`` path when running from a checkout or bundled build."""
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "synaptipy" / "examples" / "data")
+    candidates.append(Path(__file__).resolve().parents[4] / "examples" / "data")
+    for cand in candidates:
+        if cand.is_dir() and all((cand / fname).is_file() for fname in _DEMO_FILES):
+            return cand
+    return None
 
 
 class DemoDataDownloader(QtCore.QThread):
@@ -385,23 +398,44 @@ class DemoDataDownloader(QtCore.QThread):
     def _download_all(self, dest_dir: Path) -> tuple:
         """Download every file in :data:`_DEMO_FILES` sequentially.
 
+        Copies from local ``examples/data/`` when available (such as in a
+        repository checkout or pre-bundled archive) before falling back to
+        HTTPS download from :data:`_DEMO_BASE_URL`.
+
         Returns:
             ``(first_abf_path, None)`` on full success, or
             ``(None, error_message)`` on the first failure (partial files
             are cleaned up).
         """
+        bundled_dir = _get_bundled_demo_dir()
         first_abf: Optional[Path] = None
         for idx, fname in enumerate(_DEMO_FILES):
             dest_file = dest_dir / fname
             self.download_progress.emit(idx, len(_DEMO_FILES))
-            err = self._do_download(dest_file, _DEMO_BASE_URL + fname)
-            if err:
-                self._cleanup_partial(dest_dir)
-                return None, err
+            if not self._try_copy_local_demo(bundled_dir, fname, dest_file):
+                err = self._do_download(dest_file, _DEMO_BASE_URL + fname)
+                if err:
+                    self._cleanup_partial(dest_dir)
+                    return None, err
             if first_abf is None and fname.endswith(".abf"):
                 first_abf = dest_file
         self.download_progress.emit(len(_DEMO_FILES), len(_DEMO_FILES))
         return first_abf, None
+
+    @staticmethod
+    def _try_copy_local_demo(bundled_dir: Optional[Path], fname: str, dest_file: Path) -> bool:
+        """Copy *fname* from *bundled_dir* into *dest_file* when available locally."""
+        if bundled_dir is None:
+            return False
+        src = bundled_dir / fname
+        if not src.is_file():
+            return False
+        try:
+            shutil.copy2(src, dest_file)
+            return True
+        except OSError as exc:
+            log.warning("Local demo data copy failed for '%s' (%s); trying HTTPS.", fname, exc)
+            return False
 
     def _cleanup_partial(self, dest_dir: Path) -> None:
         """Remove any partially downloaded demo files."""

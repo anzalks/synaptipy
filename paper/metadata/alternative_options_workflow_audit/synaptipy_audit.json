@@ -13,8 +13,8 @@
     "scipy": "1.18.1"
   },
   "test_files": {
-    "abf": "examples/data/2023_04_11_0021.abf",
-    "wcp": "examples/data/240326_003.wcp",
+    "abf": "examples/data/step_current_spiking.abf",
+    "wcp": "examples/data/voltage_clamp_trials.wcp",
     "nwb": "paper/data/allen_cache/cell_323865917.nwb"
   },
   "tasks": {

@@ -17,10 +17,10 @@
     "pylru": "1.2.1"
   },
   "test_files": {
-    "abf": "examples/data/2023_04_11_0021.abf",
-    "wcp": "examples/data/240326_003.wcp",
+    "abf": "examples/data/step_current_spiking.abf",
+    "wcp": "examples/data/voltage_clamp_trials.wcp",
     "nwb_v1": "paper/data/allen_cache/cell_323865917.nwb",
-    "nwb_v2": "/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb"
+    "nwb_v2": "/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb"
   },
   "tasks": {
     "open_abf_and_overlay": {

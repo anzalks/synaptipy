@@ -1,5 +1,5 @@
 {
-  "canonical_recording": "examples/data/2023_04_11_0021.abf (Trial 18 / 0-based Sweep 17)",
+  "canonical_recording": "examples/data/step_current_spiking.abf (Trial 18 / 0-based Sweep 17)",
   "parameters": {
     "baseline_end_s": 0.04,
     "window_start_s": 0.05,

@@ -3,10 +3,10 @@
 Reproducible firsthand workflow audit for SanPy (sanpy-ephys 0.2.3.post13 [gui]).
 
 Canonical files tested (shared across all four softwares):
-  1. examples/data/2023_04_11_0021.abf          (20 sweeps, 500 ms @ 20 kHz; 0-based Sweep 17 / Trial 18)
-  2. examples/data/240326_003.wcp               (42 sweeps, voltage-clamp Im0)
+  1. examples/data/step_current_spiking.abf          (20 sweeps, 500 ms @ 20 kHz; 0-based Sweep 17 / Trial 18)
+  2. examples/data/voltage_clamp_trials.wcp               (42 sweeps, voltage-clamp Im0)
   3. paper/data/allen_cache/cell_323865917.nwb  (Allen Cell Types VISp NWB v1 from paper/data_manifest.json)
-  4. /tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb (NWB 2.x control export)
+  4. /tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb (NWB 2.x control export)
 """
 
 import json
@@ -32,10 +32,10 @@ OUT_DIR = ROOT / "paper" / "metadata" / "alternative_options_workflow_audit"
 SHOT_DIR = OUT_DIR / "screenshots"
 SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
-ABF_FILE = ROOT / "examples" / "data" / "2023_04_11_0021.abf"
-WCP_FILE = ROOT / "examples" / "data" / "240326_003.wcp"
+ABF_FILE = ROOT / "examples" / "data" / "step_current_spiking.abf"
+WCP_FILE = ROOT / "examples" / "data" / "voltage_clamp_trials.wcp"
 NWB_FILE = ROOT / "paper" / "data" / "allen_cache" / "cell_323865917.nwb"
-NWB2_FILE = Path("/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb")
+NWB2_FILE = Path("/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb")
 
 # Consistent spiking sweep across all softwares: 0-based Sweep 17 (1-based Trial 18 of 20, 11 spikes)
 SPIKING_SWEEP_0BASED = 17
@@ -128,10 +128,10 @@ def run_folder_format_test(app, sanpy_window_cls, test_data_dir: Path, results: 
         f"Registered SanPy fileLoaders: {results['file_loaders_registered']}\n"
         f"Files recognized by SanPy table: {listed_files}\n\n"
         f"Result:\n"
-        f"- 2023_04_11_0021.abf -> Loaded (20 sweeps, 20 kHz, I-Clamp)\n"
-        f"- 240326_003.wcp -> Ignored (no .wcp loader built in)\n"
+        f"- step_current_spiking.abf -> Loaded (20 sweeps, 20 kHz, I-Clamp)\n"
+        f"- voltage_clamp_trials.wcp -> Ignored (no .wcp loader built in)\n"
         f"- cell_323865917.nwb (Allen NWB v1) -> Ignored (no .nwb loader bundled)\n"
-        f"- synaptipy_2023_04_11_0021_export.nwb (NWB 2.x) -> Ignored (requires custom user fileLoader plugin)"
+        f"- synaptipy_step_current_spiking_export.nwb (NWB 2.x) -> Ignored (requires custom user fileLoader plugin)"
     )
     shot4 = render_info_banner(
         win2,
@@ -256,7 +256,7 @@ def main() -> None:
     pump(app, 15)
     num_spikes = dw.ba.numSpikes if dw.ba else 0
 
-    csv_target = Path("/tmp/alternative_options_audit/sanpy_2023_04_11_0021_report.csv")
+    csv_target = Path("/tmp/alternative_options_audit/sanpy_step_current_spiking_report.csv")
     QtWidgets.QFileDialog.getSaveFileName = lambda *a, **k: (str(csv_target), "CSV (*.csv)")
     dw.save(saveCsv=True)
     pump(app, 15)

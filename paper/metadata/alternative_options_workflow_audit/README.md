@@ -38,16 +38,16 @@ bash paper/metadata/alternative_options_workflow_audit/scripts/setup_sandbox_env
 
 ## 2. Canonical Test Recordings Shared Across All Software
 
-Every application was tested against the same three repository recordings used in the paper's workflow video, tutorials, Figure 1B–D, and Allen Institute validation manifest (`paper/data_manifest.json`), plus one NWB 2.x control file exported from `2023_04_11_0021.abf` to distinguish legacy NWB 1.x rejection from NWB 2.x schema assumptions.
+Every application was tested against the same three repository recordings used in the paper's workflow video, tutorials, Figure 1B–D, and Allen Institute validation manifest (`paper/data_manifest.json`), plus one NWB 2.x control file exported from `step_current_spiking.abf` to distinguish legacy NWB 1.x rejection from NWB 2.x schema assumptions.
 
-Whenever an application displays a **single sweep** of `2023_04_11_0021.abf`, **1-based Trial 18 of 20 (0-based Sweep `17`)**—a suprathreshold step evoking 11 action potentials—is used across all tools rather than the `0 pA` baseline first trial.
+Whenever an application displays a **single sweep** of `step_current_spiking.abf`, **1-based Trial 18 of 20 (0-based Sweep `17`)**—a suprathreshold step evoking 11 action potentials—is used across all tools rather than the `0 pA` baseline first trial.
 
 | Format | Repository Path | Recording Protocol & Role in Paper | Sweeps & Sampling |
 | :--- | :--- | :--- | :--- |
-| **Axon ABF2 (`.abf`)** | `examples/data/2023_04_11_0021.abf` | Whole-cell current-clamp step series (`IN0`, `mV`); used in workflow GIF (`scripts/generate_workflow_video.py`), `examples/04_eneuro_demo.py`, and Fig. 1B–D | 20 sweeps, `500 ms`/sweep @ `20 kHz` (`0 pA` on Trial 1; 11 spikes on Trial 18 / 0-based Sweep `17`) |
-| **Strathclyde WinWCP (`.wcp`)** | `examples/data/240326_003.wcp` | Whole-cell voltage-clamp synaptic current series (`Im0`, `pA`); used in `scripts/capture_screenshots.py` | 42 sweeps, `981.7 ms`/sweep |
+| **Axon ABF2 (`.abf`)** | `examples/data/step_current_spiking.abf` | Whole-cell current-clamp step series (`IN0`, `mV`); used in workflow GIF (`scripts/generate_workflow_video.py`), `examples/04_eneuro_demo.py`, and Fig. 1B–D | 20 sweeps, `500 ms`/sweep @ `20 kHz` (`0 pA` on Trial 1; 11 spikes on Trial 18 / 0-based Sweep `17`) |
+| **Strathclyde WinWCP (`.wcp`)** | `examples/data/voltage_clamp_trials.wcp` | Whole-cell voltage-clamp synaptic current series (`Im0`, `pA`); used in `scripts/capture_screenshots.py` | 42 sweeps, `981.7 ms`/sweep |
 | **Allen Cell Types NWB v1 (`.nwb`)** | `paper/data/allen_cache/cell_323865917.nwb` | Mouse `VISp` intracellular validation recording (`cell_id: 323865917` in `paper/data_manifest.json`, NWB `1.0.x` HDF5 layout containing `Long Square`, `Short Square`, and `Ramp` protocols) | 37 total sweeps (`16` `Long Square` step sweeps, `6 s`/sweep, `Voltage` mV + `Current` pA) |
-| **Standard NWB 2.x control (`.nwb`)** | `/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb` | Standard `pynwb` NWB 2.x `CurrentClampSeries` file exported from `2023_04_11_0021.abf` by SynaptiPy `NWBExporter` | 20 sweeps, `500 ms`/sweep @ `20 kHz` |
+| **Standard NWB 2.x control (`.nwb`)** | `/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb` | Standard `pynwb` NWB 2.x `CurrentClampSeries` file exported from `step_current_spiking.abf` by SynaptiPy `NWBExporter` | 20 sweeps, `500 ms`/sweep @ `20 kHz` |
 
 ---
 
@@ -85,17 +85,17 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 
 ### 4.1 SynaptiPy (`v0.1.9`, Python 3.13.18 / PySide6 6.11.3)
 
-#### Step 1: Open `examples/data/2023_04_11_0021.abf` with All 20 Sweeps Overlaid (Tasks 1A & 3)
-- **Action:** Opened `examples/data/2023_04_11_0021.abf` in the **Explorer** tab under default `Plot Mode: Overlay All + Avg`.
-- **Result:** Loaded all 20 sweeps (`20 kHz`, `500 ms`, `IN0` in `mV`) in `521.8 ms`, overlaying the 20 trials aligned to sweep onset (`0..500 ms`) in blue with the ensemble mean trace in black. Both `2023_04_11_0021.abf` and `240326_003.wcp` appear together in the right-hand **File System** browser.
+#### Step 1: Open `examples/data/step_current_spiking.abf` with All 20 Sweeps Overlaid (Tasks 1A & 3)
+- **Action:** Opened `examples/data/step_current_spiking.abf` in the **Explorer** tab under default `Plot Mode: Overlay All + Avg`.
+- **Result:** Loaded all 20 sweeps (`20 kHz`, `500 ms`, `IN0` in `mV`) in `521.8 ms`, overlaying the 20 trials aligned to sweep onset (`0..500 ms`) in blue with the ensemble mean trace in black. Both `step_current_spiking.abf` and `voltage_clamp_trials.wcp` appear together in the right-hand **File System** browser.
 
-![SynaptiPy Step 1 - Opening 2023_04_11_0021.abf with all 20 sweeps and average trace overlaid](screenshots/synaptipy_01_open_abf_overlay.png)
+![SynaptiPy Step 1 - Opening step_current_spiking.abf with all 20 sweeps and average trace overlaid](screenshots/synaptipy_01_open_abf_overlay.png)
 
 #### Step 2: Cycle Individual Sweeps via `< Prev` / `Next >` to Spiking Trial 18 (Task 2)
 - **Action:** Switched `Plot Mode` to `Cycle Single Trial` and stepped via the `< Prev` / `Next >` sweep buttons to **Trial `18 / 20`** (0-based Sweep `17`).
 - **Result:** Displayed Trial 18 (`11` action potentials peaking near `+43.5 mV`) with `18 / 20` shown between `< Prev` and `Next >`.
 
-![SynaptiPy Step 2 - Single-sweep inspection of spiking Trial 18 of 20 on 2023_04_11_0021.abf](screenshots/synaptipy_02_single_sweep_trial18.png)
+![SynaptiPy Step 2 - Single-sweep inspection of spiking Trial 18 of 20 on step_current_spiking.abf](screenshots/synaptipy_02_single_sweep_trial18.png)
 
 #### Step 3: Exclude Trial 18 / Select Arbitrary Sweep Subset (Task 4)
 - **Action:** Switched back to `Overlay All + Avg`, entered `0-16, 18-19` into `Plot Selected Trials -> Selected Trials` (omitting 0-based Sweep `17` / Trial 18), and clicked `Plot Selected` (then clicked `Reset Trial Selection` before loading subsequent files).
@@ -103,11 +103,11 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 
 ![SynaptiPy Step 3 - Excluding 0-based Sweep 17 via range expression 0-16, 18-19](screenshots/synaptipy_03_trial_exclusion_subset.png)
 
-#### Step 4: Open WinWCP Recording `examples/data/240326_003.wcp` (Task 1B)
-- **Action:** Selected `240326_003.wcp` from the **File Explorer** panel (`2 / 2`).
+#### Step 4: Open WinWCP Recording `examples/data/voltage_clamp_trials.wcp` (Task 1B)
+- **Action:** Selected `voltage_clamp_trials.wcp` from the **File Explorer** panel (`2 / 2`).
 - **Result:** Loaded all `42` voltage-clamp sweeps (`Im0`, `pA`) in `583.5 ms` via `NeoAdapter` (`WinWcpIO`) and overlaid all 42 trials with their ensemble mean trace.
 
-![SynaptiPy Step 4 - Opening 42-sweep WinWCP voltage-clamp recording 240326_003.wcp](screenshots/synaptipy_04_open_wcp.png)
+![SynaptiPy Step 4 - Opening 42-sweep WinWCP voltage-clamp recording voltage_clamp_trials.wcp](screenshots/synaptipy_04_open_wcp.png)
 
 #### Step 5: Open Canonical Allen NWB v1 Recording `paper/data/allen_cache/cell_323865917.nwb` with Protocol-Aligned Trial Overlay (Task 1C & Task 3)
 - **Action:** Switched **File Explorer** to the **Project Tree** tab and clicked `Refresh Project Tree`. Because Allen Cell Types NWB files store multiple stimulus regimens of different durations (`Short Square` `2 s`, `Long Square` `6 s`, `Ramp` `34 s`) in one HDF5 container, SynaptiPy's `Project Tree` inspects the NWB epochs and expands `cell_323865917.nwb` into individual protocol nodes (`Short Square`, `Long Square`, `Ramp`). Selected **`Long Square`** (`cell_323865917.nwb::Long Square`) in `Overlay All + Avg` mode and framed the `1 s` step epoch (`0.5..2.6 s`).
@@ -116,7 +116,7 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 ![SynaptiPy Step 5 - Opening Allen NWB v1 cell_323865917.nwb via Project Tree Long Square node with all 16 trials overlaid](screenshots/synaptipy_05_open_nwb_long_square_overlay.png)
 
 #### Step 6: Export Tabular Analysis Results (`.csv`) and Standardised NWB 2.x (`.nwb`) (Task 5)
-- **Action:** Ran `Spike Detection` (`Threshold: -20.0 mV`, `Refractory: 2.0 ms`) on `2023_04_11_0021.abf` **Trial 18** (`11 spikes (46.34 Hz)`), saved the measurement to the session table, exported the summary table to `/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.csv` under **Exporter -> Export Analysis Results**, and exported the 20-sweep recording with MINDS metadata to `/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb` via **Exporter -> Export to NWB** (`NWBExporter`).
+- **Action:** Ran `Spike Detection` (`Threshold: -20.0 mV`, `Refractory: 2.0 ms`) on `step_current_spiking.abf` **Trial 18** (`11 spikes (46.34 Hz)`), saved the measurement to the session table, exported the summary table to `/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.csv` under **Exporter -> Export Analysis Results**, and exported the 20-sweep recording with MINDS metadata to `/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb` via **Exporter -> Export to NWB** (`NWBExporter`).
 - **Result:** Both `.csv` and `.nwb` (NWB 2.x) exports completed cleanly without errors.
 
 ![SynaptiPy Step 6 - Exporter tab showing saved Trial 18 spike detection result and CSV / NWB export tabs](screenshots/synaptipy_06_exporter_csv_and_nwb.png)
@@ -125,11 +125,11 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 
 ### 4.2 SanPy (`sanpy-ephys 0.2.3.post13`, Python 3.11.13 / PyQt5 5.15.11)
 
-#### Step 1: Open `examples/data/2023_04_11_0021.abf` and Navigate to Spiking Sweep 17 (Trial 18) (Tasks 1A & 2)
-- **Action:** Loaded `2023_04_11_0021.abf` via `SanPyWindow.slot_loadFile()` and navigated from SanPy's initial default (`Sweep 0`) to **0-based Sweep `17`** (18th trial) using the `Display -> Sweep` selector (`<` / `>` buttons and dropdown).
+#### Step 1: Open `examples/data/step_current_spiking.abf` and Navigate to Spiking Sweep 17 (Trial 18) (Tasks 1A & 2)
+- **Action:** Loaded `step_current_spiking.abf` via `SanPyWindow.slot_loadFile()` and navigated from SanPy's initial default (`Sweep 0`) to **0-based Sweep `17`** (18th trial) using the `Display -> Sweep` selector (`<` / `>` buttons and dropdown).
 - **Result:** Loaded all 20 sweeps in `558.2 ms` via `pyABF` and cleanly displayed Sweep `17` (`11` action potentials) in both the upper `Derivative` (`dV/dt`) pane and lower membrane potential (`mV`) pane.
 
-![SanPy Step 1 - Opening 2023_04_11_0021.abf and navigating to spiking Sweep 17 (18th trial)](screenshots/sanpy_01_open_abf_spiking_sweep17.png)
+![SanPy Step 1 - Opening step_current_spiking.abf and navigating to spiking Sweep 17 (18th trial)](screenshots/sanpy_01_open_abf_spiking_sweep17.png)
 
 #### Step 2: Attempt Multi-Sweep Overlay (`Sweep -> All`) and Check Trial Exclusion (Tasks 3 & 4)
 - **Action:** Selected `"All"` in `Display -> Sweep` (`bDetectionWidget.selectSweep("All")`) to overlay all 20 sweeps, and checked GUI controls for sweep-subset or per-sweep trial exclusion.
@@ -148,15 +148,15 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 
 ![SanPy Step 2 - TypeError raised in fileLoader_base.setSweep(None) when selecting All sweeps in dropdown](screenshots/sanpy_02_overlay_all_sweeps_typeerror.png)
 
-#### Step 3: Spike Detection on `2023_04_11_0021.abf` (Visualised on Sweep 17) and CSV Export (Task 5)
+#### Step 3: Spike Detection on `step_current_spiking.abf` (Visualised on Sweep 17) and CSV Export (Task 5)
 - **Action:** With `Fast Neuron` preset selected (`Detect dV/dt = 20.0`, `Detect mV = -20.0`), clicked `Detect dV/dt` and invoked `Export Spike Report` (`save(saveCsv=True)`).
-- **Result:** Detected `112` spikes across all 20 sweeps (annotating the 11 action potentials on Sweep `17` with cyan threshold, peak, and half-width markers) and exported a per-spike CSV report (`analysis/sanpy_2023_04_11_0021_report.csv`; status bar: `Exported CSV file: 2023_04_11_0021_s-0_02_s0_52`). SanPy does not include NWB export.
+- **Result:** Detected `112` spikes across all 20 sweeps (annotating the 11 action potentials on Sweep `17` with cyan threshold, peak, and half-width markers) and exported a per-spike CSV report (`analysis/sanpy_step_current_spiking_report.csv`; status bar: `Exported CSV file: step_current_spiking_s-0_02_s0_52`). SanPy does not include NWB export.
 
 ![SanPy Step 3 - Detected action potentials on Sweep 17 with cyan feature markers and CSV export confirmation](screenshots/sanpy_03_spike_detection_and_csv_export.png)
 
 #### Step 4: Multi-Format Folder Load with `.abf`, `.wcp`, Allen NWB v1, and NWB 2.x (Tasks 1B & 1C)
-- **Action:** Invoked `Load Folder` on `/tmp/alternative_options_audit/sanpy_test_files` containing `2023_04_11_0021.abf`, `240326_003.wcp`, `cell_323865917.nwb` (Allen NWB v1), and `synaptipy_2023_04_11_0021_export.nwb` (standard NWB 2.x).
-- **Observed Result & Root Cause:** `SanPyApp.getFileLoaderDict()` bundles only three extensions: `['.abf', '.atf', '.sanpy']`. Only `2023_04_11_0021.abf` appeared in SanPy's file table; `240326_003.wcp`, `cell_323865917.nwb`, and `synaptipy_2023_04_11_0021_export.nwb` were all ignored. Loading `.nwb` or `.wcp` in SanPy requires writing a custom Python `fileLoader_base` plugin subclass.
+- **Action:** Invoked `Load Folder` on `/tmp/alternative_options_audit/sanpy_test_files` containing `step_current_spiking.abf`, `voltage_clamp_trials.wcp`, `cell_323865917.nwb` (Allen NWB v1), and `synaptipy_step_current_spiking_export.nwb` (standard NWB 2.x).
+- **Observed Result & Root Cause:** `SanPyApp.getFileLoaderDict()` bundles only three extensions: `['.abf', '.atf', '.sanpy']`. Only `step_current_spiking.abf` appeared in SanPy's file table; `voltage_clamp_trials.wcp`, `cell_323865917.nwb`, and `synaptipy_step_current_spiking_export.nwb` were all ignored. Loading `.nwb` or `.wcp` in SanPy requires writing a custom Python `fileLoader_base` plugin subclass.
 
 ![SanPy Step 4 - Load Folder table showing only .abf loaded while .wcp and both NWB v1 and NWB 2.x are ignored](screenshots/sanpy_04_multi_format_folder_wcp_nwb_obstacle.png)
 
@@ -164,11 +164,11 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 
 ### 4.3 PatchView (`patchview 0.3.7`, Python 3.10.20 / PyQt5 5.15.11 / `MPLBACKEND=QtCairo`)
 
-#### Step 1: Open `examples/data/2023_04_11_0021.abf` and Display All-Sweeps Overlay (Tasks 1A & 3)
-- **Action:** Loaded `examples/data/2023_04_11_0021.abf` via `MainWindow.update_pul(..., ext=".abf")` and selected the `Block` series node in `Current tree`.
+#### Step 1: Open `examples/data/step_current_spiking.abf` and Display All-Sweeps Overlay (Tasks 1A & 3)
+- **Action:** Loaded `examples/data/step_current_spiking.abf` via `MainWindow.update_pul(..., ext=".abf")` and selected the `Block` series node in `Current tree`.
 - **Result:** Loaded all 20 sweeps via `neo.io.AxonIO` in `1,040.5 ms` and overlaid all 20 voltage sweeps (`mV`, top) alongside reconstructed command steps (`Current (pA)`, bottom).
 
-![PatchView Step 1 - Opening 2023_04_11_0021.abf with Block node selected to overlay all 20 sweeps](screenshots/patchview_01_open_abf_all_sweeps_overlay.png)
+![PatchView Step 1 - Opening step_current_spiking.abf with Block node selected to overlay all 20 sweeps](screenshots/patchview_01_open_abf_all_sweeps_overlay.png)
 
 #### Step 2: Select Single Spiking Sweep 18 (0-based Sweep 17) in `Current tree` (Task 2)
 - **Action:** PatchView has no `< Prev` / `Next >` sweep buttons; sweeps are navigated by clicking `Sweep` items in `Current tree`. Selected **0-based `Sweep 17`** (1-based `Sweep18` / Trial 18, 11 spikes) and triggered `update_trace_plot()`.
@@ -182,22 +182,22 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 - **Action:** PatchView provides no persistent per-sweep `Exclude / Reject` flag; users `Ctrl`/`Cmd`-select subsets of sweep nodes in `Current tree`. Tested both a non-zero step subset `(1, 7, 11, 15, 17)` and a subset containing the first sweep `(0, 7, 11, 15, 17)`.
 - **Observed Result & Code-Level Root Cause:**
   - Selecting only **non-zero stimulus sweeps** `(1, 7, 11, 15, 17)` succeeded without error (rendering the phase-plane `dV/dt` loops visible on the right of the window).
-  - However, whenever **Sweep `0` (`0.0 pA` flat baseline step)** is included in a selection on `2023_04_11_0021.abf`, `extractStimData_ABF()` detects no step edge on Sweep 0 and falls back to a hardcoded sample index `end = 14000`. At `20 kHz`, sample `14,000` equals `0.700 s`, exceeding the `0.500 s` (`10,000`-sample) sweep duration and crashing `find_time_index(t, end)` (`patchview/ephys/ephys_features.py:951`) with `FeatureError: Could not find given time in time vector`.
+  - However, whenever **Sweep `0` (`0.0 pA` flat baseline step)** is included in a selection on `step_current_spiking.abf`, `extractStimData_ABF()` detects no step edge on Sweep 0 and falls back to a hardcoded sample index `end = 14000`. At `20 kHz`, sample `14,000` equals `0.700 s`, exceeding the `0.500 s` (`10,000`-sample) sweep duration and crashing `find_time_index(t, end)` (`patchview/ephys/ephys_features.py:951`) with `FeatureError: Could not find given time in time vector`.
 
 ![PatchView Step 3 - FeatureError raised when multi-sweep selection includes 0 pA baseline Sweep 0 on a 500 ms recording](screenshots/patchview_03_multi_sweep_subset_selection_error.png)
 
 #### Step 4: Export Loaded ABF Recording to NWB (`Save NWB`) (Task 5)
-- **Action:** Invoked `Save NWB` (`MainWindow.saveNWB_clicked()`) with `2023_04_11_0021.abf` open.
+- **Action:** Invoked `Save NWB` (`MainWindow.saveNWB_clicked()`) with `step_current_spiking.abf` open.
 - **Observed Error & Code-Level Root Cause:** `saveNWB_clicked()` (`patchview.py:3484`) -> `makeNWBobject()` (`patchview.py:3447`) unconditionally passes `self.currentPulseTree.dat_file` to `dat2NWB()` (`patchview/utilitis/PVdat2NWB.py:45`), which instantiates `HekaBundleInfo(datFile)` and asserts `assert ext == ".dat", "input needs to be a .dat file"` (`HekaHelpers.py:37`), aborting with `HekaFileError: Could not read .dat file format`. NWB export in PatchView `0.3.7` is thus wired exclusively to HEKA `.dat` files and fails on `.abf` recordings.
 
 ![PatchView Step 4 - HekaFileError raised when invoking Save NWB on an opened Axon ABF file](screenshots/patchview_04_export_abf_to_nwb_error.png)
 
-#### Step 5: Open WinWCP (`240326_003.wcp`), Canonical Allen NWB v1 (`cell_323865917.nwb`), and Standard NWB 2.x (`synaptipy_2023_04_11_0021_export.nwb`) (Tasks 1B & 1C)
-- **Action:** Tested `update_pul()` on `240326_003.wcp` and `cell_323865917.nwb`, and tested `pvNWB.getSweepGroups()` directly on the valid NWB 2.x export `synaptipy_2023_04_11_0021_export.nwb`.
+#### Step 5: Open WinWCP (`voltage_clamp_trials.wcp`), Canonical Allen NWB v1 (`cell_323865917.nwb`), and Standard NWB 2.x (`synaptipy_step_current_spiking_export.nwb`) (Tasks 1B & 1C)
+- **Action:** Tested `update_pul()` on `voltage_clamp_trials.wcp` and `cell_323865917.nwb`, and tested `pvNWB.getSweepGroups()` directly on the valid NWB 2.x export `synaptipy_step_current_spiking_export.nwb`.
 - **Observed Errors & Code-Level NWB Reader Root Causes:**
   1. **WinWCP (`.wcp`) ignored:** `MainWindow.update_pul()` only branches on `.dat`, `.abf`, and `.nwb` (`0` tree items for `.wcp`).
   2. **Allen Cell Types NWB v1 (`cell_323865917.nwb`) fails without fallback:** `pvNWB.loadNWB()` (`pvEphy.py:177`) calls `pynwb.NWBHDF5IO(..., load_namespaces=True).read()`, which prints `Missing NWB version in file. The file is not a valid NWB file`, returns `-1`, and raises `AssertionError: failed to load NWB file` at `pvEphy.py:32`.
-  3. **Standard NWB 2.x (`synaptipy_2023_04_11_0021_export.nwb`) also crashes due to `PatchviewSweepGroup` / deprecated `sweep_table` assumption:** When opening a valid NWB 2.x file lacking PatchView's custom NDX processing module (`PatchviewSweepGroup`), `setPachviewSweepGroup()` (`pvEphy.py:136`) falls back to `defineSweepGroups()` (`pvEphy.py:291`), which executes `list(self.nwbfile.sweep_table.sweep_number)`. Because `sweep_table` is deprecated in NWB 2.x and `None` on standard `CurrentClampSeries` files, PatchView crashes with `AttributeError: 'NoneType' object has no attribute 'sweep_number'`.
+  3. **Standard NWB 2.x (`synaptipy_step_current_spiking_export.nwb`) also crashes due to `PatchviewSweepGroup` / deprecated `sweep_table` assumption:** When opening a valid NWB 2.x file lacking PatchView's custom NDX processing module (`PatchviewSweepGroup`), `setPachviewSweepGroup()` (`pvEphy.py:136`) falls back to `defineSweepGroups()` (`pvEphy.py:291`), which executes `list(self.nwbfile.sweep_table.sweep_number)`. Because `sweep_table` is deprecated in NWB 2.x and `None` on standard `CurrentClampSeries` files, PatchView crashes with `AttributeError: 'NoneType' object has no attribute 'sweep_number'`.
 
 ![PatchView Step 5 - NWB reader tracebacks for both canonical Allen NWB v1 cell_323865917.nwb and standard NWB 2.x](screenshots/patchview_05_open_nwb_error.png)
 
@@ -218,8 +218,8 @@ Each application was provisioned inside its own virtual environment under `/tmp/
 | Evaluation Dimension | SynaptiPy (`0.1.9`, Python 3.13 / PySide6) | SanPy (`sanpy-ephys 0.2.3.post13`, Python 3.11 / PyQt5) | PatchView (`0.3.7`, Python 3.10 / PyQt5) | Stimfit (`0.17.1` / `df3633d0`, C++ / wxWidgets) |
 | :--- | :--- | :--- | :--- | :--- |
 | **Unprivileged install & launch following official env spec (`macOS arm64`)** | **Pass** (`pyproject.toml` Python 3.13 env, zero workarounds) | **Partial** (README `Python 3.9` pip route fails compiling `tables-3.9.2` on current macOS SDK; `Python 3.11` installs prebuilt `[gui]` wheels cleanly; GitHub `HEAD` requires `>=3.13`) | **Failed without manual fixes** (`pip install patchview` downgrades to `0.2.2` due to `PySide2`+`PyQt5` metadata; requires `--no-deps`, `hdmf==3.14.6`, `dictdiffer` shim, and `MPLBACKEND=QtCairo`) | **Blocked in user sandbox** (not on PyPI, Homebrew, or `conda-forge/osx-arm64`; official macOS `arm64` spec requires `sudo port` MacPorts + C++ build) |
-| **Task 1A: Open Axon `.abf` (`2023_04_11_0021.abf`, 20 sweeps)** | **Pass** (20 sweeps @ `20 kHz`, `mV`) | **Pass** (20 sweeps @ `20 kHz` via `pyABF`) | **Pass** (20 sweeps @ `20 kHz` + command steps via `Neo AxonIO`) | Not runnable in unprivileged `macOS arm64` sandbox |
-| **Task 1B: Open WinWCP `.wcp` (`240326_003.wcp`, 42 sweeps)** | **Pass** (42 sweeps, `pA`, built-in via `NeoAdapter`) | **Unsupported** (only `.abf`, `.atf`, `.sanpy` bundled; ignored) | **Unsupported** (`update_pul` branches only on `.dat`, `.abf`, `.nwb`; 0 tree items) | Not runnable in sandbox |
+| **Task 1A: Open Axon `.abf` (`step_current_spiking.abf`, 20 sweeps)** | **Pass** (20 sweeps @ `20 kHz`, `mV`) | **Pass** (20 sweeps @ `20 kHz` via `pyABF`) | **Pass** (20 sweeps @ `20 kHz` + command steps via `Neo AxonIO`) | Not runnable in unprivileged `macOS arm64` sandbox |
+| **Task 1B: Open WinWCP `.wcp` (`voltage_clamp_trials.wcp`, 42 sweeps)** | **Pass** (42 sweeps, `pA`, built-in via `NeoAdapter`) | **Unsupported** (only `.abf`, `.atf`, `.sanpy` bundled; ignored) | **Unsupported** (`update_pul` branches only on `.dat`, `.abf`, `.nwb`; 0 tree items) | Not runnable in sandbox |
 | **Task 1C: Open NWB (`cell_323865917.nwb` v1 & NWB 2.x control)** | **Pass on both** (16 `Long Square` sweeps from Allen NWB v1 via HDF5 rescue + `Project Tree` protocol splitting; 20 sweeps from NWB 2.x via `NWBIO`) | **Unsupported built-in** (both NWB v1 & v2 ignored; requires custom user `fileLoader` plugin) | **Failed on both** (Allen NWB v1 -> `AssertionError: failed to load NWB file`; standard NWB 2.x -> `AttributeError` on `NoneType` `sweep_table` when `PatchviewSweepGroup` absent) | Not runnable in sandbox |
 | **Task 2: Single-sweep navigation (Trial 18 / 0-based Sweep 17)** | **Pass** (dedicated `< Prev` / `Next >` buttons in `Cycle Single Trial` mode) | **Pass** (`<` / `>` buttons and `Sweep` dropdown navigate cleanly to Sweep `17`) | **Crashed on Sweep 17** (no Prev/Next buttons; clicking `Sweep18` in tree raised `LinAlgError: Singular matrix` in `mplWidget.figure.tight_layout()`) | Not runnable in sandbox |
 | **Task 3: Multi-sweep overlay** | **Pass** (`Overlay All + Avg` aligns all trials to `t = 0` with ensemble average) | **Crashed** (opens on single Sweep `0`; selecting `"All"` in dropdown raises `TypeError` in `fileLoader_base.setSweep(None)`) | **Pass at `Block` level** (selecting `Block` overlays all 20 sweeps + stimulus steps) | Not runnable in sandbox |

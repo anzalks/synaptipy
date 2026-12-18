@@ -15,10 +15,10 @@
     "h5py": "3.16.0"
   },
   "test_files": {
-    "abf": "examples/data/2023_04_11_0021.abf",
-    "wcp": "examples/data/240326_003.wcp",
+    "abf": "examples/data/step_current_spiking.abf",
+    "wcp": "examples/data/voltage_clamp_trials.wcp",
     "nwb_v1": "paper/data/allen_cache/cell_323865917.nwb",
-    "nwb_v2": "/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb"
+    "nwb_v2": "/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb"
   },
   "file_loaders_registered": [
     ".abf",
@@ -50,7 +50,7 @@
       "displayed_sweep_0based": 17,
       "csv_exported": true,
       "exported_files": [
-        "analysis/sanpy_2023_04_11_0021_report.csv"
+        "analysis/sanpy_step_current_spiking_report.csv"
       ],
       "notes": "Exports per-spike feature report to CSV/XLSX; no built-in NWB export."
     },

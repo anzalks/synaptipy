@@ -1582,9 +1582,7 @@ def main(argv=None):  # noqa: C901
         write_run_provenance(manifest, args, downloaded_cells)
 
     tables_snapshot_path = REPO_ROOT / "paper" / "new_tables.md"
-    tables_snapshot_path.write_text(
-        t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n\n" + t3_md + "\n", encoding="utf-8"
-    )
+    tables_snapshot_path.write_text(t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n\n" + t3_md + "\n", encoding="utf-8")
     log.info("Wrote synchronized tables + Statistical Table + Table 3 snapshot to %s", tables_snapshot_path)
 
     if args.no_paper_update:

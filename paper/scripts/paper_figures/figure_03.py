@@ -139,7 +139,7 @@ def main():
         ax_time.set_ylim(0.0, ymax_ab * 1.32)
 
         add_panel_label(ax_time, "A" if col_idx == 0 else "B", x=-0.19, y=1.03)
-        ylabel_ab = "Spike-Detection Batch Time (s)" if "0021" in label else "Event-Detection Batch Time (s)"
+        ylabel_ab = "Spike-Detection Batch Time (s)" if "spike_detection" in label else "Event-Detection Batch Time (s)"
         style_bar_axis(
             ax_time,
             xlabel="Parallel Worker Processes",

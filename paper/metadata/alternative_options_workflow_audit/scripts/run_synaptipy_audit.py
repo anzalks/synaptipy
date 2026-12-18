@@ -3,8 +3,8 @@
 Reproducible firsthand workflow audit for SynaptiPy (and Stimfit macOS arm64 diagnostic card).
 
 Canonical files tested (shared across all four softwares):
-  1. examples/data/2023_04_11_0021.abf          (20 sweeps, 500 ms @ 20 kHz; Trial 18 / 0-based Sweep 17)
-  2. examples/data/240326_003.wcp               (42 sweeps, voltage-clamp Im0)
+  1. examples/data/step_current_spiking.abf          (20 sweeps, 500 ms @ 20 kHz; Trial 18 / 0-based Sweep 17)
+  2. examples/data/voltage_clamp_trials.wcp               (42 sweeps, voltage-clamp Im0)
   3. paper/data/allen_cache/cell_323865917.nwb  (Allen Cell Types VISp NWB v1, Long Square protocol)
 """
 
@@ -38,8 +38,8 @@ OUT_DIR = ROOT / "paper" / "metadata" / "alternative_options_workflow_audit"
 SHOT_DIR = OUT_DIR / "screenshots"
 SHOT_DIR.mkdir(parents=True, exist_ok=True)
 
-ABF_FILE = ROOT / "examples" / "data" / "2023_04_11_0021.abf"
-WCP_FILE = ROOT / "examples" / "data" / "240326_003.wcp"
+ABF_FILE = ROOT / "examples" / "data" / "step_current_spiking.abf"
+WCP_FILE = ROOT / "examples" / "data" / "voltage_clamp_trials.wcp"
 NWB_FILE = ROOT / "paper" / "data" / "allen_cache" / "cell_323865917.nwb"
 
 # Consistent spiking sweep across all softwares: 0-based Sweep 17 (1-based Trial 18 of 20, 11 spikes)
@@ -96,7 +96,7 @@ def render_stimfit_diagnostic(app) -> str:
     divider = "=" * 116
     body.setPlainText(
         "Host: Apple Silicon (arm64), macOS, Xcode CLT (Clang 21), Homebrew, Miniconda\n"
-        "Target files: examples/data/2023_04_11_0021.abf | examples/data/240326_003.wcp | "
+        "Target files: examples/data/step_current_spiking.abf | examples/data/voltage_clamp_trials.wcp | "
         "paper/data/allen_cache/cell_323865917.nwb\n"
         f"{divider}\n\n"
         "1. Official Upstream macOS Environment Specification (neurodroid.github.io/stimfit):\n"
@@ -302,8 +302,8 @@ def run_export_step(win, exp, app, results: dict) -> None:
     pump(app, 10)
     exporter.analysis_results_select_all_button.click()
 
-    csv_out = Path("/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.csv")
-    nwb_out = Path("/tmp/alternative_options_audit/synaptipy_2023_04_11_0021_export.nwb")
+    csv_out = Path("/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.csv")
+    nwb_out = Path("/tmp/alternative_options_audit/synaptipy_step_current_spiking_export.nwb")
     for p in (csv_out, nwb_out):
         if p.exists():
             p.unlink()
@@ -316,7 +316,7 @@ def run_export_step(win, exp, app, results: dict) -> None:
         exp.current_recording,
         nwb_out,
         session_metadata={
-            "session_description": "Workflow audit export of 2023_04_11_0021.abf",
+            "session_description": "Workflow audit export of step_current_spiking.abf",
             "identifier": "audit-abf21",
             "session_start_time": datetime(2023, 4, 11, 15, 16, 29, tzinfo=timezone.utc),
             "subject_id": "VISp-demo-01",
@@ -332,7 +332,7 @@ def run_export_step(win, exp, app, results: dict) -> None:
         "status": "supported_csv_xlsx_nwb_svg_pdf",
         "trial_analysed": f"Trial {SPIKING_TRIAL_1BASED} (0-based {SPIKING_SWEEP_0BASED})",
         "saved_result_rows": len(saved_res),
-        "csv_exported": any(Path("/tmp/alternative_options_audit").glob("synaptipy_2023_04_11_0021_export*")),
+        "csv_exported": any(Path("/tmp/alternative_options_audit").glob("synaptipy_step_current_spiking_export*")),
         "nwb_exported": nwb_out.exists(),
     }
 
