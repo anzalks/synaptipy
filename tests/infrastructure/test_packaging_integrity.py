@@ -375,14 +375,15 @@ class TestPackagingConfigurations:
         assert 'python-version: "3.13"' in installer_yml
 
         # CI speedups preserve standard pip wheel/TestPyPI smoke tests and safety gates
-        assert "astral-sh/setup-uv@v7" in test_yml
-        assert "astral-sh/setup-uv@v7" in installer_yml
-        assert "astral-sh/setup-uv@v7" in release_yml
+        assert "astral-sh/setup-uv@v10.4.2" in test_yml
+        assert "astral-sh/setup-uv@v10.4.2" in installer_yml
+        assert "astral-sh/setup-uv@v10.4.2" in release_yml
         assert "fail-fast: false" in installer_yml
         assert "fail-fast: true" not in installer_yml
         for wf_path in (PROJECT_ROOT / ".github" / "workflows").glob("*.yml"):
             wf_text = wf_path.read_text(encoding="utf-8")
             n_uv = wf_text.count("astral-sh/setup-uv@")
+            assert wf_text.count("astral-sh/setup-uv@v10.4.2") == n_uv, f"Outdated setup-uv in {wf_path.name}"
             assert wf_text.count('version: "latest-known"') == n_uv, f"Unpinned setup-uv in {wf_path.name}"
             assert (
                 wf_text.count("require-checksums: true") == n_uv

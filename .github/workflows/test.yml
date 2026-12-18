@@ -117,7 +117,7 @@ jobs:
           PYTHON
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v10.4.2
         with:
           version: "latest-known"
           require-checksums: true
@@ -181,7 +181,7 @@ jobs:
         python-version: ${{ matrix.python-version }}
 
     - name: Set up uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@v10.4.2
       with:
         version: "latest-known"
         require-checksums: true
@@ -289,7 +289,7 @@ jobs:
       with:
         python-version: "3.13"
     - name: Set up uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@v10.4.2
       with:
         version: "latest-known"
         require-checksums: true
@@ -374,7 +374,7 @@ jobs:
         python-version: "3.11"
 
     - name: Set up uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@v10.4.2
       with:
         version: "latest-known"
         require-checksums: true
@@ -450,7 +450,7 @@ jobs:
         python-version: "3.13"
 
     - name: Set up uv
-      uses: astral-sh/setup-uv@v7
+      uses: astral-sh/setup-uv@v10.4.2
       with:
         version: "latest-known"
         require-checksums: true
