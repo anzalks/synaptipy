@@ -12,6 +12,7 @@ See the LICENSE file in the root of the repository for full license details.
 
 from __future__ import annotations
 
+import hashlib
 import pickle
 import sys
 import tracemalloc
@@ -507,15 +508,19 @@ def test_nwb_compressed_export_and_chunked_cleaned_trace_csv(tmp_path: Path) -> 
     actual_path = tmp_path / "out_cleaned_trace.csv"
     ref_path = tmp_path / "ref_cleaned_trace.csv"
     ref_mat = np.column_stack((t_s, v_raw, np.zeros(n_csv), v_raw, v_raw, v_raw, np.zeros(n_csv)))
-    np.savetxt(
-        ref_path,
-        ref_mat,
-        delimiter=",",
-        header=(
-            "Time_s,Raw_Trace,Baseline_Trace,Spike_Tail_Subtracted_Trace,"
-            "Sharp_Vertical_Cut_Trace,Extracted_Events_Baseline_Aligned,Spike_Mask"
-        ),
-        comments="",
-        fmt=["%.10g", "%.8g", "%.8g", "%.8g", "%.8g", "%.8g", "%d"],
-    )
-    assert actual_path.read_bytes() == ref_path.read_bytes()
+    with open(ref_path, "wb") as ref_fh:
+        np.savetxt(
+            ref_fh,
+            ref_mat,
+            delimiter=",",
+            header=(
+                "Time_s,Raw_Trace,Baseline_Trace,Spike_Tail_Subtracted_Trace,"
+                "Sharp_Vertical_Cut_Trace,Extracted_Events_Baseline_Aligned,Spike_Mask"
+            ),
+            comments="",
+            fmt=["%.10g", "%.8g", "%.8g", "%.8g", "%.8g", "%.8g", "%d"],
+        )
+    actual_bytes = actual_path.read_bytes()
+    ref_bytes = ref_path.read_bytes()
+    assert len(actual_bytes) == len(ref_bytes)
+    assert hashlib.sha256(actual_bytes).hexdigest() == hashlib.sha256(ref_bytes).hexdigest()
