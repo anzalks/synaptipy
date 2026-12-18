@@ -128,36 +128,83 @@ def validate_plugin_draft(draft_id: str, revision: str) -> dict[str, Any]:
     return validate_draft(draft_id, revision)
 
 
-def create_mcp_server() -> Any:
+def create_mcp_server(mode: str = "full", **kwargs: Any) -> Any:
     """Create and configure the local Synaptipy FastMCP server."""
-    from mcp.server.fastmcp import FastMCP
+    from synaptipy.application.mcp.server import create_mcp_server as _create_mcp_server
 
-    server = FastMCP("Synaptipy", instructions=INSTRUCTIONS)
-    for tool in (get_plugin_context, save_plugin_draft, validate_plugin_draft):
-        server.add_tool(tool, structured_output=True)
-    return server
+    return _create_mcp_server(mode=mode, **kwargs)
 
 
-def main() -> None:
-    """Prepare the validator image or serve the draft tools over stdio."""
-    parser = argparse.ArgumentParser(description="Synaptipy local plugin draft MCP server")
+def _build_parser() -> argparse.ArgumentParser:
+    """Build the CLI argument parser for ``synaptipy-mcp``."""
+    parser = argparse.ArgumentParser(description="Synaptipy local electrophysiology and plugin-draft MCP server")
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--prepare-validator", action="store_true", help="Build the local Docker validation image")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--mode",
+        choices=("full", "drafts"),
+        default="full",
+        help="MCP tool surface mode: 'full' (default) or 'drafts'",
+    )
+    parser.add_argument(
+        "--allowed-dir",
+        dest="allowed_dirs",
+        action="append",
+        type=Path,
+        default=None,
+        help="Restrict file reading and export to this root directory (repeatable)",
+    )
+    parser.add_argument(
+        "--max-cached-recordings",
+        type=int,
+        default=None,
+        help="Maximum open recordings retained in the LRU RAM cache",
+    )
+    parser.add_argument(
+        "--max-ram-gb",
+        type=float,
+        default=None,
+        help="Maximum RAM budget in GiB for batch execution and trace caching",
+    )
+    return parser
+
+
+def _server_kwargs_from_args(args: argparse.Namespace) -> dict[str, Any]:
+    """Extract non-default server keyword arguments so default CLI calls invoke create_mcp_server()."""
+    kwargs: dict[str, Any] = {}
+    if args.mode != "full":
+        kwargs["mode"] = args.mode
+    if args.allowed_dirs:
+        kwargs["allowed_roots"] = list(args.allowed_dirs)
+    if args.max_cached_recordings is not None:
+        kwargs["max_cached_recordings"] = args.max_cached_recordings
+    if args.max_ram_gb is not None:
+        kwargs["max_ram_gb"] = args.max_ram_gb
+    return kwargs
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Prepare the validator image or serve Synaptipy MCP tools over stdio."""
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     if args.prepare_validator:
         from .sandbox import prepare_validator
 
         prepare_validator()
         return
 
+    from synaptipy.application.mcp.hygiene import configure_stdio_hygiene
+
+    configure_stdio_hygiene()
+    server_kwargs = _server_kwargs_from_args(args)
     try:
-        server = create_mcp_server()
+        mcp_server = create_mcp_server(**server_kwargs) if server_kwargs else create_mcp_server()
     except ModuleNotFoundError as exc:
         if exc.name != "mcp":
             raise
         parser.exit(1, 'Install the Synaptipy MCP extra with: python -m pip install "synaptipy[mcp]"\n')
 
-    server.run(transport="stdio")
+    mcp_server.run(transport="stdio")
 
 
 if __name__ == "__main__":

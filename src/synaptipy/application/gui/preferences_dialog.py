@@ -9,10 +9,11 @@ plugin, and performance settings.
 
 import logging
 import multiprocessing
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from PySide6 import QtCore, QtWidgets
 
+from synaptipy.application.headless.settings import write_headless_settings
 from synaptipy.application.session_manager import SessionManager
 from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
 from synaptipy.shared.scroll_settings import (
@@ -29,6 +30,19 @@ from synaptipy.shared.theme_manager import (
 )
 
 log = logging.getLogger(__name__)
+
+
+def _mirror_headless_preferences(enable_plugins: bool, performance: Dict[str, Any]) -> None:
+    """Mirror plugin enable state and performance limits to Qt-free headless settings."""
+    try:
+        write_headless_settings(
+            {
+                "enable_plugins": bool(enable_plugins),
+                "performance": dict(performance),
+            }
+        )
+    except (OSError, TypeError, ValueError) as exc:
+        log.debug("Could not mirror preferences to headless settings: %s", exc)
 
 
 class PreferencesDialog(QtWidgets.QDialog):
@@ -403,18 +417,19 @@ class PreferencesDialog(QtWidgets.QDialog):
         self._settings.setValue("performance/max_ram_allocation_gb", new_ram)
         self._settings.setValue("performance/parallelize_sweeps", new_swp)
         self._settings.setValue("performance/random_seed", new_seed_raw)
+        perf = {
+            "max_cpu_cores": new_cores,
+            "max_ram_allocation_gb": new_ram,
+            "parallelize_sweeps": bool(new_swp),
+            "random_seed": new_seed,
+        }
+        _mirror_headless_preferences(plugins_enabled, perf)
         if (
             new_cores != old_cores
             or new_ram != old_ram
             or bool(new_swp) != bool(old_swp)
             or new_seed_raw != old_seed_raw
         ):
-            perf = {
-                "max_cpu_cores": new_cores,
-                "max_ram_allocation_gb": new_ram,
-                "parallelize_sweeps": bool(new_swp),
-                "random_seed": new_seed,
-            }
             log.debug("Performance settings changed: %s", perf)
             self.sigPerformanceChanged.emit(perf)
 

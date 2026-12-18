@@ -8,7 +8,8 @@ from typing import Any, Dict, List, Optional
 from PySide6 import QtCore
 from PySide6.QtCore import QObject, Signal
 
-# We import Recording only for type hinting if possible.
+from synaptipy.application.headless.loader import physical_path
+from synaptipy.application.headless.settings import write_headless_settings
 from synaptipy.core.data_model import Recording
 from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
 
@@ -22,7 +23,27 @@ _SESSION_SCHEMA_VERSION: int = 1
 
 def _physical_path(p: Path) -> Path:
     """Strip virtual '::protocol' suffix to obtain the physical filesystem path."""
-    return Path(str(p).split("::", 1)[0])
+    return physical_path(p)
+
+
+def _mirror_headless_settings(
+    performance: Dict[str, Any],
+    enable_plugins: Optional[bool] = None,
+) -> None:
+    """Mirror performance limits and optional plugin enablement to headless JSON settings."""
+    try:
+        perf_payload: Dict[str, Any] = {
+            "max_cpu_cores": max(1, int(performance.get("max_cpu_cores", 1))),
+            "max_ram_allocation_gb": max(0.5, float(performance.get("max_ram_allocation_gb", 4.0))),
+            "parallelize_sweeps": bool(performance.get("parallelize_sweeps", False)),
+            "random_seed": performance.get("random_seed", None),
+        }
+        updates: Dict[str, Any] = {"performance": perf_payload}
+        if enable_plugins is not None:
+            updates["enable_plugins"] = bool(enable_plugins)
+        write_headless_settings(updates)
+    except (OSError, TypeError, ValueError) as exc:
+        log.debug("SessionManager: could not mirror headless settings (%s)", exc)
 
 
 class SessionManager(QObject):
@@ -82,6 +103,7 @@ class SessionManager(QObject):
             par_sweeps = bool(qsettings.value("performance/parallelize_sweeps", False, type=bool))
             seed_raw = int(qsettings.value("performance/random_seed", -1, type=int))
             opengl_exp = bool(qsettings.value("performance/enable_opengl_experimental", False, type=bool))
+            enable_plugins = bool(qsettings.value("enable_plugins", True, type=bool))
             self._global_settings["enable_opengl_experimental"] = opengl_exp
             self._performance_settings = {
                 "max_cpu_cores": max_cores,
@@ -89,6 +111,7 @@ class SessionManager(QObject):
                 "parallelize_sweeps": par_sweeps,
                 "random_seed": None if seed_raw < 0 else seed_raw,
             }
+            _mirror_headless_settings(self._performance_settings, enable_plugins=enable_plugins)
         except Exception as exc:
             log.debug("SessionManager: falling back to default QSettings values (%s)", exc)
 
@@ -271,6 +294,7 @@ class SessionManager(QObject):
             log.warning("performance_settings must be a dict, got %s.", type(settings).__name__)
             return
         self._performance_settings.update(settings)
+        _mirror_headless_settings(self._performance_settings)
         log.debug(f"SessionManager: performance_settings updated: {self._performance_settings}")
         self.preferences_changed.emit(dict(self._performance_settings))
 
@@ -326,6 +350,7 @@ class SessionManager(QObject):
                 json.dumps(payload, indent=2, default=str),
                 encoding="utf-8",
             )
+            _mirror_headless_settings(self._performance_settings)
             log.debug(
                 "SessionManager.save_session: wrote %d file path(s) to %s.",
                 len(payload["file_paths"]),

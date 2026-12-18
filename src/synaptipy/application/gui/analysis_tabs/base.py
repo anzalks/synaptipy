@@ -23,6 +23,7 @@ from synaptipy.application.gui.dialogs.export_manager import ExportManager
 from synaptipy.application.gui.dialogs.plot_export_dialog import PlotExportDialog
 from synaptipy.application.gui.widgets.plot_canvas import SynaptipyPlotCanvas
 from synaptipy.application.gui.widgets.preprocessing import PreprocessingWidget
+from synaptipy.application.headless.preprocessing import normalize_preprocessing_slots
 from synaptipy.application.services.data_loader_service import DataLoaderService
 
 # Use absolute path to import NeoAdapter and Recording
@@ -35,6 +36,7 @@ from synaptipy.core.data_model import Recording
 from synaptipy.core.processing_pipeline import SignalProcessingPipeline
 from synaptipy.infrastructure.file_readers import NeoAdapter
 from synaptipy.shared.cursor_manager import CursorToolManager
+from synaptipy.shared.error_handling import AnalysisNotConfigured
 from synaptipy.shared.plot_customization import get_average_pen, get_plot_customization_signals, get_single_trial_pen
 from synaptipy.shared.plot_exporter import PlotExporter
 from synaptipy.shared.plot_zoom_sync import PlotZoomSyncManager
@@ -47,50 +49,7 @@ log = logging.getLogger(__name__)
 
 def _normalize_preprocessing_slots(settings: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Return a deep-copied slot-based preprocessing dict with 'none' entries stripped, or None if empty."""
-    if not settings or not isinstance(settings, dict):
-        return None
-    cleaned = copy.deepcopy(settings)
-    if "reference" in cleaned:
-        r_cfg = cleaned["reference"]
-        has_source = isinstance(r_cfg, dict) and bool(
-            r_cfg.get("reference_file") or r_cfg.get("pair_manifest_csv") or r_cfg.get("control_token")
-        )
-        ref_method = str((r_cfg.get("method") or r_cfg.get("mode") or "") if isinstance(r_cfg, dict) else "").strip()
-        if not has_source or ref_method.lower() in ("none", ""):
-            cleaned.pop("reference", None)
-        else:
-            r_cfg["method"] = ref_method.lower()
-    if "baseline" in cleaned:
-        b_cfg = cleaned["baseline"]
-        if not isinstance(b_cfg, dict) or str(b_cfg.get("method", "")).strip().lower() in ("none", ""):
-            cleaned.pop("baseline", None)
-    if "filters" in cleaned:
-        f_map = cleaned["filters"]
-        if isinstance(f_map, dict):
-            valid_filters = {
-                k: v
-                for k, v in f_map.items()
-                if isinstance(v, dict) and str(v.get("method", k)).strip().lower() not in ("none", "")
-            }
-            if valid_filters:
-                cleaned["filters"] = valid_filters
-            else:
-                cleaned.pop("filters", None)
-        else:
-            cleaned.pop("filters", None)
-    if not cleaned:
-        return None
-    return cleaned
-
-
-class AnalysisNotConfigured(Exception):
-    """An analysis cannot run yet because the user has not finished setting it up.
-
-    This is not a failure: it is the normal state of a tab the user has only just
-    opened.  It is reported in the tab itself, never as a modal dialog, because
-    an analysis that auto-runs on selection would otherwise greet the user with
-    an error box before they have touched a single control.
-    """
+    return normalize_preprocessing_slots(settings)
 
 
 # Custom metaclass to resolve Qt/ABC metaclass conflict

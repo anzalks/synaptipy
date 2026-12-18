@@ -26,6 +26,7 @@ import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
 
 from synaptipy.application.gui.analysis_tabs.base import AnalysisNotConfigured, BaseAnalysisTab
+from synaptipy.application.headless.execution import remap_window_sliced_metrics
 from synaptipy.core.analysis.contracts import PER_EVENT_COLUMN_SPECS
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.shared.plot_customization import get_hv_line_pen, get_scatter_pen_and_brush
@@ -1654,39 +1655,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 # Call the function with single arrays
                 results = AnalysisRegistry.execute(self.analysis_name, voltage, time, fs, **params)
                 res_dict = results.as_dict()
-                full_len = len(self._current_plot_data.get("data", [])) if self._current_plot_data else 0
+                full_trace = self._current_plot_data.get("data") if self._current_plot_data else None
+                full_len = len(full_trace) if full_trace is not None else 0
                 is_window_sliced = (win_offset > 0) or (0 < len(voltage) < full_len)
                 if is_window_sliced and isinstance(res_dict.get("metrics"), dict):
-                    m = res_dict["metrics"]
-                    if win_offset > 0:
-                        for idx_k in ("spike_indices", "event_indices", "threshold_indices"):
-                            if idx_k in m and m[idx_k] is not None:
-                                try:
-                                    m[idx_k] = np.asarray(m[idx_k], dtype=int) + win_offset
-                                except Exception:
-                                    pass
-                        if "_result_obj" in m and hasattr(m["_result_obj"], "event_indices"):
-                            try:
-                                if m["_result_obj"].event_indices is not None:
-                                    m["_result_obj"].event_indices = (
-                                        np.asarray(m["_result_obj"].event_indices, dtype=int) + win_offset
-                                    )
-                            except Exception:
-                                pass
-                    am_raw = m.get("artifact_mask")
-                    if am_raw is None and "_result_obj" in m and hasattr(m["_result_obj"], "artifact_mask"):
-                        am_raw = m["_result_obj"].artifact_mask
-                    if am_raw is not None and full_len > len(am_raw) and (win_offset + len(am_raw)) <= full_len:
-                        full_mask = np.zeros(full_len, dtype=bool)
-                        full_mask[win_offset : win_offset + len(am_raw)] = np.asarray(am_raw, dtype=bool)
-                        m["artifact_mask"] = full_mask
-                        if "_result_obj" in m and hasattr(m["_result_obj"], "artifact_mask"):
-                            m["_result_obj"].artifact_mask = full_mask
-                    ac_raw = m.get("_artifact_cleaned_trace")
-                    if ac_raw is not None and full_len > len(ac_raw) and (win_offset + len(ac_raw)) <= full_len:
-                        full_clean = np.asarray(self._current_plot_data["data"], dtype=float).copy()
-                        full_clean[win_offset : win_offset + len(ac_raw)] = np.asarray(ac_raw, dtype=float)
-                        m["_artifact_cleaned_trace"] = full_clean
+                    res_dict["metrics"] = remap_window_sliced_metrics(
+                        res_dict["metrics"],
+                        win_offset,
+                        full_trace=full_trace,
+                    )
                 return res_dict
 
             return results.as_dict()

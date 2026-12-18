@@ -18,6 +18,8 @@ Validates:
 
 import copy
 import importlib.util
+import os
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import patch
@@ -609,3 +611,174 @@ class TestPluginDownloaderOfflineFallback:
 
         assert out_dir is None
         assert err == "Network error: offline"
+
+
+class TestExplicitPluginTrustAndHeadlessIsolation:
+    """Verify explicit trust gating for user plugins and Qt-free headless plugin loading."""
+
+    @staticmethod
+    def _write_minimal_plugin(path: Path, analysis_name: str) -> None:
+        path.write_text(
+            "from synaptipy.core.analysis.registry import AnalysisRegistry\n"
+            f"@AnalysisRegistry.register('{analysis_name}', label='{analysis_name}')\n"
+            "def _run(data, time, sampling_rate, **kwargs):\n"
+            f"    return {{'module_used': '{analysis_name}', 'metrics': {{'ok': 1}}}}\n",
+            encoding="utf-8",
+        )
+
+    def test_explicit_trust_blocks_unacknowledged_user_plugins_but_loads_bundled(self, tmp_path, monkeypatch):
+        """require_explicit_trust=True blocks unapproved user plugins while keeping bundled examples."""
+        from synaptipy.application.headless.settings import write_headless_settings
+        from synaptipy.application.plugin_manager import PluginManager
+
+        user_dir = tmp_path / "user_plugins"
+        user_dir.mkdir()
+        self._write_minimal_plugin(user_dir / "untrusted_custom.py", "untrusted_custom_metric")
+
+        settings_path = tmp_path / "headless_settings.json"
+        write_headless_settings(
+            {"enable_plugins": True, "plugin_security_acknowledged": ""},
+            path=settings_path,
+        )
+        monkeypatch.setenv("SYNAPTIPY_HEADLESS_SETTINGS", str(settings_path))
+
+        with (
+            patch("synaptipy.application.plugin_manager._get_bundled_plugin_dir", return_value=EXAMPLES_PLUGIN_DIR),
+            patch("synaptipy.application.plugin_manager.PLUGIN_DIR", user_dir),
+            patch("synaptipy.application.plugin_manager._is_qt_settings_active", return_value=False),
+        ):
+            failures = PluginManager.load_plugins(require_explicit_trust=True)
+            assert failures == []
+            assert AnalysisRegistry.get_function("untrusted_custom_metric") is None
+            for bundled_key in ("opto_jitter", "synaptic_charge", "miniml_events", "spike_interface_detection"):
+                assert AnalysisRegistry.get_function(bundled_key) is not None
+
+            # Default require_explicit_trust=False preserves non-interactive CLI/test behavior
+            failures_default = PluginManager.load_plugins(require_explicit_trust=False)
+            assert failures_default == []
+            assert AnalysisRegistry.get_function("untrusted_custom_metric") is not None
+
+    def test_explicit_trust_allows_acknowledged_fingerprint_and_blocks_modified_file(self, tmp_path, monkeypatch):
+        """Acknowledged user plugin fingerprints load under require_explicit_trust=True until modified."""
+        from synaptipy.application.headless.settings import write_headless_settings
+        from synaptipy.application.plugin_manager import PluginManager
+
+        user_dir = tmp_path / "user_plugins"
+        user_dir.mkdir()
+        plugin_file = user_dir / "trusted_custom.py"
+        self._write_minimal_plugin(plugin_file, "trusted_custom_metric")
+        fingerprint = PluginManager._fingerprint_plugin_files([plugin_file])
+
+        settings_path = tmp_path / "headless_settings.json"
+        write_headless_settings(
+            {"enable_plugins": True, "plugin_security_acknowledged": fingerprint},
+            path=settings_path,
+        )
+        monkeypatch.setenv("SYNAPTIPY_HEADLESS_SETTINGS", str(settings_path))
+
+        with (
+            patch("synaptipy.application.plugin_manager._get_bundled_plugin_dir", return_value=EXAMPLES_PLUGIN_DIR),
+            patch("synaptipy.application.plugin_manager.PLUGIN_DIR", user_dir),
+            patch("synaptipy.application.plugin_manager._is_qt_settings_active", return_value=False),
+        ):
+            failures = PluginManager.load_plugins(require_explicit_trust=True)
+            assert failures == []
+            assert AnalysisRegistry.get_function("trusted_custom_metric") is not None
+
+            # Modify file contents so fingerprint no longer matches acknowledged digest
+            plugin_file.write_text(plugin_file.read_text(encoding="utf-8") + "\n# modified\n", encoding="utf-8")
+            reload_failures = PluginManager.reload_plugins(require_explicit_trust=True)
+            assert reload_failures == []
+            assert AnalysisRegistry.get_function("trusted_custom_metric") is None
+            assert AnalysisRegistry.get_function("opto_jitter") is not None
+
+    def test_fresh_subprocess_loads_plugins_without_importing_pyside6(self, tmp_path):
+        """A fresh Python subprocess running PluginManager.load_plugins() never imports PySide6."""
+        from synaptipy.application.headless.settings import write_headless_settings
+        from synaptipy.application.plugin_manager import PluginManager
+
+        user_dir = tmp_path / "user_plugins"
+        user_dir.mkdir()
+        user_plugin = user_dir / "subproc_approved.py"
+        self._write_minimal_plugin(user_plugin, "subproc_approved_metric")
+        fp = PluginManager._fingerprint_plugin_files([user_plugin])
+
+        settings_path = tmp_path / "headless_settings.json"
+        write_headless_settings(
+            {"enable_plugins": True, "plugin_security_acknowledged": fp},
+            path=settings_path,
+        )
+
+        script = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "import synaptipy.application.plugin_manager as pm\n"
+            "from synaptipy.core.analysis.registry import AnalysisRegistry\n"
+            "assert 'PySide6' not in sys.modules\n"
+            "pm.PLUGIN_DIR = Path(sys.argv[1])\n"
+            "failures = pm.PluginManager.load_plugins(require_explicit_trust=True)\n"
+            "assert failures == [], f'Unexpected plugin failures: {failures}'\n"
+            "for name in ('opto_jitter', 'synaptic_charge', 'miniml_events', 'subproc_approved_metric'):\n"
+            "    assert AnalysisRegistry.get_function(name) is not None, f'Missing {name}'\n"
+            "assert 'PySide6' not in sys.modules, 'PySide6 was imported during headless plugin load'\n"
+            "assert 'pyqtgraph' not in sys.modules, 'pyqtgraph was imported during headless plugin load'\n"
+            "assert 'matplotlib.pyplot' not in sys.modules, 'pyplot was imported during headless plugin load'\n"
+        )
+        env = os.environ.copy()
+        env["SYNAPTIPY_HEADLESS_SETTINGS"] = str(settings_path)
+        src_dir = str(_REPO_ROOT / "src")
+        existing_py_path = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing_py_path}" if existing_py_path else src_dir
+
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(user_dir)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    def test_shared_analysis_not_configured_identity_and_headless_miniml_paths(
+        self, miniml_module, tmp_path, monkeypatch
+    ):
+        """AnalysisNotConfigured shares exact class identity across GUI and core, and miniML persists headlessly."""
+        from synaptipy.application.gui.analysis_tabs.base import AnalysisNotConfigured as GuiNotConfigured
+        from synaptipy.shared.error_handling import AnalysisNotConfigured as SharedNotConfigured
+
+        assert GuiNotConfigured is SharedNotConfigured
+
+        settings_path = tmp_path / "headless_settings.json"
+        monkeypatch.setenv("SYNAPTIPY_HEADLESS_SETTINGS", str(settings_path))
+        monkeypatch.delitem(sys.modules, "PySide6.QtCore", raising=False)
+
+        miniml_module._save_miniml_paths("/opt/miniML/core", "/opt/miniML/models/test.h5")
+        loaded_core, loaded_model = miniml_module._load_saved_miniml_paths()
+        assert loaded_core == "/opt/miniML/core"
+        assert loaded_model == "/opt/miniML/models/test.h5"
+
+    def test_cli_ram_budget_resolution_and_plugin_manager_lazy_getattr(self, tmp_path, monkeypatch):
+        """CLI _resolve_max_ram_gb honors explicit, persisted, and low-end hardware fallback limits."""
+        import synaptipy.application.plugin_manager as pm
+        from synaptipy.application.cli.main import _resolve_max_ram_gb
+        from synaptipy.application.headless.settings import recommended_low_end_limits, write_headless_settings
+
+        with pytest.raises(AttributeError):
+            _ = pm.NON_EXISTENT_SYMBOL
+
+        settings_path = tmp_path / "headless_settings.json"
+        monkeypatch.setenv("SYNAPTIPY_HEADLESS_SETTINGS", str(settings_path))
+
+        # 1. Explicit override wins
+        assert _resolve_max_ram_gb(1.75) == pytest.approx(1.75)
+
+        # 2. Missing file falls back to recommended_low_end_limits()["default_max_ram_gb"]
+        assert _resolve_max_ram_gb(None) == pytest.approx(recommended_low_end_limits()["default_max_ram_gb"])
+
+        # 3. Persisted valid performance.max_ram_allocation_gb is used when explicit is None
+        write_headless_settings({"performance": {"max_ram_allocation_gb": 1.5}}, path=settings_path)
+        assert _resolve_max_ram_gb(None) == pytest.approx(1.5)
+
+        # 4. Invalid persisted value falls back gracefully to recommended_low_end_limits
+        write_headless_settings({"performance": {"max_ram_allocation_gb": "invalid"}}, path=settings_path)
+        assert _resolve_max_ram_gb(None) == pytest.approx(recommended_low_end_limits()["default_max_ram_gb"])

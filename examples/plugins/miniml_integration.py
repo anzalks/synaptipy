@@ -45,6 +45,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from synaptipy.application.headless.settings import read_headless_settings, write_headless_settings
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.analysis.synaptic_events import (
     _OPTIONAL_EVENT_TTL_CHANNEL,
@@ -59,6 +60,7 @@ from synaptipy.core.analysis.synaptic_events import (
     prepare_artifact_corrected_trace_and_masks,
     resolve_optional_event_stim_onsets,
 )
+from synaptipy.shared.error_handling import AnalysisNotConfigured
 
 log = logging.getLogger(__name__)
 _loaded_miniml_core_path: Optional[str] = None
@@ -66,20 +68,39 @@ _SETTINGS_CORE_KEY = "plugins/miniml/core_path"
 _SETTINGS_MODEL_KEY = "plugins/miniml/model_path"
 
 
-def _load_saved_miniml_paths() -> Tuple[str, str]:
-    """Return persisted ``(core_path, model_path)`` from QSettings or standard local clone if present."""
-    core_default = ""
-    model_default = ""
+def _read_qsettings_miniml_paths() -> Tuple[str, str]:
+    """Read persisted miniML paths from QSettings only when PySide6.QtCore is already loaded."""
+    if "PySide6.QtCore" not in sys.modules:
+        return "", ""
     try:
         from PySide6.QtCore import QSettings
 
         from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
 
         settings = QSettings(APP_NAME, SETTINGS_SECTION)
-        core_default = str(settings.value(_SETTINGS_CORE_KEY, "", type=str) or "").strip()
-        model_default = str(settings.value(_SETTINGS_MODEL_KEY, "", type=str) or "").strip()
-    except Exception:
+        core_q = str(settings.value(_SETTINGS_CORE_KEY, "", type=str) or "").strip()
+        model_q = str(settings.value(_SETTINGS_MODEL_KEY, "", type=str) or "").strip()
+        return core_q, model_q
+    except (OSError, RuntimeError, TypeError, ValueError, ImportError):
+        return "", ""
+
+
+def _load_saved_miniml_paths() -> Tuple[str, str]:
+    """Return persisted ``(core_path, model_path)`` from headless settings, QSettings, or local clone."""
+    core_default = ""
+    model_default = ""
+    try:
+        miniml_cfg = read_headless_settings().get("plugins", {}).get("miniml", {})
+        if isinstance(miniml_cfg, dict):
+            core_default = str(miniml_cfg.get("core_path", "") or "").strip()
+            model_default = str(miniml_cfg.get("model_path", "") or "").strip()
+    except (OSError, RuntimeError, TypeError, ValueError, ImportError):
         pass
+
+    if not core_default or not model_default:
+        core_q, model_q = _read_qsettings_miniml_paths()
+        core_default = core_default or core_q
+        model_default = model_default or model_q
 
     if not core_default:
         for cand in (
@@ -93,17 +114,32 @@ def _load_saved_miniml_paths() -> Tuple[str, str]:
 
 
 def _save_miniml_paths(core_path: str, model_path: str) -> None:
-    """Persist validated miniML directory and model file paths in QSettings."""
+    """Persist validated miniML directory and model file paths in headless settings and QSettings."""
     try:
-        from PySide6.QtCore import QSettings
-
-        from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
-
-        settings = QSettings(APP_NAME, SETTINGS_SECTION)
-        settings.setValue(_SETTINGS_CORE_KEY, core_path)
-        settings.setValue(_SETTINGS_MODEL_KEY, model_path)
-    except Exception:
+        write_headless_settings(
+            {
+                "plugins": {
+                    "miniml": {
+                        "core_path": core_path,
+                        "model_path": model_path,
+                    }
+                }
+            }
+        )
+    except (OSError, RuntimeError, TypeError, ValueError, ImportError):
         pass
+
+    if "PySide6.QtCore" in sys.modules:
+        try:
+            from PySide6.QtCore import QSettings
+
+            from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
+
+            settings = QSettings(APP_NAME, SETTINGS_SECTION)
+            settings.setValue(_SETTINGS_CORE_KEY, core_path)
+            settings.setValue(_SETTINGS_MODEL_KEY, model_path)
+        except (OSError, RuntimeError, TypeError, ValueError, ImportError):
+            pass
 
 
 def _normalize_core_dir(raw_core_path: str) -> str:
@@ -769,8 +805,6 @@ def run_miniml_events_wrapper(
     core_path_str = str(kwargs.get("miniml_core_path", "") or "").strip()
     model_path_str = str(kwargs.get("model_path", "") or "").strip()
     if not core_path_str or not model_path_str:
-        from synaptipy.application.gui.analysis_tabs.base import AnalysisNotConfigured
-
         missing_parts = []
         if not core_path_str:
             missing_parts.append("'miniML core/ Path'")

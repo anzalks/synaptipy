@@ -33,10 +33,9 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from PySide6.QtCore import QSettings
-
+from synaptipy.application.headless.settings import read_headless_settings, write_headless_settings
 from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
 
 log = logging.getLogger(__name__)
@@ -82,9 +81,98 @@ def _rewrite_legacy_synaptipy_imports(source: str) -> str:
     return patched
 
 
-def _get_settings() -> QSettings:
+def __getattr__(name: str) -> Any:
+    """Lazily expose QSettings for backward compatibility without importing PySide6 at import time."""
+    if name == "QSettings":
+        from PySide6.QtCore import QSettings as _QSettings
+
+        return _QSettings
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _get_settings() -> Any:
     """Return the canonical application settings namespace."""
-    return QSettings(APP_NAME, SETTINGS_SECTION)
+    qsettings_cls = globals().get("QSettings")
+    if qsettings_cls is None:
+        from PySide6.QtCore import QSettings as qsettings_cls
+    return qsettings_cls(APP_NAME, SETTINGS_SECTION)
+
+
+_PLUGIN_SETTING_KEYS = ("enable_plugins", "plugin_security_acknowledged")
+
+
+def _coerce_setting_value(raw: Any, default: Any, value_type: type) -> Any:
+    """Coerce a raw settings value from JSON or QSettings to *value_type*."""
+    if raw is None:
+        return default
+    if value_type is bool:
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("false", "0", "no", "")
+        return bool(raw)
+    if value_type is str:
+        return str(raw)
+    try:
+        return value_type(raw)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_qt_settings_active() -> bool:
+    """Return True when QSettings is patched/loaded or PySide6.QtCore is already imported."""
+    return ("QSettings" in globals()) or ("PySide6.QtCore" in sys.modules)
+
+
+def _read_plugin_setting(key: str, default: Any, value_type: type) -> Any:
+    """Read a plugin setting without importing PySide6 in pure headless processes."""
+    if _is_qt_settings_active():
+        raw_val = _get_settings().value(key, default, type=value_type)
+        return _coerce_setting_value(raw_val, default, value_type)
+
+    headless_data = read_headless_settings()
+    plugins_sub = headless_data.get("plugins") if isinstance(headless_data.get("plugins"), dict) else {}
+    if key in headless_data:
+        return _coerce_setting_value(headless_data[key], default, value_type)
+    if key in plugins_sub:
+        return _coerce_setting_value(plugins_sub[key], default, value_type)
+
+    if any((k in headless_data or k in plugins_sub) for k in _PLUGIN_SETTING_KEYS):
+        return default
+
+    env_settings = os.environ.get("SYNAPTIPY_HEADLESS_SETTINGS")
+    if env_settings and Path(env_settings).is_file():
+        return default
+
+    try:
+        settings = _get_settings()
+        mirrored = {
+            "enable_plugins": _coerce_setting_value(
+                settings.value("enable_plugins", True, type=bool),
+                True,
+                bool,
+            ),
+            "plugin_security_acknowledged": _coerce_setting_value(
+                settings.value("plugin_security_acknowledged", "", type=str),
+                "",
+                str,
+            ),
+        }
+        write_headless_settings(mirrored)
+        return mirrored.get(key, default)
+    except (OSError, RuntimeError, TypeError, ValueError, ImportError) as exc:
+        log.debug("Could not read fallback QSettings for plugin settings (%s); using default.", exc)
+        return default
+
+
+def _write_plugin_setting(key: str, value: Any) -> None:
+    """Write a plugin setting to QSettings (when loaded) and mirror to headless settings."""
+    if _is_qt_settings_active():
+        _get_settings().setValue(key, value)
+    try:
+        write_headless_settings({key: value})
+    except (OSError, RuntimeError, TypeError, ValueError, ImportError) as exc:
+        log.debug("Could not mirror plugin setting '%s' to headless settings: %s", key, exc)
 
 
 @dataclass(frozen=True)
@@ -352,86 +440,111 @@ class PluginManager:
                 log.warning("Could not read plugin file for fingerprinting: %s (%s)", p, exc)
         return hasher.hexdigest()
 
+    @staticmethod
+    def _handle_noninteractive_plugin_trust(*, require_explicit_trust: bool) -> bool:
+        """Decide whether unacknowledged user plugins may load without an interactive GUI."""
+        if require_explicit_trust:
+            log.warning(
+                "Blocking unacknowledged external user plugins (require_explicit_trust=True, "
+                "no interactive GUI session)."
+            )
+            return False
+        log.warning(
+            "Plugin security dialog skipped (no interactive session). "
+            "User plugins loaded for this non-interactive process without persisting consent."
+        )
+        return True
+
+    @staticmethod
+    def _show_plugin_security_dialog(app: Any, user_plugin_files: List[Path]) -> bool:
+        """Display the modal security confirmation dialog and return True if accepted."""
+        from PySide6 import QtCore
+        from PySide6.QtWidgets import QMessageBox
+
+        parent_win = app.activeWindow()
+        if parent_win is None:
+            for widget in app.topLevelWidgets():
+                if widget.isVisible():
+                    parent_win = widget
+                    break
+        msg = QMessageBox(parent_win)
+        msg.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
+        msg.setWindowTitle("Plugin Security Warning")
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText("<b>External plugins detected in ~/.synaptipy/plugins/</b>")
+        msg.setInformativeText(
+            "The following user-provided Python files will be executed with "
+            "the same system privileges as Synaptipy:<br><br>"
+            + "<br>".join(f"&nbsp;&nbsp;- {p.name}" for p in user_plugin_files)
+            + "<br><br>"
+            "Only load plugins from sources you trust. "
+            "Malicious plugins could modify your data or harm your system."
+        )
+        msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        msg.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return msg.exec() == QMessageBox.StandardButton.Ok
+
     @classmethod
-    def _warn_user_plugins(cls, user_plugin_files: List[Path]) -> bool:  # noqa: C901
+    def _warn_user_plugins(
+        cls,
+        user_plugin_files: List[Path],
+        *,
+        require_explicit_trust: bool = False,
+    ) -> bool:
         """Show a one-time security warning when user plugins are about to be loaded.
 
         User-provided code in ``~/.synaptipy/plugins/`` is executed with the
-        same privileges as the running Python process.  This dialog informs the
-        user before loading and records acknowledgement in QSettings so it only
+        same privileges as the running Python process. This dialog informs the
+        user before loading and records acknowledgement in settings so it only
         fires once per plugin directory contents hash.
 
         Args:
             user_plugin_files: List of ``.py`` plugin files from the user directory.
+            require_explicit_trust: When ``True`` and no interactive GUI session is
+                active, block unacknowledged user plugins instead of loading them.
 
         Returns:
-            ``True`` if loading should proceed, ``False`` if the user declined.
+            ``True`` if loading should proceed, ``False`` if declined or untrusted.
         """
         if not user_plugin_files:
             return True
 
         fingerprint = cls._fingerprint_plugin_files(user_plugin_files)
-
-        settings = _get_settings()
         acknowledged_key = "plugin_security_acknowledged"
-        last_ack = settings.value(acknowledged_key, "", type=str)
+        last_ack = _read_plugin_setting(acknowledged_key, "", str)
         if last_ack == fingerprint:
-            return True  # already acknowledged this exact set
+            return True
         if last_ack == f"DECLINED:{fingerprint}":
             log.info("Skipping external user plugins previously declined by user.")
             return False
 
+        if "PySide6.QtWidgets" not in sys.modules:
+            return cls._handle_noninteractive_plugin_trust(require_explicit_trust=require_explicit_trust)
+
         try:
-            from PySide6 import QtCore
-            from PySide6.QtWidgets import QApplication, QMessageBox
+            from PySide6.QtWidgets import QApplication
 
             app = QApplication.instance()
             _offscreen = getattr(app, "platformName", lambda: "")() == "offscreen"
             _testing = bool(os.environ.get("PYTEST_CURRENT_TEST"))
             if app is None or _offscreen or _testing:
-                # No interactive GUI session: proceed for CLI/test automation, but NEVER
-                # write permanent QSettings acknowledgement without explicit user consent.
-                log.warning(
-                    "Plugin security dialog skipped (no interactive session). "
-                    "User plugins loaded for this non-interactive process without persisting consent."
-                )
-                return True
+                return cls._handle_noninteractive_plugin_trust(require_explicit_trust=require_explicit_trust)
 
-            parent_win = app.activeWindow()
-            if parent_win is None:
-                for widget in app.topLevelWidgets():
-                    if widget.isVisible():
-                        parent_win = widget
-                        break
-            msg = QMessageBox(parent_win)
-            msg.setWindowFlag(QtCore.Qt.WindowType.WindowStaysOnTopHint, True)
-            msg.setWindowTitle("Plugin Security Warning")
-            msg.setIcon(QMessageBox.Icon.Warning)
-            msg.setText("<b>External plugins detected in ~/.synaptipy/plugins/</b>")
-            msg.setInformativeText(
-                "The following user-provided Python files will be executed with "
-                "the same system privileges as Synaptipy:<br><br>"
-                + "<br>".join(f"&nbsp;&nbsp;- {p.name}" for p in user_plugin_files)
-                + "<br><br>"
-                "Only load plugins from sources you trust. "
-                "Malicious plugins could modify your data or harm your system."
-            )
-            msg.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
-            msg.setDefaultButton(QMessageBox.StandardButton.Cancel)
-            choice = msg.exec()
-            if choice != QMessageBox.StandardButton.Ok:
+            if not cls._show_plugin_security_dialog(app, user_plugin_files):
                 log.info("User declined to load external plugins.")
-                settings.setValue(acknowledged_key, f"DECLINED:{fingerprint}")
+                _write_plugin_setting(acknowledged_key, f"DECLINED:{fingerprint}")
                 return False
         except Exception as exc:
-            # No display available (headless / CI) - log and proceed.
+            if require_explicit_trust:
+                log.warning("Plugin security dialog could not be shown (%s); blocking untrusted plugins.", exc)
+                return False
             log.warning("Plugin security dialog could not be shown (%s); proceeding.", exc)
 
-        settings.setValue(acknowledged_key, fingerprint)
+        _write_plugin_setting(acknowledged_key, fingerprint)
         return True
 
     @classmethod
-    def load_plugins(cls) -> List[PluginLoadFailure]:
+    def load_plugins(cls, *, require_explicit_trust: bool = False) -> List[PluginLoadFailure]:
         """
         Dynamically imports all plugins discovered by ``get_plugin_files()``.
 
@@ -439,12 +552,12 @@ class PluginManager:
         A bad plugin (``ImportError``, ``SyntaxError``, or any other exception)
         is skipped gracefully so it does not crash the main application.
 
-        Loading is skipped entirely when the ``enable_plugins`` QSettings key
+        Loading is skipped entirely when the ``enable_plugins`` setting
         is ``False`` (set via Preferences -> Extensions).
         """
         cls._ensure_core_registry_snapshot()
 
-        if not _get_settings().value("enable_plugins", True, type=bool):
+        if not _read_plugin_setting("enable_plugins", True, bool):
             log.info("Plugin loading is disabled via Preferences (enable_plugins=False). Skipping.")
             return []
 
@@ -459,11 +572,11 @@ class PluginManager:
 
         # Separate user plugins (require security confirmation) from bundled examples.
         user_plugins = [p for p in plugin_files if p.parent.resolve() == PLUGIN_DIR.resolve()]
-        if not cls._warn_user_plugins(user_plugins):
-            # User declined - load bundled examples only.
+        if not cls._warn_user_plugins(user_plugins, require_explicit_trust=require_explicit_trust):
+            # User declined or explicit trust required - load bundled examples only.
             plugin_files = [p for p in plugin_files if p not in user_plugins]
             if not plugin_files:
-                log.info("No example plugins to load after user declined external plugins.")
+                log.info("No example plugins to load after skipping external plugins.")
                 return []
 
         # Make both plugin directories importable so plugins can pull in
@@ -485,7 +598,12 @@ class PluginManager:
         return failures
 
     @classmethod
-    def reload_plugins(cls, enabled: Optional[bool] = None) -> Optional[List[PluginLoadFailure]]:
+    def reload_plugins(
+        cls,
+        enabled: Optional[bool] = None,
+        *,
+        require_explicit_trust: bool = False,
+    ) -> Optional[List[PluginLoadFailure]]:
         """
         Hot-reload plugins without restarting the application.
 
@@ -501,7 +619,7 @@ class PluginManager:
         cls._ensure_core_registry_snapshot()
 
         if enabled is None:
-            enabled = _get_settings().value("enable_plugins", True, type=bool)
+            enabled = _read_plugin_setting("enable_plugins", True, bool)
 
         if not enabled:
             AnalysisRegistry.unregister_plugins()
@@ -518,11 +636,13 @@ class PluginManager:
             return []
 
         # Confirm changed user code *before* discarding working registrations.
-        # Cancelling the warning therefore leaves the existing UI untouched.
+        # Cancelling the interactive warning leaves the existing UI untouched.
         user_plugins = [p for p in plugin_files if p.parent.resolve() == PLUGIN_DIR.resolve()]
-        if not cls._warn_user_plugins(user_plugins):
-            log.info("Plugin reload cancelled; keeping the currently loaded plugins.")
-            return None
+        if not cls._warn_user_plugins(user_plugins, require_explicit_trust=require_explicit_trust):
+            if not require_explicit_trust:
+                log.info("Plugin reload cancelled; keeping the currently loaded plugins.")
+                return None
+            log.info("Skipping unapproved external user plugins during explicit-trust reload.")
 
         AnalysisRegistry.unregister_plugins()
         cls._purge_plugin_modules()
@@ -530,9 +650,6 @@ class PluginManager:
 
         log.info("Hot-reloading %d plugin(s)...", len(plugin_files))
 
-        # ``load_plugins`` repeats the fingerprint comparison, but it now
-        # matches the acknowledgement above and performs the common import and
-        # error-reporting path used by GUI, CLI, and worker processes.
-        failures = cls.load_plugins()
+        failures = cls.load_plugins(require_explicit_trust=require_explicit_trust)
         log.info("Hot-reload complete (%d failed).", len(failures))
         return failures

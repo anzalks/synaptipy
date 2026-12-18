@@ -6,11 +6,13 @@ import json
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from synaptipy import __version__
+from synaptipy.application.headless.execution import list_executable_analyses
+from synaptipy.application.headless.settings import read_headless_settings, recommended_low_end_limits
 from synaptipy.application.plugin_manager import PluginManager
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
-from synaptipy.core.analysis.registry import AnalysisRegistry
 
 
 def _load_pipeline(path: Path) -> list:
@@ -25,7 +27,31 @@ def _load_pipeline(path: Path) -> list:
     return payload
 
 
-def _write_provenance(output_path: Path, args: argparse.Namespace, pipeline: list) -> None:
+def _resolve_max_ram_gb(explicit_max_ram_gb: Optional[float]) -> float:
+    """Resolve explicit CLI RAM limit, persisted headless setting, or low-end hardware default."""
+    if explicit_max_ram_gb is not None:
+        return float(explicit_max_ram_gb)
+    settings = read_headless_settings()
+    perf = settings.get("performance")
+    if isinstance(perf, dict):
+        persisted = perf.get("max_ram_allocation_gb")
+        if persisted is not None:
+            try:
+                val = float(persisted)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    return float(recommended_low_end_limits()["default_max_ram_gb"])
+
+
+def _write_provenance(
+    output_path: Path,
+    args: argparse.Namespace,
+    pipeline: list,
+    max_ram_gb: Optional[float] = None,
+) -> None:
+    resolved_ram = max_ram_gb if max_ram_gb is not None else getattr(args, "max_ram_gb", None)
     provenance = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "synaptipy_version": __version__,
@@ -36,7 +62,7 @@ def _write_provenance(output_path: Path, args: argparse.Namespace, pipeline: lis
         "channel_filter": args.channel,
         "max_workers": args.max_workers,
         "parallelize_sweeps": bool(getattr(args, "parallelize_sweeps", False)),
-        "max_ram_gb": getattr(args, "max_ram_gb", None),
+        "max_ram_gb": resolved_ram,
         "random_seed": getattr(args, "random_seed", None),
         "cross_file_average": args.cross_file_average,
     }
@@ -58,9 +84,10 @@ def _run_batch(args: argparse.Namespace) -> int:
             print(f"Input file not found: {path}", file=sys.stderr)
         return 2
 
+    resolved_max_ram_gb = _resolve_max_ram_gb(getattr(args, "max_ram_gb", None))
     engine = BatchAnalysisEngine(
         max_workers=args.max_workers,
-        max_ram_allocation_gb=getattr(args, "max_ram_gb", None),
+        max_ram_allocation_gb=resolved_max_ram_gb,
         random_seed=getattr(args, "random_seed", None),
         parallelize_sweeps=bool(getattr(args, "parallelize_sweeps", False)),
     )
@@ -76,17 +103,14 @@ def _run_batch(args: argparse.Namespace) -> int:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     export_df.to_csv(args.output, index=False)
-    _write_provenance(args.output, args, pipeline)
+    _write_provenance(args.output, args, pipeline, max_ram_gb=resolved_max_ram_gb)
     print(f"Wrote {len(export_df)} rows to {args.output}")
     return 0
 
 
 def _list_analyses() -> int:
-    for name in sorted(BatchAnalysisEngine.list_available_analyses()):
-        meta = AnalysisRegistry.get_metadata(name)
-        if bool(meta.get("method_selector")) and not meta.get("ui_params"):
-            continue
-        print(name)
+    for entry in list_executable_analyses():
+        print(entry["name"])
     return 0
 
 

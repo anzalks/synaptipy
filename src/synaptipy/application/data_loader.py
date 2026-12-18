@@ -13,6 +13,11 @@ from pathlib import Path
 
 from PySide6 import QtCore
 
+from synaptipy.application.headless.loader import (
+    DEFAULT_LARGE_FILE_THRESHOLD_BYTES,
+    physical_path,
+    should_lazy_load,
+)
 from synaptipy.core.data_model import Recording
 
 # Import from our package structure
@@ -25,12 +30,12 @@ log = logging.getLogger(__name__)
 # Files larger than this threshold are automatically loaded in lazy (out-of-core)
 # mode to prevent the application from exhausting system RAM.  Users can override
 # this via the ``lazy_load`` parameter of :meth:`DataLoader.load_file`.
-_LARGE_FILE_THRESHOLD_BYTES: int = 500 * 1024 * 1024  # 500 MB
+_LARGE_FILE_THRESHOLD_BYTES: int = DEFAULT_LARGE_FILE_THRESHOLD_BYTES
 
 
 def _physical_path(p: Path) -> Path:
     """Strip virtual '::protocol' suffix to obtain the physical filesystem path."""
-    return Path(str(p).split("::", 1)[0])
+    return physical_path(p)
 
 
 class DataLoader(QtCore.QObject):
@@ -73,24 +78,11 @@ class DataLoader(QtCore.QObject):
         Promotes *lazy_load* to ``True`` automatically for files whose size is
         at or above :data:`_LARGE_FILE_THRESHOLD_BYTES` (default 500 MB).
         """
-        if lazy_load:
-            return True
-        try:
-            phys_path = _physical_path(Path(file_path))
-            file_size = phys_path.stat().st_size
-            if file_size >= _LARGE_FILE_THRESHOLD_BYTES:
-                log.warning(
-                    "LargeFileGuard: file '%s' is %.1f MB (threshold %.0f MB). "
-                    "Automatically switching to lazy (out-of-core) loading to "
-                    "prevent OOM crash.",
-                    phys_path.name,
-                    file_size / (1024 * 1024),
-                    _LARGE_FILE_THRESHOLD_BYTES / (1024 * 1024),
-                )
-                return True
-        except OSError:
-            pass  # Best-effort; fall back to caller's choice
-        return False
+        return should_lazy_load(
+            file_path,
+            lazy_load=lazy_load,
+            threshold_bytes=_LARGE_FILE_THRESHOLD_BYTES,
+        )
 
     def _emit_error(self, file_path: Path, message: str) -> None:
         """Report an error with the path needed to retire the right request."""

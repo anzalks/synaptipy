@@ -134,16 +134,23 @@ def test_stdio_mcp_exposes_context_and_draft_tools(draft_environment):
 
     mcp_server = create_mcp_server()
     low_level_server = getattr(mcp_server, "_mcp_server", mcp_server)
+    drafts_server = create_mcp_server(mode="drafts")
+    drafts_low_level = getattr(drafts_server, "_mcp_server", drafts_server)
+    expected_draft_tools = {
+        "get_plugin_context",
+        "save_plugin_draft",
+        "validate_plugin_draft",
+    }
 
     async def check():
         with anyio.fail_after(15):
+            async with create_connected_server_and_client_session(drafts_low_level) as drafts_session:
+                drafts_tools = await drafts_session.list_tools()
+                assert {tool.name for tool in drafts_tools.tools} == expected_draft_tools
+
             async with create_connected_server_and_client_session(low_level_server) as session:
                 tools = await session.list_tools()
-                assert {tool.name for tool in tools.tools} == {
-                    "get_plugin_context",
-                    "save_plugin_draft",
-                    "validate_plugin_draft",
-                }
+                assert expected_draft_tools.issubset({tool.name for tool in tools.tools})
                 result = await session.call_tool("get_plugin_context", {"measurement": "spike events"})
                 saved = await session.call_tool(
                     "save_plugin_draft",
@@ -169,7 +176,7 @@ def test_stdio_mcp_exposes_context_and_draft_tools(draft_environment):
     anyio.run(check)
 
 
-def test_mcp_cli_entrypoint_dispatches_stdio_and_prepare_validator(monkeypatch):
+def test_mcp_cli_entrypoint_dispatches_stdio_and_prepare_validator(monkeypatch, tmp_path):
     transports = []
 
     class _DummyServer:
@@ -180,6 +187,41 @@ def test_mcp_cli_entrypoint_dispatches_stdio_and_prepare_validator(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["synaptipy-mcp"])
     server.main()
     assert transports == ["stdio"]
+
+    captured_kwargs = {}
+
+    def _capture_factory(**kwargs):
+        captured_kwargs.update(kwargs)
+        return _DummyServer()
+
+    monkeypatch.setattr(server, "create_mcp_server", _capture_factory)
+    server.main(
+        [
+            "--mode",
+            "drafts",
+            "--allowed-dir",
+            str(tmp_path),
+            "--max-cached-recordings",
+            "2",
+            "--max-ram-gb",
+            "1.5",
+        ]
+    )
+    assert captured_kwargs == {
+        "mode": "drafts",
+        "allowed_roots": [tmp_path],
+        "max_cached_recordings": 2,
+        "max_ram_gb": 1.5,
+    }
+    assert transports == ["stdio", "stdio"]
+
+    def _raise_missing_mcp(**_kwargs):
+        raise ModuleNotFoundError("No module named 'mcp'", name="mcp")
+
+    monkeypatch.setattr(server, "create_mcp_server", _raise_missing_mcp)
+    with pytest.raises(SystemExit) as exc_info:
+        server.main([])
+    assert exc_info.value.code == 1
 
     prepared = []
     monkeypatch.setattr(sandbox, "prepare_validator", lambda: prepared.append(True))

@@ -22,7 +22,7 @@ class FileReadError(SynaptipyError, IOError):
     pass
 
 
-class SynaptipyFileNotFoundError(SynaptipyError, IOError):
+class SynaptipyFileNotFoundError(SynaptipyError, FileNotFoundError):
     """Error raised when a specified file does not exist."""
 
     pass
@@ -66,5 +66,15 @@ class AnalysisError(SynaptipyError):
 
 class UnitError(SynaptipyError, ValueError):
     """Error raised when signal units or sampling rate are invalid (e.g. <100Hz)."""
+
+    pass
+
+
+class AnalysisNotConfigured(SynaptipyError):
+    """An analysis cannot run yet because the user or caller has not finished setting it up.
+
+    This indicates an unconfigured setup state (for example, missing protocol parameters
+    or stimulus channel selection) rather than an application crash.
+    """
 
     pass

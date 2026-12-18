@@ -1,0 +1,1245 @@
+# -*- coding: utf-8 -*-
+"""
+Thread-safe, memory-bounded LRU headless workspace for CLI, batch, and MCP workflows.
+
+Designed for low-end wet-lab hardware (4-8 GB RAM, 2-core CPUs): enforces strict
+path sandboxing, automatic lazy loading above hardware thresholds, deterministic
+handle release + gc.collect() on recording eviction, and explicit plugin trust.
+
+This file is part of Synaptipy, licensed under the GNU Affero General Public License v3.0.
+See the LICENSE file in the root of the repository for full license details.
+"""
+
+from __future__ import annotations
+
+import copy
+import gc
+import inspect
+import json
+import logging
+import platform
+import sys
+import threading
+import uuid
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+from synaptipy import __version__
+from synaptipy.application.headless.execution import (
+    _ensure_core_analyses_imported,
+    _json_safe,
+    _read_sweep_streaming,
+    _release_if_streamed,
+    _resolve_channel_entry,
+    _stream_average_trace,
+    downsample_trace_minmax,
+    execute_recording_analysis,
+    extract_per_event_rows,
+    get_analysis_schema_dict,
+    list_executable_analyses,
+)
+from synaptipy.application.headless.loader import (
+    load_recording_cached,
+    physical_path,
+    should_lazy_load,
+    validate_path_within_roots,
+)
+from synaptipy.application.headless.plotting import render_trace_figure
+from synaptipy.application.headless.preprocessing import (
+    build_pipeline,
+    normalize_preprocessing_slots,
+    steps_from_settings,
+)
+from synaptipy.application.headless.settings import read_headless_settings, recommended_low_end_limits
+from synaptipy.application.services.methods_generator import MethodsGenerator
+from synaptipy.application.services.parameter_templates import ParameterTemplateManager
+from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.data_model import Channel, Recording
+from synaptipy.core.processing_pipeline import SignalProcessingPipeline
+from synaptipy.core.protocols import ProtocolAssignment, ProtocolMap
+from synaptipy.core.trial_qc import TrialQCDecision, assess_trial_eligibility, summarise_trial_qc
+from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+from synaptipy.infrastructure.file_readers.neo_adapter import IODict, NeoAdapter
+from synaptipy.shared.error_handling import AnalysisError, ExportError
+
+log = logging.getLogger(__name__)
+
+
+@dataclass
+class _WorkspaceRecordingEntry:
+    """Internal mutable state associated with an open Recording in HeadlessWorkspace."""
+
+    recording_id: str
+    path: Path
+    recording: Recording
+    lazy_loaded: bool
+    opened_utc: str
+    excluded_trials: Set[int] = field(default_factory=set)
+    preprocessing_settings: Optional[Dict[str, Any] | List[Dict[str, Any]]] = None
+    pipeline: SignalProcessingPipeline = field(default_factory=SignalProcessingPipeline)
+
+
+def _dispose_recording(recording: Recording) -> None:
+    """Close file handles, drop cached sweep arrays, and trigger cyclic GC."""
+    try:
+        recording.close()
+        for channel in getattr(recording, "channels", {}).values():
+            if isinstance(getattr(channel, "data_trials", None), list):
+                channel.data_trials.clear()
+            if isinstance(getattr(channel, "current_data_trials", None), list):
+                channel.current_data_trials.clear()
+        if hasattr(recording, "neo_block"):
+            recording.neo_block = None
+        if hasattr(recording, "neo_reader"):
+            recording.neo_reader = None
+    except (OSError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
+        log.debug("Error disposing recording %s: %s", getattr(recording, "source_file", ""), exc)
+    gc.collect()
+
+
+def _summarize_channel(ch_key: str, channel: Channel) -> Dict[str, Any]:
+    """Serialize channel metadata without materializing lazy sweeps."""
+    has_loaded = any(item is not None for item in getattr(channel, "data_trials", []) or [])
+    sample_count = int(channel.num_samples) if has_loaded else 0
+    return {
+        "id": str(ch_key),
+        "channel_id": str(getattr(channel, "id", ch_key)),
+        "name": str(getattr(channel, "name", "") or ch_key),
+        "units": str(getattr(channel, "units", "unknown") or "unknown"),
+        "sampling_rate": float(getattr(channel, "sampling_rate", 0.0) or 0.0),
+        "num_trials": int(channel.num_trials),
+        "loaded_sample_count": sample_count,
+        "is_lazy": bool(channel.loader is not None),
+        "has_command_trials": bool(getattr(channel, "current_data_trials", None)),
+    }
+
+
+def _compute_trace_stats(data: np.ndarray, time: np.ndarray) -> Dict[str, Any]:
+    """Compute finite summary statistics on a full-resolution trace window."""
+    finite = data[np.isfinite(data)]
+    start_val = float(time[0]) if time.size else 0.0
+    end_val = float(time[-1]) if time.size else 0.0
+    if finite.size == 0:
+        return {
+            "sample_count": int(data.size),
+            "finite_count": 0,
+            "start_s": start_val,
+            "end_s": end_val,
+            "min": None,
+            "max": None,
+            "mean": None,
+            "std": None,
+            "median": None,
+        }
+    return {
+        "sample_count": int(data.size),
+        "finite_count": int(finite.size),
+        "start_s": start_val,
+        "end_s": end_val,
+        "min": float(np.min(finite)),
+        "max": float(np.max(finite)),
+        "mean": float(np.mean(finite)),
+        "std": float(np.std(finite)),
+        "median": float(np.median(finite)),
+    }
+
+
+def _invoke_plugin_loader(reload_mode: bool, require_explicit_trust: bool) -> List[Any]:
+    """Call PluginManager.load_plugins or reload_plugins with backward-compatible signature checking."""
+    from synaptipy.application.plugin_manager import PluginManager
+
+    target_fn = PluginManager.reload_plugins if reload_mode else PluginManager.load_plugins
+    try:
+        sig = inspect.signature(target_fn)
+        if "require_explicit_trust" in sig.parameters:
+            return list(target_fn(require_explicit_trust=require_explicit_trust) or [])
+    except (TypeError, ValueError):
+        pass
+    return list(target_fn() or [])
+
+
+def _resolve_workspace_budgets(
+    limits: Dict[str, Any],
+    perf_cfg: Dict[str, Any],
+    max_cached_recordings: Optional[int],
+    max_ram_gb: Optional[float],
+) -> Tuple[int, float, int]:
+    """Resolve effective (max_recordings, max_ram_gb, max_workers) from explicit args, settings, or hardware."""
+    rec_limit = max_cached_recordings if max_cached_recordings is not None else limits["max_cached_recordings"]
+    eff_max_rec = max(1, int(rec_limit))
+
+    persisted_ram = perf_cfg.get("max_ram_allocation_gb")
+    if max_ram_gb is not None and float(max_ram_gb) > 0:
+        eff_ram = float(max_ram_gb)
+    elif isinstance(persisted_ram, (int, float)) and float(persisted_ram) > 0:
+        eff_ram = float(persisted_ram)
+    else:
+        eff_ram = float(limits["default_max_ram_gb"])
+
+    persisted_cores = perf_cfg.get("max_cpu_cores")
+    if isinstance(persisted_cores, int) and persisted_cores > 0:
+        eff_workers = max(1, min(persisted_cores, int(limits["cpu_count"])))
+    else:
+        eff_workers = int(limits["default_max_workers"])
+    return eff_max_rec, eff_ram, eff_workers
+
+
+def _attach_protocol_suffix(resolved_phys: Path, raw_path: Path) -> Path:
+    """Re-attach optional '::protocol' virtual suffix onto a resolved physical path."""
+    raw_str = str(raw_path)
+    if "::" in raw_str:
+        return Path(f"{resolved_phys}::{raw_str.split('::', 1)[1]}")
+    return resolved_phys
+
+
+def _load_preview_trace_data(
+    entry: _WorkspaceRecordingEntry,
+    channel: Channel,
+    resolved_cid: str,
+    fs: float,
+    trial_index: int,
+    show_average: bool,
+    active_pipe: Optional[SignalProcessingPipeline],
+) -> Tuple[np.ndarray, np.ndarray, str]:
+    """Load single-sweep or streaming-average waveform for get_trace_preview."""
+    if show_average:
+        data, time, _, included = _stream_average_trace(
+            channel, list(range(channel.num_trials)), entry.excluded_trials, active_pipe, fs
+        )
+        return data, time, f"average(n={len(included)})"
+
+    if trial_index < 0 or trial_index >= channel.num_trials:
+        raise IndexError(f"Trial index {trial_index} out of range (num_trials={channel.num_trials}).")
+    raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, trial_index)
+    try:
+        if raw_d is None or raw_t is None:
+            raise AnalysisError(f"Channel '{resolved_cid}' trial {trial_index} returned no data.")
+        data = np.asarray(raw_d, dtype=float)
+        time = np.asarray(raw_t, dtype=float)
+        if active_pipe is not None:
+            proc = active_pipe.process(data, fs, time_vector=time, trial_index=trial_index)
+            if proc is not None:
+                data = np.asarray(proc, dtype=float)
+        return data, time, f"trial_{trial_index}"
+    finally:
+        _release_if_streamed(channel, trial_index, was_unloaded)
+
+
+def _crop_preview_window(
+    data: np.ndarray,
+    time: np.ndarray,
+    start_s: Optional[float],
+    end_s: Optional[float],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Restrict preview waveform to optional [start_s, end_s] time bounds."""
+    if start_s is None and end_s is None:
+        return data, time
+    t0 = float(start_s) if start_s is not None else float(time[0])
+    t1 = float(end_s) if end_s is not None else float(time[-1])
+    if t1 <= t0:
+        raise ValueError("end_s must be greater than start_s.")
+    mask = (time >= t0) & (time <= t1)
+    if not np.any(mask):
+        raise ValueError(f"No samples in requested time window [{t0}, {t1}] s.")
+    return data[mask], time[mask]
+
+
+def _build_nwb_session_metadata(
+    rec: Recording,
+    entry_path: Path,
+    session_metadata: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Populate required DANDI/MINDS session metadata defaults on a copy of *session_metadata*."""
+    meta = copy.deepcopy(session_metadata or {})
+    meta.setdefault("session_description", f"Synaptipy export of {physical_path(entry_path).name}")
+    meta.setdefault("identifier", uuid.uuid4().hex)
+    if not meta.get("session_start_time"):
+        meta["session_start_time"] = rec.session_start_time_dt or datetime.now(timezone.utc)
+    elif isinstance(meta["session_start_time"], str):
+        meta["session_start_time"] = datetime.fromisoformat(meta["session_start_time"])
+    meta.setdefault("subject_id", rec.subject_id or "subject_01")
+    meta.setdefault("species", "unknown species")
+    meta.setdefault("device_name", "Generic Amplifier")
+    meta.setdefault("device_description", "Electrophysiology Recording Amplifier")
+    return meta
+
+
+def _write_batch_csv_and_provenance(
+    export_df: Any,
+    out_csv: Path,
+    validated_files: List[Path],
+    pipeline: List[Dict[str, Any]],
+    channel_filter: Optional[List[str]],
+    workers: int,
+    ram_budget: float,
+    parallelize_sweeps: bool,
+    cross_file_average: bool,
+    random_seed: Optional[int],
+) -> Path:
+    """Write batch DataFrame CSV and companion *_provenance.json sidecar."""
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    export_df.to_csv(out_csv, index=False)
+    prov_path = out_csv.with_name(out_csv.stem + "_provenance.json")
+    provenance = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "synaptipy_version": __version__,
+        "runner": "HeadlessWorkspace.run_batch_pipeline",
+        "input_files": [str(p) for p in validated_files],
+        "pipeline": _json_safe(pipeline),
+        "channel_filter": channel_filter,
+        "max_workers": workers,
+        "max_ram_gb": ram_budget,
+        "parallelize_sweeps": bool(parallelize_sweeps),
+        "cross_file_average": bool(cross_file_average),
+        "random_seed": random_seed,
+    }
+    prov_path.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+    return prov_path
+
+
+class HeadlessWorkspace:
+    """Thread-safe, RAM-aware headless session managing recordings, analyses, exports, and plots."""
+
+    def __init__(
+        self,
+        *,
+        allowed_roots: Optional[Sequence[Path | str]] = None,
+        max_cached_recordings: Optional[int] = None,
+        max_cached_runs: int = 24,
+        max_ram_gb: Optional[float] = None,
+        require_explicit_plugin_trust: bool = True,
+        template_dir: Optional[Path] = None,
+        settings_path: Optional[Path] = None,
+    ) -> None:
+        """Initialize thread-safe LRU caches, hardware RAM budgets, and sandbox roots."""
+        self._lock = threading.RLock()
+        self._settings_path = Path(settings_path) if settings_path is not None else None
+        persisted = read_headless_settings(self._settings_path)
+        perf_cfg = persisted.get("performance") if isinstance(persisted.get("performance"), dict) else {}
+
+        self._limits = recommended_low_end_limits()
+        self.allowed_roots: Optional[List[Path]] = (
+            [Path(root).expanduser().resolve(strict=False) for root in allowed_roots]
+            if allowed_roots is not None
+            else None
+        )
+        max_rec, ram_gb, workers = _resolve_workspace_budgets(
+            self._limits,
+            perf_cfg,
+            max_cached_recordings,
+            max_ram_gb,
+        )
+        self.max_cached_recordings: int = max_rec
+        self.max_cached_runs: int = max(1, int(max_cached_runs))
+        self.max_ram_gb: float = ram_gb
+        self.max_workers: int = workers
+        self.lazy_threshold_bytes: int = int(self._limits["lazy_threshold_bytes"])
+        self.require_explicit_plugin_trust: bool = bool(require_explicit_plugin_trust)
+
+        self._neo_adapter = NeoAdapter()
+        self._template_dir = Path(template_dir) if template_dir is not None else None
+        self._template_mgr: Optional[ParameterTemplateManager] = None
+        self._entries: OrderedDict[str, _WorkspaceRecordingEntry] = OrderedDict()
+        self._runs: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._rec_seq: int = 0
+        self._run_seq: int = 0
+        self._plugins_bootstrapped: bool = False
+        self._last_plugin_failures: List[Dict[str, str]] = []
+
+    def _ensure_plugins_loaded(self) -> None:
+        """Lazily load built-in analyses and approved plugins once per workspace."""
+        with self._lock:
+            _ensure_core_analyses_imported()
+            if self._plugins_bootstrapped:
+                return
+            failures = _invoke_plugin_loader(False, self.require_explicit_plugin_trust)
+            self._last_plugin_failures = [
+                {"file": getattr(f.path, "name", str(f.path)), "reason": str(f.reason)} for f in failures
+            ]
+            self._plugins_bootstrapped = True
+
+    def _get_template_manager(self) -> ParameterTemplateManager:
+        """Lazily instantiate ParameterTemplateManager so startup touches no directories."""
+        with self._lock:
+            if self._template_mgr is None:
+                self._template_mgr = ParameterTemplateManager(template_dir=self._template_dir)
+            return self._template_mgr
+
+    def _validate_path(self, target: Path | str, must_exist: bool = False) -> Path:
+        """Enforce workspace allowed_roots sandbox on *target*."""
+        return validate_path_within_roots(target, allowed_roots=self.allowed_roots, must_exist=must_exist)
+
+    def _resolve_entry(self, recording_id: str) -> _WorkspaceRecordingEntry:
+        """Look up an open recording by ID or path and mark it most-recently-used."""
+        key = str(recording_id)
+        if key in self._entries:
+            entry = self._entries.pop(key)
+            self._entries[key] = entry
+            return entry
+        cand_phys = physical_path(key).expanduser().resolve(strict=False)
+        for eid, entry in list(self._entries.items()):
+            entry_phys = physical_path(entry.path).resolve(strict=False)
+            if entry_phys == cand_phys and (str(entry.path) == key or "::" not in key):
+                self._entries.pop(eid)
+                self._entries[eid] = entry
+                return entry
+        raise KeyError(f"Recording '{recording_id}' is not open in this workspace.")
+
+    def _evict_excess_recordings(self) -> List[str]:
+        """Evict least-recently-used recordings above max_cached_recordings and free memory."""
+        evicted: List[str] = []
+        while len(self._entries) > self.max_cached_recordings:
+            old_id, old_entry = self._entries.popitem(last=False)
+            _dispose_recording(old_entry.recording)
+            evicted.append(old_id)
+            log.debug("Evicted LRU recording '%s' (%s)", old_id, old_entry.path.name)
+        return evicted
+
+    # ------------------------------------------------------------------
+    # Group A: System Status & Supported Formats
+    # ------------------------------------------------------------------
+
+    def get_system_status(self) -> Dict[str, Any]:
+        """Return hardware profile, memory/cache budgets, and Qt-free runtime state."""
+        self._ensure_plugins_loaded()
+        with self._lock:
+            return {
+                "synaptipy_version": __version__,
+                "python_version": platform.python_version(),
+                "platform": f"{platform.system()} {platform.release()}",
+                "hardware_limits": dict(self._limits),
+                "max_cached_recordings": self.max_cached_recordings,
+                "max_cached_runs": self.max_cached_runs,
+                "max_ram_gb": self.max_ram_gb,
+                "max_workers": self.max_workers,
+                "lazy_threshold_bytes": self.lazy_threshold_bytes,
+                "open_recording_count": len(self._entries),
+                "cached_run_count": len(self._runs),
+                "allowed_roots": [str(r) for r in self.allowed_roots] if self.allowed_roots is not None else None,
+                "require_explicit_plugin_trust": self.require_explicit_plugin_trust,
+                "qt_loaded": "PySide6" in sys.modules,
+                "pyplot_loaded": "matplotlib.pyplot" in sys.modules,
+                "registered_analysis_count": len(list_executable_analyses(include_plugins=True)),
+            }
+
+    def list_supported_formats(self) -> Dict[str, Any]:
+        """Return supported electrophysiology file extensions and Neo reader mappings."""
+        readers: Dict[str, List[str]] = {}
+        ext_set: Set[str] = set()
+        for reader_name, exts in sorted(IODict.items()):
+            if not exts:
+                continue
+            clean_exts = sorted({str(e).lower() for e in exts if str(e).strip()})
+            readers[reader_name] = clean_exts
+            ext_set.update(clean_exts)
+        sorted_exts = sorted(ext_set)
+        return {
+            "total_extensions": len(sorted_exts),
+            "extensions": sorted_exts,
+            "readers": readers,
+        }
+
+    # ------------------------------------------------------------------
+    # Group B: Recording Lifecycle & Peak-Preserving Preview
+    # ------------------------------------------------------------------
+
+    def open_recording(
+        self,
+        file_path: Path | str,
+        *,
+        lazy_load: Optional[bool] = None,
+        recording_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Open (or reuse cached) recording within allowed_roots, enforcing LRU eviction."""
+        raw_path = Path(file_path)
+        resolved_phys = self._validate_path(raw_path, must_exist=False)
+        target_key_path = _attach_protocol_suffix(resolved_phys, raw_path)
+
+        with self._lock:
+            for eid, existing in list(self._entries.items()):
+                if existing.path == target_key_path and (recording_id is None or recording_id == eid):
+                    self._entries.pop(eid)
+                    self._entries[eid] = existing
+                    info = self.inspect_recording(eid)
+                    info["from_cache"] = True
+                    return info
+
+            eff_lazy = should_lazy_load(
+                target_key_path,
+                lazy_load=bool(lazy_load),
+                threshold_bytes=self.lazy_threshold_bytes,
+            )
+            recording, _ = load_recording_cached(
+                target_key_path,
+                neo_adapter=self._neo_adapter,
+                cache=None,
+                lazy_load=eff_lazy,
+                threshold_bytes=self.lazy_threshold_bytes,
+                allowed_roots=self.allowed_roots,
+            )
+
+            self._rec_seq += 1
+            rec_id = str(recording_id).strip() if recording_id else f"rec_{self._rec_seq:04d}_{resolved_phys.stem}"
+            if rec_id in self._entries:
+                _dispose_recording(self._entries.pop(rec_id).recording)
+
+            self._entries[rec_id] = _WorkspaceRecordingEntry(
+                recording_id=rec_id,
+                path=target_key_path,
+                recording=recording,
+                lazy_loaded=eff_lazy,
+                opened_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            evicted = self._evict_excess_recordings()
+            info = self.inspect_recording(rec_id)
+            info["from_cache"] = False
+            info["evicted_recording_ids"] = evicted
+            return info
+
+    def list_open_recordings(self) -> List[Dict[str, Any]]:
+        """List summary metadata for all recordings currently open in the LRU cache."""
+        with self._lock:
+            out: List[Dict[str, Any]] = []
+            for eid, entry in self._entries.items():
+                rec = entry.recording
+                out.append(
+                    {
+                        "recording_id": eid,
+                        "file_name": physical_path(entry.path).name,
+                        "file_path": str(entry.path),
+                        "lazy_loaded": entry.lazy_loaded,
+                        "num_channels": rec.num_channels,
+                        "max_trials": rec.max_trials,
+                        "sampling_rate": float(rec.sampling_rate) if rec.sampling_rate else None,
+                        "opened_utc": entry.opened_utc,
+                    }
+                )
+            return out
+
+    def get_recording(self, recording_id: str) -> Recording:
+        """Return the live Recording instance for *recording_id* (updates LRU recency)."""
+        with self._lock:
+            return self._resolve_entry(recording_id).recording
+
+    def inspect_recording(self, recording_id: str) -> Dict[str, Any]:
+        """Return detailed channel, trial, metadata, and protocol inspection for *recording_id*."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            rec = entry.recording
+            channels_info = [_summarize_channel(cid, ch) for cid, ch in rec.channels.items()]
+            return {
+                "recording_id": entry.recording_id,
+                "file_name": physical_path(entry.path).name,
+                "file_path": str(entry.path),
+                "lazy_loaded": entry.lazy_loaded,
+                "opened_utc": entry.opened_utc,
+                "sampling_rate": float(rec.sampling_rate) if rec.sampling_rate else None,
+                "duration_s": float(rec.duration) if rec.duration is not None else None,
+                "num_channels": rec.num_channels,
+                "max_trials": rec.max_trials,
+                "subject_id": rec.subject_id,
+                "cell_id": rec.cell_id,
+                "recording_temperature": rec.recording_temperature,
+                "imported_protocol_label": rec.imported_protocol_label,
+                "excluded_trials": sorted(entry.excluded_trials),
+                "has_preprocessing": bool(entry.pipeline.get_steps()),
+                "protocol_map": rec.protocol_map.as_dict(),
+                "metadata": _json_safe(rec.metadata),
+                "channels": channels_info,
+            }
+
+    def update_recording_metadata(
+        self,
+        recording_id: str,
+        *,
+        subject_id: Optional[str] = None,
+        cell_id: Optional[str] = None,
+        recording_temperature: Optional[float] = None,
+        metadata_updates: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Update biological hierarchy fields and custom metadata on an open recording."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            rec = entry.recording
+            if subject_id is not None:
+                rec.subject_id = str(subject_id)
+            if cell_id is not None:
+                rec.cell_id = str(cell_id)
+            if recording_temperature is not None:
+                rec.recording_temperature = float(recording_temperature)
+            if isinstance(metadata_updates, dict):
+                rec.metadata.update(copy.deepcopy(metadata_updates))
+            return self.inspect_recording(entry.recording_id)
+
+    def get_trace_preview(
+        self,
+        recording_id: str,
+        channel_id: str,
+        *,
+        trial_index: int = 0,
+        show_average: bool = False,
+        apply_preprocessing: bool = True,
+        start_s: Optional[float] = None,
+        end_s: Optional[float] = None,
+        max_points: int = 600,
+    ) -> Dict[str, Any]:
+        """Return a peak-preserving min-max decimated trace preview and full-resolution statistics."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            resolved_cid, channel = _resolve_channel_entry(entry.recording, channel_id)
+            fs = float(channel.sampling_rate or entry.recording.sampling_rate or 1.0)
+            active_pipe = entry.pipeline if (apply_preprocessing and entry.pipeline.get_steps()) else None
+
+            data, time, source_lbl = _load_preview_trace_data(
+                entry, channel, resolved_cid, fs, trial_index, show_average, active_pipe
+            )
+            data, time = _crop_preview_window(data, time, start_s, end_s)
+
+            stats = _compute_trace_stats(data, time)
+            budget = max(4, min(int(max_points), 10000))
+            dec_y, dec_t = downsample_trace_minmax(data, time, max_points=budget)
+            return {
+                "recording_id": entry.recording_id,
+                "channel_id": resolved_cid,
+                "channel_name": channel.name or resolved_cid,
+                "units": channel.units,
+                "sampling_rate": fs,
+                "source": source_lbl,
+                "preprocessed": active_pipe is not None,
+                "raw_sample_count": int(data.size),
+                "returned_points": int(dec_y.size),
+                "time_s": _json_safe(dec_t),
+                "data": _json_safe(dec_y),
+                "stats": stats,
+            }
+
+    def close_recording(self, recording_id: str) -> Dict[str, Any]:
+        """Close *recording_id*, release Neo file descriptors, and invoke gc.collect()."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            rec_id = entry.recording_id
+            self._entries.pop(rec_id, None)
+            _dispose_recording(entry.recording)
+            return {
+                "closed": True,
+                "recording_id": rec_id,
+                "open_recording_count": len(self._entries),
+            }
+
+    def close_all(self) -> int:
+        """Close every open recording and clear cached run payloads."""
+        with self._lock:
+            count = len(self._entries)
+            for entry in list(self._entries.values()):
+                _dispose_recording(entry.recording)
+            self._entries.clear()
+            self._runs.clear()
+            gc.collect()
+            return count
+
+    # ------------------------------------------------------------------
+    # Group C: Trial QC & Protocol Map
+    # ------------------------------------------------------------------
+
+    def assess_recording_qc(self, recording_id: str, channel_id: Optional[str] = None) -> Dict[str, Any]:
+        """Stream-evaluate trial eligibility across all sweeps of a channel."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            rec = entry.recording
+            if not rec.channels:
+                raise AnalysisError("Recording contains no channels.")
+            sel_cid = channel_id if channel_id is not None else next(iter(rec.channels.keys()))
+            resolved_cid, channel = _resolve_channel_entry(rec, sel_cid)
+            decisions: List[TrialQCDecision] = []
+            for idx in range(channel.num_trials):
+                raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, idx)
+                try:
+                    decisions.append(
+                        assess_trial_eligibility(raw_d, raw_t, idx, manually_excluded=entry.excluded_trials)
+                    )
+                finally:
+                    _release_if_streamed(channel, idx, was_unloaded)
+            summary = summarise_trial_qc(decisions)
+            summary["recording_id"] = entry.recording_id
+            summary["channel_id"] = resolved_cid
+            summary["manually_excluded_trials"] = sorted(entry.excluded_trials)
+            summary["decisions"] = [d.as_dict() for d in decisions]
+            return summary
+
+    def set_excluded_trials(self, recording_id: str, excluded_trials: Iterable[int]) -> Dict[str, Any]:
+        """Set manual trial exclusion indices for an open recording."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            max_tr = entry.recording.max_trials
+            cleaned: Set[int] = set()
+            for idx in excluded_trials:
+                val = int(idx)
+                if val < 0 or (max_tr > 0 and val >= max_tr):
+                    raise IndexError(f"Trial index {val} out of range (max_trials={max_tr}).")
+                cleaned.add(val)
+            entry.excluded_trials = cleaned
+            return {
+                "recording_id": entry.recording_id,
+                "excluded_trials": sorted(entry.excluded_trials),
+            }
+
+    def get_protocol_map(self, recording_id: str) -> Dict[str, Any]:
+        """Return the serialized ProtocolMap for *recording_id*."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            return {
+                "recording_id": entry.recording_id,
+                "protocol_map": entry.recording.protocol_map.as_dict(),
+            }
+
+    def assign_protocol(
+        self,
+        recording_id: str,
+        protocol_family: str,
+        trial_indices: Sequence[int],
+        *,
+        start_time: Optional[float] = None,
+        end_time: Optional[float] = None,
+        source: str = "manual",
+        verified: bool = True,
+        parameters: Optional[Dict[str, Any]] = None,
+        label: str = "",
+        is_analysis_segment: bool = True,
+    ) -> Dict[str, Any]:
+        """Add a ProtocolAssignment to an open recording's ProtocolMap."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            assignment = ProtocolAssignment(
+                protocol_family=protocol_family,
+                trial_indices=tuple(int(i) for i in trial_indices),
+                start_time=start_time,
+                end_time=end_time,
+                source=source,  # type: ignore[arg-type]
+                verified=bool(verified),
+                parameters=dict(parameters or {}),
+                label=label,
+                is_analysis_segment=bool(is_analysis_segment),
+            )
+            entry.recording.protocol_map.add(assignment)
+            return {
+                "recording_id": entry.recording_id,
+                "assignment": _json_safe(assignment.as_dict()),
+                "protocol_map": _json_safe(entry.recording.protocol_map.as_dict()),
+            }
+
+    def clear_protocol_map(self, recording_id: str, assignment_id: Optional[str] = None) -> Dict[str, Any]:
+        """Remove a specific protocol assignment or reset the entire ProtocolMap."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            removed = True
+            if assignment_id:
+                removed = entry.recording.protocol_map.remove(str(assignment_id))
+            else:
+                entry.recording.protocol_map = ProtocolMap()
+            return {
+                "recording_id": entry.recording_id,
+                "removed": removed,
+                "protocol_map": _json_safe(entry.recording.protocol_map.as_dict()),
+            }
+
+    # ------------------------------------------------------------------
+    # Group D: Signal Conditioning (Preprocessing)
+    # ------------------------------------------------------------------
+
+    def list_preprocessors(self) -> Dict[str, Any]:
+        """List built-in SignalProcessingPipeline step schemas and registered batch preprocessors."""
+        self._ensure_plugins_loaded()
+        batch_procs: List[Dict[str, Any]] = []
+        for name in sorted(AnalysisRegistry.list_preprocessing()):
+            meta = AnalysisRegistry.get_metadata(name)
+            batch_procs.append(
+                {
+                    "name": name,
+                    "label": str(meta.get("label") or name),
+                    "description": str(meta.get("description") or ""),
+                    "ui_params": _json_safe(meta.get("ui_params", []) or []),
+                }
+            )
+        return {
+            "pipeline_step_types": {
+                "baseline": ["mean", "median", "mode", "linear", "region"],
+                "filter": ["lowpass", "highpass", "bandpass", "notch", "comb"],
+                "artifact": ["linear", "hold", "zero", "analyseppr", "analyseppr_pass2"],
+                "reference": ["sweep_by_sweep", "reference_mean"],
+            },
+            "registered_preprocessors": batch_procs,
+        }
+
+    def configure_preprocessing(
+        self,
+        recording_id: str,
+        settings: Optional[Dict[str, Any] | List[Dict[str, Any]]],
+    ) -> Dict[str, Any]:
+        """Configure non-destructive SignalProcessingPipeline conditioning on *recording_id*."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            steps = steps_from_settings(settings)
+            is_slot_dict = isinstance(settings, dict) and "type" not in settings
+            entry.preprocessing_settings = (
+                normalize_preprocessing_slots(settings) if is_slot_dict else copy.deepcopy(settings)
+            )
+            entry.pipeline = build_pipeline(settings)
+            if steps:
+                entry.recording.add_preprocessing_step("configure_headless_pipeline", {"steps": _json_safe(steps)})
+            return self.get_preprocessing(entry.recording_id)
+
+    def get_preprocessing(self, recording_id: str) -> Dict[str, Any]:
+        """Inspect active preprocessing pipeline steps on *recording_id*."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            steps = entry.pipeline.get_steps()
+            return {
+                "recording_id": entry.recording_id,
+                "active": bool(steps),
+                "steps": _json_safe(steps),
+                "settings": _json_safe(entry.preprocessing_settings),
+            }
+
+    def clear_preprocessing(self, recording_id: str) -> Dict[str, Any]:
+        """Clear all active preprocessing steps on *recording_id*."""
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            entry.preprocessing_settings = None
+            entry.pipeline = SignalProcessingPipeline()
+            return self.get_preprocessing(entry.recording_id)
+
+    # ------------------------------------------------------------------
+    # Group E: Single/Multi-Sweep Analysis & Paginated Events
+    # ------------------------------------------------------------------
+
+    def list_analyses(self, include_plugins: bool = True) -> List[Dict[str, Any]]:
+        """List all executable analyses (core and optionally approved plugins)."""
+        if include_plugins:
+            self._ensure_plugins_loaded()
+        else:
+            _ensure_core_analyses_imported()
+        return list_executable_analyses(include_plugins=include_plugins)
+
+    def get_analysis_schema(self, analysis_name: str) -> Dict[str, Any]:
+        """Return parameter and plot schema for *analysis_name*."""
+        self._ensure_plugins_loaded()
+        return get_analysis_schema_dict(analysis_name)
+
+    def run_analysis(
+        self,
+        recording_id: str,
+        analysis_name: str,
+        channel_id: str,
+        *,
+        scope: str = "first_trial",
+        trial_index: int = 0,
+        trial_indices: Optional[Sequence[int]] = None,
+        params: Optional[Dict[str, Any]] = None,
+        secondary_channel_id: Optional[str] = None,
+        time_window: Optional[Tuple[float, float]] = None,
+        apply_preprocessing: bool = True,
+    ) -> Dict[str, Any]:
+        """Execute an analysis on *recording_id*, cache the run in LRU storage, and return sanitized metrics."""
+        self._ensure_plugins_loaded()
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            active_pipe = entry.pipeline if (apply_preprocessing and entry.pipeline.get_steps()) else None
+            exec_out = execute_recording_analysis(
+                entry.recording,
+                analysis_name,
+                channel_id,
+                scope=scope,
+                trial_index=trial_index,
+                trial_indices=trial_indices,
+                excluded_trials=entry.excluded_trials,
+                pipeline=active_pipe,
+                params=params,
+                secondary_channel_id=secondary_channel_id,
+                time_window=time_window,
+            )
+
+            self._run_seq += 1
+            run_id = f"run_{self._run_seq:04d}"
+            file_name = physical_path(entry.path).name
+            self._runs[run_id] = {
+                "run_id": run_id,
+                "created_utc": datetime.now(timezone.utc).isoformat(),
+                "recording_id": entry.recording_id,
+                "file_name": file_name,
+                "file_path": str(entry.path),
+                "analysis_name": exec_out["analysis_name"],
+                "channel_id": exec_out["channel_id"],
+                "channel_units": exec_out["channel_units"],
+                "scope": exec_out["scope"],
+                "trial_index": trial_index,
+                "sampling_rate": exec_out["sampling_rate"],
+                "params": copy.deepcopy(params or {}),
+                "public_metrics": exec_out["public_metrics"],
+                "raw_metrics": exec_out["raw_metrics"],
+                "total_events": exec_out["total_events"],
+                "qc_summary": exec_out["qc_summary"],
+            }
+            while len(self._runs) > self.max_cached_runs:
+                self._runs.popitem(last=False)
+
+            return {
+                "run_id": run_id,
+                "recording_id": entry.recording_id,
+                "file_name": file_name,
+                "analysis_name": exec_out["analysis_name"],
+                "channel_id": exec_out["channel_id"],
+                "channel_units": exec_out["channel_units"],
+                "scope": exec_out["scope"],
+                "trial_index": int(trial_index),
+                "sampling_rate": exec_out["sampling_rate"],
+                "metrics": exec_out["public_metrics"],
+                "total_events": exec_out["total_events"],
+                "qc_summary": _json_safe(exec_out["qc_summary"]),
+                "warnings": _json_safe(exec_out["raw_metrics"].get("_warnings", [])),
+            }
+
+    def get_detected_events(self, run_id: str, *, offset: int = 0, limit: int = 100) -> Dict[str, Any]:
+        """Return a paginated slice of per-event kinetics for a cached analysis *run_id*."""
+        with self._lock:
+            if run_id not in self._runs:
+                raise KeyError(f"Analysis run '{run_id}' not found in workspace cache.")
+            run = self._runs.pop(run_id)
+            self._runs[run_id] = run
+            page = extract_per_event_rows(run["raw_metrics"], offset=offset, limit=limit)
+            page["run_id"] = run_id
+            page["recording_id"] = run["recording_id"]
+            page["analysis_name"] = run["analysis_name"]
+            return page
+
+    # ------------------------------------------------------------------
+    # Group F: Batch Cohort & Parameter Templates
+    # ------------------------------------------------------------------
+
+    def _validate_batch_files(self, files: Sequence[Path | str]) -> List[Path]:
+        """Validate batch input paths against allowed_roots while preserving ::protocol suffixes."""
+        validated: List[Path] = []
+        for raw_f in files:
+            p_raw = Path(raw_f)
+            resolved_phys = self._validate_path(p_raw, must_exist=True)
+            validated.append(_attach_protocol_suffix(resolved_phys, p_raw))
+        return validated
+
+    def run_batch_pipeline(
+        self,
+        files: Sequence[Path | str],
+        pipeline: List[Dict[str, Any]],
+        *,
+        channel_filter: Optional[List[str]] = None,
+        output_csv_path: Optional[Path | str] = None,
+        max_workers: Optional[int] = None,
+        max_ram_gb: Optional[float] = None,
+        parallelize_sweeps: bool = False,
+        cross_file_average: bool = False,
+        random_seed: Optional[int] = None,
+        max_preview_rows: int = 50,
+    ) -> Dict[str, Any]:
+        """Execute BatchAnalysisEngine with low-end hardware defaults and optional provenance CSV export."""
+        from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
+
+        if not files or not isinstance(pipeline, list) or not pipeline:
+            raise ValueError("Both 'files' and 'pipeline' must be non-empty.")
+
+        self._ensure_plugins_loaded()
+        validated_files = self._validate_batch_files(files)
+        out_csv = self._validate_path(output_csv_path, must_exist=False) if output_csv_path is not None else None
+
+        workers = int(max_workers) if max_workers is not None else self.max_workers
+        ram_budget = float(max_ram_gb) if max_ram_gb is not None else self.max_ram_gb
+
+        engine = BatchAnalysisEngine(
+            max_workers=workers,
+            max_ram_allocation_gb=ram_budget,
+            random_seed=random_seed,
+            parallelize_sweeps=bool(parallelize_sweeps),
+        )
+        df = engine.run_batch(
+            validated_files,
+            pipeline,
+            channel_filter=channel_filter,
+            cross_file_average=bool(cross_file_average),
+        )
+        private_cols = [col for col in df.columns if str(col).startswith("_")]
+        export_df = df.drop(columns=private_cols) if private_cols else df
+
+        prov_path: Optional[Path] = None
+        if out_csv is not None:
+            prov_path = _write_batch_csv_and_provenance(
+                export_df,
+                out_csv,
+                validated_files,
+                pipeline,
+                channel_filter,
+                workers,
+                ram_budget,
+                parallelize_sweeps,
+                cross_file_average,
+                random_seed,
+            )
+
+        preview_rows = _json_safe(export_df.head(max(0, int(max_preview_rows))).to_dict(orient="records"))
+        return {
+            "row_count": int(len(export_df)),
+            "columns": [str(c) for c in export_df.columns],
+            "preview_rows": preview_rows,
+            "output_csv_path": str(out_csv) if out_csv is not None else None,
+            "provenance_path": str(prov_path) if prov_path is not None else None,
+            "max_workers_used": workers,
+            "max_ram_gb_used": ram_budget,
+        }
+
+    def list_parameter_templates(
+        self,
+        analysis_type: str = "",
+        include_builtin: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """List saved user parameter templates and optional built-in protocol templates."""
+        mgr = self._get_template_manager()
+        items: List[Dict[str, Any]] = [dict(t, builtin=False) for t in mgr.list_templates(analysis_type=analysis_type)]
+        if not include_builtin:
+            return items
+        existing_names = {t.get("name") for t in items}
+        for builtin in mgr.get_builtin_templates():
+            b_type = builtin.get("analysis_type", "")
+            if (not analysis_type or b_type == analysis_type) and builtin.get("name") not in existing_names:
+                items.append(
+                    {
+                        "name": builtin["name"],
+                        "description": builtin.get("description", ""),
+                        "analysis_type": b_type,
+                        "builtin": True,
+                    }
+                )
+        return items
+
+    def save_parameter_template(
+        self,
+        name: str,
+        parameters: Dict[str, Any],
+        description: str = "",
+        analysis_type: str = "",
+    ) -> Dict[str, Any]:
+        """Persist a reusable JSON parameter template."""
+        mgr = self._get_template_manager()
+        path = mgr.save_template(
+            name=name,
+            parameters=_json_safe(parameters),
+            description=description,
+            analysis_type=analysis_type,
+        )
+        return {
+            "name": name,
+            "description": description,
+            "analysis_type": analysis_type,
+            "path": str(path),
+        }
+
+    def load_parameter_template(self, name: str) -> Dict[str, Any]:
+        """Load parameters from a saved user template or built-in workflow template."""
+        mgr = self._get_template_manager()
+        loaded = mgr.load_template(name)
+        if loaded is not None:
+            return {"name": name, "builtin": False, "parameters": _json_safe(loaded)}
+        for builtin in mgr.get_builtin_templates():
+            if builtin.get("name") == name:
+                return {
+                    "name": name,
+                    "builtin": True,
+                    "analysis_type": builtin.get("analysis_type", ""),
+                    "parameters": _json_safe(builtin.get("parameters", {})),
+                }
+        raise KeyError(f"Parameter template '{name}' not found.")
+
+    # ------------------------------------------------------------------
+    # Group G: Headless Plotting, CSV/NWB Export & Methods Text
+    # ------------------------------------------------------------------
+
+    def render_plot(
+        self,
+        recording_id: str,
+        channel_id: str,
+        *,
+        trial_index: int = 0,
+        show_average: bool = False,
+        apply_preprocessing: bool = True,
+        run_id: Optional[str] = None,
+        analysis_name: Optional[str] = None,
+        params: Optional[Dict[str, Any]] = None,
+        start_s: Optional[float] = None,
+        end_s: Optional[float] = None,
+        output_path: Optional[Path | str] = None,
+        dpi: int = 150,
+        max_plot_points: int = 4000,
+    ) -> bytes:
+        """Render a trace figure (with optional cached-run overlays) as PNG bytes without pyplot."""
+        self._ensure_plugins_loaded()
+        out_file = self._validate_path(output_path, must_exist=False) if output_path is not None else None
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            raw_metrics: Optional[Dict[str, Any]] = None
+            eff_analysis = analysis_name
+            eff_params = params
+            if run_id is not None:
+                if run_id not in self._runs:
+                    raise KeyError(f"Analysis run '{run_id}' not found in workspace cache.")
+                run = self._runs[run_id]
+                raw_metrics = run["raw_metrics"]
+                eff_analysis = eff_analysis or run["analysis_name"]
+                eff_params = run.get("params") if eff_params is None else eff_params
+            active_pipe = entry.pipeline if (apply_preprocessing and entry.pipeline.get_steps()) else None
+            return render_trace_figure(
+                entry.recording,
+                channel_id,
+                trial_index=trial_index,
+                show_average=show_average,
+                excluded_trials=entry.excluded_trials,
+                pipeline=active_pipe,
+                analysis_name=eff_analysis,
+                raw_metrics=raw_metrics,
+                params=eff_params,
+                start_s=start_s,
+                end_s=end_s,
+                output_path=out_file,
+                dpi=dpi,
+                max_plot_points=max_plot_points,
+            )
+
+    def _collect_export_rows(self, run_ids: Optional[Sequence[str]]) -> List[Dict[str, Any]]:
+        """Build CSVExporter-compatible result dicts from selected or all cached runs."""
+        target_ids = list(run_ids) if run_ids is not None else list(self._runs.keys())
+        rows: List[Dict[str, Any]] = []
+        for rid in target_ids:
+            if rid not in self._runs:
+                raise KeyError(f"Analysis run '{rid}' not found in workspace cache.")
+            run = self._runs[rid]
+            rows.append(
+                {
+                    "run_id": run["run_id"],
+                    "file_name": run["file_name"],
+                    "file_path": run["file_path"],
+                    "channel_id": run["channel_id"],
+                    "channel_units": run["channel_units"],
+                    "analysis_name": run["analysis_name"],
+                    "scope": run["scope"],
+                    "trial_index": run["trial_index"],
+                    "sampling_rate": run["sampling_rate"],
+                    "metrics": run["raw_metrics"],
+                }
+            )
+        return rows
+
+    def export_results_csv(
+        self,
+        output_path: Path | str,
+        *,
+        run_ids: Optional[Sequence[str]] = None,
+        results: Optional[List[Dict[str, Any]]] = None,
+        analysis_config: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Export cached analysis runs or explicit result dictionaries via CSVExporter + provenance JSON."""
+        out_path = self._validate_path(output_path, must_exist=False)
+        with self._lock:
+            rows = list(results) if results is not None else self._collect_export_rows(run_ids)
+        if not rows:
+            raise ExportError("No analysis results available to export to CSV.")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if not CSVExporter().export_analysis_results(rows, out_path, analysis_config=analysis_config):
+            raise ExportError(f"CSVExporter failed to write results to '{out_path}'.")
+        prov_path = out_path.with_name(out_path.stem + "_provenance.json")
+        return {
+            "exported": True,
+            "output_path": str(out_path),
+            "provenance_path": str(prov_path),
+            "row_count": len(rows),
+        }
+
+    def export_nwb(
+        self,
+        recording_id: str,
+        output_path: Path | str,
+        session_metadata: Optional[Dict[str, Any]] = None,
+        *,
+        run_ids: Optional[Sequence[str]] = None,
+    ) -> Dict[str, Any]:
+        """Export an open recording (and optional cached run results) to a schema-valid NWB file."""
+        out_path = self._validate_path(output_path, must_exist=False)
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            meta = _build_nwb_session_metadata(entry.recording, entry.path, session_metadata)
+            nwb_results = self._collect_export_rows(run_ids) if run_ids else None
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            NWBExporter().export(entry.recording, out_path, meta, analysis_results=nwb_results)
+            return {
+                "exported": True,
+                "recording_id": entry.recording_id,
+                "output_path": str(out_path),
+            }
+
+    def generate_methods_text(
+        self,
+        analyses_performed: Optional[List[Dict[str, Any]]] = None,
+        *,
+        run_ids: Optional[Sequence[str]] = None,
+        file_format: str = "",
+        n_cells: int = 0,
+        n_recordings: int = 0,
+    ) -> Dict[str, Any]:
+        """Generate publication-ready Methods prose, software citation, and markdown parameter summary."""
+        with self._lock:
+            if analyses_performed is not None:
+                specs = list(analyses_performed)
+            else:
+                ids = list(run_ids) if run_ids is not None else list(self._runs.keys())
+                specs = [
+                    {"name": self._runs[rid]["analysis_name"], "parameters": self._runs[rid]["params"]}
+                    for rid in ids
+                    if rid in self._runs
+                ]
+            eff_n_rec = int(n_recordings) if n_recordings > 0 else len(self._entries)
+        gen = MethodsGenerator()
+        return {
+            "paragraph": gen.generate_methods_paragraph(
+                specs, file_format=file_format, n_cells=int(n_cells), n_recordings=eff_n_rec
+            ),
+            "citation": gen.generate_software_citation(),
+            "summary_markdown": gen.generate_analysis_summary(specs),
+        }
+
+    # ------------------------------------------------------------------
+    # Group H: Plugin Discovery & Approved Reload
+    # ------------------------------------------------------------------
+
+    def list_loaded_plugins(self) -> Dict[str, Any]:
+        """Report discovered plugin files, loaded plugin analyses, and skipped/failed plugins."""
+        from synaptipy.application.plugin_manager import PluginManager
+
+        self._ensure_plugins_loaded()
+        all_analyses = list_executable_analyses(include_plugins=True)
+        plugin_analyses = [item for item in all_analyses if item.get("is_plugin")]
+        return {
+            "require_explicit_plugin_trust": self.require_explicit_plugin_trust,
+            "discovered_plugin_files": [str(p) for p in PluginManager.get_plugin_files()],
+            "loaded_plugin_analyses": plugin_analyses,
+            "load_failures": list(self._last_plugin_failures),
+        }
+
+    def reload_approved_plugins(self) -> Dict[str, Any]:
+        """Reload approved plugins respecting require_explicit_plugin_trust."""
+        with self._lock:
+            _ensure_core_analyses_imported()
+            failures = _invoke_plugin_loader(True, self.require_explicit_plugin_trust)
+            self._last_plugin_failures = [
+                {"file": getattr(f.path, "name", str(f.path)), "reason": str(f.reason)} for f in failures
+            ]
+            self._plugins_bootstrapped = True
+            return self.list_loaded_plugins()
