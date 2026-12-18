@@ -557,7 +557,7 @@ using the metadata in the repository `CITATION.cff` file:
 
 ```text
 Shahul, A. K. (2026). Synaptipy: An Open-Source Electrophysiology
-Visualization and Analysis Suite (v0.1.11).
+Visualization and Analysis Suite (v0.1.12).
 https://github.com/anzalks/synaptipy
 ```
 

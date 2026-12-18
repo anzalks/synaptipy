@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.12] - 2026-12-18
+
+
+### Added
+
+- Unified the headless analytical runtime (`src/synaptipy/application/headless/`) without Qt imports and expanded `synaptipy-mcp` into a 35-tool MCP server covering recording inspection, lazy sweep streaming, trace conditioning, all 27 registered biophysical analyses, multi-file batch pipelines, CSV/NWB 2.x export, and sandboxed plugin drafting.
+
+### Changed
+
+- Renamed all five bundled demo recordings in `examples/data/` to protocol-descriptive filenames (`rmp_gap_free.abf`, `passive_step_current.abf`, `step_current_spiking.abf`, `optical_evoked_multichannel.abf`, and `voltage_clamp_trials.wcp`), scrubbed embedded acquisition dates and personal protocol paths in-place while preserving bit-identical waveforms, added local repository copy fallback to `DemoDataDownloader`, and refreshed documentation screenshots, workflow video, and manuscript figures.
+
+### Fixed
+
+- Hardened security, scientific accuracy, concurrency, and cross-platform desktop installers across 22 audited failure modes: gated custom plugin execution behind an explicit opt-in preference across GUI, CLI, and MCP workers, auto-scoped headless exports to the active recording directory with user-configurable allowed folders, pinned remote onboarding URLs to immutable HTTPS release tags, eliminated Windows taskbar icon flicker (`AppUserModelID` + `Qt.WindowType.Tool` splash) and Inno Setup compression/shell-refresh bottlenecks (`lzma2/fast` multithreaded blocks), guarded cell-grouped batch window-current pairing and bound-pinned curve fits, and invalidated virtual protocol cache keys on physical file updates.
+
 ## [0.1.11] - 2026-12-13
 
 
@@ -1038,7 +1053,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Examples need further development
 - No support for all possible Neo file formats (depends on installed backends)
 
-[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.11...HEAD
+[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.12...HEAD
+[0.1.12]: https://github.com/anzalks/synaptipy/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/anzalks/synaptipy/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/anzalks/synaptipy/compare/v0.1.9...v0.1.10
 [0.1.9]: https://github.com/anzalks/synaptipy/compare/v0.1.8...v0.1.9
