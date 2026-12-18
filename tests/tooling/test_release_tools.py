@@ -35,6 +35,10 @@ def _release_repo(tmp_path: Path) -> Path:
     (root / "docs" / "development" / "manuals" / "CROSS_PLATFORM_SETUP.md").write_text(
         "Download Synaptipy_v1.0.0.dmg from the releases page.\n", encoding="utf-8"
     )
+    (root / "paper").mkdir()
+    (root / "paper" / "paper.md").write_text(
+        "We tested SynaptiPy (`v1.0.0`) and SanPy (`v1.0.0`).\n| **SynaptiPy (`v1.0.0`)** |\n", encoding="utf-8"
+    )
     _git(root, "init")
     _git(root, "config", "user.email", "tests@example.invalid")
     _git(root, "config", "user.name", "Synaptipy tests")
@@ -66,6 +70,9 @@ def test_bump_commits_and_creates_local_annotated_tag(tmp_path: Path) -> None:
     assert "Synaptipy_v1.0.1.dmg" in (root / "docs" / "development" / "manuals" / "CROSS_PLATFORM_SETUP.md").read_text(
         encoding="utf-8"
     )
+    paper_text = (root / "paper" / "paper.md").read_text(encoding="utf-8")
+    assert paper_text.count("SynaptiPy (`v1.0.1`)") == 2
+    assert "SanPy (`v1.0.0`)" in paper_text
 
 
 def test_bump_rejects_a_dirty_repository(tmp_path: Path) -> None:

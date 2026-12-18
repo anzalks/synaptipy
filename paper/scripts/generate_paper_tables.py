@@ -1344,7 +1344,7 @@ def make_table3_md() -> str:
     import synaptipy
     from synaptipy.infrastructure.file_readers.format_support import _VALIDATED
 
-    ver = getattr(synaptipy, "__version__", "0.1.12")
+    ver = synaptipy.__version__
     n_exts = len(_VALIDATED)
     rows = [
         (

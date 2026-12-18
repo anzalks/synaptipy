@@ -42,8 +42,9 @@ The script updates all canonical release markers atomically:
 - `CHANGELOG.md` (promotes `[Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` and updates comparison anchors).
 
 It also updates matching version strings in `docs/references.md`,
-`docs/development/manuals/CROSS_PLATFORM_SETUP.md`, `paper/envs/*.txt`, and
-`README.md` when present. It stages all updates with `git add -A`, commits
+`docs/development/manuals/CROSS_PLATFORM_SETUP.md`, `paper/envs/*.txt`, the
+manuscript SynaptiPy version citations in `paper/paper.md` and
+`paper/new_tables.md`, and `README.md` when present. It stages all updates with `git add -A`, commits
 `chore: bump version to X.Y.Z`, and creates the annotated tag `vX.Y.Z`.
 
 ## Verify before publishing

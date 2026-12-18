@@ -17,8 +17,9 @@ Required update targets
 - CHANGELOG.md               — prepends a new [X.Y.Z] section under [Unreleased]
 
 The script also updates matching release references in ``docs/references.md``,
-the cross-platform installer guide, ``paper/envs/*.txt``, and ``README.md``
-when they exist.  Those legacy or derived references are optional and cause a
+the cross-platform installer guide, ``paper/envs/*.txt``, the manuscript
+(``SynaptiPy (`vX.Y.Z`)`` in ``paper/paper.md`` and ``paper/new_tables.md``),
+and ``README.md`` when they exist.  Those legacy or derived references are optional and cause a
 warning, not a failed bump.
 
 What this script NEVER touches
@@ -140,6 +141,17 @@ def _replace_all(path: Path, old: str, new: str, *, dry_run: bool = False) -> No
         print(f"  updated {path.relative_to(ROOT)} ({count} occurrence(s))")
 
 
+def _bump_manuscript(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
+    """Update the SynaptiPy version cited in the manuscript and its table snapshot."""
+    old_marker = f"SynaptiPy (`v{old_version}`)"
+    new_marker = f"SynaptiPy (`v{new_version}`)"
+    for paper_file in (ROOT / "paper" / "paper.md", ROOT / "paper" / "new_tables.md"):
+        if paper_file.exists() and old_marker in paper_file.read_text(encoding="utf-8"):
+            _replace_all(paper_file, old_marker, new_marker, dry_run=dry_run)
+        else:
+            print(f"  {paper_file.relative_to(ROOT)} has no versioned SynaptiPy citation to update")
+
+
 def bump(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
     """Perform all version-string replacements."""
     today = date.today().isoformat()
@@ -208,6 +220,9 @@ def bump(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
                 f"# Synaptipy version: {new_version}",
                 dry_run=dry_run,
             )
+
+    # Manuscript software-version citations (Methods, Table 3, Extended Data 1)
+    _bump_manuscript(old_version, new_version, dry_run=dry_run)
 
     # installer/windows_setup.iss
     _replace(

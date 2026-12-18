@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Batch exports no longer send GUI plot-overlay curves between worker processes, which reduced the inter-process payload for a 10-file batch from 3.55 GB to 9.38 MB and restored multi-worker scaling (3.68-fold faster with 6 workers than with 1 on an Apple M1 Pro).
+
+### Changed
+
+- Upgraded `astral-sh/setup-uv` to `v10.4.2` in all CI, documentation, release and installer workflows, installing uv from bundled SHA-256 checksums instead of a runtime version lookup, and let each of the four desktop installer builds finish independently when another platform fails.
+- `scripts/bump_version.py` now also updates the SynaptiPy version cited in the manuscript (`paper/paper.md` and `paper/new_tables.md`).
+- Updated manuscript Figures 1 and 3, Extended Data Figure 1-1 and Table 3 to the current architecture and benchmarks.
+
 ## [0.1.12] - 2026-12-18
 
 
