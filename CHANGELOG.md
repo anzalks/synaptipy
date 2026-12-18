@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.13] - 2026-12-18
+
+
 ### Fixed
 
 - Batch exports no longer send GUI plot-overlay curves between worker processes, which reduced the inter-process payload for a 10-file batch from 3.55 GB to 9.38 MB and restored multi-worker scaling (3.68-fold faster with 6 workers than with 1 on an Apple M1 Pro).
@@ -1063,7 +1066,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Examples need further development
 - No support for all possible Neo file formats (depends on installed backends)
 
-[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.12...HEAD
+[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.13...HEAD
+[0.1.13]: https://github.com/anzalks/synaptipy/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/anzalks/synaptipy/compare/v0.1.11...v0.1.12
 [0.1.11]: https://github.com/anzalks/synaptipy/compare/v0.1.10...v0.1.11
 [0.1.10]: https://github.com/anzalks/synaptipy/compare/v0.1.9...v0.1.10
