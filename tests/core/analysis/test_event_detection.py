@@ -304,7 +304,7 @@ class TestArtifactRejection:
         )
         np.testing.assert_allclose(vec_vars, ref_vars, rtol=1e-11, atol=1e-13)
 
-    def test_multichannel_abf_0022_threshold_detection_has_zero_empty_slice_errors(self, caplog):
+    def test_multichannel_optical_evoked_abf_threshold_detection_has_zero_empty_slice_errors(self, caplog):
         """Running detect_events_threshold across all channels of optical_evoked_multichannel.abf has zero errors."""
         import logging
         from pathlib import Path
@@ -313,10 +313,10 @@ class TestArtifactRejection:
 
         from synaptipy.infrastructure.file_readers import NeoAdapter
 
-        abf22 = Path(__file__).resolve().parents[3] / "examples" / "data" / "optical_evoked_multichannel.abf"
-        if not abf22.exists():
+        abf_optical = Path(__file__).resolve().parents[3] / "examples" / "data" / "optical_evoked_multichannel.abf"
+        if not abf_optical.exists():
             pytest.skip("Example recording optical_evoked_multichannel.abf not found")
-        rec = NeoAdapter().read_recording(abf22)
+        rec = NeoAdapter().read_recording(abf_optical)
         with caplog.at_level(logging.ERROR):
             for ch in rec.channels.values():
                 v0 = ch.get_data(0)

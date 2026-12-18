@@ -28,11 +28,11 @@ import pytest
 _REPO_ROOT = pathlib.Path(__file__).parent.parent.parent
 _DATA_DIR = _REPO_ROOT / "examples" / "data"
 
-_ABF_0019 = _DATA_DIR / "passive_step_current.abf"  # passive properties, -20 pA at 200-300 ms
-_ABF_0021 = _DATA_DIR / "step_current_spiking.abf"  # firing / I-V curve
-_ABF_0022 = _DATA_DIR / "optical_evoked_multichannel.abf"  # RMP + Rin, -20 pA at 15.95-16.35 s
+_ABF_PASSIVE = _DATA_DIR / "passive_step_current.abf"  # passive properties, -20 pA at 200-300 ms
+_ABF_SPIKING = _DATA_DIR / "step_current_spiking.abf"  # firing / I-V curve
+_ABF_OPTICAL = _DATA_DIR / "optical_evoked_multichannel.abf"  # RMP + Rin, -20 pA at 15.95-16.35 s
 
-_MISSING_DATA = not (_ABF_0019.exists() and _ABF_0021.exists() and _ABF_0022.exists())
+_MISSING_DATA = not (_ABF_PASSIVE.exists() and _ABF_SPIKING.exists() and _ABF_OPTICAL.exists())
 _SKIP_REASON = "Example ABF data files not found - skipping golden master tests"
 
 
@@ -50,21 +50,21 @@ def neo_adapter():
 
 
 @pytest.fixture(scope="module")
-def rec_0019(neo_adapter):
+def rec_passive(neo_adapter):
     """Recording from passive_step_current.abf - passive properties file."""
-    return neo_adapter.read_recording(str(_ABF_0019))
+    return neo_adapter.read_recording(str(_ABF_PASSIVE))
 
 
 @pytest.fixture(scope="module")
-def rec_0021(neo_adapter):
+def rec_spiking(neo_adapter):
     """Recording from step_current_spiking.abf - firing / I-V curve file."""
-    return neo_adapter.read_recording(str(_ABF_0021))
+    return neo_adapter.read_recording(str(_ABF_SPIKING))
 
 
 @pytest.fixture(scope="module")
-def rec_0022(neo_adapter):
+def rec_optical(neo_adapter):
     """Recording from optical_evoked_multichannel.abf - synaptic / long-protocol file."""
-    return neo_adapter.read_recording(str(_ABF_0022))
+    return neo_adapter.read_recording(str(_ABF_OPTICAL))
 
 
 # ---------------------------------------------------------------------------
@@ -116,27 +116,27 @@ def _make_opto_trace(sampling_rate: float = 10_000.0, duration_s: float = 1.0):
 
 
 # ---------------------------------------------------------------------------
-# File 0019 - passive properties (-20 pA step at 200-300 ms)
+# File passive_step_current.abf - passive properties (-20 pA step at 200-300 ms)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(_MISSING_DATA, reason=_SKIP_REASON)
-class TestGoldenMaster0019:
+class TestGoldenMasterPassiveStep:
     """Golden master values for passive_step_current.abf (passive properties)."""
 
-    def test_recording_structure(self, rec_0019):
+    def test_recording_structure(self, rec_passive):
         """File should have 1 channel and 5 trials, 1 s each."""
-        assert rec_0019.num_channels == 1
-        ch = _ch0(rec_0019)
+        assert rec_passive.num_channels == 1
+        ch = _ch0(rec_passive)
         assert ch.num_trials == 5
         t = ch.get_relative_time_vector(0)
         assert pytest.approx(t[-1], abs=1e-4) == 1.0
 
-    def test_rmp_trial0(self, rec_0019):
+    def test_rmp_trial0(self, rec_passive):
         """RMP from trial 0 baseline (0-0.15 s) should match reference."""
         from synaptipy.core.analysis.passive_properties import calculate_rmp
 
-        ch = _ch0(rec_0019)
+        ch = _ch0(rec_passive)
         d = ch.get_data(0)
         t = ch.get_relative_time_vector(0)
         result = calculate_rmp(d, t, baseline_window=(0.0, 0.15))
@@ -145,11 +145,11 @@ class TestGoldenMaster0019:
         # Reference: -65.21112060546875
         assert pytest.approx(result.value, rel=1e-5) == -65.21112060546875
 
-    def test_rin_trial0(self, rec_0019):
+    def test_rin_trial0(self, rec_passive):
         """Rin (steady-state) from trial 0 (-20 pA step) should match reference."""
         from synaptipy.core.analysis.passive_properties import calculate_rin
 
-        ch = _ch0(rec_0019)
+        ch = _ch0(rec_passive)
         d = ch.get_data(0)
         t = ch.get_relative_time_vector(0)
         result = calculate_rin(
@@ -165,11 +165,11 @@ class TestGoldenMaster0019:
         # Reference peak Rin: 122.87483215332031 MOhm
         assert pytest.approx(result.rin_peak_mohm, rel=1e-5) == 122.87483215332031
 
-    def test_tau_trial0(self, rec_0019):
+    def test_tau_trial0(self, rec_passive):
         """Membrane time constant from trial 0 should match reference."""
         from synaptipy.core.analysis.passive_properties import calculate_tau
 
-        ch = _ch0(rec_0019)
+        ch = _ch0(rec_passive)
         d = ch.get_data(0)
         t = ch.get_relative_time_vector(0)
         result = calculate_tau(d, t, stim_start_time=0.2, fit_duration=0.08)
@@ -183,25 +183,25 @@ class TestGoldenMaster0019:
 
 
 # ---------------------------------------------------------------------------
-# File 0022 - long protocol (RMP + Rin at 15.95-16.35 s, -20 pA)
+# File optical_evoked_multichannel.abf - long protocol (RMP + Rin at 15.95-16.35 s, -20 pA)
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(_MISSING_DATA, reason=_SKIP_REASON)
-class TestGoldenMaster0022:
+class TestGoldenMasterOpticalEvoked:
     """Golden master values for optical_evoked_multichannel.abf (long synaptic protocol)."""
 
-    def test_recording_structure(self, rec_0022):
+    def test_recording_structure(self, rec_optical):
         """File should have 4 channels and 3 trials."""
-        assert rec_0022.num_channels == 4
-        ch = _ch0(rec_0022)
+        assert rec_optical.num_channels == 4
+        ch = _ch0(rec_optical)
         assert ch.num_trials == 3
 
-    def test_rmp_trial0(self, rec_0022):
+    def test_rmp_trial0(self, rec_optical):
         """RMP from trial 0, baseline window 0-15.9 s, should match reference."""
         from synaptipy.core.analysis.passive_properties import calculate_rmp
 
-        ch = _ch0(rec_0022)
+        ch = _ch0(rec_optical)
         d = ch.get_data(0)
         t = ch.get_relative_time_vector(0)
         result = calculate_rmp(d, t, baseline_window=(0.0, 15.9))
@@ -209,11 +209,11 @@ class TestGoldenMaster0022:
         # Reference: -65.37178802490234
         assert pytest.approx(result.value, rel=1e-5) == -65.37178802490234
 
-    def test_rin_trial0(self, rec_0022):
+    def test_rin_trial0(self, rec_optical):
         """Rin from trial 0, step window 15.95-16.35 s, should match reference."""
         from synaptipy.core.analysis.passive_properties import calculate_rin
 
-        ch = _ch0(rec_0022)
+        ch = _ch0(rec_optical)
         d = ch.get_data(0)
         t = ch.get_relative_time_vector(0)
         result = calculate_rin(
@@ -231,27 +231,27 @@ class TestGoldenMaster0022:
 
 
 # ---------------------------------------------------------------------------
-# File 0021 - firing / I-V curve
+# File step_current_spiking.abf - firing / I-V curve
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.skipif(_MISSING_DATA, reason=_SKIP_REASON)
-class TestGoldenMaster0021:
+class TestGoldenMasterStepSpiking:
     """Golden master values for step_current_spiking.abf (firing properties)."""
 
-    def test_recording_structure(self, rec_0021):
+    def test_recording_structure(self, rec_spiking):
         """File should have 1 channel and 20 trials, 0.5 s each."""
-        assert rec_0021.num_channels == 1
-        ch = _ch0(rec_0021)
+        assert rec_spiking.num_channels == 1
+        ch = _ch0(rec_spiking)
         assert ch.num_trials == 20
         t = ch.get_relative_time_vector(0)
         assert pytest.approx(t[-1], abs=1e-4) == 0.5
 
-    def test_rmp_baseline_trial0(self, rec_0021):
+    def test_rmp_baseline_trial0(self, rec_spiking):
         """RMP from trial 0 baseline (0-0.1 s) should match reference."""
         from synaptipy.core.analysis.passive_properties import calculate_rmp
 
-        ch = _ch0(rec_0021)
+        ch = _ch0(rec_spiking)
         d = ch.get_data(0)
         t = ch.get_relative_time_vector(0)
         result = calculate_rmp(d, t, baseline_window=(0.0, 0.1))
@@ -259,9 +259,9 @@ class TestGoldenMaster0021:
         # Reference: -65.36598205566406
         assert pytest.approx(result.value, rel=1e-5) == -65.36598205566406
 
-    def test_action_potential_peak_last_trial(self, rec_0021):
+    def test_action_potential_peak_last_trial(self, rec_spiking):
         """Last trial (highest current injection) should contain action potentials."""
-        ch = _ch0(rec_0021)
+        ch = _ch0(rec_spiking)
         last_idx = ch.num_trials - 1
         d = ch.get_data(last_idx)
         # Reference max voltage: 42.6971 mV (action potential peak)
@@ -280,7 +280,7 @@ class TestGoldenMaster0021:
 class TestGoldenMasterPrimaryPipelinesABF:
     """ABF-backed golden values for passive, single-spike, and firing dynamics."""
 
-    def test_passive_wrappers_rmp_rin_cm_sag(self, rec_0019):
+    def test_passive_wrappers_rmp_rin_cm_sag(self, rec_passive):
         """Passive wrapper outputs should remain stable across dependency updates."""
         from synaptipy.core.analysis.passive_properties import (
             run_capacitance_analysis_wrapper,
@@ -289,7 +289,7 @@ class TestGoldenMasterPrimaryPipelinesABF:
             run_sag_ratio_wrapper,
         )
 
-        ch = _ch0(rec_0019)
+        ch = _ch0(rec_passive)
         data = ch.get_data(0)
         time = ch.get_relative_time_vector(0)
         sampling_rate = float(ch.sampling_rate)
@@ -334,11 +334,11 @@ class TestGoldenMasterPrimaryPipelinesABF:
         assert pytest.approx(cm["metrics"]["capacitance_pf"], rel=1e-3) == 896.7971260911667
         assert pytest.approx(sag["metrics"]["sag_ratio"], rel=1e-3) == 1.579858105166099
 
-    def test_single_spike_wrapper_threshold_max_dvdt_half_width(self, rec_0021):
+    def test_single_spike_wrapper_threshold_max_dvdt_half_width(self, rec_spiking):
         """Single-spike kinetic features should remain stable on the last sweep."""
         from synaptipy.core.analysis.single_spike import run_spike_detection_wrapper
 
-        ch = _ch0(rec_0021)
+        ch = _ch0(rec_spiking)
         last_idx = ch.num_trials - 1
         data = ch.get_data(last_idx)
         time = ch.get_relative_time_vector(last_idx)
@@ -360,11 +360,11 @@ class TestGoldenMasterPrimaryPipelinesABF:
         assert pytest.approx(metrics["max_dvdt_mean"], rel=1e-3) == 225.84618462456595
         assert pytest.approx(metrics["half_width_mean"], rel=1e-3) == 0.9996126123612283
 
-    def test_firing_dynamics_fi_curve_spike_count_and_adaptation(self, rec_0021):
+    def test_firing_dynamics_fi_curve_spike_count_and_adaptation(self, rec_spiking):
         """F-I extractor should preserve spike counts and first finite adaptation ratio."""
         from synaptipy.core.analysis.firing_dynamics import calculate_fi_curve
 
-        ch = _ch0(rec_0021)
+        ch = _ch0(rec_spiking)
         sweeps = [ch.get_data(i) for i in range(ch.num_trials)]
         times = [ch.get_relative_time_vector(i) for i in range(ch.num_trials)]
 

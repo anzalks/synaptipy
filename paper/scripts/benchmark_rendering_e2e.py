@@ -53,7 +53,7 @@ def _get_abf_path() -> Path:
     return target
 
 
-_ABF_0021 = _get_abf_path()
+_ABF_SPIKING = _get_abf_path()
 
 # ---------------------------------------------------------------------------
 # Trial level configuration
@@ -151,7 +151,7 @@ def _child_raw_rendering(mode: str) -> None:
     from synaptipy.infrastructure.file_readers import NeoAdapter
 
     adapter = NeoAdapter()
-    rec = adapter.read_recording(str(_ABF_0021))
+    rec = adapter.read_recording(str(_ABF_SPIKING))
     src_channel = list(rec.channels.values())[0]
     t_vec = np.asarray(src_channel.get_relative_time_vector(0), dtype=np.float64)
     all_trials = [np.asarray(t, dtype=np.float64) for t in src_channel.data_trials]
@@ -323,7 +323,7 @@ def _child_e2e(mode: str) -> None:
         if not undecimated and hasattr(explorer.config_panel, "downsample_factor_spin"):
             explorer.config_panel.downsample_factor_spin.setValue(10)
 
-    explorer.load_recording_data(_ABF_0021, [_ABF_0021], 0)
+    explorer.load_recording_data(_ABF_SPIKING, [_ABF_SPIKING], 0)
 
     deadline = time.time() + 30.0
     while getattr(explorer, "_is_loading", False) and time.time() < deadline:

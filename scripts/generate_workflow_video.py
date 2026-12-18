@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (  # noqa: E402 - offscreen environment must prece
 from synaptipy.application.gui.main_window import MainWindow  # noqa: E402 - offscreen environment must be set first
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
-_ABF21 = _PROJECT_ROOT / "examples" / "data" / "step_current_spiking.abf"
+_ABF_SPIKING = _PROJECT_ROOT / "examples" / "data" / "step_current_spiking.abf"
 _OUTPUT_DIR = _PROJECT_ROOT / "docs" / "tutorial"
 
 global_vg = None
@@ -243,7 +243,7 @@ def run_choreography():  # noqa: C901 - linear scripted tutorial sequence is int
 
     # --- 1. EXPLORER TAB ---
     print("Loading file...")
-    window.explorer_tab.load_recording_data(_ABF21, [_ABF21], 0)
+    window.explorer_tab.load_recording_data(_ABF_SPIKING, [_ABF_SPIKING], 0)
     if hasattr(window.explorer_tab, "config_panel"):
         window.explorer_tab.config_panel.downsample_cb.setChecked(False)
 
@@ -298,7 +298,9 @@ def run_choreography():  # noqa: C901 - linear scripted tutorial sequence is int
         print("Zoom animation failed:", e)
 
     # Inject recording into session
-    window.session_manager.selected_analysis_items = [{"path": _ABF21, "target_type": "Recording", "trial_index": None}]
+    window.session_manager.selected_analysis_items = [
+        {"path": _ABF_SPIKING, "target_type": "Recording", "trial_index": None}
+    ]
 
     # --- 2. ANALYSER TAB ---
     print("Switching to Analyser...")

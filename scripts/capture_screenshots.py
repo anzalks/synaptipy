@@ -61,10 +61,10 @@ _WINDOW_W = 1280
 _WINDOW_H = 800
 
 # Paths to example recordings bundled with the repository.
-_ABF19 = _EXAMPLES_DATA / "passive_step_current.abf"  # current-clamp, -20 pA hyperpolarising step
-_ABF21 = _EXAMPLES_DATA / "step_current_spiking.abf"  # current-clamp, action potentials
-_ABF22 = _EXAMPLES_DATA / "optical_evoked_multichannel.abf"  # multichannel, optogenetics
-_WCP03 = _EXAMPLES_DATA / "voltage_clamp_trials.wcp"  # voltage-clamp, intrinsic properties
+_ABF_PASSIVE = _EXAMPLES_DATA / "passive_step_current.abf"  # current-clamp, -20 pA hyperpolarising step
+_ABF_SPIKING = _EXAMPLES_DATA / "step_current_spiking.abf"  # current-clamp, action potentials
+_ABF_OPTICAL = _EXAMPLES_DATA / "optical_evoked_multichannel.abf"  # multichannel, optogenetics
+_WCP_VCLAMP = _EXAMPLES_DATA / "voltage_clamp_trials.wcp"  # voltage-clamp, intrinsic properties
 
 # Chan IDs as returned by NeoAdapter (numeric string keys, zero-indexed):
 #   ABF21: '0' = IN0 (mV)
@@ -392,7 +392,7 @@ def _get_or_create_cursor_manager(canvas: Any) -> Optional[Any]:
 
 def _setup_and_capture_base_view(window: Any, output_dir: Path) -> List[str]:
     """Load the primary current-clamp recording and capture the base Explorer view."""
-    _load_explorer(window, _ABF21, [_ABF21], 0)
+    _load_explorer(window, _ABF_SPIKING, [_ABF_SPIKING], 0)
     _pump(5)
     _grab(window, output_dir / "explorer_tab.png")
     return ["explorer_tab.png"]
@@ -444,7 +444,7 @@ def _setup_and_capture_cursors(window: Any, output_dir: Path) -> List[str]:
 
 def _setup_and_capture_multichannel(window: Any, output_dir: Path) -> List[str]:
     """Load the four-channel optogenetics recording and capture the Explorer."""
-    _load_explorer(window, _ABF22, [_ABF22], 0)
+    _load_explorer(window, _ABF_OPTICAL, [_ABF_OPTICAL], 0)
     _pump(5)
     _grab(window, output_dir / "explorer_tab_multichannel.png")
     return ["explorer_tab_multichannel.png"]
@@ -452,7 +452,7 @@ def _setup_and_capture_multichannel(window: Any, output_dir: Path) -> List[str]:
 
 def _setup_and_capture_voltage_clamp(window: Any, output_dir: Path) -> List[str]:
     """Load the voltage-clamp recording and capture the Explorer."""
-    _load_explorer(window, _WCP03, [_WCP03], 0)
+    _load_explorer(window, _WCP_VCLAMP, [_WCP_VCLAMP], 0)
     _pump(5)
     _grab(window, output_dir / "explorer_tab_voltageclamp.png")
     return ["explorer_tab_voltageclamp.png"]
@@ -461,12 +461,12 @@ def _setup_and_capture_voltage_clamp(window: Any, output_dir: Path) -> List[str]
 def _capture_explorer_screenshots(window: Any, output_dir: Path) -> List[str]:
     """Load each example recording into the Explorer and capture the result."""
     captured: List[str] = []
-    if _ABF21.exists():
+    if _ABF_SPIKING.exists():
         captured.extend(_setup_and_capture_base_view(window, output_dir))
         captured.extend(_setup_and_capture_cursors(window, output_dir))
-    if _ABF22.exists():
+    if _ABF_OPTICAL.exists():
         captured.extend(_setup_and_capture_multichannel(window, output_dir))
-    if _WCP03.exists():
+    if _WCP_VCLAMP.exists():
         captured.extend(_setup_and_capture_voltage_clamp(window, output_dir))
     return captured
 
@@ -481,12 +481,12 @@ def _capture_protocol_map(window: Any, output_dir: Path) -> List[str]:
     from synaptipy.application.gui.dialogs.protocol_map_dialog import ProtocolMapDialog  # noqa: PLC0415
     from synaptipy.core.protocols import ProtocolAssignment, ProtocolSource  # noqa: PLC0415
 
-    if not _ABF21.exists():
+    if not _ABF_SPIKING.exists():
         print("  [warn] ABF21 not found - skipping Protocol Map screenshot", file=sys.stderr)
         return []
 
     window.tab_widget.setCurrentIndex(0)
-    _load_explorer(window, _ABF21, [_ABF21], 0)
+    _load_explorer(window, _ABF_SPIKING, [_ABF_SPIKING], 0)
     recording = window.explorer_tab.current_recording
     if recording is None:
         print("  [warn] Protocol Map screenshot has no loaded recording", file=sys.stderr)
@@ -567,12 +567,12 @@ def _capture_batch_compatible_average(window: Any, output_dir: Path) -> List[str
     """Capture the batch option that keeps incompatible protocols separate."""
     from synaptipy.application.gui.batch_dialog import BatchAnalysisDialog  # noqa: PLC0415
 
-    if not _ABF21.exists():
+    if not _ABF_SPIKING.exists():
         print("  [warn] ABF21 not found - skipping batch-compatible-average screenshot", file=sys.stderr)
         return []
 
     dialog = BatchAnalysisDialog(
-        files=[_ABF21],
+        files=[_ABF_SPIKING],
         pipeline_config=[{"analysis": "rmp_analysis", "scope": "all_trials", "params": {}}],
         parent=window,
     )
@@ -593,7 +593,7 @@ def _capture_batch_compatible_average(window: Any, output_dir: Path) -> List[str
 def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
     """Capture the Intrinsic Properties tab with the current-clamp passive-step example file."""
     captured: List[str] = []
-    primary_cc = _ABF19 if _ABF19.exists() else _WCP03
+    primary_cc = _ABF_PASSIVE if _ABF_PASSIVE.exists() else _WCP_VCLAMP
     if not primary_cc.exists():
         return captured
 
@@ -653,7 +653,7 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
     captured.append("analyser_intrinsic_properties_tau_time_constant.png")
 
     # ---- Capacitance (ABF19: CC, -20 pA step 200-550 ms) ----
-    if _ABF19.exists():
+    if _ABF_PASSIVE.exists():
         if tab is not None:
             _set_method(tab, "Capacitance")
             _set_param(tab, "mode", "Current-Clamp")
@@ -689,7 +689,7 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
             captured.append("analyser_intrinsic_properties_sag_ratio_ih.png")
 
     # ---- I-V Curve (ABF21: CC, current steps, current injection 75-325 ms) ----
-    _set_analysis_source(sm, _ABF21)
+    _set_analysis_source(sm, _ABF_SPIKING)
     tab = _activate_sub_tab(window, analyser, "Intrinsic Properties")
     if tab is not None:
         _set_method(tab, "I-V Curve")
@@ -718,10 +718,10 @@ def _capture_intrinsic_properties(window: Any, analyser: Any, sm: Any, output_di
 def _capture_spike_analysis(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
     """Capture the Spike Analysis tab with the single-channel action-potential file."""
     captured: List[str] = []
-    if not _ABF21.exists():
+    if not _ABF_SPIKING.exists():
         return captured
 
-    _set_analysis_source(sm, _ABF21)
+    _set_analysis_source(sm, _ABF_SPIKING)
 
     tab = _activate_sub_tab(window, analyser, "Spike Analysis")
     if tab is None:
@@ -762,10 +762,10 @@ def _capture_spike_analysis(window: Any, analyser: Any, sm: Any, output_dir: Pat
 def _capture_excitability(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
     """Capture the Excitability tab with the multi-trial action-potential file."""
     captured: List[str] = []
-    if not _ABF21.exists():
+    if not _ABF_SPIKING.exists():
         return captured
 
-    _set_analysis_source(sm, _ABF21)
+    _set_analysis_source(sm, _ABF_SPIKING)
 
     tab = _activate_sub_tab(window, analyser, "Excitability")
     if tab is None:
@@ -822,10 +822,10 @@ def _capture_excitability(window: Any, analyser: Any, sm: Any, output_dir: Path)
 def _capture_synaptic_events(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
     """Capture the Synaptic Events tab using the multichannel recording."""
     captured: List[str] = []
-    if not _ABF22.exists():
+    if not _ABF_OPTICAL.exists():
         return captured
 
-    _set_analysis_source(sm, _ABF22)
+    _set_analysis_source(sm, _ABF_OPTICAL)
 
     tab = _activate_sub_tab(window, analyser, "Synaptic Events")
     if tab is None:
@@ -895,10 +895,10 @@ def _capture_synaptic_events(window: Any, analyser: Any, sm: Any, output_dir: Pa
 def _capture_evoked_responses(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
     """Capture the Evoked Responses tab using the optogenetics recording."""
     captured: List[str] = []
-    if not _ABF22.exists():
+    if not _ABF_OPTICAL.exists():
         return captured
 
-    _set_analysis_source(sm, _ABF22)
+    _set_analysis_source(sm, _ABF_OPTICAL)
 
     tab = _activate_sub_tab(window, analyser, "Evoked Responses")
     if tab is None:
@@ -1562,12 +1562,12 @@ def _capture_spike_interface_plugin(window: Any, analyser: Any, sm: Any, output_
     """
     captured: List[str] = []
 
-    if not _ABF22.exists():
+    if not _ABF_OPTICAL.exists():
         print("  [warn] ABF22 example file not found -- skipping SpikeInterface screenshots", file=sys.stderr)
         return captured
 
     # Load the ABF22 4-channel recording (Field channel is id='3').
-    _set_analysis_source(sm, _ABF22)
+    _set_analysis_source(sm, _ABF_OPTICAL)
 
     tab = _activate_sub_tab(window, analyser, "Spike Detection (SpikeInterface)")
     if tab is None:
@@ -1649,12 +1649,12 @@ def _capture_miniml_plugin(window: Any, analyser: Any, sm: Any, output_dir: Path
 
     # Use WCP voltage-clamp file for miniML (designed for mEPSC-style VC data).
     # Fall back to ABF22 or ABF21 if WCP is absent.
-    if _WCP03.exists():
-        _set_analysis_source(sm, _WCP03)
-    elif _ABF22.exists():
-        _set_analysis_source(sm, _ABF22)
-    elif _ABF21.exists():
-        _set_analysis_source(sm, _ABF21)
+    if _WCP_VCLAMP.exists():
+        _set_analysis_source(sm, _WCP_VCLAMP)
+    elif _ABF_OPTICAL.exists():
+        _set_analysis_source(sm, _ABF_OPTICAL)
+    elif _ABF_SPIKING.exists():
+        _set_analysis_source(sm, _ABF_SPIKING)
     else:
         return captured
 
@@ -1748,7 +1748,7 @@ def _capture_cross_file_average(window: Any, analyser: Any, sm: Any, output_dir:
          traces visible, and the "N items (M files)" header label.
     """
     captured: List[str] = []
-    if not (_ABF21.exists() and _ABF19.exists()):
+    if not (_ABF_SPIKING.exists() and _ABF_PASSIVE.exists()):
         print("  [warn] ABF21 or ABF19 not found - skipping cross-file average screenshots", file=sys.stderr)
         return captured
 
@@ -1757,13 +1757,13 @@ def _capture_cross_file_average(window: Any, analyser: Any, sm: Any, output_dir:
     # --- Step 1: Load ABF21 and switch to Cycle Single Trial mode ---
     window.tab_widget.setCurrentIndex(0)
     _pump(3)
-    _load_explorer(window, _ABF21, [_ABF21, _ABF19], 0)
+    _load_explorer(window, _ABF_SPIKING, [_ABF_SPIKING, _ABF_PASSIVE], 0)
     explorer.config_panel.plot_mode_combo.setCurrentIndex(1)  # Cycle Single Trial
     _pump(5)
 
     # --- Step 2: Mark trial 5 and trial 12 from ABF21 ---
-    _mark_trial(explorer, _ABF21, 5)
-    _mark_trial(explorer, _ABF21, 12)
+    _mark_trial(explorer, _ABF_SPIKING, 5)
+    _mark_trial(explorer, _ABF_SPIKING, 12)
     explorer._update_global_avg_label()
     explorer._update_all_ui_state()
     _pump(3)
@@ -1790,8 +1790,8 @@ def _capture_cross_file_average(window: Any, analyser: Any, sm: Any, output_dir:
 def _capture_bundled_pure_plugins(window: Any, analyser: Any, sm: Any, output_dir: Path) -> List[str]:
     """Capture Synaptic Charge (AUC) and Opto Latency Jitter example plugins."""
     captured: List[str] = []
-    if _WCP03.exists():
-        _set_analysis_source(sm, _WCP03)
+    if _WCP_VCLAMP.exists():
+        _set_analysis_source(sm, _WCP_VCLAMP)
         tab = _activate_sub_tab(window, analyser, "Synaptic Charge (AUC)")
         if tab is not None:
             _reset_tab_popups(tab)
@@ -1813,8 +1813,8 @@ def _capture_bundled_pure_plugins(window: Any, analyser: Any, sm: Any, output_di
             )
             captured.append("plugin_synaptic_charge_detected.png")
 
-    if _ABF22.exists():
-        _set_analysis_source(sm, _ABF22)
+    if _ABF_OPTICAL.exists():
+        _set_analysis_source(sm, _ABF_OPTICAL)
         tab = _activate_sub_tab(window, analyser, "Opto Latency Jitter")
         if tab is not None:
             _reset_tab_popups(tab)
@@ -1847,8 +1847,8 @@ def _capture_exporter_workflows(window: Any, output_dir: Path) -> List[str]:
     from synaptipy.application.gui.nwb_dialog import NwbMetadataDialog  # noqa: PLC0415
 
     captured: List[str] = []
-    if _ABF21.exists():
-        _load_explorer(window, _ABF21, [_ABF21], 0)
+    if _ABF_SPIKING.exists():
+        _load_explorer(window, _ABF_SPIKING, [_ABF_SPIKING], 0)
     rec = window.explorer_tab.get_current_recording()
 
     window.saved_analysis_results.clear()
@@ -1946,7 +1946,7 @@ def _capture_batch_and_mcp_dialogs(window: Any, output_dir: Path) -> List[str]:
     captured.append("batch_add_step_dialog.png")
     add_dlg.close()
 
-    batch_files = [p for p in (_ABF21, _ABF19) if p.exists()]
+    batch_files = [p for p in (_ABF_SPIKING, _ABF_PASSIVE) if p.exists()]
     if batch_files:
         pipeline = [
             {"analysis": "lowpass_filter", "params": {"cutoff": 2000.0, "order": 4, "filter_type": "bessel"}},
@@ -2125,8 +2125,8 @@ def _capture_support_and_session_dialogs(window: Any, output_dir: Path) -> List[
     from synaptipy.core.signal_processor import lowpass_filter  # noqa: PLC0415
 
     captured: List[str] = []
-    if _ABF21.exists():
-        _load_explorer(window, _ABF21, [_ABF21], 0)
+    if _ABF_SPIKING.exists():
+        _load_explorer(window, _ABF_SPIKING, [_ABF_SPIKING], 0)
     rec = window.explorer_tab.get_current_recording()
 
     if rec is not None and rec.channels:

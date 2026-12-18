@@ -1,6 +1,6 @@
 {
   "tool": "SynaptiPy",
-  "version": "0.1.9",
+  "version": "0.1.11",
   "environment": {
     "python": "3.13.18",
     "PySide6": "6.11.3",
@@ -20,7 +20,7 @@
   "tasks": {
     "open_abf_and_overlay": {
       "status": "supported",
-      "elapsed_ms": 521.8,
+      "elapsed_ms": 560.4,
       "num_sweeps": 20,
       "sampling_rate_hz": 20000.0,
       "units": "mV"
@@ -38,13 +38,13 @@
     },
     "open_wcp": {
       "status": "supported",
-      "elapsed_ms": 583.5,
+      "elapsed_ms": 570.6,
       "num_sweeps": 42,
       "units": "pA"
     },
     "open_allen_nwb": {
       "status": "supported",
-      "elapsed_ms": 3951.2,
+      "elapsed_ms": 1796.6,
       "protocol_selected": "Long Square",
       "num_sweeps_in_protocol": 16,
       "units": "mV / pA (HDF5 NWBv1 rescue + Project Tree protocol splitting)"

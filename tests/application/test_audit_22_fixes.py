@@ -344,10 +344,10 @@ def test_sci01_lazy_nwb_preserves_coalesced_sweeps_and_stimulus_command_waveform
         rec_eager.close()
         rec_lazy.close()
 
-    abf_0021 = _REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
-    if abf_0021.is_file():
-        abf_eager = adapter.read_recording(abf_0021, lazy=False)
-        abf_lazy = adapter.read_recording(abf_0021, lazy=True)
+    abf_spiking = _REPO_ROOT / "examples" / "data" / "step_current_spiking.abf"
+    if abf_spiking.is_file():
+        abf_eager = adapter.read_recording(abf_spiking, lazy=False)
+        abf_lazy = adapter.read_recording(abf_spiking, lazy=True)
         try:
             ch_ae = next(iter(abf_eager.channels.values()))
             ch_al = next(iter(abf_lazy.channels.values()))
