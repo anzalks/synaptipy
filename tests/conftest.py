@@ -132,8 +132,8 @@ _OFFSCREEN_TEST_WIDGET_KEEPALIVE: list = []
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_teardown(item):
-    """Retain closed qtbot widgets in offscreen mode so DeferredDelete cannot SIGSEGV macOS/Qt6."""
-    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+    """Retain closed qtbot widgets on macOS offscreen so DeferredDelete cannot SIGSEGV Qt6."""
+    if sys.platform != "darwin" or os.environ.get("QT_QPA_PLATFORM") != "offscreen":
         return
     widgets = getattr(item, "qt_widgets", None)
     if not widgets:
@@ -335,7 +335,7 @@ def main_window(qtbot):
         _app = QApplication.instance()
         if _app:
             _app.processEvents()
-        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        if sys.platform == "darwin" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
             _OFFSCREEN_TEST_WIDGET_KEEPALIVE.append(window)
         else:
             window.deleteLater()

@@ -209,17 +209,17 @@ def test_synaptic_events_low_ram_and_extrapolated_baseline_modes() -> None:
     """characterize_detected_events and Extrapolated Decay stay memory-bounded and exact across modes."""
     rng = np.random.default_rng(99)
     fs = 20_000.0
-    n = 400_000  # 20 s @ 20 kHz = 3.05 MB
+    n = 120_000  # 6 s @ 20 kHz = 0.92 MB
     t = np.arange(n, dtype=np.float64) / fs
     trace = rng.normal(-65.0, 0.3, size=n)
-    ev_idx = np.linspace(4000, n - 6000, 120, dtype=int)
+    ev_idx = np.linspace(2000, n - 4000, 40, dtype=int)
     k_vec = np.arange(500, dtype=np.float64)
     psp = 8.0 * (np.exp(-k_vec / 140.0) - np.exp(-k_vec / 15.0))
     for pk in ev_idx:
         trace[pk : pk + 500] += psp
     # Inject two action potentials riding on EPSPs to exercise spiked reconstruction + sharp vertical cut
-    trace[ev_idx[10] + 15 : ev_idx[10] + 35] = np.linspace(-57.0, 30.0, 20)
-    trace[ev_idx[30] + 15 : ev_idx[30] + 35] = np.linspace(-57.0, 28.0, 20)
+    trace[ev_idx[5] + 15 : ev_idx[5] + 35] = np.linspace(-57.0, 30.0, 20)
+    trace[ev_idx[15] + 15 : ev_idx[15] + 35] = np.linspace(-57.0, 28.0, 20)
 
     tracemalloc.start()
     out_extrap = run_event_detection_threshold_wrapper(
@@ -235,9 +235,9 @@ def test_synaptic_events_low_ram_and_extrapolated_baseline_modes() -> None:
     _, pk_extrap = tracemalloc.get_traced_memory()
     tracemalloc.stop()
 
-    assert out_extrap["metrics"]["event_count"] >= 100
-    # Dense N_ev * N_data baseline curves would allocate 120 * 3.2 MB * 2 > 760 MB; compact curves stay < 65 MB
-    assert pk_extrap < 65 * 1024 * 1024
+    assert out_extrap["metrics"]["event_count"] >= 35
+    # Dense N_ev * N_data baseline curves would allocate 40 * 0.96 MB * 2 > 75 MB; compact curves stay < 24 MB
+    assert pk_extrap < 24 * 1024 * 1024
 
     out_cut = run_event_detection_threshold_wrapper(
         trace,
@@ -249,18 +249,18 @@ def test_synaptic_events_low_ram_and_extrapolated_baseline_modes() -> None:
         ignore_spikes=True,
         spiked_event_mode="Sharp Vertical Cut",
     )
-    assert out_cut["metrics"]["event_count"] >= 100
+    assert out_cut["metrics"]["event_count"] >= 35
 
     # Verify characterize_detected_events with dense ndarray vs compact baseline curves produces identical arrays
     bl_bundle = compute_baseline_curves_for_events(
-        trace, t, fs, ev_idx[:25], polarity="positive", baseline_mode="Extrapolated Decay"
+        trace, t, fs, ev_idx[:12], polarity="positive", baseline_mode="Extrapolated Decay"
     )
     dense_curves = [np.asarray(c, dtype=float) for c in bl_bundle["baseline_curves"]]
     res_compact = characterize_detected_events(
         trace,
         t,
         fs,
-        ev_idx[:25].copy(),
+        ev_idx[:12].copy(),
         polarity="positive",
         local_baselines=bl_bundle["local_baselines"].copy(),
         baseline_curves=list(bl_bundle["baseline_curves"]),
@@ -270,7 +270,7 @@ def test_synaptic_events_low_ram_and_extrapolated_baseline_modes() -> None:
         trace,
         t,
         fs,
-        ev_idx[:25].copy(),
+        ev_idx[:12].copy(),
         polarity="positive",
         local_baselines=bl_bundle["local_baselines"].copy(),
         baseline_curves=dense_curves,

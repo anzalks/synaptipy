@@ -98,9 +98,6 @@ def _get_settings() -> Any:
     return qsettings_cls(APP_NAME, SETTINGS_SECTION)
 
 
-_PLUGIN_SETTING_KEYS = ("enable_plugins", "plugin_security_acknowledged")
-
-
 def _coerce_setting_value(raw: Any, default: Any, value_type: type) -> Any:
     """Coerce a raw settings value from JSON or QSettings to *value_type*."""
     if raw is None:
@@ -137,32 +134,7 @@ def _read_plugin_setting(key: str, default: Any, value_type: type) -> Any:
     if key in plugins_sub:
         return _coerce_setting_value(plugins_sub[key], default, value_type)
 
-    if any((k in headless_data or k in plugins_sub) for k in _PLUGIN_SETTING_KEYS):
-        return default
-
-    env_settings = os.environ.get("SYNAPTIPY_HEADLESS_SETTINGS")
-    if env_settings and Path(env_settings).is_file():
-        return default
-
-    try:
-        settings = _get_settings()
-        mirrored = {
-            "enable_plugins": _coerce_setting_value(
-                settings.value("enable_plugins", True, type=bool),
-                True,
-                bool,
-            ),
-            "plugin_security_acknowledged": _coerce_setting_value(
-                settings.value("plugin_security_acknowledged", "", type=str),
-                "",
-                str,
-            ),
-        }
-        write_headless_settings(mirrored)
-        return mirrored.get(key, default)
-    except (OSError, RuntimeError, TypeError, ValueError, ImportError) as exc:
-        log.debug("Could not read fallback QSettings for plugin settings (%s); using default.", exc)
-        return default
+    return default
 
 
 def _write_plugin_setting(key: str, value: Any) -> None:

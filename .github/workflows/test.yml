@@ -234,13 +234,18 @@ jobs:
 
     - name: Run tests (parallel core + offscreen GUI/integration)
       if: matrix.os != 'ubuntu-latest' || matrix.python-version != '3.13'
+      env:
+        QT_QPA_PLATFORM: offscreen
+        OMP_NUM_THREADS: "1"
+        OPENBLAS_NUM_THREADS: "1"
+        MKL_NUM_THREADS: "1"
       run: |
-        python -m pytest -n auto --no-cov -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
+        python -m pytest -n auto --no-cov --timeout=120 --timeout-method=thread -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
         NON_CORE_TARGETS="tests/application tests/gui tests/infrastructure tests/shared tests/tooling tests/core/test_error_handler.py"
         if [ "$RUNNER_OS" == "Linux" ]; then
-          QT_QPA_PLATFORM=offscreen xvfb-run python -m pytest -p faulthandler --no-cov -q --tb=short $NON_CORE_TARGETS
+          QT_QPA_PLATFORM=offscreen xvfb-run python -m pytest -p faulthandler --no-cov --timeout=120 --timeout-method=thread -q --tb=short $NON_CORE_TARGETS
         else
-          QT_QPA_PLATFORM=offscreen python -m pytest -p faulthandler --no-cov -q --tb=short $NON_CORE_TARGETS
+          QT_QPA_PLATFORM=offscreen python -m pytest -p faulthandler --no-cov --timeout=120 --timeout-method=thread -q --tb=short $NON_CORE_TARGETS
         fi
 
     - name: Coverage Comment

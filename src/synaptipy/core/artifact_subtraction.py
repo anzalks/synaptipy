@@ -25,6 +25,7 @@ import logging
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from scipy.interpolate import CubicSpline
 from scipy.optimize import least_squares
 from scipy.signal import find_peaks, peak_prominences
@@ -197,6 +198,23 @@ def sym4_appcoef(coeffs: np.ndarray, lengths: Sequence[int], scale: int = 3) -> 
     return ca
 
 
+def _movmedian_finite_fast(x: np.ndarray, k: int, half_left: int, half_right: int) -> np.ndarray:
+    """Bit-identical vectorized sliding median for finite 1-D float64 arrays with shrinking edges."""
+    n = x.size
+    out = np.empty(n, dtype=np.float64)
+    for i in range(half_left):
+        out[i] = float(np.median(x[0 : i + half_right + 1]))
+    n_int = n - k + 1
+    chunk = max(1, min(n_int, max(256, (2 * 1024 * 1024) // (8 * k))))
+    for s0 in range(0, n_int, chunk):
+        s1 = min(n_int, s0 + chunk)
+        win_view = sliding_window_view(x[s0 : s1 + k - 1], k)
+        out[half_left + s0 : half_left + s1] = np.median(win_view, axis=-1)
+    for i in range(n - half_right, n):
+        out[i] = float(np.median(x[i - half_left : n]))
+    return out
+
+
 def matlab_movmedian(arr: np.ndarray, window: int) -> np.ndarray:
     """Sliding median with shrinking edge windows and ``omitnan`` matching MATLAB ``movmedian(A, k)``."""
     x = np.asarray(arr, dtype=np.float64).ravel()
@@ -206,6 +224,8 @@ def matlab_movmedian(arr: np.ndarray, window: int) -> np.ndarray:
         return x.copy()
     half_left = k // 2
     half_right = (k - 1) // 2
+    if n >= k and bool(np.all(np.isfinite(x))):
+        return _movmedian_finite_fast(x, k, half_left, half_right)
     out = np.empty(n, dtype=np.float64)
     for i in range(n):
         lo = max(0, i - half_left)
