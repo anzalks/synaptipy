@@ -10,6 +10,7 @@ See the LICENSE file in the root of the repository for full license details.
 """
 
 import logging
+import sys
 
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -25,6 +26,9 @@ from .zoom_theme import (
 log = logging.getLogger(__name__)
 
 _FONT_ALIAS_INSTALLED = False
+_PLATFORM_FALLBACK_FONT = (
+    "Segoe UI" if sys.platform == "win32" else (".AppleSystemUIFont" if sys.platform == "darwin" else "DejaVu Sans")
+)
 
 
 def _resolve_existing_ui_font_family(app: QtWidgets.QApplication) -> str:
@@ -48,7 +52,7 @@ def _resolve_existing_ui_font_family(app: QtWidgets.QApplication) -> str:
     for fam in families:
         if fam and fam != "Sans Serif":
             return fam
-    return ""
+    return _PLATFORM_FALLBACK_FONT
 
 
 def install_fast_font_substitutions() -> None:

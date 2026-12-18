@@ -679,7 +679,7 @@ class TestHeadlessExecution:
             RED = "red"
 
         assert exec_mod._json_safe(np.bool_(True)) is True
-        assert exec_mod._json_safe(Path("/tmp/a.abf")) == "/tmp/a.abf"
+        assert exec_mod._json_safe(Path("/tmp/a.abf")) == str(Path("/tmp/a.abf"))
         assert exec_mod._json_safe(_ColorEnum.RED) == "red"
         assert isinstance(exec_mod._json_safe(object()), str)
 
