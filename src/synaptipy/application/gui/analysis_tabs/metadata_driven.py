@@ -34,6 +34,27 @@ from synaptipy.shared.styling import style_button
 
 log = logging.getLogger(__name__)
 
+_NAN_BATCH_MIN_SEGMENTS: int = 16
+
+
+def _concat_nan_segments(segments: List[Tuple[np.ndarray, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate ``(x, y)`` overlay segments with single NaN separators for ``connect='finite'`` rendering."""
+    if not segments:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    lengths = [min(len(tx), len(ty)) for tx, ty in segments]
+    total = sum(lengths) + max(0, len(segments) - 1)
+    if total <= 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    x_out = np.full(total, np.nan, dtype=np.float64)
+    y_out = np.full(total, np.nan, dtype=np.float64)
+    pos = 0
+    for (tx, ty), seg_len in zip(segments, lengths):
+        if seg_len > 0:
+            x_out[pos : pos + seg_len] = tx[:seg_len]
+            y_out[pos : pos + seg_len] = ty[:seg_len]
+        pos += seg_len + 1
+    return x_out, y_out
+
 
 class MetadataDrivenAnalysisTab(BaseAnalysisTab):
     """
@@ -2032,29 +2053,48 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         raw_types = display_source.get("event_types")
         is_pure_spike_tab = "spike_times" in display_source and "event_aucs" not in display_source
         headers = ["#", "Type"] + col_headers
-        tbl.setColumnCount(len(headers))
-        tbl.setHorizontalHeaderLabels(headers)
-        tbl.setRowCount(n_events + len(spike_rows))
+        total_rows = n_events + len(spike_rows)
 
-        for row_idx in range(n_events):
-            raw_t_lbl = (
-                str(raw_types[row_idx])
-                if (isinstance(raw_types, (list, tuple, np.ndarray)) and row_idx < len(raw_types))
-                else ("Spike" if is_pure_spike_tab else "subthreshold")
-            )
-            type_txt = self._EVENT_SUBTYPE_LABELS.get(raw_t_lbl, raw_t_lbl if is_pure_spike_tab else "Synaptic Event")
-            tbl.setItem(row_idx, 0, QtWidgets.QTableWidgetItem(str(row_idx + 1)))
-            tbl.setItem(row_idx, 1, QtWidgets.QTableWidgetItem(type_txt))
-            for col_offset, (header, arr) in enumerate(cols, start=2):
-                txt = self._format_event_cell(float(arr[row_idx]), is_time=(header == "Peak Time (s)"))
-                tbl.setItem(row_idx, col_offset, QtWidgets.QTableWidgetItem(txt))
+        was_sorting = tbl.isSortingEnabled()
+        was_blocked = tbl.blockSignals(True)
+        tbl.setUpdatesEnabled(False)
+        tbl.setSortingEnabled(False)
+        try:
+            tbl.setColumnCount(len(headers))
+            tbl.setHorizontalHeaderLabels(headers)
+            tbl.setRowCount(total_rows)
 
-        for sp_offset, sp_cells in enumerate(spike_rows):
-            r_i = n_events + sp_offset
-            for c_i, cell_txt in enumerate(sp_cells):
-                tbl.setItem(r_i, c_i, QtWidgets.QTableWidgetItem(cell_txt))
+            for row_idx in range(n_events):
+                raw_t_lbl = (
+                    str(raw_types[row_idx])
+                    if (isinstance(raw_types, (list, tuple, np.ndarray)) and row_idx < len(raw_types))
+                    else ("Spike" if is_pure_spike_tab else "subthreshold")
+                )
+                type_txt = self._EVENT_SUBTYPE_LABELS.get(
+                    raw_t_lbl, raw_t_lbl if is_pure_spike_tab else "Synaptic Event"
+                )
+                tbl.setItem(row_idx, 0, QtWidgets.QTableWidgetItem(str(row_idx + 1)))
+                tbl.setItem(row_idx, 1, QtWidgets.QTableWidgetItem(type_txt))
+                for col_offset, (header, arr) in enumerate(cols, start=2):
+                    txt = self._format_event_cell(float(arr[row_idx]), is_time=(header == "Peak Time (s)"))
+                    tbl.setItem(row_idx, col_offset, QtWidgets.QTableWidgetItem(txt))
 
-        tbl.resizeColumnsToContents()
+            for sp_offset, sp_cells in enumerate(spike_rows):
+                r_i = n_events + sp_offset
+                for c_i, cell_txt in enumerate(sp_cells):
+                    tbl.setItem(r_i, c_i, QtWidgets.QTableWidgetItem(cell_txt))
+
+            if total_rows <= 50:
+                tbl.resizeColumnsToContents()
+            else:
+                hdr = tbl.horizontalHeader()
+                if hdr is not None:
+                    hdr.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
+        finally:
+            tbl.setSortingEnabled(was_sorting)
+            tbl.blockSignals(was_blocked)
+            tbl.setUpdatesEnabled(True)
+
         if spike_rows:
             lbl.setText(f"Per-Event & Spike Breakdown ({n_events} synaptic, {len(spike_rows)} spike):")
         else:
@@ -3093,24 +3133,62 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 pen = pg.mkPen(soft_c, width=max(1.2, pen.widthF() * 0.7))
         blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
 
-        time_arr = self._current_plot_data["time"]
+        time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
         clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
         data_arr = (
             np.asarray(clean_tr, dtype=float)
             if (clean_tr is not None and len(clean_tr) == len(time_arr))
-            else self._current_plot_data["data"]
+            else np.asarray(self._current_plot_data["data"], dtype=float)
         )
+        is_monotonic = len(time_arr) <= 1 or bool(np.all(time_arr[1:] >= time_arr[:-1]))
+        segments: List[Tuple[np.ndarray, np.ndarray]] = []
         for s_val, e_val in pairs:
-            mask = (time_arr >= s_val) & (time_arr <= e_val)
-            if not np.any(mask):
-                continue
-            t_seg = time_arr[mask]
-            y_seg = self._mask_blanked_spans_in_segment(t_seg, data_arr[mask], blanked_spans)
+            if is_monotonic:
+                i0 = int(np.searchsorted(time_arr, s_val, side="left"))
+                i1 = int(np.searchsorted(time_arr, e_val, side="right"))
+                if i1 <= i0:
+                    continue
+                t_seg = time_arr[i0:i1]
+                raw_y_seg = data_arr[i0:i1]
+            else:
+                mask = (time_arr >= s_val) & (time_arr <= e_val)
+                if not np.any(mask):
+                    continue
+                t_seg = time_arr[mask]
+                raw_y_seg = data_arr[mask]
+            y_seg = self._mask_blanked_spans_in_segment(t_seg, raw_y_seg, blanked_spans)
             if np.all(np.isnan(y_seg)):
                 continue
+            segments.append((t_seg, y_seg))
+
+        role = "baseline_overlay" if is_baseline_role else "trace_overlay"
+        z_val = 58 if is_baseline_role else 60
+        self._add_overlay_segments(segments, pen=pen, role=role, z_value=z_val)
+
+    def _add_overlay_segments(
+        self,
+        segments: List[Tuple[np.ndarray, np.ndarray]],
+        *,
+        pen: Any,
+        role: str,
+        z_value: float,
+    ) -> None:
+        """Add *segments* as individual PlotCurveItems when <= 16, or one NaN-batched PlotCurveItem when > 16."""
+        if not segments or not self.plot_widget:
+            return
+        if len(segments) > _NAN_BATCH_MIN_SEGMENTS:
+            x_nan, y_nan = _concat_nan_segments(segments)
+            curve = pg.PlotCurveItem(x=x_nan, y=y_nan, pen=pen, connect="finite")
+            curve._synaptipy_role = role
+            curve.setZValue(z_value)
+            self.plot_widget.addItem(curve)
+            self._dynamic_plot_items.append(curve)
+            return
+
+        for t_seg, y_seg in segments:
             curve = pg.PlotCurveItem(x=t_seg, y=y_seg, pen=pen, connect="finite")
-            curve._synaptipy_role = "baseline_overlay" if is_baseline_role else "trace_overlay"
-            curve.setZValue(58 if is_baseline_role else 60)
+            curve._synaptipy_role = role
+            curve.setZValue(z_value)
             self.plot_widget.addItem(curve)
             self._dynamic_plot_items.append(curve)
 
@@ -3177,6 +3255,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             x_list = [bx]
             y_list = [by]
 
+        segments: List[Tuple[np.ndarray, np.ndarray]] = []
         for t_seg, v_seg in zip(x_list, y_list):
             try:
                 t_arr = np.asarray(t_seg, dtype=float)
@@ -3185,11 +3264,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 continue
             if t_arr.size < 2 or v_arr.size != t_arr.size:
                 continue
-            curve = pg.PlotCurveItem(x=t_arr, y=v_arr, pen=pen, connect="finite")
-            curve._synaptipy_role = "baseline_overlay"
-            curve.setZValue(58)
-            self.plot_widget.addItem(curve)
-            self._dynamic_plot_items.append(curve)
+            segments.append((t_arr, v_arr))
+        self._add_overlay_segments(segments, pen=pen, role="baseline_overlay", z_value=58)
 
     def _viz_blanked_spike_overlay(self, cfg, result):
         """Shade blanked suprathreshold spike windows and excluded spike area in a distinct color."""
@@ -3306,19 +3382,17 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             fit_times_list = list(fit_times)
             fit_values_list = list(fit_values)
 
+        segments: List[Tuple[np.ndarray, np.ndarray]] = []
         for t_arr, v_arr in zip(fit_times_list, fit_values_list):
             try:
                 t_arr = np.asarray(t_arr, dtype=float)
                 v_arr = np.asarray(v_arr, dtype=float)
             except (TypeError, ValueError):
                 continue
-            if t_arr.size < 2:
+            if t_arr.size < 2 or v_arr.size != t_arr.size:
                 continue
-            curve = pg.PlotCurveItem(x=t_arr, y=v_arr, pen=pen)
-            curve._synaptipy_role = "event_fit_overlay"
-            curve.setZValue(65)
-            self.plot_widget.addItem(curve)
-            self._dynamic_plot_items.append(curve)
+            segments.append((t_arr, v_arr))
+        self._add_overlay_segments(segments, pen=pen, role="event_fit_overlay", z_value=65)
 
     def _get_or_create_method_popup(self, popup_key: str, title: str, x_label: str, y_label: str):
         """Return (popup_win, plot_widget, curves_dict) keyed per sub-analysis so popups never collide."""

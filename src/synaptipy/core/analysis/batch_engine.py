@@ -27,7 +27,7 @@ import traceback  # Added for stack trace logging
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -45,9 +45,47 @@ from synaptipy.core.averaging import compute_time_aligned_average
 from synaptipy.core.data_model import Channel, Recording
 from synaptipy.core.protocols import ProtocolMap, ResolvedProtocol, resolve_protocols, slice_segment
 from synaptipy.core.trial_qc import summarise_trial_qc
-from synaptipy.infrastructure.file_readers import NeoAdapter
+
+if TYPE_CHECKING:
+    from synaptipy.infrastructure.file_readers import NeoAdapter
 
 log = logging.getLogger(__name__)
+
+
+def __getattr__(name: str) -> Any:
+    """Lazily expose ``NeoAdapter`` for backward compatibility without importing ``neo`` at startup."""
+    if name == "NeoAdapter":
+        from synaptipy.infrastructure.file_readers import NeoAdapter as _NeoAdapter
+
+        return _NeoAdapter
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _batch_should_lazy_load(file_path: Path) -> bool:
+    """Return True when *file_path* exceeds the hardware-aware lazy-loading byte threshold."""
+    try:
+        from synaptipy.application.headless.loader import should_lazy_load
+        from synaptipy.application.headless.settings import recommended_low_end_limits
+
+        threshold = int(recommended_low_end_limits()["lazy_threshold_bytes"])
+        return should_lazy_load(file_path, lazy_load=False, threshold_bytes=threshold)
+    except (ImportError, OSError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _read_recording_with_lazy_guard(
+    adapter: Any,
+    file_path: Path,
+    channel_whitelist: Optional[List[str]] = None,
+) -> Optional[Recording]:
+    """Read *file_path* via *adapter*, enabling lazy mode only when file size exceeds the RAM threshold."""
+    if _batch_should_lazy_load(file_path):
+        try:
+            return adapter.read_recording(file_path, lazy=True, channel_whitelist=channel_whitelist)
+        except TypeError:
+            pass
+    return adapter.read_recording(file_path, channel_whitelist=channel_whitelist)
+
 
 # ---------------------------------------------------------------------------
 # Column ordering constants - metadata first, results middle, debug last
@@ -510,7 +548,7 @@ class BatchAnalysisEngine:
 
     def __init__(
         self,
-        neo_adapter: Optional[NeoAdapter] = None,
+        neo_adapter: Optional["NeoAdapter"] = None,
         max_workers: Union[int, str] = 1,
         max_ram_allocation_gb: Optional[float] = None,
         random_seed: Optional[int] = None,
@@ -537,7 +575,7 @@ class BatchAnalysisEngine:
                 with ``expects_list=False``) across worker processes in memory-bounded
                 sweep chunks whenever file count alone does not saturate ``max_workers``.
         """
-        self.neo_adapter = neo_adapter if neo_adapter else NeoAdapter()
+        self._neo_adapter: Optional["NeoAdapter"] = neo_adapter
         self._cancelled = False
         self._auto_workers = False
         self.random_seed: Optional[int] = int(random_seed) if random_seed is not None else None
@@ -555,6 +593,19 @@ class BatchAnalysisEngine:
         self.max_ram_allocation_gb = (
             max(0.5, float(max_ram_allocation_gb)) if max_ram_allocation_gb is not None else None
         )
+
+    @property
+    def neo_adapter(self) -> "NeoAdapter":
+        """Lazily instantiate :class:`NeoAdapter` on first file I/O access."""
+        if self._neo_adapter is None:
+            from synaptipy.infrastructure.file_readers import NeoAdapter as _NeoAdapter
+
+            self._neo_adapter = _NeoAdapter()
+        return self._neo_adapter
+
+    @neo_adapter.setter
+    def neo_adapter(self, adapter: Optional["NeoAdapter"]) -> None:
+        self._neo_adapter = adapter
 
     def cancel(self):
         """Request cancellation of the current batch run."""
@@ -1171,316 +1222,475 @@ class BatchAnalysisEngine:
         """
         return self._run_protocol_aware_cross_file_average(files, pipeline_config, progress_callback, channel_filter)
 
-    def _run_protocol_aware_cross_file_average(  # noqa: C901
-        self,
-        files: List[Union[Path, "Recording"]],
-        pipeline_config: List[Dict[str, Any]],
-        progress_callback: Optional[Callable[[int, int, str], None]],
-        channel_filter: Optional[List[str]],
-    ) -> pd.DataFrame:
-        """Plan, validate, and execute one average per compatible protocol group."""
-        batch_start_time = datetime.now()
-        loaded: List[Tuple[str, str, str, Recording]] = []
-        disk_recordings: List[Recording] = []
-        total_files = len(files)
-        read_whitelist = _build_read_whitelist(channel_filter, pipeline_config)
-
-        try:
-            for index, item in enumerate(files):
-                if self._cancelled:
-                    break
-                try:
-                    if isinstance(item, (str, Path)):
-                        path = Path(item)
-                        if progress_callback:
-                            progress_callback(index, total_files, f"Loading {path.name}...")
-                        recording = self.neo_adapter.read_recording(path, channel_whitelist=read_whitelist)
-                        if recording is None:
-                            continue
-                        disk_recordings.append(recording)
-                        loaded.append((path.name, str(path), f"{path}::{index}", recording))
-                    else:
-                        source = getattr(item, "source_file", None)
-                        name = source.name if source else f"InMemory_{index}"
-                        loaded.append((name, str(source or name), f"{source or name}::{index}", item))
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("Cross-file planner could not load %r: %s", item, exc)
-
-            results: List[Dict[str, Any]] = []
-            active_preprocessors: List[Tuple[Callable, Dict[str, Any]]] = []
-            for task in pipeline_config:
-                if self._cancelled:
-                    break
-                analysis_name = task.get("analysis")
-                analysis_func = AnalysisRegistry.get_function(analysis_name)
-                task_meta = AnalysisRegistry.get_metadata(analysis_name)
-                scope = task.get("scope") or ("all_trials" if task_meta.get("type") == "preprocessing" else "average")
-                params = dict(task.get("params", {}))
-                if analysis_func is None:
-                    results.append({"analysis": analysis_name, "scope": scope, "error": "Analysis is not registered"})
-                    continue
-                if _is_pure_method_selector(task_meta):
-                    results.append(
-                        {
+    @staticmethod
+    def _build_cross_file_plans(pipeline_config: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Compile *pipeline_config* into streaming cross-file execution plans and static error slots."""
+        plans: List[Dict[str, Any]] = []
+        active_preprocessors: List[Tuple[Callable, Dict[str, Any]]] = []
+        for task in pipeline_config:
+            analysis_name = task.get("analysis")
+            analysis_func = AnalysisRegistry.get_function(analysis_name)
+            task_meta = AnalysisRegistry.get_metadata(analysis_name)
+            scope = task.get("scope") or ("all_trials" if task_meta.get("type") == "preprocessing" else "average")
+            params = dict(task.get("params", {}))
+            if analysis_func is None:
+                plans.append(
+                    {
+                        "kind": "error",
+                        "row": {"analysis": analysis_name, "scope": scope, "error": "Analysis is not registered"},
+                    }
+                )
+                continue
+            if _is_pure_method_selector(task_meta):
+                plans.append(
+                    {
+                        "kind": "error",
+                        "row": {
                             "analysis": analysis_name,
                             "scope": scope,
                             "error": _method_selector_error(analysis_name, task_meta),
-                        }
-                    )
-                    continue
-                if task_meta.get("type") == "preprocessing":
-                    active_preprocessors.append((analysis_func, params))
-                    continue
-
-                # Key: (channel display name, canonical unit, protocol fingerprint).
-                # Value: file path -> file-level technical repeats for that group.
-                groups: Dict[Tuple[str, str, str], Dict[str, Dict[str, Any]]] = {}
-                excluded: Dict[Tuple[str, str, str], List[str]] = {}
-
-                # A named secondary channel or active manual timing mode satisfies
-                # stimulus timing requirements.
-                secondary_meta = task_meta.get("requires_secondary_channel")
-                secondary_key = (
-                    str(secondary_meta.get("param_name", "secondary_data")) if isinstance(secondary_meta, dict) else ""
+                        },
+                    }
                 )
-                secondary_selector = task.get("secondary_channel") or params.get("secondary_channel")
-                manual_timing_active = _is_manual_stimulus_timing_active(task_meta, params)
-                if (
-                    isinstance(secondary_meta, dict)
-                    and not bool(secondary_meta.get("optional"))
-                    and secondary_key not in params
-                    and not secondary_selector
-                    and not manual_timing_active
-                ):
-                    results.append(
-                        {
+                continue
+            if task_meta.get("type") == "preprocessing":
+                active_preprocessors.append((analysis_func, params))
+                continue
+
+            secondary_meta = task_meta.get("requires_secondary_channel")
+            secondary_key = (
+                str(secondary_meta.get("param_name", "secondary_data")) if isinstance(secondary_meta, dict) else ""
+            )
+            secondary_selector = task.get("secondary_channel") or params.get("secondary_channel")
+            manual_timing_active = _is_manual_stimulus_timing_active(task_meta, params)
+            if (
+                isinstance(secondary_meta, dict)
+                and not bool(secondary_meta.get("optional"))
+                and secondary_key not in params
+                and not secondary_selector
+                and not manual_timing_active
+            ):
+                plans.append(
+                    {
+                        "kind": "error",
+                        "row": {
                             "analysis": analysis_name,
                             "scope": scope,
                             "error": (
                                 "This analysis requires a secondary channel. "
                                 "Set secondary_channel to its ID or name."
                             ),
-                        }
-                    )
-                    continue
-
-                timing_supplied = manual_timing_active or (
-                    bool(secondary_key) and bool(secondary_selector or params.get(secondary_key) is not None)
-                )
-
-                for file_name, file_path, source_key, recording in loaded:
-                    sec_channel = (
-                        _resolve_secondary_channel(recording, secondary_selector)
-                        if (secondary_selector and secondary_key and secondary_key not in params)
-                        else None
-                    )
-                    for channel_key, channel in recording.channels.items():
-                        if not _channel_matches_filter(channel_key, channel, channel_filter):
-                            continue
-                        if sec_channel is not None and channel is sec_channel and not channel_filter:
-                            continue
-                        channel_name = getattr(channel, "name", None) or str(channel_key)
-                        units, scale = canonical_unit_and_scale(getattr(channel, "units", ""))
-                        if units is None or scale is None:
-                            continue
-                        if secondary_selector and secondary_key and secondary_key not in params and sec_channel is None:
-                            sec_err = f"Secondary channel '{secondary_selector}' was not found in this recording."
-                            results.append(
-                                {
-                                    "file_name": file_name,
-                                    "file_path": file_path,
-                                    "channel": channel_name,
-                                    "analysis": analysis_name,
-                                    "scope": scope,
-                                    "error": sec_err,
-                                }
-                            )
-                            continue
-                        try:
-                            if scope == "specific_trial":
-                                indices = [int(params.get("trial_index", 0))]
-                            elif scope in ("selected_trials", "selected_trials_average") and params.get(
-                                "trial_indices"
-                            ):
-                                from synaptipy.shared.utils import parse_trial_selection_string
-
-                                indices = sorted(
-                                    parse_trial_selection_string(
-                                        params["trial_indices"], channel.num_trials, strict=True
-                                    )
-                                )
-                            elif scope == "first_trial":
-                                indices = [0]
-                            else:
-                                indices = list(range(channel.num_trials))
-                        except ValueError as exc:
-                            results.append(
-                                {
-                                    "file_name": file_name,
-                                    "file_path": file_path,
-                                    "channel": channel_name,
-                                    "analysis": analysis_name,
-                                    "scope": scope,
-                                    "error": str(exc),
-                                }
-                            )
-                            continue
-
-                        for trial_index in indices:
-                            data = channel.get_data(trial_index)
-                            time = channel.get_relative_time_vector(trial_index)
-                            if data is None or time is None:
-                                continue
-                            sec_raw_data = sec_channel.get_data(trial_index) if sec_channel is not None else None
-                            sec_raw_time = (
-                                sec_channel.get_relative_time_vector(trial_index) if sec_channel is not None else None
-                            )
-                            if sec_channel is not None and (sec_raw_data is None or sec_raw_time is None):
-                                continue
-                            duration = float(time[-1]) if len(time) else None
-                            for protocol in resolve_protocols(
-                                recording,
-                                trial_index,
-                                duration,
-                                analysis_name,
-                                stimulus_timing_supplied=timing_supplied,
-                            ):
-                                key = (channel_name, units, protocol.protocol_fingerprint)
-                                if protocol.status == "incompatible":
-                                    excluded.setdefault(key, []).append(
-                                        f"{file_name}: trial {trial_index} ({'; '.join(protocol.missing)})"
-                                    )
-                                    continue
-                                segment_data, segment_time = slice_segment(data, time, protocol)
-                                if len(segment_data) == 0:
-                                    excluded.setdefault(key, []).append(
-                                        f"{file_name}: trial {trial_index} has no segment samples"
-                                    )
-                                    continue
-                                bucket = groups.setdefault(key, {}).setdefault(
-                                    source_key,
-                                    {
-                                        "file_name": file_name,
-                                        "file_path": file_path,
-                                        "traces": [],
-                                        "times": [],
-                                        "sec_traces": [],
-                                        "sec_times": [],
-                                        "sec_name": getattr(sec_channel, "name", None) if sec_channel else None,
-                                        "protocol": protocol,
-                                    },
-                                )
-                                scaled_seg = np.asarray(segment_data, dtype=float) * scale
-                                seg_t = np.asarray(segment_time, dtype=float)
-                                fs_ch = float(getattr(channel, "sampling_rate", 0.0) or 0.0)
-                                for prep_fn, prep_params in active_preprocessors:
-                                    scaled_seg = np.asarray(
-                                        prep_fn(scaled_seg, seg_t, fs_ch, **prep_params), dtype=float
-                                    )
-                                bucket["traces"].append(scaled_seg)
-                                bucket["times"].append(seg_t)
-                                if sec_channel is not None and sec_raw_data is not None and sec_raw_time is not None:
-                                    sec_seg_d, sec_seg_t = slice_segment(sec_raw_data, sec_raw_time, protocol)
-                                    if len(sec_seg_d) > 0:
-                                        bucket["sec_traces"].append(np.asarray(sec_seg_d, dtype=float))
-                                        bucket["sec_times"].append(np.asarray(sec_seg_t, dtype=float))
-
-                for (channel_name, units, fingerprint), contributors in groups.items():
-                    per_file_traces: List[np.ndarray] = []
-                    per_file_times: List[np.ndarray] = []
-                    per_file_sec_traces: List[np.ndarray] = []
-                    per_file_sec_times: List[np.ndarray] = []
-                    sec_display_name: Optional[str] = None
-                    used_protocol: Optional[ResolvedProtocol] = None
-                    contributor_rows: List[Dict[str, Any]] = []
-                    for _source_key, bucket in contributors.items():
-                        time, trace = average_time_aligned_trials(bucket["traces"], bucket["times"])
-                        if time is None or trace is None:
-                            continue
-                        if per_file_times and not time_bases_compatible(per_file_times[0], time):
-                            excluded.setdefault((channel_name, units, fingerprint), []).append(
-                                f"{bucket['file_name']}: incompatible segment time base"
-                            )
-                            continue
-                        per_file_times.append(time)
-                        per_file_traces.append(trace)
-                        if bucket.get("sec_traces"):
-                            sec_t, sec_tr = average_time_aligned_trials(bucket["sec_traces"], bucket["sec_times"])
-                            if sec_t is not None and sec_tr is not None:
-                                per_file_sec_times.append(sec_t)
-                                per_file_sec_traces.append(sec_tr)
-                                sec_display_name = sec_display_name or bucket.get("sec_name")
-                        used_protocol = bucket["protocol"]
-                        contributor_rows.append(
-                            {
-                                "file_name": bucket["file_name"],
-                                "file_path": bucket["file_path"],
-                                "n_segments": len(bucket["traces"]),
-                            }
-                        )
-                    master_time, master_trace = average_time_aligned_trials(per_file_traces, per_file_times)
-                    if master_time is None or master_trace is None or used_protocol is None:
-                        continue
-                    master_secondary_trace: Optional[np.ndarray] = None
-                    if per_file_sec_traces:
-                        sec_master_t, sec_master_tr = average_time_aligned_trials(
-                            per_file_sec_traces, per_file_sec_times
-                        )
-                        if sec_master_tr is not None and sec_master_t is not None:
-                            if sec_master_tr.shape == master_trace.shape:
-                                master_secondary_trace = sec_master_tr
-                            elif sec_master_t.size >= 2:
-                                master_secondary_trace = np.interp(master_time, sec_master_t, sec_master_tr)
-                    sampling_rate = sampling_rate_from_timebase(master_time)
-                    clean_params = {
-                        key: value
-                        for key, value in params.items()
-                        if key not in {"trial_index", "trial_indices", "secondary_channel"}
+                        },
                     }
-                    if secondary_key and master_secondary_trace is not None and secondary_key not in clean_params:
-                        clean_params[secondary_key] = master_secondary_trace
-                    _inject_channel_units_param(analysis_func, analysis_name, clean_params, units)
-                    meta = {
-                        "file_name": "CROSS_FILE_MASTER_AVERAGE",
-                        "file_path": f"CROSS_FILE_PROTOCOL_AVERAGE ({len(per_file_traces)} files)",
+                )
+                continue
+
+            timing_supplied = manual_timing_active or (
+                bool(secondary_key) and bool(secondary_selector or params.get(secondary_key) is not None)
+            )
+            plans.append(
+                {
+                    "kind": "task",
+                    "analysis_name": analysis_name,
+                    "analysis_func": analysis_func,
+                    "scope": scope,
+                    "params": params,
+                    "preprocessors": tuple(active_preprocessors),
+                    "secondary_key": secondary_key,
+                    "secondary_selector": secondary_selector,
+                    "timing_supplied": timing_supplied,
+                    "file_errors": [],
+                    "groups": {},
+                    "excluded": {},
+                }
+            )
+        return plans
+
+    @staticmethod
+    def _resolve_cross_file_trial_indices(scope: str, params: Dict[str, Any], num_trials: int) -> List[int]:
+        """Resolve trial indices for one channel inside a cross-file average plan."""
+        if scope == "specific_trial":
+            return [int(params.get("trial_index", 0))]
+        if scope in ("selected_trials", "selected_trials_average") and params.get("trial_indices"):
+            from synaptipy.shared.utils import parse_trial_selection_string
+
+            return sorted(parse_trial_selection_string(params["trial_indices"], num_trials, strict=True))
+        if scope == "first_trial":
+            return [0]
+        return list(range(num_trials))
+
+    @classmethod
+    def _accumulate_recording_into_cross_file_plan(  # noqa: C901
+        cls,
+        plan: Dict[str, Any],
+        file_name: str,
+        file_path: str,
+        source_key: str,
+        recording: Recording,
+        channel_filter: Optional[List[str]],
+    ) -> None:
+        """Extract and immediately collapse one recording's technical repeats into *plan*."""
+        analysis_name = plan["analysis_name"]
+        scope = plan["scope"]
+        params = plan["params"]
+        secondary_key = plan["secondary_key"]
+        secondary_selector = plan["secondary_selector"]
+        sec_channel = (
+            _resolve_secondary_channel(recording, secondary_selector)
+            if (secondary_selector and secondary_key and secondary_key not in params)
+            else None
+        )
+        file_buckets: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        for channel_key, channel in recording.channels.items():
+            if not _channel_matches_filter(channel_key, channel, channel_filter):
+                continue
+            if sec_channel is not None and channel is sec_channel and not channel_filter:
+                continue
+            channel_name = getattr(channel, "name", None) or str(channel_key)
+            units, scale = canonical_unit_and_scale(getattr(channel, "units", ""))
+            if units is None or scale is None:
+                continue
+            if secondary_selector and secondary_key and secondary_key not in params and sec_channel is None:
+                plan["file_errors"].append(
+                    {
+                        "file_name": file_name,
+                        "file_path": file_path,
                         "channel": channel_name,
-                        "channel_units": units,
                         "analysis": analysis_name,
                         "scope": scope,
-                        "sampling_rate": sampling_rate,
-                        "trial_count": sum(row["n_segments"] for row in contributor_rows),
-                        "contributing_file_count": len(per_file_traces),
-                        "cross_file_weighting": "equal file weight",
-                        "cross_file_contributors": contributor_rows,
-                        "cross_file_exclusions": excluded.get((channel_name, units, fingerprint), []),
-                        **used_protocol.as_result_metadata(),
+                        "error": f"Secondary channel '{secondary_selector}' was not found in this recording.",
                     }
-                    if master_secondary_trace is not None:
-                        meta["secondary_channel"] = sec_display_name or str(secondary_selector or secondary_key)
-                    try:
-                        analysis_result = AnalysisRegistry.execute(
-                            analysis_name, master_trace, master_time, sampling_rate, **clean_params
-                        )
-                        result = analysis_result.export_row(**meta)
-                        self._sanitise_result_for_export(result)
-                        results.append(result)
-                    except Exception as exc:  # noqa: BLE001
-                        results.append({**meta, "error": str(exc), "debug_trace": traceback.format_exc()})
+                )
+                continue
+            try:
+                indices = cls._resolve_cross_file_trial_indices(scope, params, channel.num_trials)
+            except ValueError as exc:
+                plan["file_errors"].append(
+                    {
+                        "file_name": file_name,
+                        "file_path": file_path,
+                        "channel": channel_name,
+                        "analysis": analysis_name,
+                        "scope": scope,
+                        "error": str(exc),
+                    }
+                )
+                continue
 
+            fs_ch = float(getattr(channel, "sampling_rate", 0.0) or 0.0)
+            for trial_index in indices:
+                was_unloaded = bool(
+                    getattr(channel, "loader", None) is not None
+                    and (trial_index >= len(channel.data_trials) or channel.data_trials[trial_index] is None)
+                )
+                data = channel.get_data(trial_index)
+                time = channel.get_relative_time_vector(trial_index)
+                try:
+                    if data is None or time is None:
+                        continue
+                    sec_raw_data = sec_channel.get_data(trial_index) if sec_channel is not None else None
+                    sec_raw_time = (
+                        sec_channel.get_relative_time_vector(trial_index) if sec_channel is not None else None
+                    )
+                    if sec_channel is not None and (sec_raw_data is None or sec_raw_time is None):
+                        continue
+                    duration = float(time[-1]) if len(time) else None
+                    for protocol in resolve_protocols(
+                        recording,
+                        trial_index,
+                        duration,
+                        analysis_name,
+                        stimulus_timing_supplied=plan["timing_supplied"],
+                    ):
+                        key = (channel_name, units, protocol.protocol_fingerprint)
+                        if protocol.status == "incompatible":
+                            plan["excluded"].setdefault(key, []).append(
+                                f"{file_name}: trial {trial_index} ({'; '.join(protocol.missing)})"
+                            )
+                            continue
+                        segment_data, segment_time = slice_segment(data, time, protocol)
+                        if len(segment_data) == 0:
+                            plan["excluded"].setdefault(key, []).append(
+                                f"{file_name}: trial {trial_index} has no segment samples"
+                            )
+                            continue
+                        plan["groups"].setdefault(key, [])
+                        bucket = file_buckets.setdefault(
+                            key,
+                            {
+                                "file_name": file_name,
+                                "file_path": file_path,
+                                "traces": [],
+                                "times": [],
+                                "sec_traces": [],
+                                "sec_times": [],
+                                "sec_name": getattr(sec_channel, "name", None) if sec_channel else None,
+                                "protocol": protocol,
+                            },
+                        )
+                        scaled_seg = np.asarray(segment_data, dtype=float) * scale
+                        seg_t = np.asarray(segment_time, dtype=float)
+                        for prep_fn, prep_params in plan["preprocessors"]:
+                            scaled_seg = np.asarray(prep_fn(scaled_seg, seg_t, fs_ch, **prep_params), dtype=float)
+                        bucket["traces"].append(scaled_seg)
+                        bucket["times"].append(seg_t)
+                        if sec_channel is not None and sec_raw_data is not None and sec_raw_time is not None:
+                            sec_seg_d, sec_seg_t = slice_segment(sec_raw_data, sec_raw_time, protocol)
+                            if len(sec_seg_d) > 0:
+                                bucket["sec_traces"].append(np.asarray(sec_seg_d, dtype=float))
+                                bucket["sec_times"].append(np.asarray(sec_seg_t, dtype=float))
+                finally:
+                    if was_unloaded and trial_index < len(channel.data_trials):
+                        channel.data_trials[trial_index] = None
+
+        for key, bucket in file_buckets.items():
+            avg_t, avg_tr = average_time_aligned_trials(bucket["traces"], bucket["times"])
+            if avg_t is None or avg_tr is None:
+                continue
+            sec_t, sec_tr = (None, None)
+            if bucket["sec_traces"]:
+                sec_t, sec_tr = average_time_aligned_trials(bucket["sec_traces"], bucket["sec_times"])
+            plan["groups"][key].append(
+                {
+                    "source_key": source_key,
+                    "file_name": bucket["file_name"],
+                    "file_path": bucket["file_path"],
+                    "time": avg_t,
+                    "trace": avg_tr,
+                    "n_segments": len(bucket["traces"]),
+                    "sec_time": sec_t,
+                    "sec_trace": sec_tr,
+                    "sec_name": bucket["sec_name"],
+                    "protocol": bucket["protocol"],
+                }
+            )
+
+    @staticmethod
+    def _resolve_master_secondary_trace(
+        master_time: np.ndarray,
+        master_trace: np.ndarray,
+        per_file_sec_traces: List[np.ndarray],
+        per_file_sec_times: List[np.ndarray],
+    ) -> Optional[np.ndarray]:
+        """Average per-file secondary traces and align onto *master_time* if needed."""
+        if not per_file_sec_traces:
+            return None
+        sec_master_t, sec_master_tr = average_time_aligned_trials(per_file_sec_traces, per_file_sec_times)
+        if sec_master_tr is None or sec_master_t is None:
+            return None
+        if sec_master_tr.shape == master_trace.shape:
+            return sec_master_tr
+        if sec_master_t.size >= 2:
+            return np.interp(master_time, sec_master_t, sec_master_tr)
+        return None
+
+    @staticmethod
+    def _collect_compatible_cross_file_entries(
+        group_key: Tuple[str, str, str],
+        entries: List[Dict[str, Any]],
+        excluded: Dict[Tuple[str, str, str], List[str]],
+    ) -> Tuple[
+        List[np.ndarray],
+        List[np.ndarray],
+        List[np.ndarray],
+        List[np.ndarray],
+        Optional[str],
+        Optional[ResolvedProtocol],
+        List[Dict[str, Any]],
+    ]:
+        """Filter *entries* to compatible timebases and collect primary/secondary file averages."""
+        per_file_traces: List[np.ndarray] = []
+        per_file_times: List[np.ndarray] = []
+        per_file_sec_traces: List[np.ndarray] = []
+        per_file_sec_times: List[np.ndarray] = []
+        sec_display_name: Optional[str] = None
+        used_protocol: Optional[ResolvedProtocol] = None
+        contributor_rows: List[Dict[str, Any]] = []
+        for entry in entries:
+            if per_file_times and not time_bases_compatible(per_file_times[0], entry["time"]):
+                excluded.setdefault(group_key, []).append(f"{entry['file_name']}: incompatible segment time base")
+                continue
+            per_file_times.append(entry["time"])
+            per_file_traces.append(entry["trace"])
+            if entry["sec_time"] is not None and entry["sec_trace"] is not None:
+                per_file_sec_times.append(entry["sec_time"])
+                per_file_sec_traces.append(entry["sec_trace"])
+                sec_display_name = sec_display_name or entry["sec_name"]
+            used_protocol = entry["protocol"]
+            contributor_rows.append(
+                {
+                    "file_name": entry["file_name"],
+                    "file_path": entry["file_path"],
+                    "n_segments": entry["n_segments"],
+                }
+            )
+        return (
+            per_file_traces,
+            per_file_times,
+            per_file_sec_traces,
+            per_file_sec_times,
+            sec_display_name,
+            used_protocol,
+            contributor_rows,
+        )
+
+    def _finalize_cross_file_plan(self, plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Execute cross-file master averaging for one compiled task plan."""
+        out_rows: List[Dict[str, Any]] = list(plan["file_errors"])
+        analysis_name = plan["analysis_name"]
+        analysis_func = plan["analysis_func"]
+        scope = plan["scope"]
+        params = plan["params"]
+        secondary_key = plan["secondary_key"]
+        secondary_selector = plan["secondary_selector"]
+        excluded = plan["excluded"]
+
+        for group_key, entries in plan["groups"].items():
+            if not entries:
+                continue
+            channel_name, units, _ = group_key
+            (
+                per_file_traces,
+                per_file_times,
+                per_file_sec_traces,
+                per_file_sec_times,
+                sec_display_name,
+                used_protocol,
+                contributor_rows,
+            ) = self._collect_compatible_cross_file_entries(group_key, entries, excluded)
+
+            master_time, master_trace = average_time_aligned_trials(per_file_traces, per_file_times)
+            if master_time is None or master_trace is None or used_protocol is None:
+                continue
+            master_secondary_trace = self._resolve_master_secondary_trace(
+                master_time, master_trace, per_file_sec_traces, per_file_sec_times
+            )
+            sampling_rate = sampling_rate_from_timebase(master_time)
+            clean_params = {
+                k: v for k, v in params.items() if k not in {"trial_index", "trial_indices", "secondary_channel"}
+            }
+            if secondary_key and master_secondary_trace is not None and secondary_key not in clean_params:
+                clean_params[secondary_key] = master_secondary_trace
+            _inject_channel_units_param(analysis_func, analysis_name, clean_params, units)
+            meta = {
+                "file_name": "CROSS_FILE_MASTER_AVERAGE",
+                "file_path": f"CROSS_FILE_PROTOCOL_AVERAGE ({len(per_file_traces)} files)",
+                "channel": channel_name,
+                "channel_units": units,
+                "analysis": analysis_name,
+                "scope": scope,
+                "sampling_rate": sampling_rate,
+                "trial_count": sum(row["n_segments"] for row in contributor_rows),
+                "contributing_file_count": len(per_file_traces),
+                "cross_file_weighting": "equal file weight",
+                "cross_file_contributors": contributor_rows,
+                "cross_file_exclusions": excluded.get(group_key, []),
+                **used_protocol.as_result_metadata(),
+            }
+            if master_secondary_trace is not None:
+                meta["secondary_channel"] = sec_display_name or str(secondary_selector or secondary_key)
+            try:
+                analysis_result = AnalysisRegistry.execute(
+                    analysis_name, master_trace, master_time, sampling_rate, **clean_params
+                )
+                result = analysis_result.export_row(**meta)
+                self._sanitise_result_for_export(result)
+                out_rows.append(result)
+            except Exception as exc:  # noqa: BLE001
+                out_rows.append({**meta, "error": str(exc), "debug_trace": traceback.format_exc()})
+        return out_rows
+
+    def _open_cross_file_item(
+        self,
+        index: int,
+        total_files: int,
+        item: Union[Path, "Recording"],
+        read_whitelist: Optional[List[str]],
+        progress_callback: Optional[Callable[[int, int, str], None]],
+    ) -> Tuple[Optional[Recording], bool, str, str, str]:
+        """Open or unwrap one cross-file item, returning ``(rec, from_disk, file_name, file_path, source_key)``."""
+        if isinstance(item, (str, Path)):
+            path = Path(item)
             if progress_callback:
-                progress_callback(total_files, total_files, "Cross-file average complete.")
-            df = pd.DataFrame(results)
-            if not df.empty:
-                df["batch_timestamp"] = batch_start_time.isoformat()
-                df = self._order_columns(df)
-            return df
+                progress_callback(index, total_files, f"Loading {path.name}...")
+            rec = _read_recording_with_lazy_guard(self.neo_adapter, path, channel_whitelist=read_whitelist)
+            return rec, True, path.name, str(path), f"{path}::{index}"
+        source = getattr(item, "source_file", None)
+        file_name = source.name if source else f"InMemory_{index}"
+        file_path = str(source or file_name)
+        return item, False, file_name, file_path, f"{source or file_name}::{index}"
+
+    @staticmethod
+    def _close_cross_file_recording(recording: Optional[Recording]) -> None:
+        """Close a disk-backed recording without raising."""
+        if recording is not None and hasattr(recording, "close"):
+            try:
+                recording.close()
+            except Exception as close_exc:  # noqa: BLE001
+                log.debug("Error closing cross-file recording: %s", close_exc)
+
+    def _stream_single_cross_file_item(
+        self,
+        index: int,
+        total_files: int,
+        item: Union[Path, "Recording"],
+        active_task_plans: List[Dict[str, Any]],
+        read_whitelist: Optional[List[str]],
+        channel_filter: Optional[List[str]],
+        progress_callback: Optional[Callable[[int, int, str], None]],
+    ) -> None:
+        """Open one cross-file item, accumulate into active plans, and close disk handles immediately."""
+        disk_rec: Optional[Recording] = None
+        try:
+            rec, from_disk, f_name, f_path, s_key = self._open_cross_file_item(
+                index, total_files, item, read_whitelist, progress_callback
+            )
+            if rec is None:
+                return
+            if from_disk:
+                disk_rec = rec
+            for plan in active_task_plans:
+                if not self._cancelled:
+                    self._accumulate_recording_into_cross_file_plan(plan, f_name, f_path, s_key, rec, channel_filter)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Cross-file planner could not load %r: %s", item, exc)
         finally:
-            for rec in disk_recordings:
-                if hasattr(rec, "close"):
-                    try:
-                        rec.close()
-                    except Exception as close_exc:  # noqa: BLE001
-                        log.debug("Error closing cross-file recording: %s", close_exc)
+            self._close_cross_file_recording(disk_rec)
+
+    def _run_protocol_aware_cross_file_average(
+        self,
+        files: List[Union[Path, "Recording"]],
+        pipeline_config: List[Dict[str, Any]],
+        progress_callback: Optional[Callable[[int, int, str], None]],
+        channel_filter: Optional[List[str]],
+    ) -> pd.DataFrame:
+        """Plan, stream one file at a time into per-file averages, and execute one master average per protocol group."""
+        batch_start_time = datetime.now()
+        total_files = len(files)
+        read_whitelist = _build_read_whitelist(channel_filter, pipeline_config)
+        plans = self._build_cross_file_plans(pipeline_config)
+        active_task_plans = [p for p in plans if p["kind"] == "task"]
+
+        for index, item in enumerate(files):
+            if self._cancelled:
+                break
+            self._stream_single_cross_file_item(
+                index, total_files, item, active_task_plans, read_whitelist, channel_filter, progress_callback
+            )
+
+        results = [
+            row
+            for plan in plans
+            if not self._cancelled
+            for row in ([plan["row"]] if plan["kind"] == "error" else self._finalize_cross_file_plan(plan))
+        ]
+        if progress_callback:
+            progress_callback(total_files, total_files, "Cross-file average complete.")
+        df = pd.DataFrame(results)
+        if not df.empty:
+            df["batch_timestamp"] = batch_start_time.isoformat()
+            df = self._order_columns(df)
+        return df
 
     def _run_batch_sequential(  # noqa: C901
         self,
@@ -1529,8 +1739,10 @@ class BatchAnalysisEngine:
                     import time
 
                     t0_io = time.perf_counter()
-                    # Load recording from disk with whitelist (Memory Optimization)
-                    recording = self.neo_adapter.read_recording(file_path, channel_whitelist=read_whitelist)
+                    # Load recording from disk with whitelist and hardware-aware lazy threshold
+                    recording = _read_recording_with_lazy_guard(
+                        self.neo_adapter, file_path, channel_whitelist=read_whitelist
+                    )
                     file_io_time = time.perf_counter() - t0_io
                     if not recording:
                         log.warning(f"Failed to load {file_path}")
@@ -1960,11 +2172,7 @@ class BatchAnalysisEngine:
                     if len(context["data"]) > 0:
                         average = compute_time_aligned_average(context["data"], context["time"])
                         if not average.is_empty:
-                            trial_lengths = {len(a) for a in context["data"]}
-                            if len(trial_lengths) == 1 and len(average.included_indices) == len(context["data"]):
-                                data = np.mean(np.asarray(context["data"], dtype=float), axis=0)
-                            else:
-                                data = average.data
+                            data = average.data
                             time = average.time
                             average_qc_metadata = summarise_trial_qc(average.decisions)
                             average_qc_metadata["average_alignment_method"] = average.alignment_method
@@ -2724,6 +2932,51 @@ def _slice_trial_segments_for_sweep_pool(
     return valid_slices, err_rows
 
 
+def _pack_ipc_time_vector(seg_t: Any) -> Any:
+    """Compress a uniform 1-D float64 time vector into a compact tuple when reconstruction is bit-identical."""
+    if not isinstance(seg_t, np.ndarray) or seg_t.ndim != 1 or seg_t.dtype != np.float64 or seg_t.size < 8:
+        return seg_t
+    n = int(seg_t.size)
+    t0 = float(seg_t[0])
+    dt = float(seg_t[1] - seg_t[0])
+    if not (np.isfinite(t0) and np.isfinite(dt) and dt > 0.0):
+        return seg_t
+    end_excl = t0 + n * dt
+    if np.array_equal(seg_t, np.linspace(t0, end_excl, n, endpoint=False)):
+        return ("__linspace_excl__", n, t0, end_excl)
+    t_end = float(seg_t[-1])
+    if np.array_equal(seg_t, np.linspace(t0, t_end, n)):
+        return ("__linspace_incl__", n, t0, t_end)
+    if np.array_equal(seg_t, t0 + np.arange(n, dtype=np.float64) * dt):
+        return ("__arange_dt__", n, t0, dt)
+    fs = round(1.0 / dt, 6)
+    if fs > 0.0 and np.array_equal(seg_t, t0 + np.arange(n, dtype=np.float64) / fs):
+        return ("__arange_fs__", n, t0, fs)
+    return seg_t
+
+
+def _unpack_ipc_time_vector(spec: Any, cache: Optional[Dict[Tuple[Any, ...], np.ndarray]] = None) -> Any:
+    """Reconstruct a bit-identical float64 time vector from a packed IPC spec."""
+    if not (isinstance(spec, tuple) and len(spec) == 4 and isinstance(spec[0], str) and spec[0].startswith("__")):
+        return spec
+    if cache is not None and spec in cache:
+        return cache[spec]
+    tag, n, t0, p3 = spec
+    if tag == "__linspace_excl__":
+        arr = np.linspace(float(t0), float(p3), int(n), endpoint=False)
+    elif tag == "__linspace_incl__":
+        arr = np.linspace(float(t0), float(p3), int(n))
+    elif tag == "__arange_dt__":
+        arr = float(t0) + np.arange(int(n), dtype=np.float64) * float(p3)
+    elif tag == "__arange_fs__":
+        arr = float(t0) + np.arange(int(n), dtype=np.float64) / float(p3)
+    else:
+        return spec
+    if cache is not None:
+        cache[spec] = arr
+    return arr
+
+
 def _estimate_sweep_item_bytes(
     seg_d: Any,
     seg_t: Any,
@@ -2761,6 +3014,7 @@ def _build_sweep_work_items(
     work_items: List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]]]] = []
     prebuilt_rows: List[Tuple[int, Dict[str, Any]]] = []
     ens_by_len: Dict[int, np.ndarray] = {}
+    packed_t_by_id: Dict[int, Any] = {}
     max_item_bytes = 0
     order_idx = 0
 
@@ -2784,7 +3038,10 @@ def _build_sweep_work_items(
                 if ens_mat is not None:
                     ens_by_len[len(seg_d)] = ens_mat
             max_item_bytes = max(max_item_bytes, _estimate_sweep_item_bytes(seg_d, seg_t, sec_tr, ens_mat))
-            work_items.append((order_idx, real_idx, seg_d, seg_t, sec_tr, proto_meta))
+            t_id = id(seg_t)
+            if t_id not in packed_t_by_id:
+                packed_t_by_id[t_id] = _pack_ipc_time_vector(seg_t)
+            work_items.append((order_idx, real_idx, seg_d, packed_t_by_id[t_id], sec_tr, proto_meta))
             order_idx += 1
 
     return work_items, prebuilt_rows, max_item_bytes, ens_by_len
@@ -2810,10 +3067,12 @@ def _worker_process_sweep_chunk(
     export_ctx = chunk_payload["export_ctx"]
     base_seed = chunk_payload["base_seed"]
     file_idx = int(chunk_payload["file_idx"])
+    time_cache: Dict[Tuple[Any, ...], np.ndarray] = {}
 
     out: List[Tuple[int, Dict[str, Any]]] = []
     try:
-        for order_idx, trial_idx, seg_d, seg_t, sec_tr, proto_meta in chunk_payload["items"]:
+        for order_idx, trial_idx, seg_d, raw_seg_t, sec_tr, proto_meta in chunk_payload["items"]:
+            seg_t = _unpack_ipc_time_vector(raw_seg_t, time_cache)
             _seed_trial_rng(base_seed, file_idx, int(trial_idx))
             p = dict(base_params)
             if sec_param_name and sec_tr is not None:

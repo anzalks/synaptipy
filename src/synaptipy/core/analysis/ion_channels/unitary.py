@@ -36,6 +36,17 @@ from synaptipy.core.analysis.ion_channels.models import (
 )
 
 
+def _sorted_window_bounds(t_vec: np.ndarray, t0: float, t1: float) -> Tuple[int, int]:
+    """Return zero-copy ``(start_idx, end_idx)`` bounds for ``t0 <= t_vec <= t1`` on monotonic time vectors."""
+    if t_vec.ndim == 1 and t_vec.size > 0 and np.isfinite(t_vec[0]) and np.isfinite(t_vec[-1]):
+        if t_vec.size == 1 or (t_vec[-1] >= t_vec[0] and t_vec[1] >= t_vec[0]):
+            i0 = int(np.searchsorted(t_vec, t0, side="left"))
+            i1 = int(np.searchsorted(t_vec, t1, side="right"))
+            return i0, max(i0, i1)
+    idx = np.flatnonzero((t_vec >= t0) & (t_vec <= t1))
+    return (int(idx[0]), int(idx[-1]) + 1) if idx.size else (0, 0)
+
+
 def _parse_sweep_range_clause(rng_str: str, total_sweeps: int) -> List[int]:
     """Parse ``'1-5+8'`` (1-based sweep numbers) into sorted unique 0-based indices."""
     idxs: List[int] = []
@@ -79,6 +90,19 @@ def parse_dose_epoch_spec(spec_text: str, total_sweeps: int) -> List[Tuple[float
     return epochs
 
 
+def _compute_holding_currents(
+    sweeps_pa: Sequence[np.ndarray],
+    times: Sequence[np.ndarray],
+    base_win: Tuple[float, float],
+) -> np.ndarray:
+    """Compute per-sweep holding baseline mean over *base_win* (or sweep median when window is empty)."""
+    holding_vals: List[float] = []
+    for tr, tv in zip(sweeps_pa, times):
+        b0, b1 = _sorted_window_bounds(tv, base_win[0], base_win[1])
+        holding_vals.append(float(np.mean(tr[b0:b1])) if b1 > b0 else float(np.median(tr)))
+    return np.asarray(holding_vals, dtype=np.float64)
+
+
 def analyze_wash_in_diary_and_hill(
     sweeps_pa: Sequence[np.ndarray],
     times: Sequence[np.ndarray],
@@ -97,17 +121,7 @@ def analyze_wash_in_diary_and_hill(
     i_amps, peak_times_s, _ = extract_window_currents(
         sweeps_pa, times, base_win, resp_win, artifact_blanking_ms=blank_ms, measure_mode=meas_mode
     )
-    holding_pa = np.array(
-        [
-            (
-                float(np.mean(tr[(tv >= base_win[0]) & (tv <= base_win[1])]))
-                if np.any((tv >= base_win[0]) & (tv <= base_win[1]))
-                else float(np.median(tr))
-            )
-            for tr, tv in zip(sweeps_pa, times)
-        ],
-        dtype=np.float64,
-    )
+    holding_pa = _compute_holding_currents(sweeps_pa, times, base_win)
 
     raw_ts = kwargs.get("_trial_t_starts_s")
     interval_s = max(0.01, float(kwargs.get("sweep_interval_s", 5.0)))
@@ -228,17 +242,20 @@ def analyze_nonstationary_noise(
     r0 = resp_win[0] + max(0.0, float(kwargs.get("artifact_blanking_ms", 0.25))) * 1e-3
 
     t_ref = times[0]
-    r_mask = (t_ref >= r0) & (t_ref <= resp_win[1])
-    if np.count_nonzero(r_mask) < 20:
+    r_i0, r_i1 = _sorted_window_bounds(t_ref, r0, resp_win[1])
+    if (r_i1 - r_i0) < 20:
         return {"error": "Need >= 20 time points inside [Response Start, Response End] for variance-mean binning."}
+    t_resp = t_ref[r_i0:r_i1]
 
     aligned: List[np.ndarray] = []
     raw_win_aligned: List[np.ndarray] = []
     for tr, tv in zip(sweeps_pa, times):
         if len(tr) == len(t_ref):
-            bm = (tv >= base_win[0]) & (tv <= base_win[1])
-            aligned.append((tr - (float(np.mean(tr[bm])) if np.any(bm) else 0.0))[r_mask])
-            raw_win_aligned.append(tr[r_mask])
+            b0, b1 = _sorted_window_bounds(tv, base_win[0], base_win[1])
+            bl_val = float(np.mean(tr[b0:b1])) if b1 > b0 else 0.0
+            win_tr = tr[r_i0:r_i1]
+            aligned.append(win_tr - bl_val)
+            raw_win_aligned.append(win_tr)
     if len(aligned) < 5:
         return {"error": "Fewer than 5 equal-length sweeps available for Non-Stationary Noise Analysis."}
 
@@ -276,7 +293,7 @@ def analyze_nonstationary_noise(
         "nsfa_r2": fit_res["r_squared"],
         "primary_x": bin_m,
         "primary_y": bin_v,
-        "secondary_x": t_ref[r_mask].tolist(),
+        "secondary_x": t_resp.tolist(),
         "secondary_y": var_wave.tolist(),
         "_fit_x": fit_res["fit_mean_pa"].tolist(),
         "_fit_y": fit_res["fit_var_pa2"].tolist(),
@@ -290,7 +307,7 @@ def analyze_nonstationary_noise(
         "_secondary_badge_text": f"M = {mat.shape[0]} sweeps",
         "_overlay_starts_s": [base_win[0], r0],
         "_overlay_ends_s": [base_win[1], resp_win[1]],
-        "_fit_time": t_ref[r_mask].tolist(),
+        "_fit_time": t_resp.tolist(),
         "_fit_values": (
             np.mean(np.vstack(raw_win_aligned), axis=0)
             / max(current_scale_to_pa(kwargs.get("channel_units", "pA")), 1e-18)
@@ -441,20 +458,21 @@ def analyze_single_channel_patch(
     first_t: Optional[np.ndarray] = None
     first_seg: Optional[np.ndarray] = None
     first_bl: float = 0.0
-    for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
+    for tr, tv in zip(sweeps_pa, times):
         bl = 0.0
         if base_win[1] > base_win[0]:
-            bm = (tv >= base_win[0]) & (tv <= base_win[1])
-            if np.any(bm):
-                bl = float(np.mean(tr[bm]))
-        corr = tr - bl
+            b0, b1 = _sorted_window_bounds(tv, base_win[0], base_win[1])
+            if b1 > b0:
+                bl = float(np.mean(tr[b0:b1]))
         if use_window:
-            wm = (tv >= r0) & (tv <= r1)
-            if not np.any(wm):
+            w0, w1 = _sorted_window_bounds(tv, r0, r1)
+            if w1 <= w0:
                 continue
-            seg, seg_t = corr[wm], tv[wm]
+            seg = tr[w0:w1] - bl
+            seg_t = tv[w0:w1]
         else:
-            seg, seg_t = corr, tv
+            seg = tr - bl
+            seg_t = tv
         segments.append(seg)
         if first_seg is None:
             first_seg, first_t, first_bl = seg, seg_t, bl

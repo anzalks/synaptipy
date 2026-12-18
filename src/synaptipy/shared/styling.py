@@ -24,6 +24,54 @@ from .zoom_theme import (
 
 log = logging.getLogger(__name__)
 
+_FONT_ALIAS_INSTALLED = False
+
+
+def _resolve_existing_ui_font_family(app: QtWidgets.QApplication) -> str:
+    """Resolve an installed concrete UI font family (avoiding missing generic 'Sans Serif')."""
+    current = app.font().family() if hasattr(app, "font") else ""
+    if isinstance(current, str) and current and current != "Sans Serif":
+        return current
+    families = list(QtGui.QFontDatabase.families()) if hasattr(QtGui, "QFontDatabase") else []
+    family_set = set(families)
+    for candidate in (
+        ".AppleSystemUIFont",
+        "Helvetica Neue",
+        "Helvetica",
+        "Arial",
+        "Segoe UI",
+        "DejaVu Sans",
+        "Liberation Sans",
+    ):
+        if candidate in family_set:
+            return candidate
+    for fam in families:
+        if fam and fam != "Sans Serif":
+            return fam
+    return ""
+
+
+def install_fast_font_substitutions() -> None:
+    """Map generic 'Sans Serif' to an existing UI font so Qt skips an 80-100 ms font alias scan."""
+    global _FONT_ALIAS_INSTALLED
+    if _FONT_ALIAS_INSTALLED:
+        return
+    try:
+        app = QtWidgets.QApplication.instance()
+        if app is None or not hasattr(QtGui.QFont, "insertSubstitution"):
+            return
+        target_family = _resolve_existing_ui_font_family(app)
+        if target_family:
+            QtGui.QFont.insertSubstitution("Sans Serif", target_family)
+            if hasattr(app, "font") and app.font().family() == "Sans Serif":
+                pt_size = app.font().pointSize()
+                replacement = QtGui.QFont(target_family, pt_size if pt_size > 0 else 10)
+                app.setFont(replacement)
+            _FONT_ALIAS_INSTALLED = True
+    except (AttributeError, RuntimeError, TypeError):
+        pass
+
+
 # ==============================================================================
 # Optimized PyQtGraph Global Configuration
 # ==============================================================================
@@ -31,6 +79,7 @@ log = logging.getLogger(__name__)
 
 def configure_pyqtgraph_globally(enable_opengl: bool = False):
     """Apply minimal PyQtGraph configuration for fast startup."""
+    install_fast_font_substitutions()
     try:
         # Only essential configuration - minimal overhead
         pg.setConfigOption("imageAxisOrder", "row-major")
@@ -56,6 +105,7 @@ def configure_pyqtgraph_globally(enable_opengl: bool = False):
 
 def apply_stylesheet(app: QtWidgets.QApplication) -> QtWidgets.QApplication:
     """Apply minimal styling that preserves system theme without startup overhead."""
+    install_fast_font_substitutions()
     try:
         # Minimal styling - let system handle theme automatically
         # No complex detection or palette manipulation during startup
@@ -313,6 +363,7 @@ def style_error_message(widget):
 # Expose main functions
 __all__ = [
     "apply_stylesheet",
+    "install_fast_font_substitutions",
     "configure_plot_widget",
     "configure_pyqtgraph_globally",
     "get_trial_pen",

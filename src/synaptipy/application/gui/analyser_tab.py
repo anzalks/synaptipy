@@ -4,8 +4,9 @@ import copy
 import importlib
 import logging
 import pkgutil
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, Iterator, List, Optional, Set, Union
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -15,10 +16,86 @@ from synaptipy.shared.styling import style_button
 
 from .analysis_tabs.base import BaseAnalysisTab, _normalize_preprocessing_slots
 
-# from synaptipy.application.gui.batch_dialog import BatchAnalysisDialog  # Imported locally to avoid circular imports?
-
-
 log = logging.getLogger(__name__)
+
+
+@dataclass
+class _LazyTabSlot:
+    """Metadata and lazy widget state for one sub-tab in AnalyserTab."""
+
+    analysis_name: Optional[str]
+    display_name: str
+    covered_names: Set[str]
+    instance: Optional[BaseAnalysisTab] = None
+    placeholder: Optional[QtWidgets.QWidget] = None
+
+
+class _LazySubTabWidget(QtWidgets.QTabWidget):
+    """QTabWidget that materializes lazy analysis sub-tabs on programmatic widget access."""
+
+    def __init__(self, analyser: "AnalyserTab") -> None:
+        """Bind the tab widget to its owning AnalyserTab."""
+        super().__init__(analyser)
+        self._analyser: Optional["AnalyserTab"] = analyser
+
+    def raw_widget(self, index: int) -> Optional[QtWidgets.QWidget]:
+        """Return the underlying tab widget at *index* without triggering lazy construction."""
+        return super().widget(index)
+
+    def widget(self, index: int) -> Optional[QtWidgets.QWidget]:
+        """Materialize and return the analysis sub-tab at *index*."""
+        if self._analyser is not None and not self._analyser._in_tab_swap:
+            self._analyser._ensure_tab_materialized(index)
+        return super().widget(index)
+
+    def currentWidget(self) -> Optional[QtWidgets.QWidget]:
+        """Materialize and return the currently selected analysis sub-tab."""
+        if self._analyser is not None and not self._analyser._in_tab_swap:
+            idx = self.currentIndex()
+            if idx >= 0:
+                self._analyser._ensure_tab_materialized(idx)
+        return super().currentWidget()
+
+
+class _LazyLoadedTabsView:
+    """Sequence view over AnalyserTab slots providing O(1) len() and on-demand materialization."""
+
+    def __init__(self, analyser: "AnalyserTab") -> None:
+        """Bind the lazy sequence view to *analyser*."""
+        self._analyser = analyser
+
+    def __len__(self) -> int:
+        """Return total number of registered sub-tab slots without materializing widgets."""
+        return len(self._analyser._tab_slots)
+
+    def __bool__(self) -> bool:
+        """Return True when at least one sub-tab slot is registered."""
+        return len(self._analyser._tab_slots) > 0
+
+    def __getitem__(self, item: Union[int, slice]) -> Union[BaseAnalysisTab, List[BaseAnalysisTab]]:
+        """Materialize only the requested slot index (or slice) and return the tab widget(s)."""
+        n_slots = len(self._analyser._tab_slots)
+        if isinstance(item, slice):
+            indices = range(*item.indices(n_slots))
+            return [tab for i in indices if (tab := self._analyser._ensure_tab_materialized(i)) is not None]
+        idx = item + n_slots if item < 0 else item
+        if idx < 0 or idx >= n_slots:
+            raise IndexError(f"Analysis tab index {item} out of range (count={n_slots})")
+        tab = self._analyser._ensure_tab_materialized(idx)
+        if tab is None:
+            raise IndexError(f"Analysis tab at index {item} could not be materialized")
+        return tab
+
+    def __iter__(self) -> Iterator[BaseAnalysisTab]:
+        """Materialize and yield each registered BaseAnalysisTab in tab order."""
+        for idx in range(len(self._analyser._tab_slots)):
+            tab = self._analyser._ensure_tab_materialized(idx)
+            if tab is not None:
+                yield tab
+
+    def __contains__(self, obj: object) -> bool:
+        """Return True if *obj* matches an already-materialized sub-tab instance."""
+        return any(slot.instance is obj for slot in self._analyser._tab_slots if slot.instance is not None)
 
 
 class AnalysisSourceListWidget(QtWidgets.QTreeWidget):
@@ -88,14 +165,16 @@ class AnalyserTab(QtWidgets.QWidget):
         self._neo_adapter = neo_adapter
         self._settings = settings_ref
         self._analysis_items: List[Dict[str, Any]] = []
-        self._loaded_analysis_tabs: List[BaseAnalysisTab] = []
+        self._tab_slots: List[_LazyTabSlot] = []
+        self._in_tab_swap: bool = False
+        self._lazy_tabs_view = _LazyLoadedTabsView(self)
 
         # --- Global Preprocessing State ---
         self._global_preprocessing_settings: Optional[Dict[str, Any]] = None
         self._global_preprocessing_confirmed: bool = False  # Tracks if user confirmed for this session
         self._preprocessing_popup_active: bool = False  # Prevent double popups
         self._syncing_session_preprocessing: bool = False
-        self._last_active_tab: Optional[QtWidgets.QWidget] = None
+        self._last_active_tab_ref: Optional[QtWidgets.QWidget] = None
         self._batch_dialog: Optional[QtWidgets.QDialog] = None
 
         # --- UI References ---
@@ -132,6 +211,136 @@ class AnalyserTab(QtWidgets.QWidget):
         self.destroyed.connect(lambda *_: app_logger.removeHandler(handler_ref))
         self.analysis_status_window = AnalysisStatusWindow(parent=self)
         self.analysis_status_window.connect_handler(self._log_handler)
+
+    @property
+    def _loaded_analysis_tabs(self) -> _LazyLoadedTabsView:
+        """Return a lazy sequence view of all registered analysis sub-tabs."""
+        return self._lazy_tabs_view
+
+    @_loaded_analysis_tabs.setter
+    def _loaded_analysis_tabs(self, value: List[BaseAnalysisTab]) -> None:
+        """Reset or replace sub-tab slots when assigned an explicit list."""
+        if not value:
+            self._tab_slots = []
+        else:
+            self._tab_slots = [
+                _LazyTabSlot(
+                    analysis_name=tab.get_registry_name(),
+                    display_name=tab.get_display_name(),
+                    covered_names=(
+                        set(tab.get_covered_analysis_names())
+                        if hasattr(tab, "get_covered_analysis_names")
+                        else {tab.get_registry_name()}
+                    ),
+                    instance=tab,
+                )
+                for tab in value
+            ]
+
+    @property
+    def _last_active_tab(self) -> Optional[QtWidgets.QWidget]:
+        """Return the last active materialized sub-tab, materializing currentIndex on demand if unset."""
+        if self._last_active_tab_ref is not None:
+            return self._last_active_tab_ref
+        if self.sub_tab_widget is not None and self._tab_slots:
+            cur_idx = self.sub_tab_widget.currentIndex()
+            if 0 <= cur_idx < len(self._tab_slots):
+                return self._ensure_tab_materialized(cur_idx)
+        return None
+
+    @_last_active_tab.setter
+    def _last_active_tab(self, value: Optional[QtWidgets.QWidget]) -> None:
+        self._last_active_tab_ref = value
+
+    def _iter_materialized_tabs(self) -> List[BaseAnalysisTab]:
+        """Return only sub-tab instances that have already been constructed."""
+        return [slot.instance for slot in self._tab_slots if slot.instance is not None]
+
+    def _slot_registry_name(self, index: int) -> Optional[str]:
+        """Return the registry name for slot *index* without forcing materialization."""
+        if index < 0 or index >= len(self._tab_slots):
+            return None
+        slot = self._tab_slots[index]
+        if slot.instance is not None:
+            return slot.instance.get_registry_name()
+        return slot.analysis_name
+
+    def _sync_newly_materialized_tab(self, index: int, tab_instance: BaseAnalysisTab) -> None:
+        """Apply current analysis items, global preprocessing, and active controls to a freshly built sub-tab."""
+        if self._analysis_items:
+            tab_instance.update_state(self._analysis_items)
+        if self._global_preprocessing_settings is not None and hasattr(tab_instance, "apply_global_preprocessing"):
+            tab_instance.apply_global_preprocessing(copy.deepcopy(self._global_preprocessing_settings))
+
+        if self.sub_tab_widget is not None and index == self.sub_tab_widget.currentIndex():
+            if hasattr(tab_instance, "set_global_controls"):
+                tab_instance.set_global_controls(self.source_list_widget, self.central_analysis_item_combo)
+            if (
+                self.central_analysis_item_combo is not None
+                and self.central_analysis_item_combo.isEnabled()
+                and self.central_analysis_item_combo.count() > 0
+                and self._analysis_items
+                and not getattr(self, "_pending_initial_selection", False)
+            ):
+                sel_idx = self.central_analysis_item_combo.currentIndex()
+                if 0 <= sel_idx < len(self._analysis_items):
+                    tab_instance._on_analysis_item_selected(sel_idx)
+            if self._last_active_tab_ref is None:
+                self._last_active_tab_ref = tab_instance
+
+    def _find_slot_index_by_name(self, name: str) -> Optional[int]:
+        """Locate the sub-tab slot index matching *name* or covering *name* via method_selector."""
+        for slot_i, slot in enumerate(self._tab_slots):
+            if slot.analysis_name == name or name in slot.covered_names:
+                return slot_i
+        return None
+
+    def _ensure_tab_materialized(self, index: Union[int, str]) -> Optional[BaseAnalysisTab]:
+        """Construct the MetadataDrivenAnalysisTab for *index* (or registry name) on first use."""
+        if isinstance(index, str):
+            resolved = self._find_slot_index_by_name(index)
+            return self._ensure_tab_materialized(resolved) if resolved is not None else None
+
+        if index < 0 or index >= len(self._tab_slots):
+            return None
+        slot = self._tab_slots[index]
+        if slot.instance is not None:
+            return slot.instance
+        if not slot.analysis_name or self.sub_tab_widget is None:
+            return None
+
+        from synaptipy.application.gui.analysis_tabs.metadata_driven import MetadataDrivenAnalysisTab
+
+        tab_instance = MetadataDrivenAnalysisTab(
+            analysis_name=slot.analysis_name,
+            neo_adapter=self._neo_adapter,
+            settings_ref=self._settings,
+            parent=self,
+        )
+        old_placeholder = slot.placeholder
+        self._in_tab_swap = True
+        was_blocked = self.sub_tab_widget.blockSignals(True)
+        try:
+            prev_current = self.sub_tab_widget.currentIndex()
+            self.sub_tab_widget.removeTab(index)
+            self.sub_tab_widget.insertTab(index, tab_instance, slot.display_name)
+            if prev_current >= 0:
+                self.sub_tab_widget.setCurrentIndex(prev_current)
+            slot.instance = tab_instance
+            slot.placeholder = None
+        finally:
+            self.sub_tab_widget.blockSignals(was_blocked)
+            self._in_tab_swap = False
+
+        if old_placeholder is not None:
+            old_placeholder.deleteLater()
+
+        self._sync_newly_materialized_tab(index, tab_instance)
+        return tab_instance
+
+    def _ensure_all_tabs_materialized(self) -> List[BaseAnalysisTab]:
+        """Materialize all registered sub-tab slots and return their BaseAnalysisTab instances."""
+        return [tab for i in range(len(self._tab_slots)) if (tab := self._ensure_tab_materialized(i)) is not None]
 
     # --- Global Preprocessing Methods ---
     def get_global_preprocessing(self) -> Optional[Dict[str, Any]]:
@@ -199,8 +408,9 @@ class AnalyserTab(QtWidgets.QWidget):
         # Update preprocessing indicator banner
         self._update_preprocessing_indicator()
 
-        # Propagate deep-copied accumulated settings to all loaded sub-tabs
-        for tab in self._loaded_analysis_tabs:
+        # Propagate deep-copied accumulated settings to already-materialized sub-tabs;
+        # unvisited lazy tabs inherit _global_preprocessing_settings upon construction.
+        for tab in self._iter_materialized_tabs():
             if hasattr(tab, "apply_global_preprocessing"):
                 try:
                     tab.apply_global_preprocessing(copy.deepcopy(self._global_preprocessing_settings))
@@ -305,8 +515,12 @@ class AnalyserTab(QtWidgets.QWidget):
             return "tab_only"
 
     def showEvent(self, event):
-        """Override to check for pending preprocessing confirmation."""
+        """Materialize the visible sub-tab on first display and check pending preprocessing confirmation."""
         super().showEvent(event)
+
+        if self.sub_tab_widget is not None and self.sub_tab_widget.count() > 0:
+            cur_idx = max(0, self.sub_tab_widget.currentIndex())
+            self._ensure_tab_materialized(cur_idx)
 
         # Check SessionManager for preprocessing settings from Explorer
         session_preprocessing = self.session_manager.preprocessing_settings
@@ -332,7 +546,7 @@ class AnalyserTab(QtWidgets.QWidget):
                     self._global_preprocessing_confirmed = False
                     self.session_manager.preprocessing_settings = None
                     self._update_preprocessing_indicator()
-                    for tab in self._loaded_analysis_tabs:
+                    for tab in self._iter_materialized_tabs():
                         if hasattr(tab, "apply_global_preprocessing"):
                             tab.apply_global_preprocessing(None)
                 else:
@@ -424,16 +638,18 @@ class AnalyserTab(QtWidgets.QWidget):
         self.source_list_widget.setToolTip("Items added from the Explorer tab for analysis.")
         self.source_list_widget.setMinimumHeight(60)
         self.source_list_widget.setMaximumHeight(120)
+        self.source_list_widget.setVisible(False)
 
-        self.central_analysis_item_combo = QtWidgets.QComboBox()
+        self.central_analysis_item_combo = QtWidgets.QComboBox(self)
         self.central_analysis_item_combo.setToolTip("Select the specific file or data item to analyze.")
         self.central_analysis_item_combo.currentIndexChanged.connect(self._on_central_item_selected)
+        self.central_analysis_item_combo.setVisible(False)
 
         # Connect Sidebar Selection Signal (Cross-Tab Navigation)
         self.source_list_widget.currentItemChanged.connect(self._on_sidebar_selection_changed)
 
         # --- Sub-Tab Widget (Analysis Tabs) - Takes full width ---
-        self.sub_tab_widget = QtWidgets.QTabWidget()
+        self.sub_tab_widget = _LazySubTabWidget(self)
         self.sub_tab_widget.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding
         )
@@ -500,8 +716,20 @@ class AnalyserTab(QtWidgets.QWidget):
                                     neo_adapter=neo_adapter_instance, settings_ref=self._settings, parent=self
                                 )
                                 tab_name = tab_instance.get_display_name()
+                                covered = (
+                                    set(tab_instance.get_covered_analysis_names())
+                                    if hasattr(tab_instance, "get_covered_analysis_names")
+                                    else {tab_instance.get_registry_name()}
+                                )
                                 self.sub_tab_widget.addTab(tab_instance, tab_name)
-                                self._loaded_analysis_tabs.append(tab_instance)
+                                self._tab_slots.append(
+                                    _LazyTabSlot(
+                                        analysis_name=tab_instance.get_registry_name(),
+                                        display_name=tab_name,
+                                        covered_names=covered,
+                                        instance=tab_instance,
+                                    )
+                                )
                                 log.debug(f"Loaded analysis tab: '{tab_name}'")
                                 found_tab = True
                             except NotImplementedError as nie:
@@ -525,38 +753,17 @@ class AnalyserTab(QtWidgets.QWidget):
         finally:
             # Re-enable signals after all tabs are loaded
             self.sub_tab_widget.blockSignals(False)
-        # --- NEW: Load Metadata-Driven Tabs for remaining registered analyses ---
-        # Import the full core.analysis package to trigger all @AnalysisRegistry.register
-        # decorators.  Importing only the registry sub-module (registry.py) is NOT
-        # enough — the individual analysis modules (basic_features, spike_analysis, …)
-        # must be executed so their decorators run and populate the registry.
-        # On Windows the import order never causes this package to be loaded earlier,
-        # so without this explicit import the registry is always empty at this point.
-        import synaptipy.core.analysis  # noqa: F401 — side-effect: registers all built-in analyses
-        from synaptipy.application.gui.analysis_tabs.metadata_driven import MetadataDrivenAnalysisTab
+        import synaptipy.core.analysis  # noqa: F401 - side-effect: registers all built-in analyses
         from synaptipy.core.analysis.registry import AnalysisRegistry
 
         registered_analyses = AnalysisRegistry.list_analysis()
 
         # Collect all covered analysis names from loaded manual tabs
-        loaded_registry_names = set()
-        for tab in self._loaded_analysis_tabs:
-            loaded_registry_names.add(tab.get_registry_name())
-            if hasattr(tab, "get_covered_analysis_names"):
-                loaded_registry_names.update(tab.get_covered_analysis_names())
+        loaded_registry_names: Set[str] = set()
+        for slot in self._tab_slots:
+            loaded_registry_names.update(slot.covered_names)
 
         # Enforce a fixed logical order for the core module tabs.
-        # Each entry is a MODULE-LEVEL aggregator tab that groups sub-analyses
-        # via a method_selector.  Child leaf registrations (e.g. spike_detection,
-        # phase_plane_analysis) are covered by get_covered_analysis_names() and
-        # must NOT appear here as standalone top-level tabs.
-        # The six pillars of the Synaptipy Analyser UI:
-        #   1. Passive Properties   -> intrinsic membrane features
-        #   2. Spike Analysis       -> single-spike kinetics & phase plane
-        #   3. Excitability         -> firing dynamics & adaptation
-        #   4. Synaptic Events      -> event detection methods
-        #   5. Evoked Responses     -> optogenetics & paired-pulse
-        #   6. Ion Channels         -> voltage-clamp gating, kinetics, unitary & pharmacology
         CORE_ORDER = [
             "passive_properties",
             "single_spike",
@@ -576,58 +783,60 @@ class AnalyserTab(QtWidgets.QWidget):
                 core_rank = len(CORE_ORDER) + (0 if has_selector else 1)
             return (core_rank, name)
 
-        for analysis_name in sorted(registered_analyses, key=_tab_sort_key):
-            if analysis_name not in loaded_registry_names:
-                log.debug(f"Loading metadata-driven tab for: {analysis_name}")
-                try:
-                    tab_instance = MetadataDrivenAnalysisTab(
+        self.sub_tab_widget.blockSignals(True)
+        try:
+            for analysis_name in sorted(registered_analyses, key=_tab_sort_key):
+                if analysis_name not in loaded_registry_names:
+                    meta = AnalysisRegistry.get_metadata(analysis_name) or {}
+                    display_name = str(meta.get("label") or analysis_name.replace("_", " ").title())
+                    method_sel = meta.get("method_selector")
+                    covered = {analysis_name} | (set(method_sel.values()) if isinstance(method_sel, dict) else set())
+                    loaded_registry_names.update(covered)
+
+                    placeholder = QtWidgets.QWidget(self.sub_tab_widget)
+                    slot = _LazyTabSlot(
                         analysis_name=analysis_name,
-                        neo_adapter=self._neo_adapter,
-                        settings_ref=self._settings,
-                        parent=self,
+                        display_name=display_name,
+                        covered_names=covered,
+                        instance=None,
+                        placeholder=placeholder,
                     )
-                    # Mark all names covered by this tab (self + method_selector children)
-                    # so they do not receive their own redundant tab.
-                    if hasattr(tab_instance, "get_covered_analysis_names"):
-                        loaded_registry_names.update(tab_instance.get_covered_analysis_names())
-                    self.sub_tab_widget.addTab(tab_instance, tab_instance.get_display_name())
-                    self._loaded_analysis_tabs.append(tab_instance)
+                    self._tab_slots.append(slot)
+                    self.sub_tab_widget.addTab(placeholder, display_name)
+        finally:
+            self.sub_tab_widget.blockSignals(False)
 
-                except Exception as e:
-                    log.error(f"Failed to load metadata-driven tab for {analysis_name}: {e}", exc_info=True)
-        # ------------------------------------------------------------------------
-
-        if not self._loaded_analysis_tabs:
+        if not self._tab_slots:
             log.warning("No analysis sub-tabs loaded.")
             placeholder = QtWidgets.QLabel("No analysis modules found.")
             placeholder.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             self.sub_tab_widget.addTab(placeholder, "Info")
+            self._last_active_tab = None
         else:
-            # Inject global controls into the first tab initially
-            first_tab = self._loaded_analysis_tabs[0]
-            if hasattr(first_tab, "set_global_controls"):
-                try:
-                    first_tab.set_global_controls(self.source_list_widget, self.central_analysis_item_combo)
-                    log.debug(f"Injected global controls into first tab: {first_tab.get_display_name()}")
-                except Exception as e:
-                    log.error(f"Failed to inject global controls into first tab: {e}", exc_info=True)
-
-        self._last_active_tab = self.sub_tab_widget.currentWidget()
+            first_slot = self._tab_slots[0]
+            if first_slot.instance is not None and hasattr(first_slot.instance, "set_global_controls"):
+                first_slot.instance.set_global_controls(self.source_list_widget, self.central_analysis_item_combo)
+                self._last_active_tab = first_slot.instance
+            else:
+                self._last_active_tab = None
 
     def _teardown_existing_tabs(self) -> None:
-        """Mark, detach, clean up, and remove all currently loaded sub-tabs."""
-        for tab in self._loaded_analysis_tabs:
+        """Mark, detach, clean up, and remove all currently loaded or placeholder sub-tabs."""
+        for tab in self._iter_materialized_tabs():
             tab._unmounting = True
 
         if self.source_list_widget is not None:
             self.source_list_widget.setParent(self)
+            self.source_list_widget.setVisible(False)
         if self.central_analysis_item_combo is not None:
             self.central_analysis_item_combo.setParent(self)
+            self.central_analysis_item_combo.setVisible(False)
 
+        self._in_tab_swap = True
         self.sub_tab_widget.blockSignals(True)
         try:
             while self.sub_tab_widget.count() > 0:
-                widget = self.sub_tab_widget.widget(0)
+                widget = self.sub_tab_widget.raw_widget(0)
                 self.sub_tab_widget.removeTab(0)
                 if widget is not None:
                     if hasattr(widget, "cleanup"):
@@ -638,8 +847,10 @@ class AnalyserTab(QtWidgets.QWidget):
                     widget.deleteLater()
         finally:
             self.sub_tab_widget.blockSignals(False)
+            self._in_tab_swap = False
 
-        self._loaded_analysis_tabs = []
+        self._tab_slots = []
+        self._last_active_tab = None
 
     def rebuild_analysis_tabs(self):
         """
@@ -651,10 +862,7 @@ class AnalyserTab(QtWidgets.QWidget):
         """
         log.debug("Rebuilding analysis sub-tabs after plugin reload.")
 
-        current_registry_name = None
-        current_widget = self.sub_tab_widget.currentWidget()
-        if current_widget is not None and hasattr(current_widget, "get_registry_name"):
-            current_registry_name = current_widget.get_registry_name()
+        current_registry_name = self._slot_registry_name(self.sub_tab_widget.currentIndex())
 
         self._teardown_existing_tabs()
 
@@ -666,15 +874,18 @@ class AnalyserTab(QtWidgets.QWidget):
 
         target_index = 0
         if current_registry_name is not None:
-            for index, tab in enumerate(self._loaded_analysis_tabs):
-                if tab.get_registry_name() == current_registry_name:
+            for index in range(len(self._tab_slots)):
+                if self._slot_registry_name(index) == current_registry_name:
                     target_index = index
                     break
 
         # Preserve the user's current analysis when it still exists.
         if self.sub_tab_widget.count() > 0:
+            was_blocked = self.sub_tab_widget.blockSignals(True)
             self.sub_tab_widget.setCurrentIndex(target_index)
-            self._on_tab_changed(target_index)
+            self.sub_tab_widget.blockSignals(was_blocked)
+            if self.isVisible():
+                self._on_tab_changed(target_index)
 
         log.debug("Analysis sub-tabs rebuilt successfully.")
 
@@ -1111,10 +1322,16 @@ class AnalyserTab(QtWidgets.QWidget):
     def _on_central_item_selected(self, index: int):
         """
         Called when user changes selection in the central analysis item combo box.
-        Forwards the selection to the currently active analysis tab.
+        Forwards the selection to the currently active analysis tab when visible or already materialized.
         """
         log.debug(f"Central combo item selected: index={index}")
-        current_tab = self.sub_tab_widget.currentWidget()
+        cur_idx = self.sub_tab_widget.currentIndex() if self.sub_tab_widget is not None else -1
+        if cur_idx < 0:
+            return
+        raw_cur = self.sub_tab_widget.raw_widget(cur_idx)
+        if not isinstance(raw_cur, BaseAnalysisTab) and not self.isVisible():
+            return
+        current_tab = self._ensure_tab_materialized(cur_idx)
         if current_tab and isinstance(current_tab, BaseAnalysisTab):
             try:
                 current_tab._on_analysis_item_selected(index)
@@ -1136,28 +1353,28 @@ class AnalyserTab(QtWidgets.QWidget):
 
         # --- Sync Zoom from Previous Tab ---
         synced_x_range = None
+        prev_tab = self._last_active_tab_ref
         if (
-            hasattr(self, "_last_active_tab")
-            and self._last_active_tab
-            and self._last_active_tab is not current_tab
+            prev_tab is not None
+            and prev_tab is not current_tab
             and current_tab
-            and getattr(self._last_active_tab, "_current_plot_data", None)
+            and getattr(prev_tab, "_current_plot_data", None)
         ):
             try:
                 if (
-                    hasattr(self._last_active_tab, "plot_widget")
-                    and self._last_active_tab.plot_widget
+                    hasattr(prev_tab, "plot_widget")
+                    and prev_tab.plot_widget
                     and hasattr(current_tab, "plot_widget")
                     and current_tab.plot_widget
                 ):
-                    x_range = self._last_active_tab.plot_widget.viewRange()[0]
+                    x_range = prev_tab.plot_widget.viewRange()[0]
                     if x_range is not None and len(x_range) == 2 and x_range[1] > x_range[0]:
                         synced_x_range = (float(x_range[0]), float(x_range[1]))
                         log.debug(f"Captured X-range from previous tab for sync: {synced_x_range}")
             except Exception as e:
                 log.warning(f"Failed to read zoom for sync: {e}")
 
-        self._last_active_tab = current_tab
+        self._last_active_tab_ref = current_tab
         # -----------------------------------
 
         # Inject global controls into the current tab
@@ -1206,16 +1423,15 @@ class AnalyserTab(QtWidgets.QWidget):
                     current_tab._apply_pending_synced_x_range(current_tab._current_plot_data.get("time"))
 
     # --- Update State Method ---
-    def update_state(self, _=None):  # Can ignore argument if called directly or by simple signals
-        """Updates the state of all loaded sub-tabs based on the current analysis list."""
-        # Update all loaded sub-tabs, passing only the list of analysis items
+    def update_state(self, _=None):
+        """Updates the state of already-materialized sub-tabs; lazy tabs sync on construction."""
+        materialized = self._iter_materialized_tabs()
         log.debug(
-            f"Updating state for {len(self._loaded_analysis_tabs)} sub-tabs with "
+            f"Updating state for {len(materialized)}/{len(self._tab_slots)} materialized sub-tabs with "
             f"{len(self._analysis_items)} analysis items."
         )
-        for tab in self._loaded_analysis_tabs:
+        for tab in materialized:
             try:
-                # Pass only the analysis items list
                 tab.update_state(self._analysis_items)
             except Exception as e_update:
                 log.error(f"Error updating state for tab '{tab.get_display_name()}': {e_update}", exc_info=True)
@@ -1290,12 +1506,12 @@ class AnalyserTab(QtWidgets.QWidget):
             except Exception:
                 pass
             self._batch_dialog = None
-        for tab in self._loaded_analysis_tabs:
+        for tab in self._iter_materialized_tabs():
             try:
                 tab.cleanup()
             except Exception as e_cleanup:
                 log.error(f"Error during cleanup for tab '{tab.get_display_name()}': {e_cleanup}")
-        self._loaded_analysis_tabs = []
+        self._tab_slots = []
 
     # --- State Persistence ---
     # Methods removed as splitter is no longer used in this version of AnalyserTab

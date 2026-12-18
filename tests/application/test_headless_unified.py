@@ -140,12 +140,29 @@ class TestQtFreeAndErrorHierarchy:
         assert isinstance(fnf, IOError)
 
     def test_subprocess_import_and_plot_stay_qt_and_pyplot_free(self, tmp_path):
+        import synaptipy.application.headless as hl_pkg
+
+        assert "HeadlessWorkspace" in dir(hl_pkg)
+        with pytest.raises(AttributeError):
+            _ = hl_pkg.nonexistent_headless_symbol_xyz
+
         settings_file = tmp_path / "headless_settings.json"
         settings_file.write_text(json.dumps({"enable_plugins": False}), encoding="utf-8")
         code = (
-            "import os, sys, numpy as np\n"
+            "import os, sys, time, numpy as np\n"
             f"os.environ['SYNAPTIPY_HEADLESS_SETTINGS'] = {str(settings_file)!r}\n"
+            "t0 = time.perf_counter()\n"
             "import synaptipy.application.headless as hl\n"
+            "ws = hl.HeadlessWorkspace()\n"
+            "st = ws.get_system_status()\n"
+            "fmts = ws.list_supported_formats()\n"
+            "assert st['plugins_bootstrapped'] is False\n"
+            "assert 'abf' in fmts['extensions']\n"
+            "assert 'neo' not in sys.modules\n"
+            "assert 'pynwb' not in sys.modules\n"
+            "assert 'pandas' not in sys.modules\n"
+            "assert 'matplotlib' not in sys.modules\n"
+            "assert (time.perf_counter() - t0) < 0.5\n"
             "from synaptipy.core.data_model import Channel, Recording\n"
             "limits = hl.recommended_low_end_limits(total_ram_gb=4.0, cpu_count=2)\n"
             "assert limits['is_low_end'] is True\n"
@@ -868,7 +885,8 @@ class TestHeadlessPlotting:
         finally:
             AnalysisRegistry.unregister_plugins()
 
-    def test_render_trace_figure_png_svg_pdf_and_provenance(self, tmp_path):
+    def test_render_trace_figure_png_svg_pdf_and_provenance(self, tmp_path, monkeypatch):
+        monkeypatch.delitem(sys.modules, "matplotlib.pyplot", raising=False)
         rec = _make_spiking_recording()
         exec_res = execute_recording_analysis(rec, "spike_detection", "0", scope="single", trial_index=1)
 
@@ -1018,7 +1036,8 @@ class TestHeadlessPlotting:
 
 
 class TestHeadlessWorkspace:
-    def test_workspace_lifecycle_lru_eviction_and_sandboxing(self, tmp_path):
+    def test_workspace_lifecycle_lru_eviction_and_sandboxing(self, tmp_path, monkeypatch):
+        monkeypatch.delitem(sys.modules, "matplotlib.pyplot", raising=False)
         allowed_dir = tmp_path / "data"
         outside_dir = tmp_path / "outside"
         allowed_dir.mkdir()
@@ -1224,3 +1243,91 @@ class TestHeadlessWorkspace:
 
         with pytest.raises(ExportError):
             ws.export_results_csv(tmp_path / "empty.csv", results=[])
+
+    def test_workspace_byte_bounded_caches_single_pass_lazy_plot_and_metadata_bounds(self, tmp_path):
+        import struct
+
+        fs = 2000.0
+        sweeps = [np.linspace(-65.0, -55.0 + idx, 1000, dtype=float) for idx in range(6)]
+        load_calls = []
+
+        def _counting_loader(idx: int) -> Optional[np.ndarray]:
+            load_calls.append(idx)
+            return sweeps[idx].copy() if 0 <= idx < len(sweeps) else None
+
+        lazy_rec = Recording(source_file=tmp_path / "lazy_avg.abf")
+        lazy_rec.sampling_rate = fs
+        lazy_ch = Channel("0", "Vm", "mV", fs, data_trials=[None] * 6, loader=_counting_loader)
+        lazy_ch.metadata["num_trials"] = 6
+        lazy_rec.channels["0"] = lazy_ch
+
+        pipe = build_pipeline({"baseline": {"method": "mean"}})
+        inline_png = render_trace_figure(lazy_rec, "0", show_average=True, pipeline=pipe)
+        assert load_calls == [0, 1, 2, 3, 4, 5]
+        assert all(slot is None for slot in lazy_ch.data_trials)
+        width_px, height_px = struct.unpack(">II", inline_png[16:24])
+        assert width_px == 750 and height_px == 380
+
+        load_calls.clear()
+        single_png = render_trace_figure(lazy_rec, "0", trial_index=2, pipeline=pipe)
+        assert load_calls == [2]
+        assert all(slot is None for slot in lazy_ch.data_trials)
+        assert single_png[:8] == b"\x89PNG\r\n\x1a\n"
+
+        csv_path = _write_csv_recording(tmp_path / "cache_probe.csv", fs=4000.0, duration_s=0.5)
+        ws = HeadlessWorkspace(
+            allowed_roots=[tmp_path],
+            max_cached_runs=24,
+            max_run_cache_bytes=65536,
+            max_preprocessed_cache_bytes=65536,
+            template_dir=tmp_path / "tpl",
+            settings_path=tmp_path / "cfg.json",
+        )
+        ws.open_recording(csv_path, recording_id="c1")
+        ws.update_recording_metadata(
+            "c1",
+            metadata_updates={
+                "long_str": "x" * 1500,
+                "long_list": list(range(30)),
+                "arr_1d": np.arange(25),
+                "arr_2d": np.zeros((3, 4)),
+                "scalar_arr": np.array(7.5),
+            },
+        )
+        insp = ws.inspect_recording("c1")
+        assert insp["metadata"]["long_str"].endswith("...[truncated]")
+        assert insp["metadata"]["long_list"]["count"] == 30
+        assert insp["metadata"]["arr_1d"]["count"] == 25
+        assert insp["metadata"]["arr_2d"]["shape"] == [3, 4]
+        assert insp["metadata"]["scalar_arr"] == 7.5
+
+        ws.configure_preprocessing("c1", {"baseline": {"method": "mean"}, "filters": {"lowpass": {"cutoff": 800.0}}})
+        ws.get_trace_preview("c1", "0", trial_index=0, apply_preprocessing=True)
+        assert ws._preprocessed_cache_misses == 1
+        assert ws._preprocessed_cache_hits == 0
+
+        ws.run_analysis("c1", "rmp_analysis", "0", scope="single", trial_index=0, apply_preprocessing=True)
+        ws.render_plot("c1", "0", trial_index=0, apply_preprocessing=True)
+        assert ws._preprocessed_cache_hits >= 2
+
+        ws.clear_preprocessing("c1")
+        assert ws._preprocessed_cache_bytes == 0
+
+        # Verify byte-bounded _runs LRU eviction with a synthetic heavy raw_metrics plugin
+        AnalysisRegistry._core_analyses = set(AnalysisRegistry._registry.keys())
+        try:
+
+            @AnalysisRegistry.register("tmp_heavy_run_plugin", ui_params=[{"name": "k", "type": "int", "default": 1}])
+            def _heavy_plugin(data, time, fs_val, k=1, **_kw):
+                return {"val": int(k), "_big_overlay": np.zeros(6000, dtype=np.float64)}
+
+            r1 = ws.run_analysis("c1", "tmp_heavy_run_plugin", "0", params={"k": 1})["run_id"]
+            r2 = ws.run_analysis("c1", "tmp_heavy_run_plugin", "0", params={"k": 2})["run_id"]
+            r3 = ws.run_analysis("c1", "tmp_heavy_run_plugin", "0", params={"k": 3})["run_id"]
+            assert r1 not in ws._runs
+            assert r3 in ws._runs
+            assert ws._run_cache_bytes <= ws.max_run_cache_bytes or len(ws._runs) == 1
+            _ = r2
+        finally:
+            AnalysisRegistry.unregister_plugins()
+            ws.close_all()

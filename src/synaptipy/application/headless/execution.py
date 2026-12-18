@@ -101,7 +101,50 @@ def _expects_list_flag(meta: Dict[str, Any]) -> bool:
     return bool(meta.get("expects_list", False) or batch_cfg.get("expects_list", False))
 
 
-def list_executable_analyses(include_plugins: bool = True) -> List[Dict[str, Any]]:
+def _build_analysis_summary_entry(
+    name: str,
+    meta: Dict[str, Any],
+    is_core: bool,
+    compact: bool,
+) -> Dict[str, Any]:
+    """Serialize one executable analysis summary in either compact or full verbose form."""
+    req_dict = _json_safe(requirement_for_analysis(name).as_dict())
+    expects_list = _expects_list_flag(meta)
+    units = list(meta.get("supported_channel_units", ()) or ())
+    sec_req = _json_safe(meta.get("requires_secondary_channel"))
+    if not compact:
+        return {
+            "name": name,
+            "label": str(meta.get("label") or name),
+            "description": str(meta.get("description") or ""),
+            "expects_list": expects_list,
+            "supported_channel_units": units,
+            "protocol_requirements": req_dict,
+            "requires_secondary_channel": sec_req,
+            "is_plugin": not is_core,
+        }
+
+    if isinstance(req_dict, dict):
+        compact_req: Dict[str, Any] = {"families": req_dict.get("families", ["signal_only"])}
+        for flag_key in ("requires_command", "requires_stimulus_timing", "requires_multi_trial"):
+            if req_dict.get(flag_key):
+                compact_req[flag_key] = True
+        req_dict = compact_req
+    summary: Dict[str, Any] = {
+        "name": name,
+        "label": str(meta.get("label") or name),
+        "expects_list": expects_list,
+        "protocol_requirements": req_dict,
+        "is_plugin": not is_core,
+    }
+    if units:
+        summary["supported_channel_units"] = units
+    if sec_req:
+        summary["requires_secondary_channel"] = sec_req
+    return summary
+
+
+def list_executable_analyses(include_plugins: bool = True, *, compact: bool = False) -> List[Dict[str, Any]]:
     """Return sorted JSON-safe summaries of runnable analyses (excluding pure UI aggregators)."""
     _ensure_core_analyses_imported()
     summaries: List[Dict[str, Any]] = []
@@ -112,18 +155,7 @@ def list_executable_analyses(include_plugins: bool = True) -> List[Dict[str, Any
         meta = AnalysisRegistry.get_metadata(name)
         if _is_pure_method_selector(meta):
             continue
-        summaries.append(
-            {
-                "name": name,
-                "label": str(meta.get("label") or name),
-                "description": str(meta.get("description") or ""),
-                "expects_list": _expects_list_flag(meta),
-                "supported_channel_units": list(meta.get("supported_channel_units", ()) or ()),
-                "protocol_requirements": _json_safe(requirement_for_analysis(name).as_dict()),
-                "requires_secondary_channel": _json_safe(meta.get("requires_secondary_channel")),
-                "is_plugin": not is_core,
-            }
-        )
+        summaries.append(_build_analysis_summary_entry(name, meta, is_core, compact))
     return summaries
 
 
@@ -630,6 +662,10 @@ def _stream_average_trace(
     excluded_set: Set[int],
     pipeline: Optional[SignalProcessingPipeline],
     sampling_rate: float,
+    *,
+    context_traces_out: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None,
+    context_max_sweeps: int = 10,
+    context_max_points: int = 1000,
 ) -> Tuple[np.ndarray, np.ndarray, List[TrialQCDecision], List[int]]:
     """Stream sweeps one at a time into a running average without allocating a full N x M matrix."""
     has_steps = bool(pipeline is not None and pipeline.get_steps())
@@ -652,6 +688,9 @@ def _stream_average_trace(
                 proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
                 if proc is not None:
                     d_arr = np.asarray(proc, dtype=np.float64)
+            if context_traces_out is not None and len(context_traces_out) < context_max_sweeps:
+                ctx_y, ctx_x = downsample_trace_minmax(d_arr, t_arr, max_points=context_max_points)
+                context_traces_out.append((ctx_x, ctx_y))
             running_sum, running_counts, ref_time = _accumulate_sweep_sum(
                 running_sum, running_counts, ref_time, d_arr, t_arr
             )
@@ -760,10 +799,13 @@ def _execute_single_or_average(
         if average_sec:
             sec_d, _, _, _ = _stream_average_trace(sec_channel, sec_indices, set(), None, sampling_rate)
         else:
-            sec_raw = sec_channel.get_data(sec_indices[0])
-            if sec_raw is None:
-                raise AnalysisError(f"Secondary channel '{sec_channel.id}' has no data at trial {sec_indices[0]}.")
-            sec_d = np.asarray(sec_raw, dtype=float)
+            sec_raw, _, sec_unloaded = _read_sweep_streaming(sec_channel, sec_indices[0])
+            try:
+                if sec_raw is None:
+                    raise AnalysisError(f"Secondary channel '{sec_channel.id}' has no data at trial {sec_indices[0]}.")
+                sec_d = np.array(sec_raw, dtype=float, copy=sec_unloaded)
+            finally:
+                _release_if_streamed(sec_channel, sec_indices[0], sec_unloaded)
         if len(sec_d) == len(full_time) and len(t_exec) < len(sec_d):
             sec_d = sec_d[win_offset : win_offset + len(t_exec)]
         call_params[sec_param_name] = sec_d
@@ -796,24 +838,29 @@ def _collect_eligible_trials(
     first_win_bounds: Optional[Tuple[int, int]] = None
 
     for idx in candidate_indices:
-        raw_d = channel.get_data(idx)
-        raw_t = channel.get_relative_time_vector(idx)
-        decision = assess_trial_eligibility(raw_d, raw_t, idx, manually_excluded=excluded_set)
-        decisions.append(decision)
-        if not decision.included:
-            continue
-        d_arr = np.asarray(raw_d, dtype=float)
-        t_arr = np.asarray(raw_t, dtype=float)
-        if has_steps and pipeline is not None:
-            proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
-            if proc is not None:
-                d_arr = np.asarray(proc, dtype=float)
-        d_win, t_win, win_off = _slice_trace_window(d_arr, t_arr, time_window)
-        if time_window is not None and first_win_bounds is None:
-            first_win_bounds = (win_off, win_off + len(d_win))
-        data_list.append(d_win)
-        time_list.append(t_win)
-        included.append(idx)
+        raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, idx)
+        try:
+            decision = assess_trial_eligibility(raw_d, raw_t, idx, manually_excluded=excluded_set)
+            decisions.append(decision)
+            if not decision.included:
+                continue
+            d_arr = np.asarray(raw_d, dtype=float)
+            t_arr = np.asarray(raw_t, dtype=float)
+            if has_steps and pipeline is not None:
+                proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
+                if proc is not None:
+                    d_arr = np.asarray(proc, dtype=float)
+            d_win, t_win, win_off = _slice_trace_window(d_arr, t_arr, time_window)
+            if was_unloaded:
+                d_win = np.array(d_win, dtype=float, copy=True)
+                t_win = np.array(t_win, dtype=float, copy=True)
+            if time_window is not None and first_win_bounds is None:
+                first_win_bounds = (win_off, win_off + len(d_win))
+            data_list.append(d_win)
+            time_list.append(t_win)
+            included.append(idx)
+        finally:
+            _release_if_streamed(channel, idx, was_unloaded)
 
     if not included:
         raise AnalysisError(f"No eligible trials available on channel '{channel.id}' after trial QC.")
@@ -839,13 +886,18 @@ def _execute_multi_trial_list(
     if sec_channel is not None and sec_param_name and sec_param_name not in call_params:
         sec_list: List[np.ndarray] = []
         for idx in included:
-            sec_raw = sec_channel.get_data(idx)
-            if sec_raw is None:
-                raise AnalysisError(f"Secondary channel '{sec_channel.id}' missing trial {idx}.")
-            sec_arr = np.asarray(sec_raw, dtype=float)
-            if win_bounds is not None and len(sec_arr) >= win_bounds[1]:
-                sec_arr = sec_arr[win_bounds[0] : win_bounds[1]]
-            sec_list.append(sec_arr)
+            sec_raw, _, sec_unloaded = _read_sweep_streaming(sec_channel, idx)
+            try:
+                if sec_raw is None:
+                    raise AnalysisError(f"Secondary channel '{sec_channel.id}' missing trial {idx}.")
+                sec_arr = np.asarray(sec_raw, dtype=float)
+                if win_bounds is not None and len(sec_arr) >= win_bounds[1]:
+                    sec_arr = sec_arr[win_bounds[0] : win_bounds[1]]
+                if sec_unloaded:
+                    sec_arr = np.array(sec_arr, dtype=float, copy=True)
+                sec_list.append(sec_arr)
+            finally:
+                _release_if_streamed(sec_channel, idx, sec_unloaded)
         call_params[sec_param_name] = sec_list
         call_params.setdefault("_secondary_units", getattr(sec_channel, "units", None))
 

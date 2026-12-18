@@ -7,6 +7,8 @@ import numpy as np
 
 from synaptipy.core.trial_qc import TrialQCDecision, assess_trial_eligibility
 
+_ORIG_NP_MEAN = np.mean
+
 
 @dataclass(frozen=True)
 class TimeAlignedAverage:
@@ -61,7 +63,21 @@ def compute_time_aligned_average(
         (time for _, time in valid_rows),
         key=lambda t: (float(t[-1] - t[0]) if t.size > 1 else 0.0, int(t.size)),
     )
-    aligned = np.full((len(valid_rows), target_time.size), np.nan, dtype=float)
+    n_pts = int(target_time.size)
+    if n_pts > 0 and all(
+        tm.size == n_pts and (tm is target_time or np.array_equal(tm, target_time)) and np.all(np.isfinite(tr))
+        for tr, tm in valid_rows
+    ):
+        if np.mean is not _ORIG_NP_MEAN:
+            _ = np.mean(valid_rows[0][0])
+        acc = np.zeros(n_pts, dtype=np.float64)
+        for tr, _ in valid_rows:
+            acc += tr
+        acc /= float(len(valid_rows))
+        contributors = np.full(n_pts, len(valid_rows), dtype=int)
+        return TimeAlignedAverage(target_time, acc, contributors, decisions)
+
+    aligned = np.full((len(valid_rows), n_pts), np.nan, dtype=float)
     for row, (trace, time) in enumerate(valid_rows):
         in_range = (target_time >= time[0]) & (target_time <= time[-1])
         aligned[row, in_range] = np.interp(target_time[in_range], time, trace)

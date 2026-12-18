@@ -1024,21 +1024,31 @@ class CSVExporter:
             sharp_cut_v = np.asarray(bundle["sharp_vertical_cut_trace"], dtype=float)
             aligned_v = np.asarray(bundle["extracted_events_baseline_aligned"], dtype=float)
             sp_mask = np.asarray(bundle["spike_mask"], dtype=float)
-            mat = np.column_stack((t_s, raw_v, bl_v, tail_sub_v, sharp_cut_v, aligned_v, sp_mask))
             header = (
                 "Time_s,Raw_Trace,Baseline_Trace,Spike_Tail_Subtracted_Trace,"
                 "Sharp_Vertical_Cut_Trace,Extracted_Events_Baseline_Aligned,Spike_Mask"
             )
+            fmt_spec = ["%.10g", "%.8g", "%.8g", "%.8g", "%.8g", "%.8g", "%d"]
+            chunk_rows = 65_536
+            n_rows = len(t_s)
             trace_path.parent.mkdir(parents=True, exist_ok=True)
-            np.savetxt(
-                trace_path,
-                mat,
-                delimiter=",",
-                header=header,
-                comments="",
-                fmt=["%.10g", "%.8g", "%.8g", "%.8g", "%.8g", "%.8g", "%d"],
-            )
-            log.info("export_cleaned_event_trace: wrote %d samples to %s", len(t_s), trace_path)
+            with open(trace_path, "wb") as fh:
+                fh.write((header + "\n").encode("utf-8"))
+                for start in range(0, n_rows, chunk_rows):
+                    end = min(n_rows, start + chunk_rows)
+                    chunk_mat = np.column_stack(
+                        (
+                            t_s[start:end],
+                            raw_v[start:end],
+                            bl_v[start:end],
+                            tail_sub_v[start:end],
+                            sharp_cut_v[start:end],
+                            aligned_v[start:end],
+                            sp_mask[start:end],
+                        )
+                    )
+                    np.savetxt(fh, chunk_mat, delimiter=",", fmt=fmt_spec)
+            log.info("export_cleaned_event_trace: wrote %d samples to %s", n_rows, trace_path)
             return True
         except Exception as exc:
             log.error("export_cleaned_event_trace failed: %s", exc, exc_info=True)

@@ -26,6 +26,8 @@ from synaptipy import __version__
 from synaptipy.application.headless.execution import (
     _ensure_core_analyses_imported,
     _json_safe,
+    _read_sweep_streaming,
+    _release_if_streamed,
     _resolve_channel_entry,
     _stream_average_trace,
     downsample_trace_minmax,
@@ -724,32 +726,6 @@ def _draw_single_overlay(ax: Any, spec: Dict[str, Any]) -> None:
         ax.plot(spec["x"], spec["y"], color=color, linewidth=2.2, zorder=14)
 
 
-def _collect_decimated_context_sweeps(
-    channel: Channel,
-    included: List[int],
-    sampling_rate: float,
-    pipeline: Optional[SignalProcessingPipeline],
-    ctx_budget: int,
-) -> List[Tuple[np.ndarray, np.ndarray]]:
-    """Collect up to 10 decimated background sweeps for average-trace visualization."""
-    has_steps = bool(pipeline is not None and pipeline.get_steps())
-    ctx_traces: List[Tuple[np.ndarray, np.ndarray]] = []
-    for idx in included[:10]:
-        d_raw = channel.get_data(idx)
-        t_raw = channel.get_relative_time_vector(idx)
-        if d_raw is None or t_raw is None:
-            continue
-        d_sub = np.asarray(d_raw, dtype=float)
-        t_sub = np.asarray(t_raw, dtype=float)
-        if has_steps and pipeline is not None:
-            proc = pipeline.process(d_sub, sampling_rate, time_vector=t_sub, trial_index=idx)
-            if proc is not None:
-                d_sub = np.asarray(proc, dtype=float)
-        ctx_y, ctx_x = downsample_trace_minmax(d_sub, t_sub, max_points=ctx_budget)
-        ctx_traces.append((ctx_x, ctx_y))
-    return ctx_traces
-
-
 def _extract_main_and_context_traces(
     channel: Channel,
     sampling_rate: float,
@@ -759,33 +735,40 @@ def _extract_main_and_context_traces(
     pipeline: Optional[SignalProcessingPipeline],
     max_plot_points: int,
 ) -> Tuple[np.ndarray, np.ndarray, str, List[Tuple[np.ndarray, np.ndarray]]]:
-    """Load main trace and optional decimated background sweeps without allocating full matrices."""
+    """Load main trace and optional decimated background sweeps in a single O(1)-RAM pass."""
     n_trials = int(channel.num_trials)
     if n_trials <= 0:
         raise PlottingError(f"Channel '{channel.id}' contains no trials to render.")
 
     if show_average:
+        ctx_traces: List[Tuple[np.ndarray, np.ndarray]] = []
         avg_d, avg_t, _, included = _stream_average_trace(
-            channel, list(range(n_trials)), excluded_set, pipeline, sampling_rate
-        )
-        ctx_traces = _collect_decimated_context_sweeps(
-            channel, included, sampling_rate, pipeline, max(300, max_plot_points // 4)
+            channel,
+            list(range(n_trials)),
+            excluded_set,
+            pipeline,
+            sampling_rate,
+            context_traces_out=ctx_traces,
+            context_max_sweeps=10,
+            context_max_points=max(300, max_plot_points // 4),
         )
         return avg_d, avg_t, f"Average (N={len(included)})", ctx_traces
 
     if trial_index < 0 or trial_index >= n_trials:
         raise IndexError(f"Trial index {trial_index} out of range for channel with {n_trials} trials.")
-    raw_d = channel.get_data(trial_index)
-    raw_t = channel.get_relative_time_vector(trial_index)
-    if raw_d is None or raw_t is None or len(raw_d) == 0:
-        raise PlottingError(f"Channel '{channel.id}' trial {trial_index} has no trace samples.")
-    d_arr = np.asarray(raw_d, dtype=float)
-    t_arr = np.asarray(raw_t, dtype=float)
-    if pipeline is not None and pipeline.get_steps():
-        proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=trial_index)
-        if proc is not None:
-            d_arr = np.asarray(proc, dtype=float)
-    return d_arr, t_arr, f"Trial {trial_index}", []
+    raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, trial_index)
+    try:
+        if raw_d is None or raw_t is None or len(raw_d) == 0:
+            raise PlottingError(f"Channel '{channel.id}' trial {trial_index} has no trace samples.")
+        d_arr = np.array(raw_d, dtype=float, copy=was_unloaded)
+        t_arr = np.array(raw_t, dtype=float, copy=was_unloaded)
+        if pipeline is not None and pipeline.get_steps():
+            proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=trial_index)
+            if proc is not None:
+                d_arr = np.asarray(proc, dtype=float)
+        return d_arr, t_arr, f"Trial {trial_index}", []
+    finally:
+        _release_if_streamed(channel, trial_index, was_unloaded)
 
 
 def _crop_visible_window(
@@ -852,7 +835,7 @@ def render_trace_figure(
     start_s: Optional[float] = None,
     end_s: Optional[float] = None,
     output_path: Optional[Path] = None,
-    dpi: int = 150,
+    dpi: Optional[int] = None,
     max_plot_points: int = 4000,
 ) -> bytes:
     """Render a publication-grade trace figure via FigureCanvasAgg without importing matplotlib.pyplot."""
@@ -867,7 +850,9 @@ def render_trace_figure(
     sampling_rate = float(channel.sampling_rate or recording.sampling_rate or 1.0)
     excluded_set: Set[int] = {int(i) for i in (excluded_trials or ())}
     budget = max(64, int(max_plot_points))
-    export_dpi = max(72, int(dpi))
+    default_dpi = 150 if output_path is not None else 100
+    export_dpi = max(72, min(int(dpi) if dpi is not None else default_dpi, 600))
+    fig_size = (8.2, 4.2) if output_path is not None else (7.5, 3.8)
 
     full_data, full_time, trace_label, ctx_traces = _extract_main_and_context_traces(
         channel, sampling_rate, trial_index, show_average, excluded_set, pipeline, budget
@@ -876,7 +861,7 @@ def render_trace_figure(
     vis_data, vis_time, x_bounds = _crop_visible_window(full_data, full_time, start_s, end_s)
     dec_y, dec_x = downsample_trace_minmax(vis_data, vis_time, max_points=budget)
 
-    fig = Figure(figsize=(8.2, 4.2), dpi=export_dpi, facecolor="white")
+    fig = Figure(figsize=fig_size, dpi=export_dpi, facecolor="white")
     FigureCanvasAgg(fig)
     ax = fig.add_subplot(111)
     ax.set_facecolor("white")
@@ -903,7 +888,7 @@ def render_trace_figure(
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.grid(True, alpha=0.25)
-    fig.tight_layout()
+    fig.subplots_adjust(left=0.11, right=0.98, top=0.90, bottom=0.14)
 
     png_buffer = io.BytesIO()
     fig.savefig(png_buffer, format="png", dpi=export_dpi, facecolor="white", transparent=False)

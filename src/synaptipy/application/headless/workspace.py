@@ -3,8 +3,9 @@
 Thread-safe, memory-bounded LRU headless workspace for CLI, batch, and MCP workflows.
 
 Designed for low-end wet-lab hardware (4-8 GB RAM, 2-core CPUs): enforces strict
-path sandboxing, automatic lazy loading above hardware thresholds, deterministic
-handle release + gc.collect() on recording eviction, and explicit plugin trust.
+path sandboxing, lazy scientific I/O imports, byte-bounded run and preprocessed
+sweep caches, deterministic handle release + gc.collect() on eviction, and
+explicit plugin trust.
 
 This file is part of Synaptipy, licensed under the GNU Affero General Public License v3.0.
 See the LICENSE file in the root of the repository for full license details.
@@ -17,6 +18,7 @@ import gc
 import inspect
 import json
 import logging
+import math
 import platform
 import sys
 import threading
@@ -24,51 +26,217 @@ import uuid
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 
 from synaptipy import __version__
-from synaptipy.application.headless.execution import (
-    _ensure_core_analyses_imported,
-    _json_safe,
-    _read_sweep_streaming,
-    _release_if_streamed,
-    _resolve_channel_entry,
-    _stream_average_trace,
-    downsample_trace_minmax,
-    execute_recording_analysis,
-    extract_per_event_rows,
-    get_analysis_schema_dict,
-    list_executable_analyses,
-)
-from synaptipy.application.headless.loader import (
-    load_recording_cached,
-    physical_path,
-    should_lazy_load,
-    validate_path_within_roots,
-)
-from synaptipy.application.headless.plotting import render_trace_figure
-from synaptipy.application.headless.preprocessing import (
-    build_pipeline,
-    normalize_preprocessing_slots,
-    steps_from_settings,
-)
 from synaptipy.application.headless.settings import read_headless_settings, recommended_low_end_limits
 from synaptipy.application.services.methods_generator import MethodsGenerator
 from synaptipy.application.services.parameter_templates import ParameterTemplateManager
-from synaptipy.core.analysis.registry import AnalysisRegistry
-from synaptipy.core.data_model import Channel, Recording
-from synaptipy.core.processing_pipeline import SignalProcessingPipeline
 from synaptipy.core.protocols import ProtocolAssignment, ProtocolMap
 from synaptipy.core.trial_qc import TrialQCDecision, assess_trial_eligibility, summarise_trial_qc
-from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
-from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
-from synaptipy.infrastructure.file_readers.neo_adapter import IODict, NeoAdapter
-from synaptipy.shared.error_handling import AnalysisError, ExportError
+from synaptipy.shared.error_handling import AnalysisError, ExportError, SynaptipyFileNotFoundError
+
+if TYPE_CHECKING:
+    from synaptipy.core.data_model import Channel, Recording
+    from synaptipy.core.processing_pipeline import SignalProcessingPipeline
+    from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
 
 log = logging.getLogger(__name__)
+
+_CORE_EXECUTABLE_ANALYSIS_COUNT = 22
+_METADATA_INLINE_SEQ_LIMIT = 16
+_METADATA_PREVIEW_COUNT = 8
+_METADATA_MAX_STRING_LEN = 1024
+_BATCH_ADMIN_NUMERIC_COLS = frozenset({"trial_index", "trial", "channel_index"})
+
+_STATIC_IO_DICT: Dict[str, List[str]] = {
+    "AlphaOmegaIO": ["lsx", "mpx"],
+    "AsciiImageIO": [],
+    "AsciiSignalIO": ["txt", "asc", "csv", "tsv"],
+    "AsciiSpikeTrainIO": ["txt"],
+    "AxographIO": ["axgd", "axgx"],
+    "AxonIO": ["abf"],
+    "AxonaIO": ["bin", "set"] + [str(i) for i in range(1, 33)],
+    "BCI2000IO": ["dat"],
+    "BiocamIO": ["h5", "brw"],
+    "BlackrockIO": ["ns1", "ns2", "ns3", "ns4", "ns5", "ns6", "nev", "sif", "ccf"],
+    "BrainVisionIO": ["vhdr"],
+    "BrainwareDamIO": ["dam"],
+    "BrainwareF32IO": ["f32"],
+    "BrainwareSrcIO": ["src"],
+    "CedIO": ["smr", "smrx"],
+    "EDFIO": ["edf"],
+    "ElanIO": ["eeg"],
+    "IgorIO": ["ibw", "pxp"],
+    "IntanIO": ["rhd", "rhs", "dat"],
+    "KlustaKwikIO": ["fet", "clu", "res", "spk"],
+    "KwikIO": ["kwik"],
+    "MEArecIO": ["h5"],
+    "MaxwellIO": ["h5"],
+    "MedIO": ["medd", "rdat", "ridx"],
+    "MicromedIO": ["trc", "TRC"],
+    "NWBIO": ["nwb"],
+    "NeoMatlabIO": ["mat"],
+    "NestIO": ["gdf", "dat"],
+    "NeuralynxIO": ["nse", "ncs", "nev", "ntt", "nvt", "nrd"],
+    "NeuroExplorerIO": ["nex"],
+    "NeuroScopeIO": ["xml", "dat", "lfp", "eeg"],
+    "NeuroshareIO": ["nsn"],
+    "NixIO": ["h5", "nix"],
+    "OpenEphysBinaryIO": ["oebin"],
+    "OpenEphysIO": ["continuous", "openephys", "spikes", "events", "xml"],
+    "PhyIO": ["npy", "mat", "tsv", "dat"],
+    "PickleIO": ["pkl", "pickle"],
+    "Plexon2IO": ["pl2"],
+    "PlexonIO": ["plx"],
+    "RawBinarySignalIO": ["raw", "bin", "dat"],
+    "RawMCSIO": ["raw"],
+    "Spike2IO": ["smr", "smrx"],
+    "SpikeGLXIO": ["bin", "meta"],
+    "SpikeGadgetsIO": ["rec"],
+    "StimfitIO": ["abf", "dat", "axgx", "axgd", "cfs"],
+    "TdtIO": ["tbk", "tdx", "tev", "tin", "tnt", "tsq", "sev", "txt"],
+    "TiffIO": ["tiff"],
+    "WinEdrIO": ["edr"],
+    "WinWcpIO": ["wcp"],
+}
+
+
+def _strip_protocol_suffix(path: Path | str) -> Path:
+    """Strip virtual '::protocol' suffix without importing NeoAdapter."""
+    return Path(str(path).split("::", 1)[0])
+
+
+def _is_within_root(target: Path, root: Path) -> bool:
+    """Return True if *target* equals *root* or resides inside *root*."""
+    try:
+        return target == root or target.is_relative_to(root)
+    except ValueError:
+        return False
+
+
+def _validate_workspace_path(
+    path: Path | str,
+    allowed_roots: Optional[Sequence[Path]],
+    must_exist: bool = False,
+) -> Path:
+    """Resolve symlinks and verify containment in *allowed_roots* without importing NeoAdapter."""
+    phys = _strip_protocol_suffix(path).expanduser()
+    resolved = phys.resolve(strict=False)
+    if allowed_roots is not None:
+        if not allowed_roots or not any(_is_within_root(resolved, root) for root in allowed_roots):
+            raise PermissionError(f"Access denied: path '{phys}' resolves outside allowed roots.")
+    if must_exist and not resolved.exists():
+        raise SynaptipyFileNotFoundError(f"File not found: {phys}")
+    return resolved
+
+
+def _json_safe_local(value: Any) -> Any:
+    """Coerce arbitrary values into strict JSON-safe primitives without importing execution.py."""
+    if value is None or isinstance(value, (str, bool)):
+        return value
+    if isinstance(value, np.bool_):
+        return bool(value)
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    if isinstance(value, (float, np.floating)):
+        fval = float(value)
+        return fval if math.isfinite(fval) else None
+    if isinstance(value, Enum):
+        return _json_safe_local(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.ndarray):
+        return _json_safe_local(value.tolist())
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe_local(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _json_safe_local(v) for k, v in value.items()}
+    return str(value)
+
+
+def _sanitize_metadata_tree(value: Any) -> Any:
+    """Bound large nested lists, arrays, and raw header strings inside Recording.metadata."""
+    if isinstance(value, str):
+        if len(value) > _METADATA_MAX_STRING_LEN:
+            return value[:_METADATA_MAX_STRING_LEN] + "...[truncated]"
+        return value
+    if isinstance(value, np.ndarray):
+        if value.ndim == 0:
+            return _json_safe_local(value.item())
+        if value.ndim == 1 and value.size <= _METADATA_INLINE_SEQ_LIMIT:
+            return _json_safe_local(value.tolist())
+        if value.ndim == 1:
+            return {
+                "count": int(value.size),
+                "preview": _json_safe_local(value[:_METADATA_PREVIEW_COUNT].tolist()),
+            }
+        return {"shape": [int(d) for d in value.shape], "dtype": str(value.dtype)}
+    if isinstance(value, (list, tuple)):
+        if len(value) > _METADATA_INLINE_SEQ_LIMIT:
+            return {
+                "count": len(value),
+                "preview": [_sanitize_metadata_tree(item) for item in list(value[:_METADATA_PREVIEW_COUNT])],
+            }
+        return [_sanitize_metadata_tree(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): _sanitize_metadata_tree(v) for k, v in value.items() if not str(k).startswith("_")}
+    return _json_safe_local(value)
+
+
+def _estimate_payload_nbytes(value: Any, _seen: Optional[Set[int]] = None) -> int:
+    """Estimate memory footprint in bytes of nested metrics dictionaries and NumPy arrays."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return 32
+    seen = _seen if _seen is not None else set()
+    obj_id = id(value)
+    if obj_id in seen:
+        return 0
+    seen.add(obj_id)
+
+    if isinstance(value, np.ndarray):
+        return int(value.nbytes) + 96
+    if isinstance(value, (bytes, bytearray)):
+        return len(value) + 48
+    if isinstance(value, str):
+        return len(value) + 48
+    if isinstance(value, dict):
+        return 128 + sum(
+            _estimate_payload_nbytes(k, seen) + _estimate_payload_nbytes(v, seen) for k, v in value.items()
+        )
+    if isinstance(value, (list, tuple, set)):
+        return 64 + sum(_estimate_payload_nbytes(item, seen) for item in value)
+    obj_dict = getattr(value, "__dict__", None)
+    if isinstance(obj_dict, dict):
+        return 128 + _estimate_payload_nbytes(obj_dict, seen)
+    return 64
+
+
+def _summarize_batch_numeric_columns(export_df: Any) -> Dict[str, Dict[str, Any]]:
+    """Compute compact full-precision float64 summary stats (count, mean, std, min, max) per numeric column."""
+    summaries: Dict[str, Dict[str, Any]] = {}
+    num_df = export_df.select_dtypes(include=[np.number])
+    for col in num_df.columns:
+        col_name = str(col)
+        if col_name in _BATCH_ADMIN_NUMERIC_COLS:
+            continue
+        vals = np.asarray(num_df[col].to_numpy(dtype=float, na_value=np.nan), dtype=float)
+        finite = vals[np.isfinite(vals)]
+        if finite.size == 0:
+            summaries[col_name] = {"count": 0, "mean": None, "std": None, "min": None, "max": None}
+        else:
+            summaries[col_name] = {
+                "count": int(finite.size),
+                "mean": float(np.mean(finite)),
+                "std": float(np.std(finite)),
+                "min": float(np.min(finite)),
+                "max": float(np.max(finite)),
+            }
+    return summaries
 
 
 @dataclass
@@ -77,15 +245,58 @@ class _WorkspaceRecordingEntry:
 
     recording_id: str
     path: Path
-    recording: Recording
+    recording: "Recording"
     lazy_loaded: bool
     opened_utc: str
     excluded_trials: Set[int] = field(default_factory=set)
     preprocessing_settings: Optional[Dict[str, Any] | List[Dict[str, Any]]] = None
-    pipeline: SignalProcessingPipeline = field(default_factory=SignalProcessingPipeline)
+    pipeline: Optional["SignalProcessingPipeline"] = None
+    pipeline_signature: str = ""
 
 
-def _dispose_recording(recording: Recording) -> None:
+class _CachingPipelineView:
+    """Channel-scoped SignalProcessingPipeline proxy backed by HeadlessWorkspace's byte-bounded LRU cache."""
+
+    def __init__(
+        self,
+        workspace: "HeadlessWorkspace",
+        recording_id: str,
+        channel_id: str,
+        pipeline: "SignalProcessingPipeline",
+        pipeline_sig: str,
+    ) -> None:
+        """Bind workspace cache state to a specific recording channel and pipeline signature."""
+        self._workspace = workspace
+        self._recording_id = recording_id
+        self._channel_id = channel_id
+        self._pipeline = pipeline
+        self._pipeline_sig = pipeline_sig
+
+    def get_steps(self) -> List[Dict[str, Any]]:
+        """Return active pipeline step dictionaries."""
+        return self._pipeline.get_steps()
+
+    def process(
+        self,
+        data: np.ndarray,
+        fs: float,
+        time_vector: Optional[np.ndarray] = None,
+        trial_index: int = 0,
+    ) -> np.ndarray:
+        """Return cached float64 preprocessed sweep on hit, or compute and store in the workspace LRU cache."""
+        return self._workspace._process_sweep_cached(
+            self._recording_id,
+            self._channel_id,
+            int(trial_index),
+            self._pipeline,
+            self._pipeline_sig,
+            data,
+            fs,
+            time_vector,
+        )
+
+
+def _dispose_recording(recording: "Recording") -> None:
     """Close file handles, drop cached sweep arrays, and trigger cyclic GC."""
     try:
         recording.close()
@@ -103,7 +314,7 @@ def _dispose_recording(recording: Recording) -> None:
     gc.collect()
 
 
-def _summarize_channel(ch_key: str, channel: Channel) -> Dict[str, Any]:
+def _summarize_channel(ch_key: str, channel: "Channel") -> Dict[str, Any]:
     """Serialize channel metadata without materializing lazy sweeps."""
     has_loaded = any(item is not None for item in getattr(channel, "data_trials", []) or [])
     sample_count = int(channel.num_samples) if has_loaded else 0
@@ -121,7 +332,7 @@ def _summarize_channel(ch_key: str, channel: Channel) -> Dict[str, Any]:
 
 
 def _compute_trace_stats(data: np.ndarray, time: np.ndarray) -> Dict[str, Any]:
-    """Compute finite summary statistics on a full-resolution trace window."""
+    """Compute finite full-precision float64 summary statistics on a trace window."""
     finite = data[np.isfinite(data)]
     start_val = float(time[0]) if time.size else 0.0
     end_val = float(time[-1]) if time.size else 0.0
@@ -200,14 +411,20 @@ def _attach_protocol_suffix(resolved_phys: Path, raw_path: Path) -> Path:
 
 def _load_preview_trace_data(
     entry: _WorkspaceRecordingEntry,
-    channel: Channel,
+    channel: "Channel",
     resolved_cid: str,
     fs: float,
     trial_index: int,
     show_average: bool,
-    active_pipe: Optional[SignalProcessingPipeline],
+    active_pipe: Optional[Any],
 ) -> Tuple[np.ndarray, np.ndarray, str]:
     """Load single-sweep or streaming-average waveform for get_trace_preview."""
+    from synaptipy.application.headless.execution import (
+        _read_sweep_streaming,
+        _release_if_streamed,
+        _stream_average_trace,
+    )
+
     if show_average:
         data, time, _, included = _stream_average_trace(
             channel, list(range(channel.num_trials)), entry.excluded_trials, active_pipe, fs
@@ -220,8 +437,8 @@ def _load_preview_trace_data(
     try:
         if raw_d is None or raw_t is None:
             raise AnalysisError(f"Channel '{resolved_cid}' trial {trial_index} returned no data.")
-        data = np.asarray(raw_d, dtype=float)
-        time = np.asarray(raw_t, dtype=float)
+        data = np.array(raw_d, dtype=float, copy=was_unloaded)
+        time = np.array(raw_t, dtype=float, copy=was_unloaded)
         if active_pipe is not None:
             proc = active_pipe.process(data, fs, time_vector=time, trial_index=trial_index)
             if proc is not None:
@@ -251,13 +468,13 @@ def _crop_preview_window(
 
 
 def _build_nwb_session_metadata(
-    rec: Recording,
+    rec: "Recording",
     entry_path: Path,
     session_metadata: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
     """Populate required DANDI/MINDS session metadata defaults on a copy of *session_metadata*."""
     meta = copy.deepcopy(session_metadata or {})
-    meta.setdefault("session_description", f"Synaptipy export of {physical_path(entry_path).name}")
+    meta.setdefault("session_description", f"Synaptipy export of {_strip_protocol_suffix(entry_path).name}")
     meta.setdefault("identifier", uuid.uuid4().hex)
     if not meta.get("session_start_time"):
         meta["session_start_time"] = rec.session_start_time_dt or datetime.now(timezone.utc)
@@ -291,7 +508,7 @@ def _write_batch_csv_and_provenance(
         "synaptipy_version": __version__,
         "runner": "HeadlessWorkspace.run_batch_pipeline",
         "input_files": [str(p) for p in validated_files],
-        "pipeline": _json_safe(pipeline),
+        "pipeline": _json_safe_local(pipeline),
         "channel_filter": channel_filter,
         "max_workers": workers,
         "max_ram_gb": ram_budget,
@@ -313,11 +530,13 @@ class HeadlessWorkspace:
         max_cached_recordings: Optional[int] = None,
         max_cached_runs: int = 24,
         max_ram_gb: Optional[float] = None,
+        max_run_cache_bytes: Optional[int] = None,
+        max_preprocessed_cache_bytes: Optional[int] = None,
         require_explicit_plugin_trust: bool = True,
         template_dir: Optional[Path] = None,
         settings_path: Optional[Path] = None,
     ) -> None:
-        """Initialize thread-safe LRU caches, hardware RAM budgets, and sandbox roots."""
+        """Initialize thread-safe LRU caches, byte-bounded RAM budgets, and sandbox roots."""
         self._lock = threading.RLock()
         self._settings_path = Path(settings_path) if settings_path is not None else None
         persisted = read_headless_settings(self._settings_path)
@@ -342,18 +561,46 @@ class HeadlessWorkspace:
         self.lazy_threshold_bytes: int = int(self._limits["lazy_threshold_bytes"])
         self.require_explicit_plugin_trust: bool = bool(require_explicit_plugin_trust)
 
-        self._neo_adapter = NeoAdapter()
+        ram_bytes = int(self.max_ram_gb * (1024**3))
+        default_run_budget = max(2 * 1024 * 1024, min(128 * 1024 * 1024, int(0.15 * ram_bytes)))
+        default_prep_budget = max(1 * 1024 * 1024, min(64 * 1024 * 1024, int(0.08 * ram_bytes)))
+        self.max_run_cache_bytes: int = (
+            max(64 * 1024, int(max_run_cache_bytes)) if max_run_cache_bytes is not None else default_run_budget
+        )
+        self.max_preprocessed_cache_bytes: int = (
+            max(64 * 1024, int(max_preprocessed_cache_bytes))
+            if max_preprocessed_cache_bytes is not None
+            else default_prep_budget
+        )
+
+        self._neo_adapter: Optional["NeoAdapter"] = None
         self._template_dir = Path(template_dir) if template_dir is not None else None
         self._template_mgr: Optional[ParameterTemplateManager] = None
         self._entries: OrderedDict[str, _WorkspaceRecordingEntry] = OrderedDict()
         self._runs: OrderedDict[str, Dict[str, Any]] = OrderedDict()
+        self._run_cache_bytes: int = 0
+        self._preprocessed_cache: OrderedDict[Tuple[str, str, int, str, int], np.ndarray] = OrderedDict()
+        self._preprocessed_cache_bytes: int = 0
+        self._preprocessed_cache_hits: int = 0
+        self._preprocessed_cache_misses: int = 0
         self._rec_seq: int = 0
         self._run_seq: int = 0
         self._plugins_bootstrapped: bool = False
         self._last_plugin_failures: List[Dict[str, str]] = []
 
+    def _get_neo_adapter(self) -> "NeoAdapter":
+        """Lazily construct NeoAdapter only when an actual recording file is opened."""
+        with self._lock:
+            if self._neo_adapter is None:
+                from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
+
+                self._neo_adapter = NeoAdapter()
+            return self._neo_adapter
+
     def _ensure_plugins_loaded(self) -> None:
         """Lazily load built-in analyses and approved plugins once per workspace."""
+        from synaptipy.application.headless.execution import _ensure_core_analyses_imported
+
         with self._lock:
             _ensure_core_analyses_imported()
             if self._plugins_bootstrapped:
@@ -372,8 +619,8 @@ class HeadlessWorkspace:
             return self._template_mgr
 
     def _validate_path(self, target: Path | str, must_exist: bool = False) -> Path:
-        """Enforce workspace allowed_roots sandbox on *target*."""
-        return validate_path_within_roots(target, allowed_roots=self.allowed_roots, must_exist=must_exist)
+        """Enforce workspace allowed_roots sandbox on *target* without eager Neo imports."""
+        return _validate_workspace_path(target, allowed_roots=self.allowed_roots, must_exist=must_exist)
 
     def _resolve_entry(self, recording_id: str) -> _WorkspaceRecordingEntry:
         """Look up an open recording by ID or path and mark it most-recently-used."""
@@ -382,33 +629,107 @@ class HeadlessWorkspace:
             entry = self._entries.pop(key)
             self._entries[key] = entry
             return entry
-        cand_phys = physical_path(key).expanduser().resolve(strict=False)
+        cand_phys = _strip_protocol_suffix(key).expanduser().resolve(strict=False)
         for eid, entry in list(self._entries.items()):
-            entry_phys = physical_path(entry.path).resolve(strict=False)
+            entry_phys = _strip_protocol_suffix(entry.path).resolve(strict=False)
             if entry_phys == cand_phys and (str(entry.path) == key or "::" not in key):
                 self._entries.pop(eid)
                 self._entries[eid] = entry
                 return entry
         raise KeyError(f"Recording '{recording_id}' is not open in this workspace.")
 
+    def _invalidate_preprocessed_cache(self, recording_id: Optional[str] = None) -> None:
+        """Purge cached preprocessed sweeps for *recording_id* (or all recordings when None)."""
+        if recording_id is None:
+            self._preprocessed_cache.clear()
+            self._preprocessed_cache_bytes = 0
+            return
+        for cache_key in list(self._preprocessed_cache.keys()):
+            if cache_key[0] == recording_id:
+                arr = self._preprocessed_cache.pop(cache_key)
+                self._preprocessed_cache_bytes = max(0, self._preprocessed_cache_bytes - int(arr.nbytes))
+
+    def _process_sweep_cached(
+        self,
+        recording_id: str,
+        channel_id: str,
+        trial_index: int,
+        pipeline: "SignalProcessingPipeline",
+        pipeline_sig: str,
+        data: np.ndarray,
+        fs: float,
+        time_vector: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Execute or reuse a byte-bounded LRU cached float64 preprocessed sweep."""
+        key = (recording_id, channel_id, int(trial_index), pipeline_sig, int(len(data)))
+        with self._lock:
+            if key in self._preprocessed_cache:
+                cached = self._preprocessed_cache.pop(key)
+                self._preprocessed_cache[key] = cached
+                self._preprocessed_cache_hits += 1
+                return cached.copy()
+
+            self._preprocessed_cache_misses += 1
+            processed = pipeline.process(data, fs, time_vector=time_vector, trial_index=trial_index)
+            out = np.asarray(processed if processed is not None else data, dtype=float)
+            arr_bytes = int(out.nbytes)
+            if 0 < arr_bytes <= self.max_preprocessed_cache_bytes:
+                snapshot = out.copy()
+                snapshot.setflags(write=False)
+                self._preprocessed_cache[key] = snapshot
+                self._preprocessed_cache_bytes += arr_bytes
+                while self._preprocessed_cache and self._preprocessed_cache_bytes > self.max_preprocessed_cache_bytes:
+                    _, evicted = self._preprocessed_cache.popitem(last=False)
+                    self._preprocessed_cache_bytes = max(0, self._preprocessed_cache_bytes - int(evicted.nbytes))
+            return out
+
+    def _active_pipeline_view(
+        self,
+        entry: _WorkspaceRecordingEntry,
+        resolved_cid: str,
+        apply_preprocessing: bool,
+    ) -> Optional[Any]:
+        """Return a caching pipeline proxy when preprocessing is active on *entry*, else None."""
+        if not apply_preprocessing or entry.pipeline is None:
+            return None
+        steps = entry.pipeline.get_steps()
+        if not steps:
+            return None
+        sig = entry.pipeline_signature or json.dumps(_json_safe_local(steps), sort_keys=True, separators=(",", ":"))
+        return _CachingPipelineView(self, entry.recording_id, resolved_cid, entry.pipeline, sig)
+
     def _evict_excess_recordings(self) -> List[str]:
         """Evict least-recently-used recordings above max_cached_recordings and free memory."""
         evicted: List[str] = []
         while len(self._entries) > self.max_cached_recordings:
             old_id, old_entry = self._entries.popitem(last=False)
+            self._invalidate_preprocessed_cache(old_id)
             _dispose_recording(old_entry.recording)
             evicted.append(old_id)
             log.debug("Evicted LRU recording '%s' (%s)", old_id, old_entry.path.name)
         return evicted
+
+    def _evict_excess_runs(self) -> None:
+        """Evict oldest cached analysis runs when exceeding count or byte budgets."""
+        while len(self._runs) > self.max_cached_runs or (
+            len(self._runs) > 1 and self._run_cache_bytes > self.max_run_cache_bytes
+        ):
+            _, removed = self._runs.popitem(last=False)
+            self._run_cache_bytes = max(0, self._run_cache_bytes - int(removed.get("estimated_bytes", 0)))
 
     # ------------------------------------------------------------------
     # Group A: System Status & Supported Formats
     # ------------------------------------------------------------------
 
     def get_system_status(self) -> Dict[str, Any]:
-        """Return hardware profile, memory/cache budgets, and Qt-free runtime state."""
-        self._ensure_plugins_loaded()
+        """Return hardware profile, memory/cache budgets, and Qt-free runtime state without heavy imports."""
         with self._lock:
+            if self._plugins_bootstrapped:
+                from synaptipy.application.headless.execution import list_executable_analyses
+
+                reg_count = len(list_executable_analyses(include_plugins=True))
+            else:
+                reg_count = _CORE_EXECUTABLE_ANALYSIS_COUNT
             return {
                 "synaptipy_version": __version__,
                 "python_version": platform.python_version(),
@@ -416,6 +737,10 @@ class HeadlessWorkspace:
                 "hardware_limits": dict(self._limits),
                 "max_cached_recordings": self.max_cached_recordings,
                 "max_cached_runs": self.max_cached_runs,
+                "max_run_cache_bytes": self.max_run_cache_bytes,
+                "run_cache_bytes": self._run_cache_bytes,
+                "max_preprocessed_cache_bytes": self.max_preprocessed_cache_bytes,
+                "preprocessed_cache_bytes": self._preprocessed_cache_bytes,
                 "max_ram_gb": self.max_ram_gb,
                 "max_workers": self.max_workers,
                 "lazy_threshold_bytes": self.lazy_threshold_bytes,
@@ -423,16 +748,20 @@ class HeadlessWorkspace:
                 "cached_run_count": len(self._runs),
                 "allowed_roots": [str(r) for r in self.allowed_roots] if self.allowed_roots is not None else None,
                 "require_explicit_plugin_trust": self.require_explicit_plugin_trust,
+                "plugins_bootstrapped": self._plugins_bootstrapped,
                 "qt_loaded": "PySide6" in sys.modules,
                 "pyplot_loaded": "matplotlib.pyplot" in sys.modules,
-                "registered_analysis_count": len(list_executable_analyses(include_plugins=True)),
+                "core_analysis_count": _CORE_EXECUTABLE_ANALYSIS_COUNT,
+                "registered_analysis_count": reg_count,
             }
 
     def list_supported_formats(self) -> Dict[str, Any]:
-        """Return supported electrophysiology file extensions and Neo reader mappings."""
+        """Return supported electrophysiology file extensions and Neo reader mappings without importing neo."""
+        neo_mod = sys.modules.get("synaptipy.infrastructure.file_readers.neo_adapter")
+        io_map: Dict[str, List[str]] = getattr(neo_mod, "IODict", _STATIC_IO_DICT)
         readers: Dict[str, List[str]] = {}
         ext_set: Set[str] = set()
-        for reader_name, exts in sorted(IODict.items()):
+        for reader_name, exts in sorted(io_map.items()):
             if not exts:
                 continue
             clean_exts = sorted({str(e).lower() for e in exts if str(e).strip()})
@@ -457,6 +786,8 @@ class HeadlessWorkspace:
         recording_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Open (or reuse cached) recording within allowed_roots, enforcing LRU eviction."""
+        from synaptipy.application.headless.loader import load_recording_cached, should_lazy_load
+
         raw_path = Path(file_path)
         resolved_phys = self._validate_path(raw_path, must_exist=False)
         target_key_path = _attach_protocol_suffix(resolved_phys, raw_path)
@@ -477,7 +808,7 @@ class HeadlessWorkspace:
             )
             recording, _ = load_recording_cached(
                 target_key_path,
-                neo_adapter=self._neo_adapter,
+                neo_adapter=self._get_neo_adapter(),
                 cache=None,
                 lazy_load=eff_lazy,
                 threshold_bytes=self.lazy_threshold_bytes,
@@ -487,6 +818,7 @@ class HeadlessWorkspace:
             self._rec_seq += 1
             rec_id = str(recording_id).strip() if recording_id else f"rec_{self._rec_seq:04d}_{resolved_phys.stem}"
             if rec_id in self._entries:
+                self._invalidate_preprocessed_cache(rec_id)
                 _dispose_recording(self._entries.pop(rec_id).recording)
 
             self._entries[rec_id] = _WorkspaceRecordingEntry(
@@ -511,7 +843,7 @@ class HeadlessWorkspace:
                 out.append(
                     {
                         "recording_id": eid,
-                        "file_name": physical_path(entry.path).name,
+                        "file_name": _strip_protocol_suffix(entry.path).name,
                         "file_path": str(entry.path),
                         "lazy_loaded": entry.lazy_loaded,
                         "num_channels": rec.num_channels,
@@ -522,20 +854,21 @@ class HeadlessWorkspace:
                 )
             return out
 
-    def get_recording(self, recording_id: str) -> Recording:
+    def get_recording(self, recording_id: str) -> "Recording":
         """Return the live Recording instance for *recording_id* (updates LRU recency)."""
         with self._lock:
             return self._resolve_entry(recording_id).recording
 
     def inspect_recording(self, recording_id: str) -> Dict[str, Any]:
-        """Return detailed channel, trial, metadata, and protocol inspection for *recording_id*."""
+        """Return detailed channel, trial, bounded metadata, and protocol inspection for *recording_id*."""
         with self._lock:
             entry = self._resolve_entry(recording_id)
             rec = entry.recording
             channels_info = [_summarize_channel(cid, ch) for cid, ch in rec.channels.items()]
+            has_prep = bool(entry.pipeline is not None and entry.pipeline.get_steps())
             return {
                 "recording_id": entry.recording_id,
-                "file_name": physical_path(entry.path).name,
+                "file_name": _strip_protocol_suffix(entry.path).name,
                 "file_path": str(entry.path),
                 "lazy_loaded": entry.lazy_loaded,
                 "opened_utc": entry.opened_utc,
@@ -548,9 +881,9 @@ class HeadlessWorkspace:
                 "recording_temperature": rec.recording_temperature,
                 "imported_protocol_label": rec.imported_protocol_label,
                 "excluded_trials": sorted(entry.excluded_trials),
-                "has_preprocessing": bool(entry.pipeline.get_steps()),
+                "has_preprocessing": has_prep,
                 "protocol_map": rec.protocol_map.as_dict(),
-                "metadata": _json_safe(rec.metadata),
+                "metadata": _sanitize_metadata_tree(rec.metadata),
                 "channels": channels_info,
             }
 
@@ -589,12 +922,14 @@ class HeadlessWorkspace:
         end_s: Optional[float] = None,
         max_points: int = 600,
     ) -> Dict[str, Any]:
-        """Return a peak-preserving min-max decimated trace preview and full-resolution statistics."""
+        """Return a compact peak-preserving min-max decimated trace preview and full-precision float64 stats."""
+        from synaptipy.application.headless.execution import _resolve_channel_entry, downsample_trace_minmax
+
         with self._lock:
             entry = self._resolve_entry(recording_id)
             resolved_cid, channel = _resolve_channel_entry(entry.recording, channel_id)
             fs = float(channel.sampling_rate or entry.recording.sampling_rate or 1.0)
-            active_pipe = entry.pipeline if (apply_preprocessing and entry.pipeline.get_steps()) else None
+            active_pipe = self._active_pipeline_view(entry, resolved_cid, apply_preprocessing)
 
             data, time, source_lbl = _load_preview_trace_data(
                 entry, channel, resolved_cid, fs, trial_index, show_average, active_pipe
@@ -614,17 +949,18 @@ class HeadlessWorkspace:
                 "preprocessed": active_pipe is not None,
                 "raw_sample_count": int(data.size),
                 "returned_points": int(dec_y.size),
-                "time_s": _json_safe(dec_t),
-                "data": _json_safe(dec_y),
+                "time_s": _json_safe_local(np.round(dec_t, 6)),
+                "data": _json_safe_local(np.round(dec_y, 4)),
                 "stats": stats,
             }
 
     def close_recording(self, recording_id: str) -> Dict[str, Any]:
-        """Close *recording_id*, release Neo file descriptors, and invoke gc.collect()."""
+        """Close *recording_id*, release Neo file descriptors, clear sweep cache, and invoke gc.collect()."""
         with self._lock:
             entry = self._resolve_entry(recording_id)
             rec_id = entry.recording_id
             self._entries.pop(rec_id, None)
+            self._invalidate_preprocessed_cache(rec_id)
             _dispose_recording(entry.recording)
             return {
                 "closed": True,
@@ -633,13 +969,15 @@ class HeadlessWorkspace:
             }
 
     def close_all(self) -> int:
-        """Close every open recording and clear cached run payloads."""
+        """Close every open recording and clear all cached run and sweep payloads."""
         with self._lock:
             count = len(self._entries)
             for entry in list(self._entries.values()):
                 _dispose_recording(entry.recording)
             self._entries.clear()
             self._runs.clear()
+            self._run_cache_bytes = 0
+            self._invalidate_preprocessed_cache(None)
             gc.collect()
             return count
 
@@ -649,6 +987,12 @@ class HeadlessWorkspace:
 
     def assess_recording_qc(self, recording_id: str, channel_id: Optional[str] = None) -> Dict[str, Any]:
         """Stream-evaluate trial eligibility across all sweeps of a channel."""
+        from synaptipy.application.headless.execution import (
+            _read_sweep_streaming,
+            _release_if_streamed,
+            _resolve_channel_entry,
+        )
+
         with self._lock:
             entry = self._resolve_entry(recording_id)
             rec = entry.recording
@@ -729,8 +1073,8 @@ class HeadlessWorkspace:
             entry.recording.protocol_map.add(assignment)
             return {
                 "recording_id": entry.recording_id,
-                "assignment": _json_safe(assignment.as_dict()),
-                "protocol_map": _json_safe(entry.recording.protocol_map.as_dict()),
+                "assignment": _json_safe_local(assignment.as_dict()),
+                "protocol_map": _json_safe_local(entry.recording.protocol_map.as_dict()),
             }
 
     def clear_protocol_map(self, recording_id: str, assignment_id: Optional[str] = None) -> Dict[str, Any]:
@@ -745,7 +1089,7 @@ class HeadlessWorkspace:
             return {
                 "recording_id": entry.recording_id,
                 "removed": removed,
-                "protocol_map": _json_safe(entry.recording.protocol_map.as_dict()),
+                "protocol_map": _json_safe_local(entry.recording.protocol_map.as_dict()),
             }
 
     # ------------------------------------------------------------------
@@ -754,6 +1098,8 @@ class HeadlessWorkspace:
 
     def list_preprocessors(self) -> Dict[str, Any]:
         """List built-in SignalProcessingPipeline step schemas and registered batch preprocessors."""
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
         self._ensure_plugins_loaded()
         batch_procs: List[Dict[str, Any]] = []
         for name in sorted(AnalysisRegistry.list_preprocessing()):
@@ -763,7 +1109,7 @@ class HeadlessWorkspace:
                     "name": name,
                     "label": str(meta.get("label") or name),
                     "description": str(meta.get("description") or ""),
-                    "ui_params": _json_safe(meta.get("ui_params", []) or []),
+                    "ui_params": _json_safe_local(meta.get("ui_params", []) or []),
                 }
             )
         return {
@@ -781,53 +1127,74 @@ class HeadlessWorkspace:
         recording_id: str,
         settings: Optional[Dict[str, Any] | List[Dict[str, Any]]],
     ) -> Dict[str, Any]:
-        """Configure non-destructive SignalProcessingPipeline conditioning on *recording_id*."""
+        """Configure non-destructive SignalProcessingPipeline conditioning and reset cached sweeps."""
+        from synaptipy.application.headless.preprocessing import (
+            build_pipeline,
+            normalize_preprocessing_slots,
+            steps_from_settings,
+        )
+
         with self._lock:
             entry = self._resolve_entry(recording_id)
+            self._invalidate_preprocessed_cache(entry.recording_id)
             steps = steps_from_settings(settings)
             is_slot_dict = isinstance(settings, dict) and "type" not in settings
             entry.preprocessing_settings = (
                 normalize_preprocessing_slots(settings) if is_slot_dict else copy.deepcopy(settings)
             )
-            entry.pipeline = build_pipeline(settings)
+            entry.pipeline = build_pipeline(settings) if steps else None
+            entry.pipeline_signature = (
+                json.dumps(_json_safe_local(steps), sort_keys=True, separators=(",", ":")) if steps else ""
+            )
             if steps:
-                entry.recording.add_preprocessing_step("configure_headless_pipeline", {"steps": _json_safe(steps)})
+                entry.recording.add_preprocessing_step(
+                    "configure_headless_pipeline", {"steps": _json_safe_local(steps)}
+                )
             return self.get_preprocessing(entry.recording_id)
 
     def get_preprocessing(self, recording_id: str) -> Dict[str, Any]:
         """Inspect active preprocessing pipeline steps on *recording_id*."""
         with self._lock:
             entry = self._resolve_entry(recording_id)
-            steps = entry.pipeline.get_steps()
+            steps = entry.pipeline.get_steps() if entry.pipeline is not None else []
             return {
                 "recording_id": entry.recording_id,
                 "active": bool(steps),
-                "steps": _json_safe(steps),
-                "settings": _json_safe(entry.preprocessing_settings),
+                "steps": _json_safe_local(steps),
+                "settings": _json_safe_local(entry.preprocessing_settings),
             }
 
     def clear_preprocessing(self, recording_id: str) -> Dict[str, Any]:
-        """Clear all active preprocessing steps on *recording_id*."""
+        """Clear all active preprocessing steps and invalidate cached preprocessed sweeps."""
         with self._lock:
             entry = self._resolve_entry(recording_id)
+            self._invalidate_preprocessed_cache(entry.recording_id)
             entry.preprocessing_settings = None
-            entry.pipeline = SignalProcessingPipeline()
+            entry.pipeline = None
+            entry.pipeline_signature = ""
             return self.get_preprocessing(entry.recording_id)
 
     # ------------------------------------------------------------------
     # Group E: Single/Multi-Sweep Analysis & Paginated Events
     # ------------------------------------------------------------------
 
-    def list_analyses(self, include_plugins: bool = True) -> List[Dict[str, Any]]:
-        """List all executable analyses (core and optionally approved plugins)."""
+    def list_analyses(self, include_plugins: bool = True, *, compact: bool = True) -> List[Dict[str, Any]]:
+        """List executable analyses (compact summary by default; pass compact=False for full prose)."""
+        from synaptipy.application.headless.execution import (
+            _ensure_core_analyses_imported,
+            list_executable_analyses,
+        )
+
         if include_plugins:
             self._ensure_plugins_loaded()
         else:
             _ensure_core_analyses_imported()
-        return list_executable_analyses(include_plugins=include_plugins)
+        return list_executable_analyses(include_plugins=include_plugins, compact=compact)
 
     def get_analysis_schema(self, analysis_name: str) -> Dict[str, Any]:
         """Return parameter and plot schema for *analysis_name*."""
+        from synaptipy.application.headless.execution import get_analysis_schema_dict
+
         self._ensure_plugins_loaded()
         return get_analysis_schema_dict(analysis_name)
 
@@ -845,15 +1212,21 @@ class HeadlessWorkspace:
         time_window: Optional[Tuple[float, float]] = None,
         apply_preprocessing: bool = True,
     ) -> Dict[str, Any]:
-        """Execute an analysis on *recording_id*, cache the run in LRU storage, and return sanitized metrics."""
+        """Execute an analysis on *recording_id*, cache the run within byte limits, and return sanitized metrics."""
+        from synaptipy.application.headless.execution import (
+            _resolve_channel_entry,
+            execute_recording_analysis,
+        )
+
         self._ensure_plugins_loaded()
         with self._lock:
             entry = self._resolve_entry(recording_id)
-            active_pipe = entry.pipeline if (apply_preprocessing and entry.pipeline.get_steps()) else None
+            resolved_cid, _ = _resolve_channel_entry(entry.recording, channel_id)
+            active_pipe = self._active_pipeline_view(entry, resolved_cid, apply_preprocessing)
             exec_out = execute_recording_analysis(
                 entry.recording,
                 analysis_name,
-                channel_id,
+                resolved_cid,
                 scope=scope,
                 trial_index=trial_index,
                 trial_indices=trial_indices,
@@ -866,7 +1239,8 @@ class HeadlessWorkspace:
 
             self._run_seq += 1
             run_id = f"run_{self._run_seq:04d}"
-            file_name = physical_path(entry.path).name
+            file_name = _strip_protocol_suffix(entry.path).name
+            est_bytes = _estimate_payload_nbytes(exec_out["raw_metrics"])
             self._runs[run_id] = {
                 "run_id": run_id,
                 "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -884,9 +1258,10 @@ class HeadlessWorkspace:
                 "raw_metrics": exec_out["raw_metrics"],
                 "total_events": exec_out["total_events"],
                 "qc_summary": exec_out["qc_summary"],
+                "estimated_bytes": est_bytes,
             }
-            while len(self._runs) > self.max_cached_runs:
-                self._runs.popitem(last=False)
+            self._run_cache_bytes += est_bytes
+            self._evict_excess_runs()
 
             return {
                 "run_id": run_id,
@@ -900,12 +1275,14 @@ class HeadlessWorkspace:
                 "sampling_rate": exec_out["sampling_rate"],
                 "metrics": exec_out["public_metrics"],
                 "total_events": exec_out["total_events"],
-                "qc_summary": _json_safe(exec_out["qc_summary"]),
-                "warnings": _json_safe(exec_out["raw_metrics"].get("_warnings", [])),
+                "qc_summary": _json_safe_local(exec_out["qc_summary"]),
+                "warnings": _json_safe_local(exec_out["raw_metrics"].get("_warnings", [])),
             }
 
     def get_detected_events(self, run_id: str, *, offset: int = 0, limit: int = 100) -> Dict[str, Any]:
         """Return a paginated slice of per-event kinetics for a cached analysis *run_id*."""
+        from synaptipy.application.headless.execution import extract_per_event_rows
+
         with self._lock:
             if run_id not in self._runs:
                 raise KeyError(f"Analysis run '{run_id}' not found in workspace cache.")
@@ -942,9 +1319,10 @@ class HeadlessWorkspace:
         parallelize_sweeps: bool = False,
         cross_file_average: bool = False,
         random_seed: Optional[int] = None,
-        max_preview_rows: int = 50,
+        max_preview_rows: int = 10,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
     ) -> Dict[str, Any]:
-        """Execute BatchAnalysisEngine with low-end hardware defaults and optional provenance CSV export."""
+        """Execute BatchAnalysisEngine with hardware RAM defaults, column summaries, and optional progress callback."""
         from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
 
         if not files or not isinstance(pipeline, list) or not pipeline:
@@ -966,6 +1344,7 @@ class HeadlessWorkspace:
         df = engine.run_batch(
             validated_files,
             pipeline,
+            progress_callback=progress_callback,
             channel_filter=channel_filter,
             cross_file_average=bool(cross_file_average),
         )
@@ -987,10 +1366,11 @@ class HeadlessWorkspace:
                 random_seed,
             )
 
-        preview_rows = _json_safe(export_df.head(max(0, int(max_preview_rows))).to_dict(orient="records"))
+        preview_rows = _json_safe_local(export_df.head(max(0, int(max_preview_rows))).to_dict(orient="records"))
         return {
             "row_count": int(len(export_df)),
             "columns": [str(c) for c in export_df.columns],
+            "column_summaries": _summarize_batch_numeric_columns(export_df),
             "preview_rows": preview_rows,
             "output_csv_path": str(out_csv) if out_csv is not None else None,
             "provenance_path": str(prov_path) if prov_path is not None else None,
@@ -1033,7 +1413,7 @@ class HeadlessWorkspace:
         mgr = self._get_template_manager()
         path = mgr.save_template(
             name=name,
-            parameters=_json_safe(parameters),
+            parameters=_json_safe_local(parameters),
             description=description,
             analysis_type=analysis_type,
         )
@@ -1049,14 +1429,14 @@ class HeadlessWorkspace:
         mgr = self._get_template_manager()
         loaded = mgr.load_template(name)
         if loaded is not None:
-            return {"name": name, "builtin": False, "parameters": _json_safe(loaded)}
+            return {"name": name, "builtin": False, "parameters": _json_safe_local(loaded)}
         for builtin in mgr.get_builtin_templates():
             if builtin.get("name") == name:
                 return {
                     "name": name,
                     "builtin": True,
                     "analysis_type": builtin.get("analysis_type", ""),
-                    "parameters": _json_safe(builtin.get("parameters", {})),
+                    "parameters": _json_safe_local(builtin.get("parameters", {})),
                 }
         raise KeyError(f"Parameter template '{name}' not found.")
 
@@ -1078,14 +1458,19 @@ class HeadlessWorkspace:
         start_s: Optional[float] = None,
         end_s: Optional[float] = None,
         output_path: Optional[Path | str] = None,
-        dpi: int = 150,
+        dpi: Optional[int] = None,
         max_plot_points: int = 4000,
     ) -> bytes:
         """Render a trace figure (with optional cached-run overlays) as PNG bytes without pyplot."""
-        self._ensure_plugins_loaded()
+        from synaptipy.application.headless.execution import _resolve_channel_entry
+        from synaptipy.application.headless.plotting import render_trace_figure
+
+        if run_id is not None or analysis_name is not None:
+            self._ensure_plugins_loaded()
         out_file = self._validate_path(output_path, must_exist=False) if output_path is not None else None
         with self._lock:
             entry = self._resolve_entry(recording_id)
+            resolved_cid, _ = _resolve_channel_entry(entry.recording, channel_id)
             raw_metrics: Optional[Dict[str, Any]] = None
             eff_analysis = analysis_name
             eff_params = params
@@ -1096,10 +1481,10 @@ class HeadlessWorkspace:
                 raw_metrics = run["raw_metrics"]
                 eff_analysis = eff_analysis or run["analysis_name"]
                 eff_params = run.get("params") if eff_params is None else eff_params
-            active_pipe = entry.pipeline if (apply_preprocessing and entry.pipeline.get_steps()) else None
+            active_pipe = self._active_pipeline_view(entry, resolved_cid, apply_preprocessing)
             return render_trace_figure(
                 entry.recording,
-                channel_id,
+                resolved_cid,
                 trial_index=trial_index,
                 show_average=show_average,
                 excluded_trials=entry.excluded_trials,
@@ -1147,6 +1532,8 @@ class HeadlessWorkspace:
         analysis_config: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Export cached analysis runs or explicit result dictionaries via CSVExporter + provenance JSON."""
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
         out_path = self._validate_path(output_path, must_exist=False)
         with self._lock:
             rows = list(results) if results is not None else self._collect_export_rows(run_ids)
@@ -1172,6 +1559,8 @@ class HeadlessWorkspace:
         run_ids: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         """Export an open recording (and optional cached run results) to a schema-valid NWB file."""
+        from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+
         out_path = self._validate_path(output_path, must_exist=False)
         with self._lock:
             entry = self._resolve_entry(recording_id)
@@ -1221,6 +1610,7 @@ class HeadlessWorkspace:
 
     def list_loaded_plugins(self) -> Dict[str, Any]:
         """Report discovered plugin files, loaded plugin analyses, and skipped/failed plugins."""
+        from synaptipy.application.headless.execution import list_executable_analyses
         from synaptipy.application.plugin_manager import PluginManager
 
         self._ensure_plugins_loaded()
@@ -1235,6 +1625,8 @@ class HeadlessWorkspace:
 
     def reload_approved_plugins(self) -> Dict[str, Any]:
         """Reload approved plugins respecting require_explicit_plugin_trust."""
+        from synaptipy.application.headless.execution import _ensure_core_analyses_imported
+
         with self._lock:
             _ensure_core_analyses_imported()
             failures = _invoke_plugin_loader(True, self.require_explicit_plugin_trust)

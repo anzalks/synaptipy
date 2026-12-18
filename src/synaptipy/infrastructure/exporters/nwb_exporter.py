@@ -30,10 +30,13 @@ try:  # noqa: C901
     )
 
     try:
+        from hdmf.backends.hdf5.h5_utils import H5DataIO as _H5DataIO
         from hdmf.common import DynamicTable
 
+        H5_DATA_IO_CLS: Any = _H5DataIO
         HDMF_AVAILABLE = True
     except ImportError:
+        H5_DATA_IO_CLS = None
         HDMF_AVAILABLE = False
 
     PYNWB_AVAILABLE = True
@@ -46,6 +49,8 @@ except ImportError:
         "pynwb library not found. NWB Export functionality will be disabled. " "Install it with: pip install pynwb"
     )
     PYNWB_AVAILABLE = False
+    HDMF_AVAILABLE = False
+    H5_DATA_IO_CLS = None
 
     class NWBHDF5IO:  # type: ignore[no-redef]
         """Sentinel: pynwb not installed."""
@@ -212,6 +217,24 @@ class NWBExporter:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _prepare_scaled_float64(data: np.ndarray, scale: float = 1.0) -> np.ndarray:
+        """Convert *data* to an owned ``float64`` array scaled by *scale* in a single allocation."""
+        if scale == 1.0:
+            return np.array(data, dtype=np.float64, copy=True)
+        if isinstance(data, np.ndarray) and data.dtype == np.float64:
+            return data * scale
+        out = np.array(data, dtype=np.float64, copy=True)
+        out *= scale
+        return out
+
+    @staticmethod
+    def _wrap_h5_data_io(data: np.ndarray) -> Any:
+        """Wrap traces with >= 1024 samples in chunked lossless gzip ``H5DataIO`` when available."""
+        if H5_DATA_IO_CLS is not None and isinstance(data, np.ndarray) and data.ndim >= 1 and data.size >= 1024:
+            return H5_DATA_IO_CLS(data=data, chunks=True, compression="gzip", compression_opts=4)
+        return data
+
+    @staticmethod
     def _make_stim_series(
         cmd_data: np.ndarray,
         cmd_units_raw: str,
@@ -230,29 +253,30 @@ class NWBExporter:
         ``VoltageClampStimulusSeries`` for voltage-units commands.
         """
         units_lower = cmd_units_raw.lower()
-        cmd_export = np.asarray(cmd_data, dtype=np.float64)
+        scale = 1.0
         if units_lower in ("mv", "millivolt", "millivolts"):
-            cmd_export = cmd_export * 1e-3
+            scale = 1e-3
             stim_unit = "volts"
             StimulusClass = VoltageClampStimulusSeries
         elif units_lower in ("v", "volt", "volts"):
             stim_unit = "volts"
             StimulusClass = VoltageClampStimulusSeries
         elif units_lower in ("na", "nanoampere", "nanoamperes"):
-            cmd_export = cmd_export * 1e-9
+            scale = 1e-9
             stim_unit = "amperes"
             StimulusClass = CurrentClampStimulusSeries
         elif units_lower in ("pa", "picoampere", "picoamperes"):
-            cmd_export = cmd_export * 1e-12
+            scale = 1e-12
             stim_unit = "amperes"
             StimulusClass = CurrentClampStimulusSeries
         else:
             stim_unit = units_lower or "unknown"
             StimulusClass = CurrentClampStimulusSeries  # safe default
+        cmd_export = NWBExporter._prepare_scaled_float64(np.asarray(cmd_data), scale=scale)
         try:
             stim = StimulusClass(
                 name=stim_name,
-                data=cmd_export,
+                data=NWBExporter._wrap_h5_data_io(cmd_export),
                 unit=stim_unit,
                 description=description,
                 electrode=ic_electrode,
@@ -1045,6 +1069,14 @@ class NWBExporter:
 
                 # --- Create TimeSeries / PatchClampSeries ---
                 for trial_idx in range(n_trials):
+                    was_unloaded = bool(
+                        getattr(channel, "loader", None) is not None
+                        and (
+                            not getattr(channel, "data_trials", None)
+                            or trial_idx >= len(channel.data_trials)
+                            or channel.data_trials[trial_idx] is None
+                        )
+                    )
                     trial_data = (
                         channel.get_data(trial_idx)
                         if hasattr(channel, "get_data")
@@ -1059,11 +1091,14 @@ class NWBExporter:
                     trial_t_start = NWBExporter._resolve_trial_t_start(channel, trial_idx)
 
                     if is_optical_channel:
+                        opt_data = NWBExporter._prepare_scaled_float64(trial_data, scale=1.0)
+                        if was_unloaded and trial_idx < len(channel.data_trials):
+                            channel.data_trials[trial_idx] = None
                         try:
                             opt_ts = TimeSeries(
                                 name=ts_name,
                                 description=ts_desc,
-                                data=trial_data.copy().astype(np.float64),
+                                data=NWBExporter._wrap_h5_data_io(opt_data),
                                 unit=raw_chan_unit or "a.u.",
                                 rate=float(channel_rate) if channel_rate else 1.0,
                                 starting_time=trial_t_start,
@@ -1074,50 +1109,37 @@ class NWBExporter:
                             log.error(f"Failed to add optical/generic series '{ts_name}': {e_opt}")
                         continue
 
-                    # Units & Verification
-                    # If units imply voltage -> CurrentClampSeries (measures V)
-                    # If units imply current -> VoltageClampSeries (measures I)
-                    # For now, generic PatchClampSeries is safer if mode unknown,
-                    # BUT PyNWB encourages specific if possible.
-                    # NWB: VoltageClampSeries (records Current, units=Amps). CurrentClampSeries (records Voltage,
-                    # units=Volts).
-
                     units = getattr(channel, "units", "unknown").lower()
 
                     # --- SI unit conversion and series class selection ---
                     # NWB best practice: store data directly in SI base units (volts, amperes)
                     # with conversion=1.0 so that value_SI = data * conversion is exact and
                     # never double-scaled by downstream NWB/DANDI/Neo readers.
-                    export_data = trial_data.copy().astype(np.float64)
                     conversion = 1.0
-
-                    # Select the appropriate NWB series class based on
-                    # channel units, which indicate the clamp mode:
-                    #   voltage units (mV, V) -> CurrentClampSeries
-                    #   current units (pA, nA, A) -> VoltageClampSeries
+                    scale_si = 1.0
                     SeriesClass = PatchClampSeries  # fallback
 
                     if units in ("mv", "millivolt", "millivolts"):
-                        export_data = export_data * 1e-3  # mV -> V
+                        scale_si = 1e-3  # mV -> V
                         final_units = "volts"
                         SeriesClass = CurrentClampSeries
                     elif units in ("v", "volt", "volts"):
                         final_units = "volts"
                         SeriesClass = CurrentClampSeries
                     elif units in ("uv", "microvolt", "microvolts"):
-                        export_data = export_data * 1e-6  # uV -> V
+                        scale_si = 1e-6  # uV -> V
                         final_units = "volts"
                         SeriesClass = CurrentClampSeries
                     elif units in ("pa", "picoampere", "picoamperes"):
-                        export_data = export_data * 1e-12  # pA -> A
+                        scale_si = 1e-12  # pA -> A
                         final_units = "amperes"
                         SeriesClass = VoltageClampSeries
                     elif units in ("na", "nanoampere", "nanoamperes"):
-                        export_data = export_data * 1e-9  # nA -> A
+                        scale_si = 1e-9  # nA -> A
                         final_units = "amperes"
                         SeriesClass = VoltageClampSeries
                     elif units in ("ua", "microampere", "microamperes"):
-                        export_data = export_data * 1e-6  # uA -> A
+                        scale_si = 1e-6  # uA -> A
                         final_units = "amperes"
                         SeriesClass = VoltageClampSeries
                     elif units in ("a", "ampere", "amperes"):
@@ -1131,6 +1153,11 @@ class NWBExporter:
                             channel.name,
                         )
 
+                    export_data = NWBExporter._prepare_scaled_float64(trial_data, scale=scale_si)
+                    n_export_samples = int(export_data.size)
+                    if was_unloaded and trial_idx < len(channel.data_trials):
+                        channel.data_trials[trial_idx] = None
+
                     # --- Stimulus Series (3-step fallback) ---
                     stim_series, stim_note = NWBExporter._resolve_stimulus_series(
                         channel,
@@ -1138,7 +1165,7 @@ class NWBExporter:
                         recording,
                         ic_electrode,
                         float(channel_rate) if channel_rate else 1000.0,
-                        int(export_data.size),
+                        n_export_samples,
                         nwbfile,
                     )
                     if stim_note:
@@ -1148,7 +1175,7 @@ class NWBExporter:
                         series_kwargs = dict(
                             name=ts_name,
                             description=ts_desc,
-                            data=export_data,
+                            data=NWBExporter._wrap_h5_data_io(export_data),
                             unit=final_units,
                             electrode=ic_electrode,
                             rate=float(channel_rate) if channel_rate else 1000.0,
@@ -1169,12 +1196,13 @@ class NWBExporter:
                                 electrode=ic_electrode,
                                 response=time_series,
                                 response_start_index=0,
-                                response_index_count=int(len(export_data)),
+                                response_index_count=n_export_samples,
                             )
                             if stim_series is not None:
+                                raw_stim_arr = getattr(stim_series.data, "data", stim_series.data)
                                 _icr_kwargs["stimulus"] = stim_series
                                 _icr_kwargs["stimulus_start_index"] = 0
-                                _icr_kwargs["stimulus_index_count"] = int(len(stim_series.data))
+                                _icr_kwargs["stimulus_index_count"] = int(len(raw_stim_arr))
                             icr_row = nwbfile.add_intracellular_recording(**_icr_kwargs)
 
                             # --- NWB 2.x Sweep Grouping ---

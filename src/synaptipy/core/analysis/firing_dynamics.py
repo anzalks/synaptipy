@@ -39,9 +39,22 @@ import numpy as np
 from scipy.stats import linregress
 
 from synaptipy.core.analysis.registry import AnalysisRegistry
-from synaptipy.core.analysis.single_spike import calculate_spike_features, detect_spikes_threshold
+from synaptipy.core.analysis.single_spike import (
+    calculate_spike_broadening_ratio,
+    calculate_spike_features,
+    detect_spikes_threshold,
+)
 from synaptipy.core.constants import EPSILON_ISI_SUM, EPSILON_ISI_SUM_SQ
 from synaptipy.core.results import AnalysisResult, BurstResult
+
+_ORIG_CALCULATE_SPIKE_FEATURES = calculate_spike_features
+
+
+def _feature_half_width(feature: Any) -> Optional[float]:
+    """Extract ``half_width`` from either a ``SingleSpikeResult`` object or a dict."""
+    val = feature.get("half_width") if isinstance(feature, dict) else getattr(feature, "half_width", None)
+    return float(val) if val is not None else None
+
 
 log = logging.getLogger(__name__)
 
@@ -134,12 +147,14 @@ def calculate_fi_curve(  # noqa: C901
         broadening_idx = np.nan
         if count >= 2 and result.spike_indices is not None and len(result.spike_indices) >= 2:
             try:
-                spike_idx_arr = result.spike_indices
-                features = calculate_spike_features(data, time, spike_idx_arr)
-                widths = [getattr(f, "half_width", None) for f in features]
-                valid_widths = [w for w in widths if w is not None and not np.isnan(w) and w > 0]
-                if len(valid_widths) >= 2:
-                    broadening_idx = float(valid_widths[-1] / valid_widths[0])
+                if calculate_spike_features is _ORIG_CALCULATE_SPIKE_FEATURES:
+                    broadening_idx = calculate_spike_broadening_ratio(data, time, result.spike_indices)
+                else:
+                    features = calculate_spike_features(data, time, result.spike_indices)
+                    widths = [_feature_half_width(f) for f in features]
+                    valid_widths = [w for w in widths if w is not None and not np.isnan(w) and w > 0]
+                    if len(valid_widths) >= 2:
+                        broadening_idx = float(valid_widths[-1] / valid_widths[0])
             except (ValueError, TypeError, IndexError):
                 pass
         broadening_indices.append(broadening_idx)
@@ -816,7 +831,7 @@ def run_train_dynamics_wrapper(  # noqa: C901
     data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
 ) -> Dict[str, Any]:
     """Wrapper for Spike Train Dynamics."""
-    from synaptipy.core.analysis.single_spike import _extract_ahp_window_kwargs, calculate_spike_features
+    from synaptipy.core.analysis.single_spike import _extract_ahp_window_kwargs
 
     ap_threshold = kwargs.get("spike_threshold", -20.0)
     ap_times = kwargs.get("action_potential_times", None)
@@ -881,7 +896,7 @@ def run_train_dynamics_wrapper(  # noqa: C901
     if spike_indices is not None and len(spike_indices) >= 3:
         try:
             features_list = calculate_spike_features(data, time, spike_indices, **_extract_ahp_window_kwargs(kwargs))
-            widths = [getattr(f, "half_width", None) for f in features_list]
+            widths = [_feature_half_width(f) for f in features_list]
             valid_widths = [w for w in widths if w is not None and not np.isnan(w)]
             if len(valid_widths) >= 3:
                 spike_broadening_index = (

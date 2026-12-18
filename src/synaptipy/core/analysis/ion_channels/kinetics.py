@@ -29,23 +29,45 @@ from synaptipy.core.analysis.ion_channels.models import (
 )
 
 
+def _sorted_window_bounds(t_vec: np.ndarray, t0: float, t1: float) -> Tuple[int, int]:
+    """Return zero-copy ``(start_idx, end_idx)`` bounds for ``t0 <= t_vec <= t1`` on monotonic time vectors."""
+    if t_vec.ndim == 1 and t_vec.size > 0 and np.isfinite(t_vec[0]) and np.isfinite(t_vec[-1]):
+        if t_vec.size == 1 or (t_vec[-1] >= t_vec[0] and t_vec[1] >= t_vec[0]):
+            i0 = int(np.searchsorted(t_vec, t0, side="left"))
+            i1 = int(np.searchsorted(t_vec, t1, side="right"))
+            return i0, max(i0, i1)
+    idx = np.flatnonzero((t_vec >= t0) & (t_vec <= t1))
+    return (int(idx[0]), int(idx[-1]) + 1) if idx.size else (0, 0)
+
+
+def _window_mean_or_default(
+    trace: np.ndarray, t_vec: np.ndarray, win: Tuple[float, float], default: float = 0.0
+) -> float:
+    """Compute baseline mean over ``win`` using zero-copy slice bounds on monotonic time vectors."""
+    i0, i1 = _sorted_window_bounds(t_vec, float(win[0]), float(win[1]))
+    if i1 > i0:
+        return float(np.mean(trace[i0:i1]))
+    return default
+
+
 def _fit_single_tail_trace(
     t_vec: np.ndarray,
     trace_pa: np.ndarray,
     tail_onset_s: float,
     tail_end_s: float,
     blanking_ms: float,
+    baseline_pa: float = 0.0,
 ) -> Tuple[float, float, float, Optional[np.ndarray], Optional[np.ndarray]]:
-    """Back-extrapolate mono-exponential tail decay to exact *tail_onset_s*."""
+    """Back-extrapolate mono-exponential tail decay to exact *tail_onset_s* without full-sweep copies."""
     fit_t0 = float(tail_onset_s) + max(0.0, float(blanking_ms)) * 1e-3
-    mask = (t_vec >= fit_t0) & (t_vec <= float(tail_end_s))
-    if np.count_nonzero(mask) < 6:
+    i0, i1 = _sorted_window_bounds(t_vec, fit_t0, float(tail_end_s))
+    if (i1 - i0) < 6:
         return float("nan"), float("nan"), float("nan"), None, None
 
     # Measure time relative to exact step-offset (tail_onset_s) so amplitude A0 + C0 is I_tail(t_offset)
-    t_seg = t_vec[mask]
+    t_seg = t_vec[i0:i1]
     t_rel = t_seg - float(tail_onset_s)
-    y_seg = trace_pa[mask]
+    y_seg = trace_pa[i0:i1] - baseline_pa if baseline_pa != 0.0 else trace_pa[i0:i1]
     c_ss = float(np.mean(y_seg[-max(2, len(y_seg) // 5) :]))
     a_guess = float(y_seg[0] - c_ss)
     span = max(float(t_rel[-1] - t_rel[0]), 1e-4)
@@ -120,9 +142,8 @@ def analyze_tail_currents(
     best_tail_fit_y: List[float] = []
 
     for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
-        bm = (tv >= base_win[0]) & (tv <= base_win[1])
-        bl = float(np.mean(tr[bm])) if np.any(bm) else 0.0
-        i0, t_ms, r2, ft_s, fy_pa = _fit_single_tail_trace(tv, tr - bl, tail_win[0], tail_win[1], blank_ms)
+        bl = _window_mean_or_default(tr, tv, base_win, 0.0)
+        i0, t_ms, r2, ft_s, fy_pa = _fit_single_tail_trace(tv, tr, tail_win[0], tail_win[1], blank_ms, baseline_pa=bl)
         i_tail_inst[idx] = i0
         tau_deact_ms[idx] = t_ms
         tail_r2[idx] = r2
@@ -290,14 +311,16 @@ def _measure_pulse_peak_with_time(
     win_s: Tuple[float, float],
     blank_ms: float,
     measure_mode: str,
+    baseline_pa: float = 0.0,
 ) -> Tuple[float, float]:
-    """Measure ``(peak_amplitude, peak_time_s)`` inside *win_s* after *blank_ms*."""
+    """Measure ``(peak_amplitude, peak_time_s)`` inside *win_s* after *blank_ms* without full-sweep copies."""
     w0 = float(win_s[0]) + max(0.0, float(blank_ms)) * 1e-3
-    mask = (t_vec >= w0) & (t_vec <= float(win_s[1]))
-    if not np.any(mask):
+    i0, i1 = _sorted_window_bounds(t_vec, w0, float(win_s[1]))
+    if i1 <= i0:
         return float("nan"), float("nan")
-    seg = trace_pa[mask]
-    t_seg = t_vec[mask]
+    raw_seg = trace_pa[i0:i1]
+    seg = raw_seg - baseline_pa if baseline_pa != 0.0 else raw_seg
+    t_seg = t_vec[i0:i1]
     m = str(measure_mode).lower()
     if "outward" in m:
         loc = int(np.argmax(seg))
@@ -403,8 +426,7 @@ def _extract_recovery_sweep_points(
     first_w1: Tuple[float, float] = (p1_start, p1_start + p1_dur)
 
     for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
-        bm = (tv >= base_win[0]) & (tv <= base_win[1])
-        bl_val = float(np.mean(tr[bm])) if np.any(bm) else 0.0
+        bl_val = _window_mean_or_default(tr, tv, base_win, 0.0)
         detected = (
             _detect_two_pulse_windows_from_cmd(cmd_waves[idx], tv) if (auto_track and idx < len(cmd_waves)) else None
         )
@@ -418,8 +440,8 @@ def _extract_recovery_sweep_points(
         if idx == 0:
             first_w1 = w1
         delta_t_ms[idx] = dt_val
-        a1, t1_pk = _measure_pulse_peak_with_time(tr - bl_val, tv, w1, blank_ms, meas_mode)
-        a2, t2_pk = _measure_pulse_peak_with_time(tr - bl_val, tv, w2, blank_ms, meas_mode)
+        a1, t1_pk = _measure_pulse_peak_with_time(tr, tv, w1, blank_ms, meas_mode, baseline_pa=bl_val)
+        a2, t2_pk = _measure_pulse_peak_with_time(tr, tv, w2, blank_ms, meas_mode, baseline_pa=bl_val)
         i1_amps[idx], i2_amps[idx] = a1, a2
         if idx == 0 and np.isfinite(a1) and np.isfinite(t1_pk):
             rec_mk_t.append(t1_pk)
@@ -556,9 +578,8 @@ def _extract_train_pulse_amplitudes(
         ov_s.append(resp_win[0] + max(0.0, blank_ms) * 1e-3)
         ov_e.append(resp_win[1])
         for tr, tv in zip(sweeps_pa, times):
-            bm = (tv >= base_win[0]) & (tv <= base_win[1])
-            bl = float(np.mean(tr[bm])) if np.any(bm) else 0.0
-            amp, pk_t = _measure_pulse_peak_with_time(tr - bl, tv, resp_win, blank_ms, meas_mode)
+            bl = _window_mean_or_default(tr, tv, base_win, 0.0)
+            amp, pk_t = _measure_pulse_peak_with_time(tr, tv, resp_win, blank_ms, meas_mode, baseline_pa=bl)
             pulse_amps.append(amp)
             if np.isfinite(amp) and np.isfinite(pk_t):
                 mk_t.append(pk_t)
@@ -566,9 +587,7 @@ def _extract_train_pulse_amplitudes(
         return np.asarray(pulse_amps, dtype=np.float64), mk_t, mk_y, ov_s, ov_e
 
     tr, tv = sweeps_pa[0], times[0]
-    bm = (tv >= base_win[0]) & (tv <= base_win[1])
-    bl0 = float(np.mean(tr[bm])) if np.any(bm) else 0.0
-    corr_tr = tr - bl0
+    bl0 = _window_mean_or_default(tr, tv, base_win, 0.0)
     t_start = float(kwargs.get("train_start_s", 0.05))
     isi_s = 1.0 / max(0.1, float(kwargs.get("train_freq_hz", 10.0)))
     p_dur_s = float(kwargs.get("train_pulse_dur_s", 0.02))
@@ -577,7 +596,7 @@ def _extract_train_pulse_amplitudes(
         if ps >= float(tv[-1]):
             break
         pe = min(ps + p_dur_s, float(tv[-1]))
-        amp, pk_t = _measure_pulse_peak_with_time(corr_tr, tv, (ps, pe), blank_ms, meas_mode)
+        amp, pk_t = _measure_pulse_peak_with_time(tr, tv, (ps, pe), blank_ms, meas_mode, baseline_pa=bl0)
         pulse_amps.append(amp)
         ov_s.append(ps + max(0.0, blank_ms) * 1e-3)
         ov_e.append(pe)

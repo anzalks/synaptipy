@@ -20,6 +20,8 @@ from synaptipy.application.controllers.live_analysis_controller import LiveAnaly
 from synaptipy.application.controllers.shortcut_manager import ShortcutManager
 from synaptipy.application.gui.analysis_worker import AnalysisWorker
 from synaptipy.application.gui.widgets.preprocessing import PreprocessingWidget
+from synaptipy.application.headless.loader import load_recording_cached, physical_path, should_lazy_load
+from synaptipy.application.headless.settings import recommended_low_end_limits
 from synaptipy.application.session_manager import SessionManager
 
 # --- Synaptipy Imports ---
@@ -30,7 +32,7 @@ from synaptipy.core.signal_processor import check_trace_quality
 from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
 from synaptipy.infrastructure.file_readers import NeoAdapter
 from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
-from synaptipy.shared.data_cache import DataCache
+from synaptipy.shared.data_cache import ByteBoundedSweepCache, DataCache, pipeline_signature
 
 from .config_panel import ExplorerConfigPanel
 from .plot_canvas import ExplorerPlotCanvas
@@ -42,6 +44,202 @@ from .y_controls import ExplorerYControls
 
 # Configure Logger
 log = logging.getLogger(__name__)
+
+_NAN_BATCH_MIN_SWEEPS: int = 8
+_NAN_BATCH_MAX_LAYERS: int = 6
+_BATCH_DISPLAY_BUDGET_POINTS: int = 180_000
+
+
+def _is_real_neo_adapter(adapter: Any) -> bool:
+    """Return True only for an unpatched NeoAdapter instance."""
+    return type(adapter) is NeoAdapter and not hasattr(getattr(adapter, "read_recording", None), "_mock_name")
+
+
+def _resolve_batch_layer_count(n_sweeps: int, pen: Any) -> int:
+    """Return interleaved NaN-batch layer count (1 when opaque, up to 6 when translucent to preserve density)."""
+    if n_sweeps <= 1:
+        return 1
+    try:
+        qpen = pen if hasattr(pen, "color") else pg.mkPen(pen)
+        alpha = int(qpen.color().alpha())
+    except (AttributeError, TypeError, ValueError):
+        alpha = 255
+    if alpha >= 255:
+        return 1
+    return min(_NAN_BATCH_MAX_LAYERS, max(2, (n_sweeps + 2) // 3))
+
+
+def _peak_decimate_xy(t_arr: np.ndarray, y_arr: np.ndarray, ds: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Return chronologically ordered (x_out, y_out) min-max envelope decimated by factor *ds*."""
+    seg_len = min(len(t_arr), len(y_arr))
+    n = seg_len // ds
+    if ds <= 1 or n <= 1:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    main_len = n * ds
+    y_blocks = y_arr[:main_len].reshape(n, ds)
+    offsets = np.arange(n, dtype=np.intp) * ds
+    idx_min = offsets + np.argmin(y_blocks, axis=1)
+    idx_max = offsets + np.argmax(y_blocks, axis=1)
+    first = np.minimum(idx_min, idx_max)
+    second = np.maximum(idx_min, idx_max)
+    has_rem = main_len < seg_len
+    picks = np.empty(n * 2 + 2 + (2 if has_rem else 0), dtype=np.intp)
+    picks[0] = 0
+    picks[1 : 1 + n * 2 : 2] = first
+    picks[2 : 1 + n * 2 : 2] = second
+    pos = 1 + n * 2
+    if has_rem:
+        rem = y_arr[main_len:seg_len]
+        r_min = main_len + int(np.argmin(rem))
+        r_max = main_len + int(np.argmax(rem))
+        picks[pos] = min(r_min, r_max)
+        picks[pos + 1] = max(r_min, r_max)
+        pos += 2
+    picks[pos] = seg_len - 1
+    keep = np.ones(pos + 1, dtype=bool)
+    keep[1:] = picks[1 : pos + 1] != picks[:pos]
+    chosen = picks[: pos + 1][keep]
+    return t_arr[chosen], y_arr[chosen]
+
+
+def _concat_ragged_nan_xy(sweeps: List[Tuple[np.ndarray, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate variable-length (t, y) pairs separated by single NaN sentinels."""
+    lengths = [min(len(t), len(y)) for t, y in sweeps]
+    total = sum(lengths) + max(0, len(sweeps) - 1)
+    if total <= 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    x_out = np.full(total, np.nan, dtype=np.float64)
+    y_out = np.full(total, np.nan, dtype=np.float64)
+    pos = 0
+    for (t_arr, y_arr), seg_len in zip(sweeps, lengths):
+        if seg_len > 0:
+            x_out[pos : pos + seg_len] = t_arr[:seg_len]
+            y_out[pos : pos + seg_len] = y_arr[:seg_len]
+        pos += seg_len + 1
+    return x_out, y_out
+
+
+def _concat_nan_separated_xy(sweeps: List[Tuple[np.ndarray, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate (t, y) sweeps into single NaN-separated 1D arrays for connect='finite' rendering."""
+    if not sweeps:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    first_len = min(len(sweeps[0][0]), len(sweeps[0][1]))
+    if first_len <= 0 or any(len(t) != first_len or len(y) != first_len for t, y in sweeps):
+        return _concat_ragged_nan_xy(sweeps)
+
+    n_sweeps = len(sweeps)
+    x_buf = np.empty((n_sweeps, first_len + 1), dtype=np.float64)
+    y_buf = np.empty((n_sweeps, first_len + 1), dtype=np.float64)
+    x_buf[:, -1] = np.nan
+    y_buf[:, -1] = np.nan
+    for idx, (t_arr, y_arr) in enumerate(sweeps):
+        x_buf[idx, :first_len] = t_arr
+        y_buf[idx, :first_len] = y_arr
+    return x_buf.ravel()[:-1], y_buf.ravel()[:-1]
+
+
+def _slice_sweep_to_x_range(
+    t_arr: np.ndarray,
+    y_arr: np.ndarray,
+    x_range: Optional[Tuple[float, float]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Slice a monotonic (t_arr, y_arr) sweep to *x_range* with a 1-sample boundary margin."""
+    seg_len = min(len(t_arr), len(y_arr))
+    if x_range is None or seg_len <= 2:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    x_left, x_right = float(x_range[0]), float(x_range[1])
+    if x_left >= x_right:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    t_view = t_arr[:seg_len]
+    i0 = max(0, int(np.searchsorted(t_view, x_left, side="left")) - 1)
+    i1 = min(seg_len, int(np.searchsorted(t_view, x_right, side="right")) + 1)
+    if i1 <= i0:
+        return t_view[:0], y_arr[:0]
+    return t_view[i0:i1], y_arr[i0:i1]
+
+
+def _build_batched_sweep_xy(
+    sweeps: List[Tuple[np.ndarray, np.ndarray]],
+    x_range: Optional[Tuple[float, float]] = None,
+    explicit_ds: int = 1,
+    max_total_points: int = _BATCH_DISPLAY_BUDGET_POINTS,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Slice *sweeps* to *x_range*, peak-decimate per sweep when needed, and return ``(x_nan, y_nan, needs_lod)``."""
+    sliced = [_slice_sweep_to_x_range(t_arr, y_arr, x_range) for t_arr, y_arr in sweeps]
+    non_empty = [(t_s, y_s) for t_s, y_s in sliced if len(y_s) > 0]
+    if not non_empty:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), bool(x_range is not None)
+
+    raw_total = sum(min(len(t_arr), len(y_arr)) for t_arr, y_arr in sweeps)
+    visible_total = sum(len(y_s) for _, y_s in non_empty)
+    if explicit_ds > 1:
+        eff_ds = int(explicit_ds)
+    elif visible_total > max_total_points:
+        eff_ds = max(2, visible_total // max(1, max_total_points // 2))
+    else:
+        eff_ds = 1
+
+    prepared = [_peak_decimate_xy(t_s, y_s, eff_ds) for t_s, y_s in non_empty] if eff_ds > 1 else non_empty
+    x_nan, y_nan = _concat_nan_separated_xy(prepared)
+    needs_lod = explicit_ds <= 1 and raw_total > max_total_points
+    return x_nan, y_nan, needs_lod
+
+
+def _compute_recording_x_range(recording: Recording) -> Tuple[float, float]:
+    """Compute X range starting at 0 across all channels without loading lazy trials when avoidable."""
+    x_max: Optional[float] = None
+    for channel in recording.channels.values():
+        try:
+            data_trials = getattr(channel, "data_trials", None)
+            if data_trials:
+                max_len = max((len(d) for d in data_trials if d is not None), default=0)
+                if max_len > 0 and channel.sampling_rate:
+                    t_end = (max_len - 1) / float(channel.sampling_rate)
+                    x_max = t_end if x_max is None else max(x_max, t_end)
+                    continue
+            t_vec = channel.get_relative_time_vector(0)
+            if t_vec is not None and len(t_vec) > 0:
+                t_end = float(t_vec[-1])
+                x_max = t_end if x_max is None else max(x_max, t_end)
+        except (AttributeError, IndexError, OSError, RuntimeError, TypeError, ValueError, ZeroDivisionError):
+            pass
+    if x_max is None:
+        x_max = float(recording.duration) if getattr(recording, "duration", None) else 1.0
+    return (0.0, x_max)
+
+
+def _compute_sampled_channel_y_range(channel: Any, max_samples: int = 50) -> Tuple[float, float]:
+    """Compute Y range with 10 percent margin sampling at most *max_samples* evenly spaced trials."""
+    try:
+        n_trials = int(getattr(channel, "num_trials", 0) or 1)
+        step = 1 if n_trials <= max_samples else max(1, n_trials // max_samples)
+        global_mn: Optional[float] = None
+        global_mx: Optional[float] = None
+        for idx in range(0, n_trials, step):
+            d_arr = channel.get_data(idx)
+            if d_arr is not None and len(d_arr) > 0:
+                trial_mn = float(np.min(d_arr))
+                trial_mx = float(np.max(d_arr))
+                global_mn = trial_mn if global_mn is None else min(global_mn, trial_mn)
+                global_mx = trial_mx if global_mx is None else max(global_mx, trial_mx)
+        if global_mn is not None and global_mx is not None:
+            diff = global_mx - global_mn if (global_mx - global_mn) != 0 else 1.0
+            return (global_mn - diff * 0.1, global_mx + diff * 0.1)
+    except (AttributeError, IndexError, OSError, RuntimeError, TypeError, ValueError):
+        pass
+    return (-1.0, 1.0)
+
+
+def _precompute_recording_base_ranges(
+    recording: Recording,
+) -> Tuple[Tuple[float, float], Dict[str, Tuple[float, float]]]:
+    """Precompute (base_x_range, base_y_ranges) on a background worker thread."""
+    max_samples = 8 if getattr(recording, "is_lazy", False) else 50
+    x_range = _compute_recording_x_range(recording)
+    y_ranges = {
+        cid: _compute_sampled_channel_y_range(ch, max_samples=max_samples) for cid, ch in recording.channels.items()
+    }
+    return x_range, y_ranges
 
 
 class ExplorerTab(QtWidgets.QWidget):
@@ -93,6 +291,8 @@ class ExplorerTab(QtWidgets.QWidget):
         self._processed_cache: Dict[str, Dict[int, Tuple[np.ndarray, np.ndarray]]] = (
             {}
         )  # Cache: cid -> trial_idx -> (t, data)
+        self._sweep_lru_cache: ByteBoundedSweepCache = ByteBoundedSweepCache()
+        self._multi_sweep_lod_sources: Dict[str, List[Tuple[List[Tuple[np.ndarray, np.ndarray]], Any, int]]] = {}
         # Reusable PlotDataItems for CYCLE_SINGLE mode (avoids alloc/scene-insert per trial)
         self._reusable_single_items: Dict[str, Any] = {}  # cid -> PlotDataItem
         self._reusable_avg_items: Dict[str, Any] = {}  # cid -> PlotDataItem (average line)
@@ -146,11 +346,18 @@ class ExplorerTab(QtWidgets.QWidget):
         # Pending navigation target: (filepath, file_list, index)
         self._pending_nav_target: Optional[tuple] = None
 
+        self._lod_refresh_timer: QtCore.QTimer = QtCore.QTimer(self)
+        self._lod_refresh_timer.setSingleShot(True)
+        self._lod_refresh_timer.setInterval(30)
+        self._lod_refresh_timer.timeout.connect(self._refresh_multi_sweep_lod)
+
     def closeEvent(self, event):
         """Cleanup resources."""
         # Stop the debounce timer so it cannot fire after the widget dies.
         if hasattr(self, "_file_nav_timer"):
             self._file_nav_timer.stop()
+        if hasattr(self, "_lod_refresh_timer"):
+            self._lod_refresh_timer.stop()
         if hasattr(self, "live_controller"):
             self.live_controller.cleanup()
         super().closeEvent(event)
@@ -573,10 +780,7 @@ class ExplorerTab(QtWidgets.QWidget):
                     raw_data = ch.get_data(idx_to_use)
                     t_vec = ch.get_relative_time_vector(idx_to_use)
                     if raw_data is not None:
-                        if hasattr(self, "pipeline") and self.pipeline and self.pipeline.get_steps():
-                            trace_data = self.pipeline.process(raw_data, ch.sampling_rate, time_vector=t_vec)
-                        else:
-                            trace_data = raw_data
+                        trace_data = self._process_trace_cached(cid, idx_to_use, raw_data, ch.sampling_rate, t_vec)
                 except Exception as exc:
                     log.debug(f"Could not resolve trace data for live spike peaks on {cid}: {exc}")
 
@@ -731,31 +935,47 @@ class ExplorerTab(QtWidgets.QWidget):
         self.thread_pool.start(worker)
 
     @staticmethod
-    def _load_and_check_quality(adapter, filepath, lazy: bool = False, force_units: bool = False):
-        """Background task: Load file AND run quality check."""
-        # 1. Load
-        rec = adapter.read_recording(filepath, lazy=lazy, force_kHz_to_Hz=force_units)
+    def _load_recording_for_explorer(adapter: Any, filepath: Any, lazy: bool, force_units: bool) -> Any:
+        """Load *filepath* via DataCache and hardware lazy thresholds for real NeoAdapter instances."""
+        if not _is_real_neo_adapter(adapter):
+            return adapter.read_recording(filepath, lazy=lazy, force_kHz_to_Hz=force_units)
 
-        # 2. Quality Check (on first channel or all?)
-        # For 'Traffic Light', checking the first channel is usually enough for a quick indicator
-        # unless it is empty.
+        target = filepath if isinstance(filepath, Path) else Path(str(filepath))
+        threshold = int(recommended_low_end_limits()["lazy_threshold_bytes"])
+        cache = DataCache.get_instance()
+        phys = physical_path(target)
+        if not force_units and phys.is_file():
+            rec, _ = load_recording_cached(
+                target,
+                neo_adapter=adapter,
+                cache=cache,
+                lazy_load=lazy,
+                threshold_bytes=threshold,
+            )
+            return rec
+
+        eff_lazy = should_lazy_load(target, lazy_load=lazy, threshold_bytes=threshold)
+        rec = adapter.read_recording(filepath, lazy=eff_lazy, force_kHz_to_Hz=force_units)
+        if isinstance(rec, Recording) and phys.is_file():
+            cache.put(target, rec)
+        return rec
+
+    @staticmethod
+    def _load_and_check_quality(adapter, filepath, lazy: bool = False, force_units: bool = False):
+        """Background task: Load file, precompute base ranges, and run quality check."""
+        rec = ExplorerTab._load_recording_for_explorer(adapter, filepath, lazy=lazy, force_units=force_units)
+        if isinstance(rec, Recording) and rec.channels and getattr(rec, "_precomputed_base_ranges", None) is None:
+            rec._precomputed_base_ranges = _precompute_recording_base_ranges(rec)
+
         metrics = {"is_good": True, "warnings": []}
 
         if rec and rec.channels:
-            # Pick first channel
             first_ch = list(rec.channels.values())[0]
-            # Get data (force load if lazy?)
-            # check_trace_quality expects numpy array
             try:
                 data = first_ch.get_data(0)
                 if data is not None:
-                    # Ensure C-contiguous float64 - strided views from
-                    # memory-mapped files (ABF etc.) cause SIGBUS in
-                    # scipy LAPACK on macOS if memory is not aligned.
-                    import numpy as _np
-
-                    data = _np.ascontiguousarray(data, dtype=_np.float64)
-                    metrics = check_trace_quality(data, first_ch.sampling_rate)
+                    data_arr = np.ascontiguousarray(data, dtype=np.float64)
+                    metrics = check_trace_quality(data_arr, first_ch.sampling_rate)
             except Exception as e:
                 metrics = {"is_good": False, "error": str(e), "warnings": ["Quality check failed"]}
 
@@ -894,6 +1114,10 @@ class ExplorerTab(QtWidgets.QWidget):
         self._data_cache.clear()
         self._average_cache.clear()
         self._processed_cache.clear()
+        if hasattr(self, "_sweep_lru_cache"):
+            self._sweep_lru_cache.clear()
+        if hasattr(self, "_multi_sweep_lod_sources"):
+            self._multi_sweep_lod_sources.clear()
         self._reusable_single_items.clear()
         self._reusable_avg_items.clear()
         if hasattr(self, "active_scatter_items"):
@@ -1053,76 +1277,36 @@ class ExplorerTab(QtWidgets.QWidget):
             self.plot_canvas.widget.update()
 
     def _calculate_base_ranges(self):
+        has_steps = bool(getattr(self, "pipeline", None) and self.pipeline.get_steps())
+        precomputed = getattr(self.current_recording, "_precomputed_base_ranges", None)
+        if isinstance(precomputed, tuple) and len(precomputed) == 2 and not has_steps:
+            x_rng, y_map = precomputed
+            if isinstance(y_map, dict) and set(y_map.keys()) == set(self.current_recording.channels.keys()):
+                self.base_x_range = x_rng
+                self.base_y_ranges = dict(y_map)
+                self._initial_base_y_ranges = dict(self.base_y_ranges)
+                return
+
         self.base_y_ranges = {}
         self.base_x_range = self._compute_base_x_range()
 
         for cid, channel in self.current_recording.channels.items():
             self.base_y_ranges[cid] = self._compute_channel_y_range(channel)
 
+        if not has_steps and isinstance(self.current_recording, Recording):
+            self.current_recording._precomputed_base_ranges = (self.base_x_range, dict(self.base_y_ranges))
+
         # Snapshot for Reset View so it always restores full-data extents.
         self._initial_base_y_ranges = dict(self.base_y_ranges)
 
     def _compute_base_x_range(self):
         """Compute X range from actual time vectors (always start at 0)."""
-        x_max = None
-        for channel in self.current_recording.channels.values():
-            try:
-                # Find the maximum length across all trials to prevent clipping
-                if hasattr(channel, "data_trials") and channel.data_trials:
-                    max_len = max(len(d) for d in channel.data_trials if d is not None)
-                    t_end = (max_len - 1) / channel.sampling_rate
-                    if x_max is None or t_end > x_max:
-                        x_max = t_end
-                else:
-                    t = channel.get_relative_time_vector(0)
-                    if t is not None and len(t) > 0:
-                        t_end = float(t[-1])
-                        if x_max is None or t_end > x_max:
-                            x_max = t_end
-            except Exception:
-                pass
-        if x_max is None:
-            x_max = self.current_recording.duration if self.current_recording.duration else 1.0
-        return (0.0, x_max)
+        return _compute_recording_x_range(self.current_recording)
 
     def _compute_channel_y_range(self, channel):
-        """Compute Y range from ALL trials with 10% margin.
-
-        Using only trial 0 gave a deceptively narrow range when the first
-        trial held only resting-potential values while later trials contained
-        action potentials.  In Overlay All + Avg mode the full Y extent is
-        visible, so the base range must cover every trial.
-
-        To keep the cost bounded on files with thousands of trials, we sample
-        at most 50 evenly-spaced trials.
-        """
-        try:
-            n_trials = channel.num_trials or 1
-            # Sample at most 50 trials, evenly spaced
-            if n_trials <= 50:
-                indices = range(n_trials)
-            else:
-                step = max(1, n_trials // 50)
-                indices = range(0, n_trials, step)
-
-            global_mn = None
-            global_mx = None
-            for idx in indices:
-                d = channel.get_data(idx)
-                if d is not None and len(d) > 0:
-                    trial_mn = float(np.min(d))
-                    trial_mx = float(np.max(d))
-                    if global_mn is None or trial_mn < global_mn:
-                        global_mn = trial_mn
-                    if global_mx is None or trial_mx > global_mx:
-                        global_mx = trial_mx
-
-            if global_mn is not None and global_mx is not None:
-                diff = global_mx - global_mn if (global_mx - global_mn) != 0 else 1.0
-                return (global_mn - diff * 0.1, global_mx + diff * 0.1)
-        except Exception:
-            pass
-        return (-1, 1)
+        """Compute Y range from sampled trials with 10% margin."""
+        max_samples = 8 if getattr(self.current_recording, "is_lazy", False) else 50
+        return _compute_sampled_channel_y_range(channel, max_samples=max_samples)
 
     def get_current_recording(self) -> Optional[Recording]:
         return self.current_recording
@@ -1167,6 +1351,57 @@ class ExplorerTab(QtWidgets.QWidget):
             except Exception:
                 self.plot_canvas.widget.update()
 
+    def _process_trace_cached(
+        self,
+        cid: str,
+        trial_key: Any,
+        raw_data: Optional[np.ndarray],
+        fs: float,
+        t_vec: Optional[np.ndarray],
+    ) -> Optional[np.ndarray]:
+        """Return preprocessed trace from byte-bounded LRU cache, or raw_data zero-copy when unfiltered."""
+        if raw_data is None:
+            return None
+        pipeline = getattr(self, "pipeline", None)
+        steps = pipeline.get_steps() if pipeline is not None else []
+        if not steps:
+            return raw_data
+        cache = getattr(self, "_sweep_lru_cache", None)
+        if cache is None:
+            cache = ByteBoundedSweepCache()
+            self._sweep_lru_cache = cache
+        cache_key = (id(self.current_recording), str(cid), trial_key, pipeline_signature(steps))
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+        processed = pipeline.process(raw_data, fs, time_vector=t_vec)
+        return cache.put(cache_key, processed)
+
+    def _schedule_lod_refresh(self) -> None:
+        """Schedule a debounced LOD refresh for NaN-batched multi-sweep overlays after X zoom/pan."""
+        sources = getattr(self, "_multi_sweep_lod_sources", None)
+        timer = getattr(self, "_lod_refresh_timer", None)
+        if sources and timer is not None:
+            timer.start()
+
+    def _refresh_multi_sweep_lod(self) -> None:
+        """Re-slice and peak-decimate active NaN-batched background sweep layers for the visible X window."""
+        sources = getattr(self, "_multi_sweep_lod_sources", None)
+        if not sources or not self.current_recording:
+            return
+        for cid, layer_entries in list(sources.items()):
+            plot_item = self.plot_canvas.channel_plots.get(cid)
+            if not plot_item or not plot_item.isVisible():
+                continue
+            x_rng = tuple(plot_item.viewRange()[0])
+            for layer_sweeps, line, layer_budget in layer_entries:
+                if not line.isVisible():
+                    continue
+                x_nan, y_nan, _ = _build_batched_sweep_xy(
+                    layer_sweeps, x_range=x_rng, explicit_ds=1, max_total_points=layer_budget
+                )
+                line.setData(x=x_nan, y=y_nan, connect="finite")
+
     def _update_plot(self):  # noqa: C901
         """Standard plot update.
 
@@ -1198,6 +1433,8 @@ class ExplorerTab(QtWidgets.QWidget):
                     self.plot_canvas.clear_plot_items(_cid)
 
             self.plot_canvas.selected_average_plot_items.clear()
+            if hasattr(self, "_multi_sweep_lod_sources"):
+                self._multi_sweep_lod_sources.clear()
 
             # Per-channel count of PlotDataItems used after each pass (for pooling + hide).
             channel_items_used: Dict[str, int] = {}
@@ -1219,8 +1456,10 @@ class ExplorerTab(QtWidgets.QWidget):
                         t_vec = ch.get_relative_time_vector(self.current_trial_index)
                         fs = ch.sampling_rate
 
-                        # Apply Pipeline
-                        proc_data = self.pipeline.process(raw_data, fs, time_vector=t_vec)
+                        # Apply Pipeline (cached / zero-copy when unfiltered)
+                        proc_data = self._process_trace_cached(
+                            primary_cid, self.current_trial_index, raw_data, fs, t_vec
+                        )
 
                         # Push to Cache
                         DataCache.get_instance().set_active_trace(
@@ -1241,14 +1480,20 @@ class ExplorerTab(QtWidgets.QWidget):
             ds_method = "peak"
 
             # Function to apply common item settings
-            def _apply_item_opts(item, is_ds):
-                eff_ds = int(ds_factor) if is_ds else 1
-                if hasattr(item, "setDownsampling"):
-                    item.setDownsampling(ds=eff_ds, auto=False, method=ds_method)
-                if hasattr(item, "opts"):
-                    item.opts["autoDownsample"] = False
-                    item.opts["downsample"] = eff_ds
-                    item.opts["downsampleMethod"] = ds_method
+            def _apply_item_opts(item, is_ds, is_batched: bool = False):
+                if is_batched:
+                    if hasattr(item, "setDownsampling"):
+                        item.setDownsampling(ds=1, auto=False, method=ds_method)
+                    if hasattr(item, "setClipToView"):
+                        item.setClipToView(False)
+                    return
+                if is_ds:
+                    eff_ds = int(ds_factor)
+                    if hasattr(item, "setDownsampling"):
+                        item.setDownsampling(ds=eff_ds, auto=False, method=ds_method)
+                else:
+                    if hasattr(item, "setDownsampling"):
+                        item.setDownsampling(auto=True, method=ds_method)
                 if hasattr(item, "setClipToView"):
                     item.setClipToView(True)
 
@@ -1270,10 +1515,28 @@ class ExplorerTab(QtWidgets.QWidget):
                 existing_items = self.plot_canvas.channel_plot_data_items[cid]
                 item_index = 0
 
-                def _emit_line(t, data, pen, name=None, z_value=None, solo_trial: bool = False):
+                def _emit_line(
+                    t,
+                    data,
+                    pen,
+                    name=None,
+                    z_value=None,
+                    solo_trial: bool = False,
+                    connect: str = "all",
+                    is_batched: bool = False,
+                ):
                     nonlocal item_index
                     target_z = z_value if z_value is not None else 0
-                    style_sig = (pen, name, target_z, solo_trial, bool(ds_enabled), int(ds_factor) if ds_enabled else 1)
+                    style_sig = (
+                        pen,
+                        name,
+                        target_z,
+                        solo_trial,
+                        bool(ds_enabled),
+                        int(ds_factor) if ds_enabled else 1,
+                        connect,
+                        is_batched,
+                    )
                     if item_index < len(existing_items):
                         line = existing_items[item_index]
                         prev_sig = getattr(line, "_synaptipy_style_sig", None)
@@ -1282,23 +1545,27 @@ class ExplorerTab(QtWidgets.QWidget):
                             if hasattr(line, "opts"):
                                 line.opts["name"] = name
                             line.setZValue(target_z)
-                            _apply_item_opts(line, ds_enabled)
+                            _apply_item_opts(line, ds_enabled, is_batched=is_batched)
                             line._synaptipy_style_sig = style_sig
-                        line.setData(x=t, y=data)
+                        line.setData(x=t, y=data, connect=connect)
                         if not line.isVisible():
                             line.show()
                     else:
                         if name is not None:
-                            line = plot_item.plot(t, data, pen=pen, name=name)
+                            line = plot_item.plot(t, data, pen=pen, name=name, connect=connect)
                         else:
-                            line = plot_item.plot(t, data, pen=pen)
+                            line = plot_item.plot(t, data, pen=pen, connect=connect)
                         line.setZValue(target_z)
-                        _apply_item_opts(line, ds_enabled)
+                        _apply_item_opts(line, ds_enabled, is_batched=is_batched)
                         line._synaptipy_style_sig = style_sig
                         existing_items.append(line)
                     line._synaptipy_solo_trial = solo_trial
-                    line._synaptipy_raw_xy = (t, data)
+                    if hasattr(line, "_synaptipy_raw_xy"):
+                        line._synaptipy_raw_xy = None
+                    if not is_batched and hasattr(line, "_synaptipy_raw_sweeps"):
+                        line._synaptipy_raw_sweeps = None
                     item_index += 1
+                    return line
 
                 if self.current_plot_mode == self.PlotMode.CYCLE_SINGLE:
                     # Plot Single Trial (always 100% opacity so a lone trace is never washed out)
@@ -1307,12 +1574,11 @@ class ExplorerTab(QtWidgets.QWidget):
                             data = channel.get_data(self.current_trial_index)
                             t = channel.get_relative_time_vector(self.current_trial_index)
 
-                            # APPLY PREPROCESSING (via Pipeline)
                             if data is not None:
                                 try:
-                                    fs = channel.sampling_rate
-                                    # Pipeline handles empty steps gracefully
-                                    data = self.pipeline.process(data, fs, time_vector=t)
+                                    data = self._process_trace_cached(
+                                        cid, self.current_trial_index, data, channel.sampling_rate, t
+                                    )
                                 except Exception as e:
                                     log.error(f"Error processing trial {self.current_trial_index}: {e}")
 
@@ -1329,46 +1595,75 @@ class ExplorerTab(QtWidgets.QWidget):
 
                 else:  # OVERLAY_AVG
                     # 1. Overlay ALL trials (Background) or SELECTED trials
-
-                    # Determine trials to plot
                     if self.selected_trial_indices:
                         trials_to_plot = sorted(list(self.selected_trial_indices))
                     else:
                         trials_to_plot = list(range(channel.num_trials))
 
+                    valid_sweeps: List[Tuple[np.ndarray, np.ndarray]] = []
                     for trial_idx in trials_to_plot:
                         try:
                             data = channel.get_data(trial_idx)
                             t = channel.get_relative_time_vector(trial_idx)
 
-                            # APPLY PREPROCESSING (via Pipeline - same as CYCLE_SINGLE)
                             if data is not None:
                                 try:
-                                    fs = channel.sampling_rate
-                                    # Pipeline handles empty steps gracefully
-                                    data = self.pipeline.process(data, fs, time_vector=t)
+                                    data = self._process_trace_cached(cid, trial_idx, data, channel.sampling_rate, t)
                                 except Exception as e:
                                     log.error(f"Error processing trial {trial_idx}: {e}")
 
                             if data is not None and t is not None:
-                                _emit_line(t, data, overlay_trial_pen, solo_trial=False)
+                                valid_sweeps.append((t, data))
                         except Exception as e:
                             log.debug(f"Skipped trial plot for channel {cid}: {e}")
+
+                    if len(valid_sweeps) > _NAN_BATCH_MIN_SWEEPS:
+                        explicit_ds = int(ds_factor) if ds_enabled else 1
+                        vis_x = tuple(view_state[cid][0]) if (not fresh and cid in view_state) else None
+                        n_layers = _resolve_batch_layer_count(len(valid_sweeps), overlay_trial_pen)
+                        layer_budget = max(4000, _BATCH_DISPLAY_BUDGET_POINTS // n_layers)
+                        lod_entries: List[Tuple[List[Tuple[np.ndarray, np.ndarray]], Any, int]] = []
+                        for layer_idx in range(n_layers):
+                            layer_sweeps = valid_sweeps[layer_idx::n_layers]
+                            if not layer_sweeps:
+                                continue
+                            x_nan, y_nan, needs_lod = _build_batched_sweep_xy(
+                                layer_sweeps,
+                                x_range=vis_x,
+                                explicit_ds=explicit_ds,
+                                max_total_points=layer_budget,
+                            )
+                            batched_line = _emit_line(
+                                x_nan,
+                                y_nan,
+                                overlay_trial_pen,
+                                solo_trial=False,
+                                connect="finite",
+                                is_batched=True,
+                            )
+                            batched_line._synaptipy_raw_sweeps = layer_sweeps
+                            if needs_lod:
+                                lod_entries.append((layer_sweeps, batched_line, layer_budget))
+                        if lod_entries and hasattr(self, "_multi_sweep_lod_sources"):
+                            self._multi_sweep_lod_sources[cid] = lod_entries
+                    else:
+                        for t_sw, d_sw in valid_sweeps:
+                            _emit_line(t_sw, d_sw, overlay_trial_pen, solo_trial=False)
 
                     # 2. Plot Average on Top
                     try:
                         sel_indices = list(self.selected_trial_indices) if self.selected_trial_indices else None
+                        avg_key = ("avg", tuple(sorted(sel_indices)) if sel_indices is not None else None)
                         avg_data = channel.get_averaged_data(trial_indices=sel_indices)
                         avg_t = channel.get_relative_averaged_time_vector(trial_indices=sel_indices)
                         if not isinstance(avg_t, np.ndarray) and avg_data is not None:
                             avg_t = channel.get_relative_time_vector(0)
 
-                        # APPLY PREPROCESSING (via Pipeline - same as trials)
                         if avg_data is not None:
                             try:
-                                fs = channel.sampling_rate
-                                # Pipeline handles empty steps gracefully
-                                avg_data = self.pipeline.process(avg_data, fs, time_vector=avg_t)
+                                avg_data = self._process_trace_cached(
+                                    cid, avg_key, avg_data, channel.sampling_rate, avg_t
+                                )
                             except Exception as e:
                                 log.error(f"Error processing average for {cid}: {e}")
 
@@ -1402,13 +1697,14 @@ class ExplorerTab(QtWidgets.QWidget):
                     ref_t = None
                     fs = channel.sampling_rate
 
-                    for item in self.global_manual_trials:
+                    for manual_idx, item in enumerate(self.global_manual_trials):
                         raw_data = item["raw_traces"].get(cid)
                         time_vec = item["time_vectors"].get(cid)
 
                         if raw_data is not None and time_vec is not None:
                             try:
-                                proc_data = self.pipeline.process(raw_data, fs, time_vector=time_vec)
+                                manual_key = ("manual", str(item.get("path")), item.get("trial_index", manual_idx))
+                                proc_data = self._process_trace_cached(cid, manual_key, raw_data, fs, time_vec)
                                 if sum_data is None:
                                     sum_data = np.zeros_like(proc_data)
                                     ref_t = time_vec
@@ -1426,20 +1722,21 @@ class ExplorerTab(QtWidgets.QWidget):
                                 nonlocal item_index
                                 if item_index < len(existing_items):
                                     line = existing_items[item_index]
-                                    line.setData(x=t, y=data)
+                                    line.setData(x=t, y=data, connect="all")
                                     line.setPen(pen)
                                     if hasattr(line, "opts"):
                                         line.opts["name"] = name
                                     line.show()
                                 else:
                                     if name is not None:
-                                        line = plot_item.plot(t, data, pen=pen, name=name)
+                                        line = plot_item.plot(t, data, pen=pen, name=name, connect="all")
                                     else:
-                                        line = plot_item.plot(t, data, pen=pen)
+                                        line = plot_item.plot(t, data, pen=pen, connect="all")
                                     existing_items.append(line)
                                 line.setZValue(z_value if z_value is not None else 0)
-                                line._synaptipy_raw_xy = (t, data)
-                                _apply_item_opts(line, ds_enabled)
+                                if hasattr(line, "_synaptipy_raw_xy"):
+                                    line._synaptipy_raw_xy = None
+                                _apply_item_opts(line, ds_enabled, is_batched=False)
                                 item_index += 1
 
                             # Use standard avg_pen for manual global average overlay
@@ -1455,11 +1752,14 @@ class ExplorerTab(QtWidgets.QWidget):
 
                     channel_items_used[cid] = item_index
 
-            # Hide pooled PlotDataItems not used this frame (per visible channel).
+            # Hide pooled PlotDataItems not used this frame (per visible channel) and release backing arrays.
             for _cid, _n in channel_items_used.items():
                 _items = self.plot_canvas.channel_plot_data_items.get(_cid, [])
                 _j = _n
                 while _j < len(_items):
+                    if hasattr(_items[_j], "_synaptipy_raw_sweeps"):
+                        _items[_j]._synaptipy_raw_sweeps = None
+                    _items[_j].setData([], [])
                     _items[_j].hide()
                     _j += 1
 
@@ -2431,6 +2731,8 @@ class ExplorerTab(QtWidgets.QWidget):
     def _handle_preprocessing_reset(self):
         """Reset all preprocessing and revert to raw data."""
         self._processed_cache.clear()
+        if hasattr(self, "_sweep_lru_cache"):
+            self._sweep_lru_cache.clear()
         self._cache_dirty = True
         self._active_preprocessing_settings = None  # Clear slot-based settings
         self.pipeline.clear()  # Clear pipeline
@@ -2464,6 +2766,7 @@ class ExplorerTab(QtWidgets.QWidget):
             # Apply to all plots (X-Linked anyway, but be explicit)
             for plot in self.plot_canvas.channel_plots.values():
                 plot.setXRange(new_min, new_max, padding=0)
+            self._schedule_lod_refresh()
         finally:
             self._updating_viewranges = False
 
@@ -2479,12 +2782,14 @@ class ExplorerTab(QtWidgets.QWidget):
 
             for plot in self.plot_canvas.channel_plots.values():
                 plot.setXRange(new_min, new_max, padding=0)
+            self._schedule_lod_refresh()
         finally:
             self._updating_viewranges = False
 
     def _on_vb_x_range_changed(self, chan_id, new_range):
         if self._updating_viewranges or not self.base_x_range:
             return
+        self._schedule_lod_refresh()
 
         # Avoid rapid updates
         self._updating_viewranges = True

@@ -36,6 +36,7 @@ from synaptipy.core.data_model import Recording
 from synaptipy.core.processing_pipeline import SignalProcessingPipeline
 from synaptipy.infrastructure.file_readers import NeoAdapter
 from synaptipy.shared.cursor_manager import CursorToolManager
+from synaptipy.shared.data_cache import ByteBoundedSweepCache, pipeline_signature
 from synaptipy.shared.error_handling import AnalysisNotConfigured
 from synaptipy.shared.plot_customization import get_average_pen, get_plot_customization_signals, get_single_trial_pen
 from synaptipy.shared.plot_exporter import PlotExporter
@@ -50,6 +51,172 @@ log = logging.getLogger(__name__)
 def _normalize_preprocessing_slots(settings: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     """Return a deep-copied slot-based preprocessing dict with 'none' entries stripped, or None if empty."""
     return normalize_preprocessing_slots(settings)
+
+
+_NAN_BATCH_MIN_SWEEPS: int = 8
+_NAN_BATCH_MAX_LAYERS: int = 6
+_BATCH_DISPLAY_BUDGET_POINTS: int = 180_000
+_BASE_SWEEP_CACHE: ByteBoundedSweepCache = ByteBoundedSweepCache()
+
+
+def _readonly_view(arr: np.ndarray) -> np.ndarray:
+    """Return a non-writable NumPy view of *arr* without copying underlying buffer memory."""
+    view = np.asarray(arr).view()
+    view.setflags(write=False)
+    return view
+
+
+def _resolve_base_batch_layer_count(n_sweeps: int, pen: Any) -> int:
+    """Return interleaved NaN-batch layer count (1 when opaque, up to 6 when translucent to preserve density)."""
+    if n_sweeps <= 1:
+        return 1
+    try:
+        qpen = pen if hasattr(pen, "color") else pg.mkPen(pen)
+        alpha = int(qpen.color().alpha())
+    except (AttributeError, TypeError, ValueError):
+        alpha = 255
+    if alpha >= 255:
+        return 1
+    return min(_NAN_BATCH_MAX_LAYERS, max(2, (n_sweeps + 2) // 3))
+
+
+def _configure_fast_curve(curve: Any, is_batched: bool = False) -> None:
+    """Configure view clipping and peak downsampling on monotonic curves; disable bisect clipping on NaN batches."""
+    if is_batched:
+        if hasattr(curve, "setDownsampling"):
+            curve.setDownsampling(ds=1, auto=False, method="peak")
+        if hasattr(curve, "setClipToView"):
+            curve.setClipToView(False)
+        return
+    if hasattr(curve, "setDownsampling"):
+        curve.setDownsampling(auto=True, method="peak")
+    if hasattr(curve, "setClipToView"):
+        curve.setClipToView(True)
+
+
+def _peak_decimate_base_xy(t_arr: np.ndarray, y_arr: np.ndarray, ds: int) -> Tuple[np.ndarray, np.ndarray]:
+    """Return chronologically ordered (x_out, y_out) min-max envelope decimated by factor *ds*."""
+    seg_len = min(len(t_arr), len(y_arr))
+    n = seg_len // ds
+    if ds <= 1 or n <= 1:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    main_len = n * ds
+    y_blocks = y_arr[:main_len].reshape(n, ds)
+    offsets = np.arange(n, dtype=np.intp) * ds
+    idx_min = offsets + np.argmin(y_blocks, axis=1)
+    idx_max = offsets + np.argmax(y_blocks, axis=1)
+    first = np.minimum(idx_min, idx_max)
+    second = np.maximum(idx_min, idx_max)
+    has_rem = main_len < seg_len
+    picks = np.empty(n * 2 + 2 + (2 if has_rem else 0), dtype=np.intp)
+    picks[0] = 0
+    picks[1 : 1 + n * 2 : 2] = first
+    picks[2 : 1 + n * 2 : 2] = second
+    pos = 1 + n * 2
+    if has_rem:
+        rem = y_arr[main_len:seg_len]
+        r_min = main_len + int(np.argmin(rem))
+        r_max = main_len + int(np.argmax(rem))
+        picks[pos] = min(r_min, r_max)
+        picks[pos + 1] = max(r_min, r_max)
+        pos += 2
+    picks[pos] = seg_len - 1
+    keep = np.ones(pos + 1, dtype=bool)
+    keep[1:] = picks[1 : pos + 1] != picks[:pos]
+    chosen = picks[: pos + 1][keep]
+    return t_arr[chosen], y_arr[chosen]
+
+
+def _slice_base_sweep_to_x_range(
+    t_arr: np.ndarray,
+    y_arr: np.ndarray,
+    x_range: Optional[Tuple[float, float]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Slice a monotonic (t_arr, y_arr) sweep to *x_range* with a 1-sample boundary margin."""
+    seg_len = min(len(t_arr), len(y_arr))
+    if x_range is None or seg_len <= 2:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    x_left, x_right = float(x_range[0]), float(x_range[1])
+    if x_left >= x_right:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    t_view = t_arr[:seg_len]
+    i0 = max(0, int(np.searchsorted(t_view, x_left, side="left")) - 1)
+    i1 = min(seg_len, int(np.searchsorted(t_view, x_right, side="right")) + 1)
+    if i1 <= i0:
+        return t_view[:0], y_arr[:0]
+    return t_view[i0:i1], y_arr[i0:i1]
+
+
+def _concat_ragged_base_xy(sweeps: List[Tuple[np.ndarray, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate variable-length (t, y) sweeps with NaN separators."""
+    lengths = [min(len(t), len(y)) for t, y in sweeps]
+    total = sum(lengths) + max(0, len(sweeps) - 1)
+    if total <= 0:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    x_out = np.full(total, np.nan, dtype=np.float64)
+    y_out = np.full(total, np.nan, dtype=np.float64)
+    pos = 0
+    for (t_arr, y_arr), seg_len in zip(sweeps, lengths):
+        if seg_len > 0:
+            x_out[pos : pos + seg_len] = t_arr[:seg_len]
+            y_out[pos : pos + seg_len] = y_arr[:seg_len]
+        pos += seg_len + 1
+    return x_out, y_out
+
+
+def _concat_nan_base_xy(sweeps: List[Tuple[np.ndarray, np.ndarray]]) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate (t, y) sweeps into single NaN-separated 1D arrays for connect='finite' rendering."""
+    if not sweeps:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    first_len = min(len(sweeps[0][0]), len(sweeps[0][1]))
+    if first_len <= 0 or any(len(t) != first_len or len(y) != first_len for t, y in sweeps):
+        return _concat_ragged_base_xy(sweeps)
+    n_sweeps = len(sweeps)
+    x_buf = np.empty((n_sweeps, first_len + 1), dtype=np.float64)
+    y_buf = np.empty((n_sweeps, first_len + 1), dtype=np.float64)
+    x_buf[:, -1] = np.nan
+    y_buf[:, -1] = np.nan
+    for idx, (t_arr, y_arr) in enumerate(sweeps):
+        x_buf[idx, :first_len] = t_arr
+        y_buf[idx, :first_len] = y_arr
+    return x_buf.ravel()[:-1], y_buf.ravel()[:-1]
+
+
+def _prepare_batched_base_xy(
+    sweeps: List[Tuple[np.ndarray, np.ndarray]],
+    x_range: Optional[Tuple[float, float]] = None,
+    max_total_points: int = _BATCH_DISPLAY_BUDGET_POINTS,
+) -> Tuple[np.ndarray, np.ndarray, bool]:
+    """Slice *sweeps* to *x_range*, peak-decimate per sweep when exceeding budget, and NaN-concatenate."""
+    sliced = [_slice_base_sweep_to_x_range(t_arr, y_arr, x_range) for t_arr, y_arr in sweeps]
+    non_empty = [(t_s, y_s) for t_s, y_s in sliced if len(y_s) > 0]
+    if not non_empty:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64), bool(x_range is not None)
+    raw_total = sum(min(len(t_arr), len(y_arr)) for t_arr, y_arr in sweeps)
+    visible_total = sum(len(y_s) for _, y_s in non_empty)
+    if visible_total > max_total_points:
+        ds = max(2, visible_total // max(1, max_total_points // 2))
+        prepared = [_peak_decimate_base_xy(t_s, y_s, ds) for t_s, y_s in non_empty]
+    else:
+        prepared = non_empty
+    x_nan, y_nan = _concat_nan_base_xy(prepared)
+    return x_nan, y_nan, raw_total > max_total_points
+
+
+def _has_usable_in_memory_recording(recording_ref: Any, item_type: Any) -> bool:
+    """Return True when *recording_ref* can be emitted directly without re-reading disk."""
+    if recording_ref is None:
+        return False
+    if item_type == "MultifileAverage":
+        return True
+    if not isinstance(recording_ref, Recording) or not recording_ref.channels:
+        return False
+    if getattr(recording_ref, "_closed", False):
+        return False
+    return any(
+        int(getattr(ch, "num_trials", 0) or len(getattr(ch, "data_trials", []) or [])) > 0
+        for ch in recording_ref.channels.values()
+    )
 
 
 # Custom metaclass to resolve Qt/ABC metaclass conflict
@@ -164,6 +331,12 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         self._analysis_debounce_timer = QtCore.QTimer(self)
         self._analysis_debounce_timer.setSingleShot(True)
         self._analysis_debounce_timer.timeout.connect(self._trigger_analysis)
+
+        self._base_lod_sources: List[Tuple[List[Tuple[np.ndarray, np.ndarray]], Any, int]] = []
+        self._base_lod_timer: QtCore.QTimer = QtCore.QTimer(self)
+        self._base_lod_timer.setSingleShot(True)
+        self._base_lod_timer.setInterval(30)
+        self._base_lod_timer.timeout.connect(self._refresh_base_multi_sweep_lod)
 
         # --- PHASE 2: Threading (delegated to DataLoaderService) ---
         self._data_loader = DataLoaderService(neo_adapter, parent=self)
@@ -942,29 +1115,18 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                     num_trials = getattr(channel, "num_trials", 0)
                     indices_to_plot = list(range(num_trials))
 
-                # Plot each trial with preprocessing
-                for trial_idx in indices_to_plot:
-                    try:
-                        trial_data = channel.get_data(trial_idx)
-                        trial_time = channel.get_relative_time_vector(trial_idx)
-
-                        if trial_data is not None and trial_time is not None:
-                            if self._active_preprocessing_settings and self.pipeline:
-                                processed_trial = self.pipeline.process(
-                                    trial_data, fs, trial_time, trial_index=trial_idx
-                                )
-                                if processed_trial is not None:
-                                    trial_data = processed_trial
-                            self.plot_widget.plot(trial_time, trial_data, pen=trial_pen)
-                    except (ValueError, IndexError) as e:
-                        log.debug(f"Could not plot trial {trial_idx}: {e}")
+                # Plot each trial with cached preprocessing and NaN batching for large sweep counts
+                bg_sweeps = self._collect_channel_trial_sweeps(channel, chan_id, indices_to_plot, fs)
+                self._render_trial_sweep_items(bg_sweeps, trial_pen, tag_unindexed=False)
 
             # Plot average on top
-            self.plot_widget.plot(raw_time, processed_data, pen=avg_pen)
+            avg_curve = self.plot_widget.plot(raw_time, processed_data, pen=avg_pen)
+            _configure_fast_curve(avg_curve, is_batched=False)
         else:
             # Single trial - always plot at 100% opacity so lone trace is clearly visible
             solo_curve = self.plot_widget.plot(raw_time, processed_data, pen=solo_trial_pen)
             solo_curve._synaptipy_solo_trial = True
+            _configure_fast_curve(solo_curve, is_batched=False)
 
         # Restore labels
         self.plot_widget.setLabel("bottom", "Time", units="s")
@@ -1138,6 +1300,9 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         self.plot_widget.showGrid(x=True, y=True, alpha=0.3)
         self.plot_widget.setLabel("left", "Amplitude")
         self.plot_widget.setLabel("bottom", "Time", units="s")
+        vb = self.plot_widget.getViewBox()
+        if vb is not None and hasattr(vb, "sigXRangeChanged"):
+            vb.sigXRangeChanged.connect(self._on_base_x_range_changed)
 
         # Analysis region (LinearRegionItem for windowed analysis)
         from synaptipy.shared.plot_customization import get_selection_window_brush, get_selection_window_pen
@@ -1450,10 +1615,11 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         item_path = selected_item.get("path")
         item_type = selected_item.get("target_type")
         recording_ref = selected_item.get("recording_ref")
-        if recording_ref is not None and item_type == "MultifileAverage":
+        if _has_usable_in_memory_recording(recording_ref, item_type):
             log.debug(
-                "%s: Using in-memory recording_ref for MultifileAverage item.",
+                "%s: Using in-memory recording_ref for %s item.",
                 self.__class__.__name__,
+                item_type,
             )
             try:
                 self._data_loader.load_recording_direct(recording_ref, token=req_seq)
@@ -2353,6 +2519,128 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                         log.debug(f"{self.__class__.__name__}: Auto-selected trial {trial_index} from analysis item")
                         break
 
+    def _process_trial_cached(
+        self,
+        chan_id: Any,
+        trial_idx: int,
+        trial_data: np.ndarray,
+        sampling_rate: float,
+        trial_time: np.ndarray,
+    ) -> np.ndarray:
+        """Process a background trial through the active pipeline using a byte-bounded LRU cache."""
+        if not self._active_preprocessing_settings or not self.pipeline:
+            return trial_data
+        steps = self.pipeline.get_steps()
+        if not steps:
+            return trial_data
+        cache_key = (id(self._selected_item_recording), str(chan_id), int(trial_idx), pipeline_signature(steps))
+        cached = _BASE_SWEEP_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        processed = self.pipeline.process(trial_data, sampling_rate, trial_time, trial_index=trial_idx)
+        if processed is None:
+            return trial_data
+        return _BASE_SWEEP_CACHE.put(cache_key, processed)
+
+    def _collect_channel_trial_sweeps(
+        self,
+        channel: Any,
+        chan_id: Any,
+        indices_to_plot: List[int],
+        sampling_rate: float,
+    ) -> List[Tuple[Optional[int], np.ndarray, np.ndarray]]:
+        """Collect ``(trial_idx, time, data)`` tuples for *indices_to_plot* with cached preprocessing."""
+        collected: List[Tuple[Optional[int], np.ndarray, np.ndarray]] = []
+        for trial_idx in indices_to_plot:
+            try:
+                trial_data = channel.get_data(trial_idx)
+                trial_time = channel.get_relative_time_vector(trial_idx)
+                if trial_data is not None and trial_time is not None:
+                    proc = self._process_trial_cached(chan_id, trial_idx, trial_data, sampling_rate, trial_time)
+                    collected.append((trial_idx, trial_time, proc))
+            except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
+                log.debug("Could not plot trial %s: %s", trial_idx, exc)
+        return collected
+
+    @staticmethod
+    def _compute_sweeps_y_bounds(
+        sweeps: List[Tuple[Optional[int], np.ndarray, np.ndarray]],
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Compute finite ``(y_min, y_max)`` bounds across a list of ``(idx, t, y)`` sweep tuples."""
+        y_min: Optional[float] = None
+        y_max: Optional[float] = None
+        for _, _, d_arr in sweeps:
+            if len(d_arr) == 0:
+                continue
+            cur_min = float(np.nanmin(d_arr))
+            cur_max = float(np.nanmax(d_arr))
+            if np.isfinite(cur_min):
+                y_min = cur_min if y_min is None else min(y_min, cur_min)
+            if np.isfinite(cur_max):
+                y_max = cur_max if y_max is None else max(y_max, cur_max)
+        return y_min, y_max
+
+    def _on_base_x_range_changed(self, *_args: Any) -> None:
+        """Schedule a debounced LOD refresh for NaN-batched background sweeps when X zoom/pan changes."""
+        if getattr(self, "_base_lod_sources", None) and getattr(self, "_base_lod_timer", None) is not None:
+            self._base_lod_timer.start()
+
+    def _refresh_base_multi_sweep_lod(self) -> None:
+        """Re-slice and peak-decimate batched background sweep layers in Analyser tabs for the visible X range."""
+        sources = getattr(self, "_base_lod_sources", None)
+        if not sources or not self.plot_widget:
+            return
+        x_rng = tuple(self.plot_widget.viewRange()[0])
+        for layer_sweeps, curve, layer_budget in list(sources):
+            if hasattr(curve, "isVisible") and not curve.isVisible():
+                continue
+            x_nan, y_nan, _ = _prepare_batched_base_xy(layer_sweeps, x_range=x_rng, max_total_points=layer_budget)
+            curve.setData(x=x_nan, y=y_nan, connect="finite")
+
+    def _render_trial_sweep_items(
+        self,
+        sweeps: List[Tuple[Optional[int], np.ndarray, np.ndarray]],
+        trial_pen: Any,
+        tag_unindexed: bool = False,
+        x_range: Optional[Tuple[float, float]] = None,
+    ) -> Tuple[Optional[float], Optional[float]]:
+        """Plot *sweeps* individually when <= 8 or as interleaved NaN-batched layers when > 8 sweeps."""
+        if not sweeps:
+            return None, None
+        y_min, y_max = self._compute_sweeps_y_bounds(sweeps)
+
+        if len(sweeps) > _NAN_BATCH_MIN_SWEEPS:
+            n_layers = _resolve_base_batch_layer_count(len(sweeps), trial_pen)
+            layer_budget = max(4000, _BATCH_DISPLAY_BUDGET_POINTS // n_layers)
+            for layer_idx in range(n_layers):
+                layer_entries = sweeps[layer_idx::n_layers]
+                if not layer_entries:
+                    continue
+                layer_xy = [(t_arr, d_arr) for _, t_arr, d_arr in layer_entries]
+                x_nan, y_nan, needs_lod = _prepare_batched_base_xy(
+                    layer_xy, x_range=x_range, max_total_points=layer_budget
+                )
+                curve = self.plot_widget.plot(x_nan, y_nan, pen=trial_pen, connect="finite")
+                _configure_fast_curve(curve, is_batched=True)
+                curve._synaptipy_raw_sweeps = layer_xy
+                indexed = [idx for idx, _, _ in layer_entries if idx is not None]
+                if indexed or tag_unindexed:
+                    curve.curve_type = "trial_trace"
+                    curve.trial_indices = indexed
+                if needs_lod and hasattr(self, "_base_lod_sources"):
+                    self._base_lod_sources.append((layer_xy, curve, layer_budget))
+            return y_min, y_max
+
+        for t_idx, t_arr, d_arr in sweeps:
+            curve = self.plot_widget.plot(t_arr, d_arr, pen=trial_pen)
+            _configure_fast_curve(curve, is_batched=False)
+            if t_idx is not None:
+                curve.trial_index = t_idx
+                curve.curve_type = "trial_trace"
+            elif tag_unindexed:
+                curve.curve_type = "trial_trace"
+        return y_min, y_max
+
     @QtCore.Slot()
     def _plot_selected_data(self):  # noqa: C901
         """
@@ -2429,6 +2717,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             # 1. Clear plot and any stale cursors/results for previous trace
             if self.cursor_manager:
                 self.cursor_manager.clear()
+            if hasattr(self, "_base_lod_sources"):
+                self._base_lod_sources.clear()
             self.plot_widget.clear()
 
             # 2. Get Plot Data via Manager
@@ -2455,11 +2745,15 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                 if plot_package.data_source == "average" and getattr(self, "_filtered_indices", None)
                 else []
             )
-            for idx_pos, ctx_trace in enumerate(plot_package.context_traces):
-                ctx_curve = self.plot_widget.plot(ctx_trace.time, ctx_trace.data, pen=trial_pen)
-                if idx_pos < len(ctx_indices):
-                    ctx_curve.trial_index = ctx_indices[idx_pos]
-                    ctx_curve.curve_type = "trial_trace"
+            ctx_sweeps: List[Tuple[Optional[int], np.ndarray, np.ndarray]] = [
+                (ctx_indices[idx_pos] if idx_pos < len(ctx_indices) else None, ctx_trace.time, ctx_trace.data)
+                for idx_pos, ctx_trace in enumerate(plot_package.context_traces)
+                if ctx_trace.time is not None and ctx_trace.data is not None
+            ]
+            vis_x_range = tuple(view_state[0]) if (should_preserve_view and view_state) else None
+            ctx_y_min, ctx_y_max = self._render_trial_sweep_items(ctx_sweeps, trial_pen, x_range=vis_x_range)
+            bg_y_min: Optional[float] = None
+            bg_y_max: Optional[float] = None
 
             # 4. Plot Main Trace
             # When average is selected, plot all trials underneath with transparency
@@ -2476,51 +2770,29 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                         # (This is the standard behavior: show population behind average)
                         channel = self._selected_item_recording.channels.get(chan_id)
                         if channel:
-                            # Try multiple ways to get trial count
                             num_trials = getattr(channel, "num_trials", 0)
                             if num_trials == 0:
-                                # Fallback: check data_trials length
                                 num_trials = len(getattr(channel, "data_trials", []))
                             if num_trials == 0:
-                                # Fallback: check trial_count
                                 num_trials = getattr(channel, "trial_count", 0)
                             indices_to_plot = list(range(num_trials))
                             log.debug(f"[TRIAL-OVERLAY] No filter, using all {num_trials} trials")
                         else:
                             log.warning(f"[TRIAL-OVERLAY] Channel {chan_id} not found in recording")
 
-                # If valid indices found, plot them
                 if indices_to_plot:
                     channel = self._selected_item_recording.channels.get(chan_id)
                     if channel:
-                        for trial_idx in indices_to_plot:
-                            try:
-                                trial_data = channel.get_data(trial_idx)
-                                trial_time = channel.get_relative_time_vector(trial_idx)
-
-                                if trial_data is not None and trial_time is not None:
-                                    # Apply any preprocessing if active
-                                    if self._active_preprocessing_settings:
-                                        processed = self.pipeline.process(
-                                            trial_data,
-                                            plot_package.sampling_rate,
-                                            trial_time,
-                                            trial_index=trial_idx,
-                                        )
-                                        if processed is not None:
-                                            trial_data = processed
-
-                                    # CAPTURE CURVE TO TAG IT
-                                    curve = self.plot_widget.plot(trial_time, trial_data, pen=trial_pen)
-                                    curve.trial_index = trial_idx
-                                    curve.curve_type = "trial_trace"  # Tag for identification
-                            except Exception as e:
-                                log.debug(f"Could not plot trial {trial_idx}: {e}")
+                        bg_sweeps = self._collect_channel_trial_sweeps(
+                            channel, chan_id, indices_to_plot, plot_package.sampling_rate
+                        )
+                        bg_y_min, bg_y_max = self._render_trial_sweep_items(bg_sweeps, trial_pen, x_range=vis_x_range)
 
                 # Plot the average on top
-                self.plot_widget.plot(
+                avg_curve = self.plot_widget.plot(
                     plot_package.main_time, plot_package.main_data, pen=avg_pen, name=plot_package.label
                 )
+                _configure_fast_curve(avg_curve, is_batched=False)
             else:
                 # Single trial selected - render at 100% opacity when no background context traces are overlaid
                 use_solo = not bool(plot_package.context_traces)
@@ -2531,6 +2803,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                     name=plot_package.label,
                 )
                 main_curve._synaptipy_solo_trial = use_solo
+                _configure_fast_curve(main_curve, is_batched=False)
 
             self.plot_widget.setLabel("bottom", "Time", units="s")
             self.plot_widget.getAxis("bottom").enableAutoSIPrefix(False)
@@ -2540,30 +2813,21 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
             if len(plot_package.main_time) > 0 and len(plot_package.main_data) > 0:
                 x_range = (float(np.min(plot_package.main_time)), float(np.max(plot_package.main_time)))
-                y_range = (float(np.min(plot_package.main_data)), float(np.max(plot_package.main_data)))
-                # Expand y_range to cover ALL plotted traces so the Y scrollbar
-                # thumb scales correctly (including background trial curves).
-                all_y_min, all_y_max = y_range
-                for item in self.plot_widget.listDataItems():
-                    _, y_data = item.getData()
-                    if y_data is not None and len(y_data) > 0:
-                        item_min = float(np.nanmin(y_data))
-                        item_max = float(np.nanmax(y_data))
-                        if item_min < all_y_min:
-                            all_y_min = item_min
-                        if item_max > all_y_max:
-                            all_y_max = item_max
+                main_y_min = float(np.nanmin(plot_package.main_data))
+                main_y_max = float(np.nanmax(plot_package.main_data))
+                all_y_min = min(v for v in (main_y_min, ctx_y_min, bg_y_min) if v is not None)
+                all_y_max = max(v for v in (main_y_max, ctx_y_max, bg_y_max) if v is not None)
                 self.set_data_ranges(x_range, (all_y_min, all_y_max))
 
-            # 6. Store State (preserve unfiltered raw_data so re-filtering never double-filters)
+            # 6. Store State (preserve unfiltered raw_data via zero-copy read-only views)
             unfiltered_arr = (
                 plot_package.raw_main_data if plot_package.raw_main_data is not None else plot_package.main_data
             )
             self._current_plot_data = {
                 "data": plot_package.main_data,
                 "time": plot_package.main_time,
-                "raw_data": unfiltered_arr.copy(),
-                "raw_time": plot_package.main_time.copy(),
+                "raw_data": _readonly_view(unfiltered_arr),
+                "raw_time": _readonly_view(plot_package.main_time),
                 "channel_id": plot_package.channel_id,
                 "data_source": plot_package.data_source,
                 "units": plot_package.units,
@@ -2781,6 +3045,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             self.plot_widget.setTitle("Cross-File Average: no valid data - check channel / trial selection")
             return
 
+        if hasattr(self, "_base_lod_sources"):
+            self._base_lod_sources.clear()
         self.plot_widget.clear()
         trial_pen = get_single_trial_pen()
         avg_pen = get_average_pen()
@@ -3192,6 +3458,10 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
         if self._analysis_debounce_timer and self._analysis_debounce_timer.isActive():
             self._analysis_debounce_timer.stop()
+        if hasattr(self, "_base_lod_timer") and self._base_lod_timer and self._base_lod_timer.isActive():
+            self._base_lod_timer.stop()
+        if hasattr(self, "_base_lod_sources"):
+            self._base_lod_sources.clear()
 
         try:
             get_plot_customization_signals().preferences_updated.disconnect(self._on_plot_preferences_updated)

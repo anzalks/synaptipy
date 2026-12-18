@@ -519,8 +519,15 @@ def test_full_tool_groups_analysis_pagination_batch_export_and_plugins(
     call = lambda tool_name, **kw: srv.tools[tool_name][0](**kw)  # noqa: E731
     try:
         analyses = call("list_analyses", include_plugins=True)
+        assert analyses["compact"] is True
         names = {item["name"] for item in analyses["analyses"]}
         assert {"rmp_analysis", "rin_analysis", "event_detection_threshold"}.issubset(names)
+        assert "description" not in analyses["analyses"][0]["protocol_requirements"]
+
+        full_analyses = call("list_analyses", include_plugins=True, compact=False)
+        assert full_analyses["compact"] is False
+        assert "description" in full_analyses["analyses"][0]["protocol_requirements"]
+        assert len(json.dumps(analyses)) < len(json.dumps(full_analyses))
 
         schema = call("get_analysis_schema", analysis_name="event_detection_threshold")
         assert schema["name"] == "event_detection_threshold"
@@ -608,17 +615,39 @@ def test_full_tool_groups_analysis_pagination_batch_export_and_plugins(
         assert loaded_tpl["parameters"]["baseline_end"] == pytest.approx(0.15)
 
         batch_csv = isolated_mcp_env["data_root"] / "cohort_results.csv"
+        progress_events: list[tuple[float, float]] = []
+
+        class _SyncProgressCtx:
+            def report_progress(self, current: float, total: float, message: str = "") -> None:
+                _ = message
+                progress_events.append((current, total))
+
+        class _AsyncProgressCtx:
+            async def report_progress(self, current: float, total: float) -> None:
+                progress_events.append((current, total))
+
         batch_out = call(
             "run_batch_pipeline",
             files=[str(isolated_mcp_env["csv_file"])],
             pipeline=[{"analysis": "rmp_analysis", "scope": "first_trial", "params": loaded_tpl["parameters"]}],
             channel_filter=["Vm"],
             output_csv_path=str(batch_csv),
-            max_preview_rows=5,
+            ctx=_SyncProgressCtx(),
         )
         assert batch_out["row_count"] >= 1
+        assert "column_summaries" in batch_out
+        assert len(progress_events) >= 1
         assert batch_csv.is_file()
         assert Path(batch_out["provenance_path"]).is_file()
+
+        # Also exercise async coroutine Context.report_progress outside a running asyncio loop
+        _ = call(
+            "run_batch_pipeline",
+            files=[str(isolated_mcp_env["csv_file"])],
+            pipeline=[{"analysis": "rmp_analysis", "scope": "first_trial", "params": loaded_tpl["parameters"]}],
+            channel_filter=["Vm"],
+            ctx=_AsyncProgressCtx(),
+        )
 
         # Headless Agg plot rendering + figure provenance sidecar
         plot_file = isolated_mcp_env["data_root"] / "minis_overlay.png"

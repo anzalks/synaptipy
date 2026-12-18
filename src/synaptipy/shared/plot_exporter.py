@@ -11,8 +11,9 @@ import logging
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
+import numpy as np
 import pyqtgraph as pg
 import pyqtgraph.exporters
 import pyqtgraph.exporters.SVGExporter  # noqa: F401 - ensure submodule is loaded for Qt 6.11 patch
@@ -93,6 +94,145 @@ _install_qt611_svg_exporter_patch()
 # so they remain sharp in print while keeping axes/text as true vectors.
 # ---------------------------------------------------------------------------
 _RASTER_DPI = 300
+
+
+def _slice_export_sweep(
+    t_arr: np.ndarray,
+    y_arr: np.ndarray,
+    x_range: Optional[Tuple[float, float]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Slice one monotonic sweep to *x_range* at full sample resolution (ds=1) with 1-sample padding."""
+    seg_len = min(len(t_arr), len(y_arr))
+    if x_range is None or seg_len <= 2:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    x_left, x_right = float(x_range[0]), float(x_range[1])
+    if x_left >= x_right:
+        return t_arr[:seg_len], y_arr[:seg_len]
+    t_view = t_arr[:seg_len]
+    i0 = max(0, int(np.searchsorted(t_view, x_left, side="left")) - 1)
+    i1 = min(seg_len, int(np.searchsorted(t_view, x_right, side="right")) + 1)
+    return (t_view[:0], y_arr[:0]) if i1 <= i0 else (t_view[i0:i1], y_arr[i0:i1])
+
+
+def _concat_export_nan_sweeps(
+    sweeps: List[Tuple[np.ndarray, np.ndarray]],
+    x_range: Optional[Tuple[float, float]],
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Concatenate visible full-resolution sweeps with single NaN separators for SVG/PNG export."""
+    sliced = [
+        (t_s, y_s) for t_s, y_s in (_slice_export_sweep(t_sw, y_sw, x_range) for t_sw, y_sw in sweeps) if len(y_s) > 0
+    ]
+    if not sliced:
+        return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
+    lengths = [min(len(t_s), len(y_s)) for t_s, y_s in sliced]
+    total = sum(lengths) + max(0, len(sliced) - 1)
+    x_out = np.full(total, np.nan, dtype=np.float64)
+    y_out = np.full(total, np.nan, dtype=np.float64)
+    pos = 0
+    for (t_s, y_s), seg_len in zip(sliced, lengths):
+        x_out[pos : pos + seg_len] = t_s[:seg_len]
+        y_out[pos : pos + seg_len] = y_s[:seg_len]
+        pos += seg_len + 1
+    return x_out, y_out
+
+
+def _resolve_export_plot_items(target_item: Any) -> List[Any]:
+    """Return visible PlotItem instances contained within *target_item*."""
+    if isinstance(target_item, pg.PlotItem):
+        return [target_item]
+    if hasattr(target_item, "getPlotItem"):
+        pi = target_item.getPlotItem()
+        return [pi] if pi is not None else []
+    ci_items = getattr(target_item, "items", None)
+    if isinstance(ci_items, dict):
+        return [it for it in ci_items.keys() if isinstance(it, pg.PlotItem) and it.isVisible()]
+    return []
+
+
+def _promote_one_plot_data_item(item: Any, x_range: Optional[Tuple[float, float]]) -> Optional[Callable[[], None]]:
+    """Temporarily replace screen LoD/downsampling on *item* with full-resolution data, returning a restorer."""
+    raw_sweeps = getattr(item, "_synaptipy_raw_sweeps", None)
+    if isinstance(raw_sweeps, list) and raw_sweeps:
+        orig_x, orig_y = item.xData, item.yData
+        orig_connect = (getattr(item, "opts", {}) or {}).get("connect", "finite")
+        full_x, full_y = _concat_export_nan_sweeps(raw_sweeps, x_range)
+        item.setData(x=full_x, y=full_y, connect="finite")
+        return lambda: item.setData(x=orig_x, y=orig_y, connect=orig_connect)
+
+    opts = getattr(item, "opts", {}) or {}
+    orig_auto = bool(opts.get("autoDownsample", False))
+    orig_ds = int(opts.get("downsample", 1) or 1)
+    orig_method = str(opts.get("downsampleMethod", "peak") or "peak")
+    orig_clip = bool(opts.get("clipToView", False))
+    if not (orig_auto or orig_ds > 1 or orig_clip):
+        return None
+    if hasattr(item, "setClipToView"):
+        item.setClipToView(False)
+    if hasattr(item, "setDownsampling"):
+        item.setDownsampling(ds=1, auto=False, method=orig_method)
+
+    def _restore_opts() -> None:
+        if hasattr(item, "setDownsampling"):
+            if orig_auto:
+                item.setDownsampling(auto=True, method=orig_method)
+            else:
+                item.setDownsampling(ds=orig_ds, auto=False, method=orig_method)
+        if hasattr(item, "setClipToView"):
+            item.setClipToView(orig_clip)
+
+    return _restore_opts
+
+
+def _temporarily_promote_full_res_items(target_item: Any) -> List[Callable[[], None]]:
+    """Disable screen decimation across all visible PlotDataItems under *target_item* for export capture."""
+    restorers: List[Callable[[], None]] = []
+    for plot_item in _resolve_export_plot_items(target_item):
+        try:
+            x_rng = tuple(plot_item.getViewBox().viewRange()[0])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            x_rng = None
+        data_items = (
+            plot_item.listDataItems()
+            if hasattr(plot_item, "listDataItems")
+            else [it for it in getattr(plot_item, "items", []) if isinstance(it, pg.PlotDataItem)]
+        )
+        for d_item in data_items:
+            if hasattr(d_item, "isVisible") and not d_item.isVisible():
+                continue
+            try:
+                restore_fn = _promote_one_plot_data_item(d_item, x_rng)
+                if restore_fn is not None:
+                    restorers.append(restore_fn)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                pass
+    return restorers
+
+
+def _extract_item_export_traces(item: Any) -> List[Tuple[np.ndarray, np.ndarray]]:
+    """Extract full-resolution (x, y) sweep array pairs from *item* (splitting batched raw sweeps individually)."""
+    raw_sweeps = getattr(item, "_synaptipy_raw_sweeps", None)
+    if isinstance(raw_sweeps, list) and raw_sweeps:
+        traces: List[Tuple[np.ndarray, np.ndarray]] = []
+        for pair in raw_sweeps:
+            if not (isinstance(pair, tuple) and len(pair) == 2 and pair[0] is not None and pair[1] is not None):
+                continue
+            m_len = min(len(pair[0]), len(pair[1]))
+            if m_len > 0:
+                traces.append((np.asarray(pair[0][:m_len], dtype=float), np.asarray(pair[1][:m_len], dtype=float)))
+        if traces:
+            return traces
+
+    raw_xy = getattr(item, "_synaptipy_raw_xy", None)
+    if isinstance(raw_xy, tuple) and len(raw_xy) == 2 and raw_xy[0] is not None and raw_xy[1] is not None:
+        x_raw, y_raw = raw_xy
+    elif getattr(item, "xData", None) is not None and getattr(item, "yData", None) is not None:
+        x_raw, y_raw = item.xData, item.yData
+    else:
+        x_raw, y_raw = item.getData()
+    if x_raw is None or y_raw is None or len(x_raw) == 0 or len(y_raw) == 0:
+        return []
+    min_len = min(len(x_raw), len(y_raw))
+    return [(np.asarray(x_raw[:min_len], dtype=float), np.asarray(y_raw[:min_len], dtype=float))]
 
 
 class PlotExporter:
@@ -193,6 +333,7 @@ class PlotExporter:
         except Exception:
             pass  # non-fatal - proceed with whatever background exists
 
+        restorers = _temporarily_promote_full_res_items(target_item)
         try:
             if fmt == "svg":
                 exporter = pg.exporters.SVGExporter(target_item)
@@ -212,6 +353,11 @@ class PlotExporter:
                 log.info(f"Exported raster plot to {filename}")
                 return True
         finally:
+            for restore_cb in reversed(restorers):
+                try:
+                    restore_cb()
+                except (AttributeError, RuntimeError, TypeError, ValueError):
+                    pass
             # Restore original background
             try:
                 if original_bg is not None and hasattr(self.widget, "setBackground"):
@@ -313,7 +459,6 @@ class PlotExporter:
         if n_plots == 1:
             axes = [axes]
 
-        import numpy as np
         import PySide6.QtCore as QtCore
         import PySide6.QtGui as QtGui
 
@@ -382,25 +527,9 @@ class PlotExporter:
                 try:
                     if hasattr(item, "isVisible") and not item.isVisible():
                         continue
-                    raw_xy = getattr(item, "_synaptipy_raw_xy", None)
-                    if (
-                        isinstance(raw_xy, tuple)
-                        and len(raw_xy) == 2
-                        and raw_xy[0] is not None
-                        and raw_xy[1] is not None
-                    ):
-                        x_data, y_data = raw_xy
-                    elif getattr(item, "xData", None) is not None and getattr(item, "yData", None) is not None:
-                        x_data, y_data = item.xData, item.yData
-                    else:
-                        x_data, y_data = item.getData()
-
-                    if x_data is None or y_data is None or len(x_data) == 0 or len(y_data) == 0:
+                    item_traces = _extract_item_export_traces(item)
+                    if not item_traces:
                         continue
-
-                    min_len = min(len(x_data), len(y_data))
-                    x_data = np.asarray(x_data[:min_len], dtype=float)
-                    y_data = np.asarray(y_data[:min_len], dtype=float)
 
                     opts = getattr(item, "opts", {}) or {}
                     item_name = str(opts.get("name") or (item.name() if hasattr(item, "name") else "") or "")
@@ -414,16 +543,17 @@ class PlotExporter:
                         sym_brush = opts.get("symbolBrush")
                         mc, ma = brush_to_mpl(sym_brush)
                         ms = float(opts.get("symbolSize", 8))
-                        ax.scatter(
-                            x_data,
-                            y_data,
-                            s=ms * ms * 0.6,
-                            color=[(*mc, max(0.2, ma))],
-                            marker=pg_sym_map.get(str(symbol), "o"),
-                            edgecolors="#222222",
-                            linewidths=0.6,
-                            zorder=15,
-                        )
+                        for x_data, y_data in item_traces:
+                            ax.scatter(
+                                x_data,
+                                y_data,
+                                s=ms * ms * 0.6,
+                                color=[(*mc, max(0.2, ma))],
+                                marker=pg_sym_map.get(str(symbol), "o"),
+                                edgecolors="#222222",
+                                linewidths=0.6,
+                                zorder=15,
+                            )
                         continue
 
                     ls = "-"
@@ -438,31 +568,36 @@ class PlotExporter:
                         mp_color, mp_alpha = (avg_color, avg_alpha) if is_average else (trial_color, trial_alpha)
 
                     if mp_color is not None and mp_alpha > 0:
-                        ax.plot(
-                            x_data,
-                            y_data,
-                            color=mp_color,
-                            alpha=1.0 if (not is_average and get_force_opaque_trials()) else mp_alpha,
-                            linewidth=max(0.6, lw * 0.85),
-                            linestyle=ls,
-                            zorder=10 if is_average else 2,
-                            rasterized=(False if (is_average or len(x_data) < 2000) else use_rasterized),
-                        )
+                        eff_alpha = 1.0 if (not is_average and get_force_opaque_trials()) else mp_alpha
+                        eff_lw = max(0.6, lw * 0.85)
+                        eff_z = 10 if is_average else 2
+                        for x_data, y_data in item_traces:
+                            ax.plot(
+                                x_data,
+                                y_data,
+                                color=mp_color,
+                                alpha=eff_alpha,
+                                linewidth=eff_lw,
+                                linestyle=ls,
+                                zorder=eff_z,
+                                rasterized=(False if (is_average or len(x_data) < 2000) else use_rasterized),
+                            )
 
                     if symbol is not None:
                         sym_brush = opts.get("symbolBrush")
                         mc, ma = brush_to_mpl(sym_brush) if sym_brush is not None else (mp_color or (0, 0, 0), 1.0)
                         ms = float(opts.get("symbolSize", 7))
-                        ax.scatter(
-                            x_data,
-                            y_data,
-                            s=ms * ms * 0.55,
-                            color=[(*mc, max(0.25, ma))],
-                            marker=pg_sym_map.get(str(symbol), "o"),
-                            edgecolors="#222222",
-                            linewidths=0.5,
-                            zorder=14,
-                        )
+                        for x_data, y_data in item_traces:
+                            ax.scatter(
+                                x_data,
+                                y_data,
+                                s=ms * ms * 0.55,
+                                color=[(*mc, max(0.25, ma))],
+                                marker=pg_sym_map.get(str(symbol), "o"),
+                                edgecolors="#222222",
+                                linewidths=0.5,
+                                zorder=14,
+                            )
                 except Exception as e:
                     log.warning(f"Failed to extract data from PlotDataItem: {e}")
 

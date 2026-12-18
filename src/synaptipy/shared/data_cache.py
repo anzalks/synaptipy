@@ -8,6 +8,7 @@ manages the 'Active Trace' state, serving as the Single Source of Truth
 for the current analysis context.
 """
 
+import json
 import logging
 import threading
 from collections import OrderedDict
@@ -19,6 +20,98 @@ import numpy as np
 from synaptipy.core.data_model import Recording
 
 log = logging.getLogger(__name__)
+
+DEFAULT_PROCESSED_SWEEP_CACHE_BYTES: int = 32 * 1024 * 1024  # 32 MiB
+
+
+def _default_max_cached_recordings() -> int:
+    """Resolve default recording cache size: hardware-capped on <= 8 GiB hosts, 10 on standard hosts."""
+    try:
+        from synaptipy.application.headless.settings import recommended_low_end_limits
+
+        limits = recommended_low_end_limits()
+        if limits.get("is_low_end"):
+            return max(1, int(limits["max_cached_recordings"]))
+        return 10
+    except (ImportError, KeyError, TypeError, ValueError):
+        return 10
+
+
+def pipeline_signature(steps_or_settings: Any) -> str:
+    """Return a deterministic string signature for preprocessing steps or slot settings."""
+    if not steps_or_settings:
+        return ""
+    try:
+        return json.dumps(steps_or_settings, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return repr(steps_or_settings)
+
+
+class ByteBoundedSweepCache:
+    """Thread-safe byte-bounded LRU cache for preprocessed sweep arrays."""
+
+    def __init__(self, max_bytes: int = DEFAULT_PROCESSED_SWEEP_CACHE_BYTES) -> None:
+        """Initialize the sweep cache with an explicit byte budget."""
+        self.max_bytes: int = max(64, int(max_bytes))
+        self._lock = threading.RLock()
+        self._entries: OrderedDict[Any, np.ndarray] = OrderedDict()
+        self._total_bytes: int = 0
+
+    @property
+    def total_bytes(self) -> int:
+        """Return total bytes currently stored in the cache."""
+        with self._lock:
+            return self._total_bytes
+
+    @property
+    def current_bytes(self) -> int:
+        """Alias for total_bytes currently stored in the cache."""
+        return self.total_bytes
+
+    def __len__(self) -> int:
+        """Return number of cached sweeps."""
+        with self._lock:
+            return len(self._entries)
+
+    def get(self, key: Tuple[Any, ...]) -> Optional[np.ndarray]:
+        """Look up *key* and return a read-only NumPy view on hit, or None on miss."""
+        with self._lock:
+            arr = self._entries.pop(key, None)
+            if arr is None:
+                return None
+            self._entries[key] = arr
+            view = arr.view()
+            view.setflags(write=False)
+            return view
+
+    def put(self, key: Any, array: np.ndarray) -> np.ndarray:
+        """Store *array* under *key*, evicting least-recently-used sweeps to stay within budget."""
+        arr = np.asarray(array)
+        nbytes = int(arr.nbytes)
+        if nbytes <= 0 or nbytes > (self.max_bytes // 2):
+            fallback = np.array(arr, copy=True)
+            fallback.setflags(write=False)
+            return fallback
+        stored = np.array(arr, copy=True)
+        stored.setflags(write=False)
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes -= int(old.nbytes)
+            while self._entries and (self._total_bytes + nbytes) > self.max_bytes:
+                _, evicted = self._entries.popitem(last=False)
+                self._total_bytes -= int(evicted.nbytes)
+            self._entries[key] = stored
+            self._total_bytes += nbytes
+        view = stored.view()
+        view.setflags(write=False)
+        return view
+
+    def clear(self) -> None:
+        """Evict all cached sweeps and reset tracked byte count."""
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
 
 
 class DataCache:
@@ -40,12 +133,12 @@ class DataCache:
                     cls._instance._initialized = False
         return cls._instance
 
-    def __init__(self, max_size: int = 10):
+    def __init__(self, max_size: Optional[int] = None):
         """
         Initialize the data cache.
 
         Args:
-            max_size: Maximum number of recordings to cache (default: 10)
+            max_size: Maximum number of recordings to cache (defaults to hardware-aware limit).
         """
         if self._initialized:
             return
@@ -53,7 +146,8 @@ class DataCache:
         with self._lock:
             if self._initialized:
                 return
-            self.max_size = max_size
+            resolved_max = int(max_size) if max_size is not None else _default_max_cached_recordings()
+            self.max_size = max(1, resolved_max)
             self._cache: OrderedDict[Path, Recording] = OrderedDict()
             # A path alone is not a safe cache identity: acquisition/export
             # workflows can replace a recording without changing its name.

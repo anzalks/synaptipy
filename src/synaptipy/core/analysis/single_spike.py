@@ -238,6 +238,191 @@ def detect_spikes_threshold(  # noqa: C901
 # ---------------------------------------------------------------------------
 
 
+def _compute_thresholds_and_waveforms_for_subset(
+    data: np.ndarray,
+    time: np.ndarray,
+    dvdt: np.ndarray,
+    sub_spike_indices: np.ndarray,
+    sub_onset_min_idx: np.ndarray,
+    dt: float,
+    lookback_samples: int,
+    post_peak_samples: int,
+    dvdt_threshold: float,
+    dvdt_artifact_ceiling_vs: float,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute AP thresholds, delays, threshold indices, amplitudes, and waveforms for a spike subset."""
+    n_sub = len(sub_spike_indices)
+    n_data = len(data)
+    lookback_range = np.arange(-lookback_samples, 0)
+    raw_onset_indices = sub_spike_indices[:, None] + lookback_range
+    in_interspike_window = raw_onset_indices >= sub_onset_min_idx[:, None]
+    onset_window_indices = np.clip(raw_onset_indices, 0, n_data - 1)
+
+    onset_dvdt_windows = dvdt[onset_window_indices]
+    masked_upstroke_dvdt = np.where(in_interspike_window, onset_dvdt_windows, -np.inf)
+    target_thresh_mvs = dvdt_threshold * 1000.0
+    max_dvdt_rel_idx = np.argmax(masked_upstroke_dvdt, axis=1)
+
+    col_idxs = np.arange(lookback_samples)[None, :]
+    valid_search_mask = (col_idxs <= max_dvdt_rel_idx[:, None]) & in_interspike_window
+    below_thresh_mask = (onset_dvdt_windows < target_thresh_mvs) & valid_search_mask
+    has_crossing = np.any(below_thresh_mask, axis=1)
+
+    first_below_rev_idx = np.argmax(below_thresh_mask[:, ::-1], axis=1)
+    first_below_idx = lookback_samples - 1 - first_below_rev_idx
+    first_crossing_rel_idx = np.minimum(first_below_idx + 1, lookback_samples - 1)
+    fallback_indices = np.maximum(0, sub_spike_indices - int(0.002 / dt))
+
+    found_thresh_indices = onset_window_indices[np.arange(n_sub), first_crossing_rel_idx]
+    thresh_indices = np.where(has_crossing, found_thresh_indices, fallback_indices)
+    ap_thresholds = data[thresh_indices].astype(float)
+    ap_delays = time[thresh_indices].astype(float)
+
+    for i in range(n_sub):
+        if has_crossing[i] and first_crossing_rel_idx[i] > 0:
+            idx1 = int(found_thresh_indices[i])
+            idx0 = max(int(sub_onset_min_idx[i]), idx1 - 1)
+            if idx0 < idx1:
+                dv0 = float(dvdt[idx0])
+                dv1 = float(dvdt[idx1])
+                if dv0 < target_thresh_mvs <= dv1 and (dv1 - dv0) > 1e-12:
+                    frac = (target_thresh_mvs - dv0) / (dv1 - dv0)
+                    ap_delays[i] = float(time[idx0]) + frac * float(time[idx1] - time[idx0])
+                    ap_thresholds[i] = float(data[idx0]) + frac * float(data[idx1] - data[idx0])
+
+    ceiling_mvs = max(0.0, float(dvdt_artifact_ceiling_vs)) * 1000.0
+    onset_max_dvdt = np.max(onset_dvdt_windows, axis=1)
+    rising_phase_s = ap_delays * 0.0 + (sub_spike_indices - thresh_indices) * dt
+    at_edge = (~has_crossing) | (first_crossing_rel_idx <= 1)
+    artifact_flag = at_edge & ((onset_max_dvdt > ceiling_mvs) | (rising_phase_s < MIN_RISING_PHASE_MS / 1000.0))
+    ap_thresholds = np.where(artifact_flag, np.nan, ap_thresholds)
+
+    amplitudes = data[sub_spike_indices] - ap_thresholds
+    full_window_range = np.arange(-lookback_samples, post_peak_samples)
+    full_window_indices = sub_spike_indices[:, None] + full_window_range
+    np.clip(full_window_indices, 0, n_data - 1, out=full_window_indices)
+    waveforms = data[full_window_indices]
+    return ap_thresholds, ap_delays, thresh_indices, amplitudes, waveforms
+
+
+def _compute_half_widths_from_waveforms(
+    waveforms: np.ndarray,
+    ap_thresholds: np.ndarray,
+    amplitudes: np.ndarray,
+    lookback_samples: int,
+    dt: float,
+) -> np.ndarray:
+    """Compute interpolated 50% AP half-widths (ms) from extracted spike waveform windows."""
+    n_sub, full_window_len = waveforms.shape
+    amp_50 = ap_thresholds + 0.5 * amplitudes
+    half_widths = np.full(n_sub, np.nan)
+    col_indices = np.arange(full_window_len)
+    is_pre_peak = col_indices < lookback_samples
+    is_post_peak = col_indices > lookback_samples
+    lev_50 = amp_50[:, None]
+    idxs = col_indices[None, :]
+
+    temp_mask = is_pre_peak & (waveforms <= lev_50)
+    has_pre_50 = np.any(temp_mask, axis=1)
+    idx_rise_50_rel = np.max(np.where(temp_mask, idxs, -1), axis=1)
+
+    temp_mask_post = is_post_peak & (waveforms <= lev_50)
+    has_post_50 = np.any(temp_mask_post, axis=1)
+    idx_fall_50_rel = np.min(np.where(temp_mask_post, idxs, 999999), axis=1)
+
+    valid_width = has_pre_50 & has_post_50 & (idx_rise_50_rel != -1) & (idx_fall_50_rel != 999999)
+    safe_idx_rise_50 = np.clip(idx_rise_50_rel, 0, full_window_len - 2)
+    safe_idx_fall_50 = np.clip(idx_fall_50_rel, 1, full_window_len - 1)
+
+    row_idx = np.arange(n_sub)
+    y0_rise = waveforms[row_idx, safe_idx_rise_50]
+    y1_rise = waveforms[row_idx, safe_idx_rise_50 + 1]
+    dy_rise = y1_rise - y0_rise
+    dy_rise[dy_rise == 0] = 1e-9
+    x_rise = safe_idx_rise_50 + (amp_50 - y0_rise) / dy_rise
+
+    y0_fall = waveforms[row_idx, safe_idx_fall_50 - 1]
+    y1_fall = waveforms[row_idx, safe_idx_fall_50]
+    dy_fall = y1_fall - y0_fall
+    dy_fall[dy_fall == 0] = -1e-9
+    x_fall = (safe_idx_fall_50 - 1) + (amp_50 - y0_fall) / dy_fall
+
+    half_widths[valid_width] = (x_fall[valid_width] - x_rise[valid_width]) * dt * 1000.0
+    return half_widths
+
+
+def calculate_spike_broadening_ratio(
+    data: np.ndarray,
+    time: np.ndarray,
+    spike_indices: np.ndarray,
+    dvdt_threshold: float = 20.0,
+    onset_lookback: float = 0.01,
+    dvdt_artifact_ceiling_vs: float = DVDT_ARTIFACT_CEILING_VS,
+) -> float:
+    """Compute ``Width_last / Width_first`` identically to :func:`calculate_spike_features` without AHP/ADP overhead."""
+    if spike_indices is None or len(spike_indices) < 2 or len(data) < 2:
+        return float("nan")
+    idx_arr = np.asarray(spike_indices, dtype=int)
+    dt = float(time[1] - time[0])
+    if dt <= 0:
+        return float("nan")
+
+    from scipy.signal import bessel
+
+    from synaptipy.core.signal_processor import _sosfiltfilt_safe
+
+    nyq = 0.5 / dt
+    if 9900.0 < nyq:
+        sos = bessel(4, 9900.0, btype="low", output="sos", fs=1.0 / dt)
+        data_filtered = _sosfiltfilt_safe(sos, data)
+    else:
+        data_filtered = data
+    dvdt = np.gradient(data_filtered, dt)
+
+    lookback_samples = max(1, int(onset_lookback / dt))
+    post_peak_samples = int(0.01 / dt)
+    n_sp = len(idx_arr)
+    onset_min_all = np.zeros(n_sp, dtype=int)
+    onset_min_all[1:] = idx_arr[:-1] + 1
+
+    # Fast path: evaluate only first and last spike with their exact inter-spike lookback bounds
+    pair_pos = np.array([0, n_sp - 1], dtype=int)
+    pair_thr, _, _, pair_amp, pair_wf = _compute_thresholds_and_waveforms_for_subset(
+        data,
+        time,
+        dvdt,
+        idx_arr[pair_pos],
+        onset_min_all[pair_pos],
+        dt,
+        lookback_samples,
+        post_peak_samples,
+        dvdt_threshold,
+        dvdt_artifact_ceiling_vs,
+    )
+    pair_hw = _compute_half_widths_from_waveforms(pair_wf, pair_thr, pair_amp, lookback_samples, dt)
+    if not np.isnan(pair_hw[0]) and pair_hw[0] > 0.0 and not np.isnan(pair_hw[1]) and pair_hw[1] > 0.0:
+        return float(pair_hw[1] / pair_hw[0])
+    if n_sp == 2:
+        return float("nan")
+
+    # Fallback when endpoint spike width is NaN/invalid: evaluate all half-widths (still skipping AHP/ADP)
+    all_thr, _, _, all_amp, all_wf = _compute_thresholds_and_waveforms_for_subset(
+        data,
+        time,
+        dvdt,
+        idx_arr,
+        onset_min_all,
+        dt,
+        lookback_samples,
+        post_peak_samples,
+        dvdt_threshold,
+        dvdt_artifact_ceiling_vs,
+    )
+    all_hw = _compute_half_widths_from_waveforms(all_wf, all_thr, all_amp, lookback_samples, dt)
+    valid_w = [float(w) for w in all_hw if not np.isnan(w) and w > 0.0]
+    return float(valid_w[-1] / valid_w[0]) if len(valid_w) >= 2 else float("nan")
+
+
 def calculate_spike_features(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
@@ -336,7 +521,7 @@ def calculate_spike_features(  # noqa: C901
     max_dvdt_rel_idx = np.argmax(masked_upstroke_dvdt, axis=1)
 
     # Create a mask that is only valid within the inter-spike window and BEFORE max dV/dt
-    col_idxs = np.tile(np.arange(lookback_samples), (n_spikes, 1))
+    col_idxs = np.arange(lookback_samples)[None, :]
     valid_search_mask = (col_idxs <= max_dvdt_rel_idx[:, None]) & in_interspike_window
 
     below_thresh_mask = (onset_dvdt_windows < target_thresh_mvs) & valid_search_mask
@@ -410,7 +595,7 @@ def calculate_spike_features(  # noqa: C901
     is_post_peak = col_indices > rel_peak
 
     lev_50 = amp_50[:, None]
-    idxs = np.tile(col_indices, (n_spikes, 1))
+    idxs = col_indices[None, :]
 
     temp_mask = is_pre_peak & (waveforms <= lev_50)
     has_pre_50 = np.any(temp_mask, axis=1)
@@ -528,7 +713,7 @@ def calculate_spike_features(  # noqa: C901
         np.clip(ahp_indices, 0, n_data - 1, out=ahp_indices)
         ahp_waveforms = data[ahp_indices]
 
-        col_idxs_ahp = np.tile(np.arange(ahp_max_samples), (n_spikes, 1))
+        col_idxs_ahp = ahp_range[None, :]
         valid_ahp_mask = col_idxs_ahp < ahp_max_samples_per_spike[:, None]
 
         thresh_bcast = ap_thresholds[:, None]

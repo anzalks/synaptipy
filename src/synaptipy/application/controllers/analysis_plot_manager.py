@@ -6,8 +6,11 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from synaptipy.core.data_model import Channel, Recording
+from synaptipy.shared.data_cache import ByteBoundedSweepCache, pipeline_signature
 
 log = logging.getLogger(__name__)
+
+_PROCESSED_PLOT_CACHE = ByteBoundedSweepCache()
 
 
 @dataclass
@@ -71,13 +74,26 @@ class AnalysisPlotManager:
         if main_data is None or main_time is None:
             return None
 
-        unfiltered_main = main_data.copy()
+        unfiltered_main = np.asarray(main_data)
 
-        # 3. Apply Preprocessing
+        # 3. Apply Preprocessing (with byte-bounded LRU sweep cache)
         if preprocessing_settings and process_callback:
-            main_data = AnalysisPlotManager._apply_preprocessing(
-                main_data, main_time, channel.sampling_rate, preprocessing_settings, process_callback
+            cache_key = (
+                id(recording),
+                str(channel_id),
+                data_source,
+                tuple(sorted(filtered_indices)) if filtered_indices else (),
+                pipeline_signature(preprocessing_settings),
             )
+            cached_main = _PROCESSED_PLOT_CACHE.get(cache_key)
+            if cached_main is not None and len(cached_main) == len(unfiltered_main):
+                main_data = cached_main
+            else:
+                main_data = AnalysisPlotManager._apply_preprocessing(
+                    unfiltered_main, main_time, channel.sampling_rate, preprocessing_settings, process_callback
+                )
+                if isinstance(main_data, np.ndarray):
+                    _PROCESSED_PLOT_CACHE.put(cache_key, main_data)
 
         return PlotDataPackage(
             main_time=main_time,
@@ -113,10 +129,18 @@ class AnalysisPlotManager:
 
             if ctx_d is not None and ctx_t is not None:
                 if settings and callback:
-                    try:
-                        ctx_d = callback(ctx_d, channel.sampling_rate, settings, time_vector=ctx_t)
-                    except Exception as e:
-                        log.debug(f"Could not apply filter to context trace: {e}")
+                    sig = pipeline_signature(settings)
+                    ctx_key = (id(channel), "ctx", int(idx), sig)
+                    cached_ctx = _PROCESSED_PLOT_CACHE.get(ctx_key)
+                    if cached_ctx is not None and len(cached_ctx) == len(ctx_d):
+                        ctx_d = cached_ctx
+                    else:
+                        try:
+                            ctx_d = callback(ctx_d, channel.sampling_rate, settings, time_vector=ctx_t)
+                            if isinstance(ctx_d, np.ndarray):
+                                _PROCESSED_PLOT_CACHE.put(ctx_key, ctx_d)
+                        except Exception as e:
+                            log.debug(f"Could not apply filter to context trace: {e}")
                 traces.append(PlotContextTrace(ctx_t, ctx_d))
         return traces
 

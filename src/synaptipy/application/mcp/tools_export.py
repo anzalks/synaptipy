@@ -21,12 +21,12 @@ def render_plot_bytes_impl(
     start_s: Optional[float] = None,
     end_s: Optional[float] = None,
     output_path: Optional[str] = None,
-    dpi: int = 150,
+    dpi: Optional[int] = None,
     max_plot_points: int = 4000,
 ) -> bytes:
-    """Render a headless Agg Matplotlib trace figure as PNG bytes (with optional file + provenance save)."""
+    """Render a headless Agg Matplotlib trace figure as PNG bytes (100 DPI interactive / 150 DPI export default)."""
     bounded_points = max(64, min(int(max_plot_points), 20000))
-    bounded_dpi = max(72, min(int(dpi), 600))
+    bounded_dpi = max(72, min(int(dpi), 600)) if dpi is not None else None
     return bytes(
         ws.render_plot(
             recording_id,
@@ -139,10 +139,10 @@ def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None
         start_s: Optional[float] = None,
         end_s: Optional[float] = None,
         output_path: Optional[str] = None,
-        dpi: int = 150,
+        dpi: Optional[int] = None,
         max_plot_points: int = 4000,
     ) -> Image:
-        """Render a trace figure (with optional run_id overlays) as PNG and optionally save .png/.svg/.pdf."""
+        """Render a trace figure as PNG (default 100 DPI single-tile inline, 150 DPI when saving output_path)."""
         png_bytes = render_plot_bytes_impl(
             get_workspace(),
             recording_id,

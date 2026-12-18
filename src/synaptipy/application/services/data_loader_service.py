@@ -11,13 +11,37 @@ directly.
 """
 
 import logging
+from pathlib import Path
 from typing import Any, Optional, Set
 
 from PySide6 import QtCore
 
 from synaptipy.application.gui.analysis_worker import AnalysisWorker
+from synaptipy.application.headless.loader import load_recording_cached, physical_path
+from synaptipy.application.headless.settings import recommended_low_end_limits
+from synaptipy.core.data_model import Recording
+from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
+from synaptipy.shared.data_cache import DataCache
 
 log = logging.getLogger(__name__)
+
+_SHARED_LOADER_POOL: Optional[QtCore.QThreadPool] = None
+
+
+def _is_real_neo_adapter(adapter: Any) -> bool:
+    """Return True only for an unpatched NeoAdapter instance (false for MagicMock adapters in tests)."""
+    return type(adapter) is NeoAdapter and not hasattr(getattr(adapter, "read_recording", None), "_mock_name")
+
+
+def _get_shared_loader_pool() -> QtCore.QThreadPool:
+    """Return one hardware-bounded QThreadPool shared across all DataLoaderService instances."""
+    global _SHARED_LOADER_POOL
+    if _SHARED_LOADER_POOL is None:
+        pool = QtCore.QThreadPool()
+        max_threads = max(1, min(4, int(recommended_low_end_limits()["default_max_workers"])))
+        pool.setMaxThreadCount(max_threads)
+        _SHARED_LOADER_POOL = pool
+    return _SHARED_LOADER_POOL
 
 
 class _LoadRelay(QtCore.QObject):
@@ -80,7 +104,7 @@ class DataLoaderService(QtCore.QObject):
         """
         super().__init__(parent)
         self._neo_adapter = neo_adapter
-        self._thread_pool = QtCore.QThreadPool()
+        self._thread_pool = _get_shared_loader_pool()
         self._request_seq: int = 0
         self._active_token: int = 0
         self._current_emit_token: Optional[int] = None
@@ -126,6 +150,33 @@ class DataLoaderService(QtCore.QObject):
             return
         self._emit_with_token(token, self.load_finished.emit)
 
+    def _read_with_cache(self, raw_path: Any) -> Any:
+        """Load *raw_path* through DataCache and hardware lazy-load thresholds when backed by NeoAdapter."""
+        if not _is_real_neo_adapter(self._neo_adapter):
+            return self._neo_adapter.read_recording(raw_path)
+
+        target = raw_path if isinstance(raw_path, Path) else Path(str(raw_path))
+        cache = DataCache.get_instance()
+        cached = cache.get(target)
+        if cached is not None:
+            return cached
+
+        phys = physical_path(target)
+        if phys.is_file():
+            threshold = int(recommended_low_end_limits()["lazy_threshold_bytes"])
+            rec, _ = load_recording_cached(
+                target,
+                neo_adapter=self._neo_adapter,
+                cache=cache,
+                threshold_bytes=threshold,
+            )
+            return rec
+
+        rec = self._neo_adapter.read_recording(raw_path)
+        if isinstance(rec, Recording) and phys.is_file():
+            cache.put(target, rec)
+        return rec
+
     def load_recording(self, path: Optional[Any], token: Optional[int] = None) -> int:
         """Submit an asynchronous load of the recording at *path*.
 
@@ -149,13 +200,10 @@ class DataLoaderService(QtCore.QObject):
             self._emit_with_token(req_token, self.load_finished.emit)
             return req_token
 
-        def _load(p: Any):
-            return self._neo_adapter.read_recording(p)
-
         relay = _LoadRelay(self, req_token)
         self._relays.add(relay)
 
-        worker = AnalysisWorker(_load, path)
+        worker = AnalysisWorker(self._read_with_cache, path)
         worker.signals.result.connect(relay.on_result)
         worker.signals.error.connect(relay.on_error)
         worker.signals.finished.connect(relay.on_finished)

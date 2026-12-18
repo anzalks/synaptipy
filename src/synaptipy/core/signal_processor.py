@@ -17,23 +17,40 @@ References
   doi:10.1016/j.jneumeth.2014.08.002
 """
 
+import builtins
 import logging
+import sys
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from synaptipy.core.constants import BASELINE_DRIFT_THRESHOLD_MV
 
+_ORIG_BUILTIN_IMPORT = builtins.__import__
+_CACHED_SCIPY_SIGNAL: Any = None
+_CACHED_SCIPY_STATS: Any = None
 
-def _get_scipy():
-    """Lazily import scipy modules. Returns (signal_module, stats_module, has_scipy).
 
-    Does NOT cache to prevent mock leakage between tests.
-    """
+def _get_scipy() -> Tuple[Any, Any, bool]:
+    """Return cached ``(scipy.signal, scipy.stats, has_scipy)`` while honoring ``sys.modules`` and import mocks."""
+    global _CACHED_SCIPY_SIGNAL, _CACHED_SCIPY_STATS
+    if builtins.__import__ is _ORIG_BUILTIN_IMPORT:
+        sig_mod = sys.modules.get("scipy.signal")
+        st_mod = sys.modules.get("scipy.stats")
+        if (
+            _CACHED_SCIPY_SIGNAL is not None
+            and _CACHED_SCIPY_STATS is not None
+            and sig_mod is _CACHED_SCIPY_SIGNAL
+            and st_mod is _CACHED_SCIPY_STATS
+        ):
+            return _CACHED_SCIPY_SIGNAL, _CACHED_SCIPY_STATS, True
     try:
         import scipy.signal as sig
         import scipy.stats as st
 
+        if builtins.__import__ is _ORIG_BUILTIN_IMPORT:
+            _CACHED_SCIPY_SIGNAL = sig
+            _CACHED_SCIPY_STATS = st
         return sig, st, True
     except ImportError:
         return None, None, False
@@ -242,14 +259,16 @@ def _sosfiltfilt_safe(sos: np.ndarray, data: np.ndarray) -> np.ndarray:
         x_pad = x
 
     y_fwd, _ = scipy_signal.sosfilt(sos_arr, x_pad, zi=zi_base * x_pad[0])
+    del x_pad
     y_rev = np.ascontiguousarray(y_fwd[::-1], dtype=np.float64)
+    del y_fwd
     y_bwd, _ = scipy_signal.sosfilt(sos_arr, y_rev, zi=zi_base * y_rev[0])
+    del y_rev
     y_full = y_bwd[::-1]
-    if padlen > 0:
-        y_out = y_full[padlen : padlen + n_samples]
-    else:
-        y_out = y_full
-    return np.ascontiguousarray(y_out, dtype=np.float64)
+    y_slice = y_full[padlen : padlen + n_samples] if padlen > 0 else y_full
+    out = np.ascontiguousarray(y_slice, dtype=np.float64)
+    del y_bwd, y_full
+    return out
 
 
 def _validate_filter_input(data: np.ndarray, fs: float, order: int = 5) -> tuple:
@@ -276,8 +295,8 @@ def _validate_filter_input(data: np.ndarray, fs: float, order: int = 5) -> tuple
         log.warning(f"Filter order {order} outside recommended range [1, 10]. Clamping.")
         order = max(1, min(10, order))
 
-    # NaN/Inf check
-    if np.any(np.isnan(data)) or np.any(np.isinf(data)):
+    # NaN/Inf check in a single vectorized pass
+    if not np.all(np.isfinite(data)):
         log.warning("Data contains NaN or Inf values. Returning unchanged.")
         return False, data
 

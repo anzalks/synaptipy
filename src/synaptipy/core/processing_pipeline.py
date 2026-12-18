@@ -84,7 +84,159 @@ class SignalProcessingPipeline:
 
         return subtract_reference_trace(result, ref_trials, trial_index=trial_index, mode=method)
 
-    def process(  # noqa: C901
+    @staticmethod
+    def _apply_mode_baseline(
+        result: np.ndarray,
+        decimals: int,
+        time_vector: Optional[np.ndarray],
+        start_t: Any,
+        end_t: Any,
+    ) -> np.ndarray:
+        """Apply global or region-bounded mode baseline subtraction."""
+        if start_t is not None and end_t is not None and time_vector is not None:
+            mask = (time_vector >= float(start_t)) & (time_vector <= float(end_t))
+            if np.any(mask):
+                rounded = np.round(result[mask], decimals)
+                if len(rounded):
+                    vals, counts = np.unique(rounded, return_counts=True)
+                    return result - float(vals[np.argmax(counts)])
+        return signal_processor.subtract_baseline_mode(result, decimals=decimals)
+
+    @staticmethod
+    def _apply_median_baseline(
+        result: np.ndarray,
+        time_vector: Optional[np.ndarray],
+        start_t: Any,
+        end_t: Any,
+    ) -> np.ndarray:
+        """Apply global or region-bounded median baseline subtraction."""
+        if start_t is not None and end_t is not None and time_vector is not None:
+            mask = (time_vector >= float(start_t)) & (time_vector <= float(end_t))
+            if np.any(mask):
+                return result - float(np.median(result[mask]))
+        return signal_processor.subtract_baseline_median(result)
+
+    @classmethod
+    def _apply_baseline_step(
+        cls,
+        result: np.ndarray,
+        step: Dict[str, Any],
+        time_vector: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Apply a baseline subtraction step without mutating *result* in-place."""
+        method = step.get("method", "mode")
+        start_t = step.get("start_t")
+        end_t = step.get("end_t")
+        if method == "mode":
+            return cls._apply_mode_baseline(result, int(step.get("decimals", 1)), time_vector, start_t, end_t)
+        if method == "mean":
+            if start_t is not None and end_t is not None and time_vector is not None:
+                return signal_processor.subtract_baseline_region(result, time_vector, float(start_t), float(end_t))
+            return signal_processor.subtract_baseline_mean(result)
+        if method == "median":
+            return cls._apply_median_baseline(result, time_vector, start_t, end_t)
+        if method == "linear":
+            return signal_processor.subtract_baseline_linear(result)
+        if method == "region":
+            if time_vector is not None:
+                return signal_processor.subtract_baseline_region(
+                    result, time_vector, float(step.get("start_t", 0.0)), float(step.get("end_t", 0.0))
+                )
+            log.warning("Region baseline requested but no time vector provided. Skipping.")
+        return result
+
+    @staticmethod
+    def _require_step_param(step: Dict[str, Any], key: str, message: str) -> float:
+        """Return ``float(step[key])`` or raise ``ValueError(message)`` when missing."""
+        val = step.get(key)
+        if val is None:
+            raise ValueError(message)
+        return float(val)
+
+    @classmethod
+    def _apply_filter_step(cls, result: np.ndarray, step: Dict[str, Any], fs: float) -> np.ndarray:
+        """Apply a digital filter step without mutating *result* in-place."""
+        method = step.get("method")
+        order = int(step.get("order", 5))
+        filter_type = str(step.get("filter_type", "butterworth"))
+        if method in ("lowpass", "highpass"):
+            cutoff = cls._require_step_param(step, "cutoff", f"{method} filter requires 'cutoff'")
+            fn = signal_processor.lowpass_filter if method == "lowpass" else signal_processor.highpass_filter
+            return fn(result, cutoff, fs, order=order, filter_type=filter_type)
+        if method == "bandpass":
+            if step.get("low_cut") is None or step.get("high_cut") is None:
+                raise ValueError("bandpass filter requires 'low_cut' and 'high_cut'")
+            return signal_processor.bandpass_filter(
+                result, float(step["low_cut"]), float(step["high_cut"]), fs, order=order, filter_type=filter_type
+            )
+        if method == "notch":
+            if step.get("freq") is None or step.get("q_factor") is None:
+                raise ValueError("notch filter requires 'freq' and 'q_factor'")
+            return signal_processor.notch_filter(result, float(step["freq"]), float(step["q_factor"]), fs)
+        if method == "comb":
+            freq = step.get("freq", step.get("fundamental_hz"))
+            if freq is None:
+                raise ValueError("comb filter requires 'freq'")
+            q_factor = float(step.get("q_factor", step.get("Q", 30.0)))
+            raw_h = step.get("max_harmonics")
+            max_h = int(raw_h) if raw_h is not None and int(raw_h) > 0 else None
+            return signal_processor.multi_harmonic_notch(result, float(freq), fs, max_harmonics=max_h, Q=q_factor)
+        return result
+
+    @staticmethod
+    def _apply_artifact_step(
+        result: np.ndarray,
+        step: Dict[str, Any],
+        fs: float,
+        time_vector: Optional[np.ndarray],
+    ) -> np.ndarray:
+        """Apply an artifact blanking or subtraction step without mutating *result* in-place."""
+        if time_vector is None:
+            log.warning("Artifact blanking requested but no time vector provided. Skipping.")
+            return result
+        method = str(step.get("method", "hold"))
+        if method.strip().lower().startswith("analyseppr"):
+            onsets = step.get("stim_onsets_s")
+            if onsets is None and "onset_time" in step:
+                onsets = [float(step["onset_time"])]
+            sub_out = signal_processor.subtract_stimulus_artifacts_analyseppr(
+                result,
+                time_vector,
+                fs,
+                stim_onsets_s=onsets,
+                ensemble_traces=step.get("ensemble_traces"),
+                upsampling=int(step.get("upsampling", 10)),
+                artefact_polarity=step.get("artefact_polarity", "auto"),
+                pass2_correction=bool(
+                    step.get("pass2_correction", "pass2" in method.lower() or "pass-2" in method.lower())
+                ),
+            )
+            return sub_out["corrected_data"]
+        onset = float(step.get("onset_time", 0.0))
+        duration = float(step.get("duration_ms", 0.5))
+        return signal_processor.blank_artifact(result, time_vector, onset, duration, method=method)
+
+    def _execute_single_step(
+        self,
+        result: np.ndarray,
+        step: Dict[str, Any],
+        fs: float,
+        time_vector: Optional[np.ndarray],
+        trial_index: int,
+    ) -> np.ndarray:
+        """Dispatch one pipeline step and return a newly allocated output array (or *result* if no-op)."""
+        op_type = step.get("type")
+        if op_type == "reference":
+            return self._apply_reference_step(result, step, trial_index)
+        if op_type == "baseline":
+            return self._apply_baseline_step(result, step, time_vector)
+        if op_type == "filter":
+            return self._apply_filter_step(result, step, fs)
+        if op_type == "artifact":
+            return self._apply_artifact_step(result, step, fs, time_vector)
+        return result
+
+    def process(
         self,
         data: np.ndarray,
         fs: float,
@@ -92,169 +244,43 @@ class SignalProcessingPipeline:
         trial_index: int = 0,
     ) -> np.ndarray:
         """
-        Apply all steps in order to the data.
+        Apply all steps in order to the data without redundant per-step rollback copies.
 
         Args:
             data: Input signal array
             fs: Sampling rate in Hz
             time_vector: Optional time vector (required for region-based baseline)
+            trial_index: Optional 0-based sweep index for paired reference subtraction
 
         Returns:
-            Processed data array
+            Processed data array (always a distinct array from *data*)
         """
         if data is None or len(data) == 0:
             return data
 
         self.last_warnings = []
-        result = data.copy()
+        if not self._steps:
+            return data.copy()
 
+        result = data
         for step in self._steps:
-            pre_step = result.copy()
+            pre_step = result
             try:
-                op_type = step.get("type")
-
-                if op_type == "reference":
-                    result = self._apply_reference_step(result, step, trial_index)
-
-                elif op_type == "baseline":
-                    method = step.get("method", "mode")
-                    start_t = step.get("start_t")
-                    end_t = step.get("end_t")
-                    use_region = (
-                        start_t is not None
-                        and end_t is not None
-                        and time_vector is not None
-                        and method in ("mean", "median", "mode")
-                    )
-                    if method == "mode":
-                        if use_region:
-                            mask = (time_vector >= float(start_t)) & (time_vector <= float(end_t))
-                            if np.any(mask):
-                                decimals = int(step.get("decimals", 1))
-                                rounded = np.round(result[mask], decimals)
-                                if len(rounded):
-                                    vals, counts = np.unique(rounded, return_counts=True)
-                                    result = result - float(vals[np.argmax(counts)])
-                            else:
-                                decimals = int(step.get("decimals", 1))
-                                result = signal_processor.subtract_baseline_mode(result, decimals=decimals)
-                        else:
-                            decimals = int(step.get("decimals", 1))
-                            result = signal_processor.subtract_baseline_mode(result, decimals=decimals)
-                    elif method == "mean":
-                        if use_region:
-                            result = signal_processor.subtract_baseline_region(
-                                result, time_vector, float(start_t), float(end_t)
-                            )
-                        else:
-                            result = signal_processor.subtract_baseline_mean(result)
-                    elif method == "median":
-                        if use_region:
-                            mask = (time_vector >= float(start_t)) & (time_vector <= float(end_t))
-                            if np.any(mask):
-                                result = result - float(np.median(result[mask]))
-                            else:
-                                result = signal_processor.subtract_baseline_median(result)
-                        else:
-                            result = signal_processor.subtract_baseline_median(result)
-                    elif method == "linear":
-                        result = signal_processor.subtract_baseline_linear(result)
-                    elif method == "region":
-                        if time_vector is not None:
-                            st = float(step.get("start_t", 0.0))
-                            et = float(step.get("end_t", 0.0))
-                            result = signal_processor.subtract_baseline_region(result, time_vector, st, et)
-                        else:
-                            log.warning("Region baseline requested but no time vector provided. Skipping.")
-
-                elif op_type == "filter":
-                    method = step.get("method")
-                    order = int(step.get("order", 5))
-                    filter_type = str(step.get("filter_type", "butterworth"))
-
-                    if method == "lowpass":
-                        cutoff = step.get("cutoff")
-                        if cutoff is None:
-                            raise ValueError("lowpass filter requires 'cutoff'")
-                        result = signal_processor.lowpass_filter(
-                            result, float(cutoff), fs, order=order, filter_type=filter_type
-                        )
-                    elif method == "highpass":
-                        cutoff = step.get("cutoff")
-                        if cutoff is None:
-                            raise ValueError("highpass filter requires 'cutoff'")
-                        result = signal_processor.highpass_filter(
-                            result, float(cutoff), fs, order=order, filter_type=filter_type
-                        )
-                    elif method == "bandpass":
-                        low_cut, high_cut = step.get("low_cut"), step.get("high_cut")
-                        if low_cut is None or high_cut is None:
-                            raise ValueError("bandpass filter requires 'low_cut' and 'high_cut'")
-                        result = signal_processor.bandpass_filter(
-                            result, float(low_cut), float(high_cut), fs, order=order, filter_type=filter_type
-                        )
-                    elif method == "notch":
-                        freq, q_factor = step.get("freq"), step.get("q_factor")
-                        if freq is None or q_factor is None:
-                            raise ValueError("notch filter requires 'freq' and 'q_factor'")
-                        result = signal_processor.notch_filter(result, float(freq), float(q_factor), fs)
-                    elif method == "comb":
-                        freq, q_factor = step.get("freq", step.get("fundamental_hz")), step.get(
-                            "q_factor", step.get("Q", 30.0)
-                        )
-                        if freq is None:
-                            raise ValueError("comb filter requires 'freq'")
-                        max_harmonics = step.get("max_harmonics")
-                        max_h = int(max_harmonics) if max_harmonics is not None and int(max_harmonics) > 0 else None
-                        result = signal_processor.multi_harmonic_notch(
-                            result, float(freq), fs, max_harmonics=max_h, Q=float(q_factor)
-                        )
-
-                elif op_type == "artifact":
-                    if time_vector is not None:
-                        method = str(step.get("method", "hold"))
-                        if method.strip().lower().startswith("analyseppr"):
-                            onsets = step.get("stim_onsets_s")
-                            if onsets is None and "onset_time" in step:
-                                onsets = [float(step["onset_time"])]
-                            sub_out = signal_processor.subtract_stimulus_artifacts_analyseppr(
-                                result,
-                                time_vector,
-                                fs,
-                                stim_onsets_s=onsets,
-                                ensemble_traces=step.get("ensemble_traces"),
-                                upsampling=int(step.get("upsampling", 10)),
-                                artefact_polarity=step.get("artefact_polarity", "auto"),
-                                pass2_correction=bool(
-                                    step.get(
-                                        "pass2_correction", "pass2" in method.lower() or "pass-2" in method.lower()
-                                    )
-                                ),
-                            )
-                            result = sub_out["corrected_data"]
-                        else:
-                            onset = float(step.get("onset_time", 0.0))
-                            duration = float(step.get("duration_ms", 0.5))
-                            result = signal_processor.blank_artifact(
-                                result, time_vector, onset, duration, method=method
-                            )
-                    else:
-                        log.warning("Artifact blanking requested but no time vector provided. Skipping.")
-
-                # Revert if the step produced NaN/Inf
-                if result is not None and (np.any(np.isnan(result)) or np.any(np.isinf(result))):
-                    msg = f"Preprocessing step '{op_type}/{step.get('method')}' produced NaN/Inf - reverted"
+                candidate = self._execute_single_step(result, step, fs, time_vector, trial_index)
+                if candidate is not None and not np.all(np.isfinite(candidate)):
+                    msg = f"Preprocessing step '{step.get('type')}/{step.get('method')}' produced NaN/Inf - reverted"
                     log.warning(msg)
                     self.last_warnings.append(msg)
                     result = pre_step
-
-            except Exception as e:
+                else:
+                    result = candidate
+            except Exception as e:  # noqa: BLE001
                 msg = f"Preprocessing step '{step.get('type')}/{step.get('method')}' failed ({e}) - skipped"
                 log.warning(msg)
                 self.last_warnings.append(msg)
                 result = pre_step
 
-        return result
+        return result.copy() if result is data else result
 
 
 # ---------------------------------------------------------------------------

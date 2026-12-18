@@ -128,8 +128,10 @@ class StartupManager(QtCore.QObject):
         # Apply the saved preference before constructing the first visible
         # widget. This prevents a native/system palette flash on startup.
         try:
+            from synaptipy.shared.styling import install_fast_font_substitutions
             from synaptipy.shared.theme_manager import apply_theme, install_system_theme_listener
 
+            install_fast_font_substitutions()
             install_system_theme_listener(self.app)
             apply_theme()
         except Exception as e:
@@ -140,7 +142,7 @@ class StartupManager(QtCore.QObject):
         self.welcome_screen.set_loading_steps(max(1, len(self.LOADING_STEPS) - 1))
 
         # Start loading process immediately (no artificial delays)
-        QtCore.QTimer.singleShot(10, self._begin_loading)
+        QtCore.QTimer.singleShot(0, self._begin_loading)
 
         return self.welcome_screen
 
@@ -179,7 +181,7 @@ class StartupManager(QtCore.QObject):
         # Step 2: Create main window; _complete_loading is chained after MainWindow()
         # finishes constructing so slow Windows/Linux runners never fire the
         # transition timer while self.main_window is still None.
-        QtCore.QTimer.singleShot(50, self._load_gui_components)
+        QtCore.QTimer.singleShot(0, self._load_gui_components)
 
     def _update_progress(self, step: int):
         """Update the progress display."""
@@ -206,7 +208,7 @@ class StartupManager(QtCore.QObject):
 
             log.debug("Main window created successfully")
             self._update_progress(2)
-            QtCore.QTimer.singleShot(10, self._complete_loading)
+            QtCore.QTimer.singleShot(0, self._complete_loading)
 
         except Exception as e:
             log.error(f"Main window creation failed: {e}", exc_info=True)
@@ -237,7 +239,7 @@ class StartupManager(QtCore.QObject):
             self._loading_complete = True
 
             # Transition immediately (no artificial delays)
-            QtCore.QTimer.singleShot(50, self._transition_to_main_window)
+            QtCore.QTimer.singleShot(0, self._transition_to_main_window)
 
         except Exception as e:
             log.error(f"Loading completion failed: {e}", exc_info=True)
