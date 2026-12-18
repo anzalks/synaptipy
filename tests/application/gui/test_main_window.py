@@ -329,6 +329,8 @@ def test_data_loader_cache_integration(main_window, qtbot, mock_recording):
 
 def test_data_loader_cache_stats(main_window):
     """Test that DataLoader cache provides statistics."""
+    from synaptipy.shared.data_cache import _default_max_cached_recordings
+
     cache_stats = main_window.data_loader.cache.get_stats()
 
     assert "size" in cache_stats
@@ -336,7 +338,7 @@ def test_data_loader_cache_stats(main_window):
     assert "utilization" in cache_stats
     assert "cached_files" in cache_stats
 
-    assert cache_stats["max_size"] == 10  # Default cache size
+    assert cache_stats["max_size"] == _default_max_cached_recordings()
     assert cache_stats["size"] == 0  # Initially empty
     assert cache_stats["utilization"] == 0.0
 

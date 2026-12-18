@@ -22,7 +22,6 @@ UninstallDisplayIcon={app}\synaptipy.exe
 OutputBaseFilename=Synaptipy_Setup_{#MyAppVersion}
 Compression=lzma2/fast
 CompressionThreads=auto
-LZMANumBlockThreads=auto
 SolidCompression=no
 OutputDir=..
 ChangesEnvironment=ShouldRefreshEnvironment

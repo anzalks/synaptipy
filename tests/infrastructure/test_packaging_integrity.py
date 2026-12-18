@@ -249,7 +249,6 @@ class TestPackagingConfigurations:
         assert "CloseApplicationsFilter=*.exe,*.dll,*.pyd" in iss
         assert "Compression=lzma2/fast" in iss
         assert "CompressionThreads=auto" in iss
-        assert "LZMANumBlockThreads=auto" in iss
         assert "SolidCompression=no" in iss
         assert "ChangesEnvironment=ShouldRefreshEnvironment" in iss
         assert "ChangesAssociations=ShouldRefreshAssociations" in iss

@@ -127,6 +127,38 @@ def _drain_qt_events_after_test():
 
 
 _SESSION_FIXTURE_KEEPALIVE: list = []
+_OFFSCREEN_TEST_WIDGET_KEEPALIVE: list = []
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_teardown(item):
+    """Retain closed qtbot widgets in offscreen mode so DeferredDelete cannot SIGSEGV macOS/Qt6."""
+    if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+        return
+    widgets = getattr(item, "qt_widgets", None)
+    if not widgets:
+        return
+    from PySide6 import QtCore
+
+    from synaptipy.application.gui.widgets.plot_canvas import SynaptipyPlotCanvas
+
+    for w_ref, before_close_func in list(widgets):
+        w = w_ref()
+        if w is None:
+            continue
+        try:
+            if before_close_func is not None:
+                before_close_func(w)
+            for timer in w.findChildren(QtCore.QTimer):
+                timer.stop()
+            for canvas in w.findChildren(SynaptipyPlotCanvas):
+                canvas._unlink_all_plots()
+            w.close()
+            w.hide()
+            _OFFSCREEN_TEST_WIDGET_KEEPALIVE.append(w)
+        except RuntimeError:
+            pass
+    widgets.clear()
 
 
 def _hard_exit_offscreen(exitstatus: int) -> None:
@@ -297,20 +329,24 @@ def main_window(qtbot):
             window.data_loader_thread.wait(2000)
 
         window.close()
+        window.hide()
         from PySide6.QtWidgets import QApplication
 
         _app = QApplication.instance()
         if _app:
             _app.processEvents()
-        window.deleteLater()
-        try:
-            from PySide6.QtTest import QTest
+        if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            _OFFSCREEN_TEST_WIDGET_KEEPALIVE.append(window)
+        else:
+            window.deleteLater()
+            try:
+                from PySide6.QtTest import QTest
 
-            QTest.qWait(50)
-        except Exception:
-            for _ in range(5):
-                if _app:
-                    _app.processEvents()
+                QTest.qWait(50)
+            except Exception:
+                for _ in range(5):
+                    if _app:
+                        _app.processEvents()
 
 
 # --- Fixtures for test_neo_adapter.py ---
