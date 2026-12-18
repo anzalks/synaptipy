@@ -32,7 +32,7 @@ jobs:
       run:
         shell: bash
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           # ubuntu-22.04: stable supported GitHub-hosted Linux runner.
@@ -70,6 +70,8 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "latest-known"
+          require-checksums: true
           enable-cache: true
           cache-dependency-glob: |
             requirements.txt
@@ -316,8 +318,17 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           if ! command -v create-dmg >/dev/null 2>&1; then
-            rm -rf /tmp/create-dmg
-            git clone --depth 1 --branch v1.3.0 https://github.com/create-dmg/create-dmg.git /tmp/create-dmg
+            for attempt in 1 2 3; do
+              rm -rf /tmp/create-dmg
+              if git clone --depth 1 --branch v1.3.0 https://github.com/create-dmg/create-dmg.git /tmp/create-dmg; then
+                break
+              fi
+              if [ "${attempt}" -eq 3 ]; then
+                echo "ERROR: Failed to clone create-dmg after 3 attempts"
+                exit 1
+              fi
+              sleep 5
+            done
             export PATH="/tmp/create-dmg:${PATH}"
           fi
           VERSION="${{ env.APP_VERSION }}"

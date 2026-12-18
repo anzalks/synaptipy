@@ -378,6 +378,15 @@ class TestPackagingConfigurations:
         assert "astral-sh/setup-uv@v7" in test_yml
         assert "astral-sh/setup-uv@v7" in installer_yml
         assert "astral-sh/setup-uv@v7" in release_yml
+        assert "fail-fast: false" in installer_yml
+        assert "fail-fast: true" not in installer_yml
+        for wf_path in (PROJECT_ROOT / ".github" / "workflows").glob("*.yml"):
+            wf_text = wf_path.read_text(encoding="utf-8")
+            n_uv = wf_text.count("astral-sh/setup-uv@")
+            assert wf_text.count('version: "latest-known"') == n_uv, f"Unpinned setup-uv in {wf_path.name}"
+            assert (
+                wf_text.count("require-checksums: true") == n_uv
+            ), f"Missing setup-uv checksum guard in {wf_path.name}"
         assert "concurrency:" in test_yml
         assert "pytest -n auto --no-cov" in test_yml
         assert "/tmp/synaptipy-wheel-test/bin/python -m pip install dist/*.whl" in test_yml

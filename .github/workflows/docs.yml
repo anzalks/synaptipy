@@ -45,6 +45,8 @@ jobs:
       - name: Set up uv
         uses: astral-sh/setup-uv@v7
         with:
+          version: "latest-known"
+          require-checksums: true
           enable-cache: true
           cache-dependency-glob: pyproject.toml
 
