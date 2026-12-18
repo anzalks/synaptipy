@@ -69,7 +69,7 @@ Changelog = "https://github.com/anzalks/synaptipy/blob/main/CHANGELOG.md"
 Source = "https://github.com/anzalks/synaptipy"
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.12,<2"]
+mcp = ["mcp>=1.12,<3"]
 formats = [
     "pyabf>=2.3.8",
 ]
