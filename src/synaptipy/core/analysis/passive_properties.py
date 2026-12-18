@@ -33,7 +33,7 @@ References
 """
 
 import logging
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import quantities as pq
@@ -64,29 +64,120 @@ def ljp_offset_in_units(ljp_mv: float, units: str = "mV") -> float:
     return float(ljp_mv)
 
 
-def apply_ljp_correction(voltage: np.ndarray, ljp_mv: float, units: str = "mV") -> np.ndarray:
+def apply_ljp_correction(
+    voltage: np.ndarray,
+    ljp_mv: float,
+    units: str = "mV",
+    *,
+    already_corrected: bool = False,
+) -> np.ndarray:
     """Return a copy of *voltage* with the Liquid Junction Potential subtracted.
 
     $V_{true} = V_{recorded} - LJP$
 
-    When ``ljp_mv`` is 0.0 the original array is returned unchanged to avoid
-    unnecessary allocations in the common case. Scales ``ljp_mv`` for ``V`` or
-    ``uV`` voltage traces and skips subtraction on current traces (e.g., ``pA``).
-
-    Args:
-        voltage: 1-D trace array.
-        ljp_mv:  Liquid Junction Potential in mV (positive value shifts
-                 voltage downward; negative shifts upward).
-        units:   Physical channel unit string (defaults to ``"mV"``).
-
-    Returns:
-        Corrected voltage array (same dtype as input when ``ljp_mv == 0.0``).
+    When ``ljp_mv`` is 0.0 (or ``already_corrected=True``, indicating upstream
+    preprocessing already applied LJP subtraction) the original array is returned
+    unchanged to prevent silent double-subtraction.
     """
     if ljp_mv == 0.0:
+        return voltage
+    if already_corrected:
+        log.warning(
+            "apply_ljp_correction: trace already underwent upstream LJP subtraction; skipping duplicate %.3f mV shift.",
+            ljp_mv,
+        )
         return voltage
     from synaptipy.core.processing_pipeline import _apply_ljp_offset
 
     return _apply_ljp_offset(voltage, ljp_mv, units)
+
+
+def extract_command_step_currents_pa(
+    command_trials: Optional[Sequence[np.ndarray]],
+    time_list: Sequence[np.ndarray],
+    command_units: Optional[str] = None,
+    *,
+    baseline_window: Optional[Tuple[float, float]] = None,
+    response_window: Optional[Tuple[float, float]] = None,
+) -> Tuple[Optional[List[float]], Optional[Tuple[float, float]]]:
+    """Extract per-sweep injected current steps (pA) and active pulse epoch (s) from recorded DAC command traces."""
+    if not command_trials or len(command_trials) != len(time_list):
+        return None, None
+    u_low = str(command_units or "pA").strip().lower()
+    unit_scale_map = {
+        "pa": 1.0,
+        "picoampere": 1.0,
+        "picoamperes": 1.0,
+        "na": 1e3,
+        "nanoampere": 1e3,
+        "nanoamperes": 1e3,
+        "ua": 1e6,
+        "microampere": 1e6,
+        "microamperes": 1e6,
+        "ma": 1e9,
+        "milliampere": 1e9,
+        "milliamperes": 1e9,
+        "a": 1e12,
+        "amp": 1e12,
+        "ampere": 1e12,
+        "amperes": 1e12,
+    }
+    if u_low not in unit_scale_map:
+        return None, None
+    scale = unit_scale_map[u_low]
+
+    scaled_cmds: List[np.ndarray] = []
+    for cmd, t_vec in zip(command_trials, time_list):
+        if cmd is None or t_vec is None or len(cmd) < 4 or len(cmd) != len(t_vec):
+            return None, None
+        scaled_cmds.append(np.asarray(cmd, dtype=np.float64) * scale)
+
+    # Detect active pulse epoch across ensemble where command deviates from pre-step baseline
+    ref_t = np.asarray(time_list[0], dtype=np.float64)
+    n_ref = len(ref_t)
+    head_n = max(2, min(n_ref // 10, 200))
+    detected_epoch: Optional[Tuple[float, float]] = None
+    if all(len(c) == n_ref for c in scaled_cmds):
+        cmd_mat = np.vstack(scaled_cmds)
+        holds = np.median(cmd_mat[:, :head_n], axis=1, keepdims=True)
+        max_dev = np.max(np.abs(cmd_mat - holds), axis=0)
+        peak_dev = float(np.max(max_dev))
+        if peak_dev > 1e-6:
+            active_mask = max_dev >= (0.5 * peak_dev)
+            active_idx = np.flatnonzero(active_mask)
+            if active_idx.size >= 2:
+                s0, s1 = float(ref_t[int(active_idx[0])]), float(ref_t[int(active_idx[-1])])
+                if s1 > s0:
+                    detected_epoch = (s0, s1)
+
+    steps_pa: List[float] = []
+    for cmd_pa, t_vec in zip(scaled_cmds, time_list):
+        t_arr = np.asarray(t_vec, dtype=np.float64)
+        if baseline_window is not None and baseline_window[1] > baseline_window[0]:
+            b_mask = (t_arr >= baseline_window[0]) & (t_arr < baseline_window[1])
+        elif detected_epoch is not None and detected_epoch[0] > float(t_arr[0]):
+            b_mask = t_arr < detected_epoch[0]
+        else:
+            b_mask = np.zeros(len(t_arr), dtype=bool)
+            b_mask[: max(2, len(t_arr) // 10)] = True
+        hold_pa = float(np.median(cmd_pa[b_mask])) if np.any(b_mask) else float(cmd_pa[0])
+
+        if response_window is not None and response_window[1] > response_window[0]:
+            r_mask = (t_arr >= response_window[0]) & (t_arr <= response_window[1])
+        elif detected_epoch is not None:
+            r_mask = (t_arr >= detected_epoch[0]) & (t_arr <= detected_epoch[1])
+        else:
+            dev_idx = int(np.argmax(np.abs(cmd_pa - hold_pa)))
+            lo_i = max(0, dev_idx - max(1, len(t_arr) // 20))
+            hi_i = min(len(t_arr), dev_idx + max(2, len(t_arr) // 20))
+            r_mask = np.zeros(len(t_arr), dtype=bool)
+            r_mask[lo_i:hi_i] = True
+        step_val = float(np.median(cmd_pa[r_mask])) if np.any(r_mask) else float(cmd_pa[int(np.argmax(np.abs(cmd_pa)))])
+        steps_pa.append(round(step_val - hold_pa, 6))
+
+    if max((abs(x) for x in steps_pa), default=0.0) <= 1e-6 and len(set(steps_pa)) <= 1:
+        return None, None
+    return steps_pa, detected_epoch
 
 
 # ---------------------------------------------------------------------------
@@ -640,17 +731,28 @@ def calculate_vc_transient_parameters(
         q_total = float(np.trapezoid(delta_i, t_trans))  # pA*s = pC
         cm_charge_pf = float(abs(q_total) / abs(voltage_step_mv) * 1e3) if abs(voltage_step_mv) > 0 else nan
 
-        # Mono-exponential fit to transient decay for tau_c
+        # Mono-exponential fit to transient decay for tau_c and t=0 filter-compensated Rs
         decay_segment = i_trans[peak_idx:]
         t_decay = t_trans[peak_idx:]
         tau_c_ms, cm_fit_pf = _fit_vc_transient_decay(decay_segment, t_decay, i_peak, rs_mohm, cm_charge_pf)
+        rs_extrap_mohm = nan
+        cm_extrap_pf = nan
+        if np.isfinite(tau_c_ms) and tau_c_ms > 0 and len(t_decay) > 0:
+            t_peak_ms = float(t_decay[0]) * 1000.0
+            i_t0_est = abs(i_peak) * float(np.exp(min(t_peak_ms / tau_c_ms, 5.0)))
+            if i_t0_est > 1e-12:
+                rs_extrap_mohm = float(abs(voltage_step_mv) / i_t0_est * 1e3)
+                if rs_extrap_mohm > 0:
+                    cm_extrap_pf = float((tau_c_ms * 1e-3) / (rs_extrap_mohm * 1e6) * 1e12)
 
         result.update(
             {
                 "rs_mohm": rs_mohm,
+                "rs_extrapolated_mohm": rs_extrap_mohm,
                 "cm_pf": cm_charge_pf,
                 "tau_c_ms": tau_c_ms,
                 "cm_fit_pf": cm_fit_pf,
+                "cm_fit_extrapolated_pf": cm_extrap_pf,
                 "transient_peak_pa": i_peak,
                 "transient_charge_pa_s": q_total,
             }
@@ -924,6 +1026,12 @@ def calculate_iv_curve(
             seg = post_base
         if seg.size > 0 and np.any(np.isfinite(seg)) and float(np.nanmax(seg)) < -15.0:
             subthresh_indices.append(i)
+    spiking_fallback = len(subthresh_indices) < 2 and len(subthresh_indices) < len(valid_indices)
+    if spiking_fallback:
+        log.warning(
+            "calculate_iv_curve: fewer than 2 subthreshold sweeps (< -15 mV) found; "
+            "regression includes suprathreshold sweeps and may reflect active conductances."
+        )
     reg_indices = subthresh_indices if len(subthresh_indices) >= 2 else valid_indices
     reg_currents = [current_steps[i] for i in reg_indices]
     reg_delta_vs = [delta_vs[i] for i in reg_indices]
@@ -962,6 +1070,7 @@ def calculate_iv_curve(
         "iv_intercept": iv_intercept,
         "iv_r_squared": r_squared,
         "rectification_index": rectification_index,
+        "iv_spiking_contamination_warning": spiking_fallback,
         "baseline_voltages": baseline_voltages,
         "steady_state_voltages": steady_state_voltages,
         "delta_vs": delta_vs,
@@ -1077,12 +1186,12 @@ def calculate_tau(  # noqa: C901
         # causes voltage to *rebound* after the peak - does not contaminate
         # the mono-exponential fit.  For depolarising steps the "peak" is
         # the local maximum; for hyperpolarising steps it is the minimum.
-        if len(V_fit) >= 3:
-            _peak_idx = int(np.argmax(V_fit)) if V_fit[-1] > V_fit[0] else int(np.argmin(V_fit))
-            # Only truncate when:
-            #   1. The peak is not at the extremes (indices 0 or end)
-            #      enough pre-peak data to reliably estimate tau. (Removed half-window constraint)
-            if _peak_idx > 2 and _peak_idx < len(V_fit) - 1:
+        if len(V_fit) >= 6:
+            _edge_n = min(5, max(1, len(V_fit) // 10))
+            _is_depol = float(np.mean(V_fit[-_edge_n:])) > float(np.mean(V_fit[:_edge_n]))
+            _peak_idx = int(np.argmax(V_fit)) if _is_depol else int(np.argmin(V_fit))
+            _min_pre_peak = max(4, len(V_fit) // 12)
+            if _peak_idx >= _min_pre_peak and _peak_idx < len(V_fit) - 1:
                 t_fit_truncated = t_fit[: _peak_idx + 1]
                 V_fit_truncated = V_fit[: _peak_idx + 1]
                 # Validate truncation left enough points for exponential fit
@@ -1746,10 +1855,12 @@ def run_rmp_analysis_wrapper(  # noqa: C901
         data_list, time_list = _coerce_trial_lists(data_list, time_list)
 
         ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
+        ljp_already = bool(kwargs.get("_ljp_already_applied", False))
         ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
-        ljp_plot_offset = ljp_offset_in_units(ljp_mv, units=ch_units)
+        eff_ljp_mv = 0.0 if ljp_already else ljp_mv
+        ljp_plot_offset = ljp_offset_in_units(eff_ljp_mv, units=ch_units)
         # Apply unit-aware LJP: V_true = V_recorded - LJP (per-sweep, before any calculation)
-        data_list = [apply_ljp_correction(d, ljp_mv, units=ch_units) for d in data_list]
+        data_list = [apply_ljp_correction(d, ljp_mv, units=ch_units, already_corrected=ljp_already) for d in data_list]
 
         baseline_start = kwargs.get("baseline_start", 0.0)
         baseline_end = kwargs.get("baseline_end", 0.1)
@@ -2582,8 +2693,20 @@ def run_iv_curve_wrapper(
 
         num_sweeps = len(data_list)
         explicit_steps = kwargs.get("current_steps")
+        manual_step_override = ("start_current" in kwargs) or ("step_current" in kwargs)
+        cmd_steps: Optional[List[float]] = None
+        if explicit_steps is None and not manual_step_override and "_command_trials" in kwargs:
+            cmd_steps, _ = extract_command_step_currents_pa(
+                kwargs.get("_command_trials"),
+                time_list,
+                kwargs.get("_command_units"),
+                baseline_window=baseline_window,
+                response_window=response_window,
+            )
         if isinstance(explicit_steps, (list, tuple, np.ndarray)) and len(explicit_steps) == num_sweeps:
             current_steps = [float(c) for c in explicit_steps]
+        elif cmd_steps is not None and len(cmd_steps) == num_sweeps:
+            current_steps = cmd_steps
         else:
             current_steps = [start_current + i * step_current for i in range(num_sweeps)]
 
@@ -2610,6 +2733,8 @@ def run_iv_curve_wrapper(
             "_iv_overlay_starts_s": [float(baseline_window[0]), float(response_window[0])],
             "_iv_overlay_ends_s": [float(baseline_window[1]), float(response_window[1])],
         }
+        if results.get("iv_spiking_contamination_warning"):
+            metrics["iv_spiking_contamination_warning"] = results["iv_spiking_contamination_warning"]
         return {"module_used": "passive_properties", "metrics": metrics}
 
     except (ValueError, TypeError, KeyError, IndexError) as e:

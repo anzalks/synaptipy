@@ -119,6 +119,12 @@ jobs:
       - name: Sign and verify macOS app bundle
         if: runner.os == 'macOS'
         run: |
+          # Sign nested Mach-O libraries and sidecar executables inside-out first so
+          # ad-hoc signatures are consistent across every PyInstaller/Qt6 framework file.
+          find "dist/Synaptipy.app/Contents" -type f \( -name "*.dylib" -o -name "*.so" \) -exec codesign --force --sign - {} +
+          for exe_bin in dist/Synaptipy.app/Contents/MacOS/*; do
+            [ -f "${exe_bin}" ] && codesign --force --sign - "${exe_bin}"
+          done
           codesign --force --deep --sign - "dist/Synaptipy.app"
           codesign --verify --all-architectures --deep --strict --verbose=2 "dist/Synaptipy.app"
           plutil -lint "dist/Synaptipy.app/Contents/Info.plist"
@@ -320,6 +326,25 @@ jobs:
           DMG_PATH="dist/Synaptipy_${VERSION}_macOS_${ARCH}.dmg"
           rm -f "${DMG_PATH}"
 
+          DMG_STAGE="dist/dmg_stage_${ARCH}"
+          rm -rf "${DMG_STAGE}"
+          mkdir -p "${DMG_STAGE}"
+          cp -R "dist/Synaptipy.app" "${DMG_STAGE}/Synaptipy.app"
+          cat << 'TXT' > "${DMG_STAGE}/READ ME - First Launch on macOS.txt"
+          Synaptipy - First-Time Launch on macOS
+          ======================================
+
+          1. Drag "Synaptipy.app" into the "Applications" folder.
+          2. Because Synaptipy is an open-source release distributed without a paid Apple
+             Developer ID certificate, macOS Gatekeeper marks browser downloads as quarantined.
+          3. Before opening Synaptipy the first time, run this one-time command in Terminal:
+
+                 xattr -dr com.apple.quarantine /Applications/Synaptipy.app
+
+             (Alternatively, try to open Synaptipy once, then open System Settings ->
+             Privacy & Security, scroll down, and click "Open Anyway".)
+          TXT
+
           # Use --skip-jenkins directly on headless CI runners so Finder AppleScript
           # window styling does not stall for ~2-3 minutes before timing out.
           create-dmg \
@@ -328,7 +353,8 @@ jobs:
             --no-internet-enable \
             --app-drop-link 600 185 \
             "${DMG_PATH}" \
-            "dist/Synaptipy.app"
+            "${DMG_STAGE}"
+          rm -rf "${DMG_STAGE}"
 
           codesign --force --sign - "${DMG_PATH}"
 
@@ -410,11 +436,23 @@ jobs:
             export QT_QPA_PLATFORM="wayland"
           fi
           FALLBACK_LD="${HERE}/usr/fallback-xcb"
+          BUNDLED_CXX_MAX=0
+          for bf in "${HERE}"/usr/fallback-cxx/libstdc++.so.6*; do
+            if [ -f "${bf}" ]; then
+              BUNDLED_CXX_MAX="$(grep -ao 'GLIBCXX_3\.4\.[0-9]*' "${bf}" 2>/dev/null | cut -d. -f3 | sort -n | tail -n 1)"
+              [ -n "${BUNDLED_CXX_MAX}" ] || BUNDLED_CXX_MAX=0
+              break
+            fi
+          done
           HAS_SYS_STDCXX=0
           for d in /lib/x86_64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/lib64 /lib64 /usr/lib; do
             if [ -e "${d}/libstdc++.so.6" ]; then
-              HAS_SYS_STDCXX=1
-              break
+              SYS_CXX_MAX="$(grep -ao 'GLIBCXX_3\.4\.[0-9]*' "${d}/libstdc++.so.6" 2>/dev/null | cut -d. -f3 | sort -n | tail -n 1)"
+              [ -n "${SYS_CXX_MAX}" ] || SYS_CXX_MAX=0
+              if [ "${SYS_CXX_MAX}" -ge "${BUNDLED_CXX_MAX}" ]; then
+                HAS_SYS_STDCXX=1
+                break
+              fi
             fi
           done
           if [ "${HAS_SYS_STDCXX}" -eq 0 ]; then
@@ -442,14 +480,24 @@ jobs:
           EOF
           chmod +x AppDir/AppRun
 
-          # 5. Download the AppImage runtime
+          # 5. Download and verify the AppImage type2-runtime (supports both FUSE3 and FUSE2)
           echo "Downloading AppImage runtime..."
           if ! wget --tries=5 --waitretry=5 --retry-connrefused -O runtime https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64; then
             echo "ERROR: Failed to download AppImage runtime"
             exit 1
           fi
+          RUNTIME_BYTES="$(stat -c%s runtime)"
+          RUNTIME_SHA256="$(sha256sum runtime | awk '{print $1}')"
+          echo "Runtime downloaded: ${RUNTIME_BYTES} bytes (sha256=${RUNTIME_SHA256})"
+          if [ "${RUNTIME_BYTES}" -lt 100000 ] || [ "${RUNTIME_BYTES}" -gt 10485760 ]; then
+            echo "ERROR: Unexpected AppImage runtime byte size (${RUNTIME_BYTES})"
+            exit 1
+          fi
+          if ! file runtime | grep -q "ELF 64-bit.*x86-64"; then
+            echo "ERROR: Downloaded AppImage runtime is not a valid 64-bit x86-64 ELF binary"
+            exit 1
+          fi
           chmod +x runtime
-          echo "Runtime downloaded: $(stat -c%s runtime) bytes"
 
           # 6. Build the squashfs filesystem across all available CPU cores
           echo "System mksquashfs version:"

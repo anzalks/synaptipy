@@ -537,11 +537,16 @@ def calculate_paired_pulse_ratio(  # noqa: C901
                 log.debug("PPR mono-exp fallback failed (%s); tau_ms stays NaN.", _mono_exc)
 
         out["decay_tau_ms"] = tau_ms
-        residual_at_stim2 = float(_fit_func(t_at_stim2_ms, *_popt)) - bl1
-        out["residual_at_stim2"] = residual_at_stim2
-        # Store fitted curve for visual overlay (private keys hidden from results table).
-        out["_ppr_fit_times"] = t_fit_abs.tolist()
-        out["_ppr_fit_values"] = [float(_fit_func(tv, *_popt)) for tv in t_fit]
+        if _fit_func is not None and _popt is not None:
+            residual_at_stim2 = float(_fit_func(t_at_stim2_ms, *_popt)) - bl1
+            out["residual_at_stim2"] = residual_at_stim2
+            # Store fitted curve for visual overlay (private keys hidden from results table).
+            out["_ppr_fit_times"] = t_fit_abs.tolist()
+            out["_ppr_fit_values"] = [float(_fit_func(tv, *_popt)) for tv in t_fit]
+        else:
+            residual_at_stim2 = 0.0
+            out["residual_at_stim2"] = 0.0
+            out["ppr_error"] = "Decay fit did not converge; no residual correction applied"
     except Exception as exc:
         log.warning("PPR decay fit failed: %s", exc)
         out["ppr_error"] = f"Decay fit failed: {exc}"

@@ -32,12 +32,20 @@ from synaptipy.shared.theme_manager import (
 log = logging.getLogger(__name__)
 
 
-def _mirror_headless_preferences(enable_plugins: bool, performance: Dict[str, Any]) -> None:
-    """Mirror plugin enable state and performance limits to Qt-free headless settings."""
+def _mirror_headless_preferences(
+    enable_plugins: bool,
+    performance: Dict[str, Any],
+    *,
+    allow_unsafe_pickle_files: bool = False,
+    mcp_allowed_dirs: str = "",
+) -> None:
+    """Mirror plugin, security, MCP directory, and performance preferences to Qt-free headless settings."""
     try:
         write_headless_settings(
             {
                 "enable_plugins": bool(enable_plugins),
+                "allow_unsafe_pickle_files": bool(allow_unsafe_pickle_files),
+                "mcp_allowed_dirs": str(mcp_allowed_dirs or "").strip(),
                 "performance": dict(performance),
             }
         )
@@ -75,6 +83,8 @@ class PreferencesDialog(QtWidgets.QDialog):
         self._original_scroll_direction = get_scroll_direction()
         self._original_theme_mode = get_theme_mode()
         self._original_enable_plugins = self._settings.value("enable_plugins", True, type=bool)
+        self._original_allow_pickle = self._settings.value("allow_unsafe_pickle_files", False, type=bool)
+        self._original_mcp_dirs = str(self._settings.value("mcp_allowed_dirs", "", type=str) or "")
         fallback_opengl = self._settings.value("performance/enable_opengl_experimental", False, type=bool)
         self._original_opengl = bool(
             SessionManager().global_settings.get("enable_opengl_experimental", fallback_opengl)
@@ -207,6 +217,35 @@ class PreferencesDialog(QtWidgets.QDialog):
         )
         plugins_layout.addWidget(self.enable_plugins_checkbox)
 
+        self.allow_pickle_checkbox = QtWidgets.QCheckBox(
+            "Allow Pickle (.pkl / .pickle) Recording Files (Trusted Sources Only)"
+        )
+        self.allow_pickle_checkbox.setToolTip(
+            "Disabled by default for security: Python pickle files can execute arbitrary code when opened. "
+            "Enable only when loading trusted local Neo PickleIO recordings."
+        )
+        plugins_layout.addWidget(self.allow_pickle_checkbox)
+
+        mcp_dirs_label = QtWidgets.QLabel(
+            "Extra MCP Allowed Folders (optional, semicolon-separated; "
+            "active recording folders are allowed automatically):"
+        )
+        mcp_dirs_label.setWordWrap(True)
+        style_as_subdued(mcp_dirs_label)
+        plugins_layout.addWidget(mcp_dirs_label)
+
+        mcp_dirs_row = QtWidgets.QHBoxLayout()
+        self.mcp_allowed_dirs_edit = QtWidgets.QLineEdit()
+        self.mcp_allowed_dirs_edit.setPlaceholderText("Leave blank for automatic recording-folder permissions")
+        self.mcp_allowed_dirs_edit.setToolTip(
+            "Additional directories that synaptipy-mcp may access without passing --allowed-dir each time."
+        )
+        self.mcp_add_dir_btn = QtWidgets.QPushButton("Add Folder...")
+        self.mcp_add_dir_btn.clicked.connect(self._on_add_mcp_allowed_dir)
+        mcp_dirs_row.addWidget(self.mcp_allowed_dirs_edit, 1)
+        mcp_dirs_row.addWidget(self.mcp_add_dir_btn)
+        plugins_layout.addLayout(mcp_dirs_row)
+
         layout.addWidget(plugins_group)
 
         # Spacer
@@ -334,8 +373,10 @@ class PreferencesDialog(QtWidgets.QDialog):
         for _radio in (self.theme_light_radio, self.theme_dark_radio, self.theme_system_radio):
             _radio.blockSignals(False)
 
-        # Plugins toggle
+        # Plugins, pickle safety, and MCP directory settings
         self.enable_plugins_checkbox.setChecked(self._settings.value("enable_plugins", True, type=bool))
+        self.allow_pickle_checkbox.setChecked(self._settings.value("allow_unsafe_pickle_files", False, type=bool))
+        self.mcp_allowed_dirs_edit.setText(str(self._settings.value("mcp_allowed_dirs", "", type=str) or ""))
 
         # Performance settings
         saved_cores = self._settings.value("performance/max_cpu_cores", 1, type=int)
@@ -370,6 +411,17 @@ class PreferencesDialog(QtWidgets.QDialog):
         else:
             return ThemeMode.SYSTEM
 
+    def _on_add_mcp_allowed_dir(self) -> None:
+        """Append a user-selected folder to the optional MCP allowed directories field."""
+        chosen = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Allowed MCP Folder")
+        if not chosen:
+            return
+        current = self.mcp_allowed_dirs_edit.text().strip()
+        parts = [p.strip() for p in current.split(";") if p.strip()] if current else []
+        if chosen not in parts:
+            parts.append(chosen)
+        self.mcp_allowed_dirs_edit.setText("; ".join(parts))
+
     def _on_theme_preview(self, checked: bool):
         """Preview theme changes in real-time."""
         if not checked:
@@ -396,10 +448,14 @@ class PreferencesDialog(QtWidgets.QDialog):
             apply_theme(new_theme)
             log.debug(f"Applied theme mode: {new_theme.value}")
 
-        # Save plugins toggle and emit signal if it changed
+        # Save plugins, pickle safety, and MCP directory preferences
         plugins_enabled = self.enable_plugins_checkbox.isChecked()
+        allow_pickle = self.allow_pickle_checkbox.isChecked()
+        mcp_dirs_text = self.mcp_allowed_dirs_edit.text().strip()
         plugins_changed = plugins_enabled != self._original_enable_plugins
         self._settings.setValue("enable_plugins", plugins_enabled)
+        self._settings.setValue("allow_unsafe_pickle_files", allow_pickle)
+        self._settings.setValue("mcp_allowed_dirs", mcp_dirs_text)
         self._settings.sync()
         log.debug(f"Applied enable_plugins: {plugins_enabled} (changed={plugins_changed})")
 
@@ -423,7 +479,12 @@ class PreferencesDialog(QtWidgets.QDialog):
             "parallelize_sweeps": bool(new_swp),
             "random_seed": new_seed,
         }
-        _mirror_headless_preferences(plugins_enabled, perf)
+        _mirror_headless_preferences(
+            plugins_enabled,
+            perf,
+            allow_unsafe_pickle_files=allow_pickle,
+            mcp_allowed_dirs=mcp_dirs_text,
+        )
         if (
             new_cores != old_cores
             or new_ram != old_ram
@@ -443,6 +504,8 @@ class PreferencesDialog(QtWidgets.QDialog):
         self._original_scroll_direction = new_scroll
         self._original_theme_mode = new_theme
         self._original_enable_plugins = plugins_enabled
+        self._original_allow_pickle = allow_pickle
+        self._original_mcp_dirs = mcp_dirs_text
         self._original_opengl = opengl_enabled
 
         if plugins_changed:
@@ -466,6 +529,8 @@ class PreferencesDialog(QtWidgets.QDialog):
         self.scroll_system_radio.setChecked(True)
         self.theme_system_radio.setChecked(True)
         self.enable_plugins_checkbox.setChecked(True)
+        self.allow_pickle_checkbox.setChecked(False)
+        self.mcp_allowed_dirs_edit.setText("")
         self.cpu_cores_spinbox.setValue(1)
         self.parallelize_sweeps_checkbox.setChecked(False)
         self.random_seed_spinbox.setValue(-1)

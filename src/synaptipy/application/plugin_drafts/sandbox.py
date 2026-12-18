@@ -4,7 +4,7 @@ import hashlib
 import json
 import os
 import shutil
-import subprocess
+import subprocess  # nosec B404 - invokes verified local Docker CLI without shell=True
 import sys
 import tempfile
 import threading
@@ -70,7 +70,7 @@ def _docker_executable() -> str:
 def _check_local_docker(docker: str) -> None:
     host = os.environ.get("DOCKER_HOST")
     if os.environ.get("DOCKER_CONTEXT") or not host:
-        host = subprocess.check_output(
+        host = subprocess.check_output(  # nosec B603 - fixed argument list to resolved docker binary
             [docker, "context", "inspect", "--format", '{{ (index .Endpoints "docker").Host }}'],
             text=True,
             timeout=10,
@@ -94,12 +94,16 @@ def prepare_validator() -> None:
             target = context / "synaptipy" / path.relative_to(PACKAGE)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, target)
-        subprocess.run([docker, "build", "-t", _image_tag(), "."], cwd=context, check=True)
+        subprocess.run(  # nosec B603 - fixed argument list to resolved docker binary
+            [docker, "build", "-t", _image_tag(), "."], cwd=context, check=True
+        )
 
 
 def _run_bounded(command: list[str], name: str, payload: dict) -> bytes:
     # Bound stdin/stdout and execution time independently of the plugin process.
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+    with subprocess.Popen(  # nosec B603 - network-isolated local docker run with fixed argument vector
+        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    ) as proc:
         timer = threading.Timer(45, proc.kill)
         timer.start()
         try:
@@ -123,7 +127,9 @@ def _run_bounded(command: list[str], name: str, payload: dict) -> bytes:
                 proc.kill()
             # Killing the client alone can leave a running container behind.
             if proc.wait() < 0:
-                subprocess.run([command[0], "rm", "-f", name], capture_output=True, timeout=10, check=False)
+                subprocess.run(  # nosec B603 - fixed container cleanup argument vector
+                    [command[0], "rm", "-f", name], capture_output=True, timeout=10, check=False
+                )
 
 
 def run_worker(payload: dict) -> dict:

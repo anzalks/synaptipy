@@ -1,5 +1,6 @@
 # src/synaptipy/infrastructure/file_readers/neo_source_handle.py
 import logging
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -22,6 +23,7 @@ class NeoSourceHandle(SourceHandle):
         self._block = block
         self._reader = reader
         self._channel_map: Dict[str, Dict[str, int]] = {}
+        self._io_lock = threading.RLock()
 
     @property
     def source_identifier(self) -> str:
@@ -66,38 +68,54 @@ class NeoSourceHandle(SourceHandle):
     def load_channel_data(self, channel_id: str, trial_index: int) -> Optional[np.ndarray]:
         """
         Loads data using the Neo Block structure and the pre-computed channel map.
+        Serialized across all channels sharing this handle via ``self._io_lock``.
         """
-        if not self._block:
-            log.warning("NeoSourceHandle: No block loaded, cannot load data.")
-            return None
+        with self._io_lock:
+            if not self._block:
+                log.warning("NeoSourceHandle: No block loaded, cannot load data.")
+                return None
 
-        if trial_index < 0 or trial_index >= len(self._block.segments):
-            log.warning(f"NeoSourceHandle: Trial index {trial_index} out of range.")
-            return None
+            if trial_index < 0 or trial_index >= len(self._block.segments):
+                log.warning(f"NeoSourceHandle: Trial index {trial_index} out of range.")
+                return None
 
-        segment = self._block.segments[trial_index]
+            segment = self._block.segments[trial_index]
 
-        # Retrieve location info from map
-        mapping = self._channel_map.get(channel_id)
-        if not mapping:
-            log.warning(f"NeoSourceHandle: No mapping found for channel '{channel_id}'.")
-            return None
+            # Retrieve location info from map
+            mapping = self._channel_map.get(channel_id)
+            if not mapping:
+                log.warning(f"NeoSourceHandle: No mapping found for channel '{channel_id}'.")
+                return None
 
-        sig_idx = mapping.get("signal_index")
-        ch_offset = mapping.get("channel_offset", 0)
+            sig_idx = mapping.get("signal_index")
+            ch_offset = mapping.get("channel_offset", 0)
 
-        if sig_idx is None or sig_idx >= len(segment.analogsignals):
-            log.debug(f"NeoSourceHandle: Signal index {sig_idx} invalid for " f"segment {trial_index}.")
-            return None
+            if sig_idx is None or sig_idx >= len(segment.analogsignals):
+                log.debug(f"NeoSourceHandle: Signal index {sig_idx} invalid for segment {trial_index}.")
+                return None
 
-        return self._extract_1d_channel_array(segment.analogsignals[sig_idx], ch_offset)
+            return self._extract_1d_channel_array(segment.analogsignals[sig_idx], ch_offset)
 
     def get_metadata(self) -> Dict[str, Any]:
-        meta: Dict[str, Any] = {}
-        if self._block and hasattr(self._block, "annotations"):
-            meta.update(self._block.annotations)
-        return meta
+        with self._io_lock:
+            meta: Dict[str, Any] = {}
+            if self._block and hasattr(self._block, "annotations"):
+                meta.update(self._block.annotations)
+            return meta
 
     def close(self):
-        if self._reader and hasattr(self._reader, "close"):
-            self._reader.close()
+        with self._io_lock:
+            reader = self._reader
+            self._reader = None
+            self._block = None
+            if reader is not None and hasattr(reader, "close"):
+                try:
+                    reader.close()
+                except Exception as exc:  # noqa: BLE001
+                    log.debug("NeoSourceHandle.close ignored reader error: %s", exc)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:  # noqa: BLE001
+            pass

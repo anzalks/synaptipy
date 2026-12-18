@@ -175,7 +175,7 @@ class Channel:
         # --- Thread Safety for Lazy Loading ---
         import threading
 
-        self._load_lock = threading.Lock()  # Prevents concurrent load_trial() calls
+        self._load_lock = threading.RLock()  # Synchronizes lazy load_trial() and streaming eviction
 
         # --- Optional Electrode Metadata (Populated by NeoAdapter) ---
         self.electrode_description: Optional[str] = None
@@ -289,45 +289,48 @@ class Channel:
             )
             return None
 
-        # Check if data is already loaded
-        if self.data_trials and 0 <= trial_index < len(self.data_trials):
-            data = self.data_trials[trial_index]
-            if data is not None:
-                return np.asarray(data) if _is_dask_array(data) else data
+        # Fast lock-free path for eager in-memory channels (no streaming eviction possible)
+        if self.loader is None:
+            if self.data_trials and 0 <= trial_index < len(self.data_trials):
+                data = self.data_trials[trial_index]
+                if data is not None:
+                    return np.asarray(data) if _is_dask_array(data) else data
+            return None
 
-        # For lazy loading, try to load data using the loader (thread-safe)
-        if self.loader:
-            with self._load_lock:
-                # Double-check after acquiring lock (may have been loaded by another thread)
-                if self.data_trials and 0 <= trial_index < len(self.data_trials):
-                    data = self.data_trials[trial_index]
-                    if data is not None:
-                        return data
+        # For lazy loading, synchronize read/populate/evict under self._load_lock
+        with self._load_lock:
+            if self.data_trials and 0 <= trial_index < len(self.data_trials):
+                data = self.data_trials[trial_index]
+                if data is not None:
+                    return np.asarray(data) if _is_dask_array(data) else data
 
-                try:
-                    # If loader is a callable or has load_trial method
-                    if hasattr(self.loader, "load_trial"):
-                        data = self.loader.load_trial(trial_index)
-                    elif callable(self.loader):
-                        data = self.loader(trial_index)
-                    else:
-                        log.error(f"Channel {self.id}: Invalid loader object.")
-                        return None
+            try:
+                if hasattr(self.loader, "load_trial"):
+                    data = self.loader.load_trial(trial_index)
+                elif callable(self.loader):
+                    data = self.loader(trial_index)
+                else:
+                    log.error(f"Channel {self.id}: Invalid loader object.")
+                    return None
 
-                    if data is not None:
-                        # Store valid data to avoid re-loading
-                        # Ensure data_trials list is long enough
-                        while len(self.data_trials) <= trial_index:
-                            self.data_trials.append(None)
-                        self.data_trials[trial_index] = data
+                if data is not None:
+                    while len(self.data_trials) <= trial_index:
+                        self.data_trials.append(None)
+                    self.data_trials[trial_index] = data
 
-                    return data
+                return data
 
-                except (TypeError, ValueError, IndexError) as e:
-                    log.error(f"Failed to load trial {trial_index} data lazily for channel {self.id}: {e}")
-                return None
+            except (TypeError, ValueError, IndexError) as e:
+                log.error(f"Failed to load trial {trial_index} data lazily for channel {self.id}: {e}")
+            return None
 
-        return None
+    def evict_loaded_trial(self, trial_index: int) -> None:
+        """Thread-safely release a transiently loaded lazy trial buffer back to ``None``."""
+        if self.loader is None:
+            return
+        with self._load_lock:
+            if 0 <= trial_index < len(self.data_trials):
+                self.data_trials[trial_index] = None
 
     # _load_trial_data_lazy removed (moved to ChannelLoader strategy)
 

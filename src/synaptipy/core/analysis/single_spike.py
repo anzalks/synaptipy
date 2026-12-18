@@ -164,8 +164,10 @@ def detect_spikes_threshold(  # noqa: C901
         if 5000.0 < nyq:
             sos = butter(4, 5000.0, btype="low", output="sos", fs=1.0 / dt)
             data_filtered = _sosfiltfilt_safe(sos, data)
+            deriv_filter_hz = 5000.0
         else:
             data_filtered = data
+            deriv_filter_hz = 0.0
 
         dvdt = np.gradient(data_filtered, dt)
         dvdt_thresh_mvs = dvdt_threshold * 1000.0
@@ -217,13 +219,15 @@ def detect_spikes_threshold(  # noqa: C901
             if spike_span > 0:
                 mean_freq = (len(peak_times_arr) - 1) / spike_span
 
+        params_out = dict(parameters or {})
+        params_out["derivative_filter_applied_hz"] = deriv_filter_hz
         return SpikeTrainResult(
             value=len(peak_indices_arr),
             unit="spikes",
             spike_times=peak_times_arr,
             spike_indices=peak_indices_arr,
             mean_frequency=mean_freq,
-            parameters=parameters or {},
+            parameters=params_out,
         )
 
     except (ValueError, TypeError, KeyError, IndexError) as e:
@@ -1503,6 +1507,12 @@ def run_spike_detection_wrapper(
                 "mean_freq_hz": result.mean_frequency if result.mean_frequency is not None else 0.0,
                 "window_frequency_hz": win_freq_hz,
                 "first_spike_latency_s": first_lat_s,
+                "derivative_filter_applied_hz": float(
+                    (result.parameters or {}).get(
+                        "derivative_filter_applied_hz", 5000.0 if sampling_rate > 10000.0 else 0.0
+                    )
+                ),
+                "feature_derivative_filter_hz": 9900.0 if sampling_rate > 19800.0 else 0.0,
                 "mean_tau_rise_ms": spk_char["summary"]["mean_tau_rise_ms"],
                 "mean_tau_decay_ms": spk_char["summary"]["mean_tau_decay_ms"],
                 "mean_auc": spk_char["summary"]["mean_auc"],

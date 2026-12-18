@@ -335,10 +335,57 @@ def _install_excepthook(headless: bool = False) -> None:
     sys.excepthook = _excepthook
 
 
+_APP_USER_MODEL_ID = "com.anzalks.synaptipy"
+
+
+def _set_windows_app_user_model_id() -> None:
+    """Bind the Windows process to a stable AppUserModelID so pinned/taskbar icons never split or jump."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        shell32 = getattr(ctypes, "windll", None)
+        if shell32 is not None and hasattr(shell32, "shell32"):
+            shell32.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_USER_MODEL_ID)
+    except (AttributeError, OSError, TypeError, ValueError) as exc:
+        log.debug("Could not set Windows AppUserModelID: %s", exc)
+
+
+def _resolve_platform_app_icon_path() -> Optional[Path]:
+    """Locate the native platform icon asset before any top-level Qt widget is shown."""
+    if hasattr(sys, "_MEIPASS"):
+        icons_dir = Path(sys._MEIPASS) / "synaptipy" / "resources" / "icons"
+    else:
+        icons_dir = Path(__file__).resolve().parent.parent / "resources" / "icons"
+    preferred = "logo.icns" if sys.platform == "darwin" else ("logo.ico" if sys.platform == "win32" else "logo.png")
+    candidate = icons_dir / preferred
+    if not candidate.is_file():
+        candidate = icons_dir / "logo.png"
+    return candidate if candidate.is_file() else None
+
+
+def _configure_qapplication_identity_and_icon(app: QtWidgets.QApplication) -> None:
+    """Apply application metadata, Wayland/X11 desktop filename, and platform window icon once at startup."""
+    app.setApplicationName("Synaptipy")
+    app.setOrganizationName("Synaptipy")
+    if sys.platform.startswith("linux") and hasattr(app, "setDesktopFileName"):
+        app.setDesktopFileName("synaptipy")
+    # Frozen macOS .app bundles already derive their Dock icon natively from Info.plist CFBundleIconFile;
+    # re-assigning QApplication.setWindowIcon mid-launch causes an unnecessary Dock icon redraw.
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        return
+    icon_path = _resolve_platform_app_icon_path()
+    if icon_path is not None:
+        app.setWindowIcon(QtGui.QIcon(str(icon_path)))
+
+
 def _create_qapplication() -> QtWidgets.QApplication:
-    """Return existing QApplication or instantiate one with High-DPI PassThrough."""
+    """Return existing QApplication or instantiate one with High-DPI PassThrough and stable OS taskbar identity."""
+    _set_windows_app_user_model_id()
     app = QtWidgets.QApplication.instance()
     if app is not None:
+        _configure_qapplication_identity_and_icon(app)
         return app
 
     if hasattr(QtCore.Qt, "HighDpiScaleFactorRoundingPolicy"):
@@ -351,7 +398,9 @@ def _create_qapplication() -> QtWidgets.QApplication:
             log.warning("Could not set High DPI policy: %s", exc)
 
     qt_argv = [sys.argv[0], *_strip_macos_launch_args(sys.argv[1:])]
-    return QtWidgets.QApplication(qt_argv)
+    created = QtWidgets.QApplication(qt_argv)
+    _configure_qapplication_identity_and_icon(created)
+    return created
 
 
 def _schedule_initial_file_open(startup_manager, initial_file: Path) -> None:
@@ -555,7 +604,7 @@ def run_gui():
     log.debug("Forced application locale to English/US (dot decimal separator)")
 
     smoke_test = bool(getattr(args, "smoke_test", False))
-    if sys.platform == "darwin" and not smoke_test:
+    if sys.platform == "darwin" and not smoke_test and not getattr(sys, "frozen", False):
         from synaptipy.shared.theme_manager import activate_macos_foreground_app
 
         activate_macos_foreground_app(focus=False)

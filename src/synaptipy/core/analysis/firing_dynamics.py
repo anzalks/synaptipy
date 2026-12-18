@@ -318,6 +318,36 @@ def run_excitability_analysis_wrapper(  # noqa: C901
         if isinstance(time_list, np.ndarray):
             time_list = [time_list]
 
+        num_sweeps = len(data_list)
+        provided_steps = kwargs.get("current_steps")
+        manual_step_override = ("start_current" in kwargs) or ("step_current" in kwargs)
+        cmd_steps: Optional[List[float]] = None
+        cmd_epoch: Optional[tuple] = None
+        if "_command_trials" in kwargs:
+            from synaptipy.core.analysis.passive_properties import extract_command_step_currents_pa
+
+            cmd_steps, cmd_epoch = extract_command_step_currents_pa(
+                kwargs.get("_command_trials"),
+                time_list,
+                kwargs.get("_command_units"),
+            )
+
+        # If no explicit window was set and recorded DAC command waveforms define an active
+        # current-injection pulse epoch (< 95% of sweep duration), restrict F-I spike counting
+        # and rate normalization to the stimulus pulse epoch rather than silent baseline flanks.
+        if (
+            analysis_end_s <= analysis_start_s
+            and analysis_start_s == 0.0
+            and analysis_end_s == 0.0
+            and cmd_epoch is not None
+            and time_list
+            and len(time_list[0]) > 1
+        ):
+            full_dur = float(time_list[0][-1] - time_list[0][0])
+            ep_dur = float(cmd_epoch[1] - cmd_epoch[0])
+            if full_dur > 0 and 0.01 <= ep_dur < 0.95 * full_dur:
+                analysis_start_s, analysis_end_s = float(cmd_epoch[0]), float(cmd_epoch[1])
+
         # Clip each sweep to the analysis window when a valid window is set.
         if analysis_end_s > analysis_start_s:
             clipped_data: List[np.ndarray] = []
@@ -329,10 +359,10 @@ def run_excitability_analysis_wrapper(  # noqa: C901
             data_list = clipped_data
             time_list = clipped_time
 
-        num_sweeps = len(data_list)
-        provided_steps = kwargs.get("current_steps")
         if provided_steps is not None and len(provided_steps) == num_sweeps:
             current_steps = [float(c) for c in provided_steps]
+        elif not manual_step_override and cmd_steps is not None and len(cmd_steps) == num_sweeps:
+            current_steps = cmd_steps
         else:
             current_steps = [start_current + i * step_current for i in range(num_sweeps)]
 

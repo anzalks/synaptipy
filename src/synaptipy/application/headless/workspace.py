@@ -33,7 +33,12 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional,
 import numpy as np
 
 from synaptipy import __version__
-from synaptipy.application.headless.settings import read_headless_settings, recommended_low_end_limits
+from synaptipy.application.headless.settings import (
+    get_configured_mcp_allowed_dirs,
+    is_pickle_format_allowed,
+    read_headless_settings,
+    recommended_low_end_limits,
+)
 from synaptipy.application.services.methods_generator import MethodsGenerator
 from synaptipy.application.services.parameter_templates import ParameterTemplateManager
 from synaptipy.core.protocols import ProtocolAssignment, ProtocolMap
@@ -106,6 +111,31 @@ _STATIC_IO_DICT: Dict[str, List[str]] = {
 }
 
 
+_SAFE_EXPORT_EXTENSIONS: Set[str] = {
+    ".csv",
+    ".tsv",
+    ".json",
+    ".nwb",
+    ".png",
+    ".pdf",
+    ".svg",
+    ".xlsx",
+    ".txt",
+    ".md",
+}
+
+_SENSITIVE_HOME_SUBPATHS: Tuple[str, ...] = (
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".netrc",
+    ".pypirc",
+    ".npmrc",
+    ".git-credentials",
+)
+
+
 def _strip_protocol_suffix(path: Path | str) -> Path:
     """Strip virtual '::protocol' suffix without importing NeoAdapter."""
     return Path(str(path).split("::", 1)[0])
@@ -119,17 +149,72 @@ def _is_within_root(target: Path, root: Path) -> bool:
         return False
 
 
+def _assert_not_sensitive_workspace_path(resolved: Path, *, for_write: bool = False) -> None:
+    """Block sensitive OS/credential trees and executable plugin directories across headless/MCP calls."""
+    import tempfile as _tempfile
+
+    sys_tmp = Path(_tempfile.gettempdir()).resolve(strict=False)
+    if _is_within_root(resolved, sys_tmp):
+        return
+
+    home = Path.home().resolve(strict=False)
+    for rel_sub in _SENSITIVE_HOME_SUBPATHS:
+        if _is_within_root(resolved, home / rel_sub):
+            raise PermissionError(f"Access denied: sensitive credential/configuration path '{resolved}'.")
+
+    from synaptipy.application import plugin_manager as _pm
+
+    active_plugin_dir = Path(_pm.PLUGIN_DIR).expanduser().resolve(strict=False)
+    if for_write and _is_within_root(resolved, active_plugin_dir):
+        raise PermissionError("Access denied: workspace export tools cannot write into the active plugins directory.")
+
+    if ".git" in resolved.parts:
+        raise PermissionError(f"Access denied: Git internal directory '{resolved}'.")
+
+    if sys.platform == "win32":
+        win_sys = (
+            Path(r"C:\Windows").resolve(strict=False),
+            Path(r"C:\Program Files").resolve(strict=False),
+            Path(r"C:\Program Files (x86)").resolve(strict=False),
+        )
+        if any(_is_within_root(resolved, sroot) for sroot in win_sys):
+            raise PermissionError(f"Access denied: protected system path '{resolved}'.")
+    else:
+        posix_sys = (Path("/etc"), Path("/bin"), Path("/sbin"), Path("/usr"), Path("/System"))
+        if any(_is_within_root(resolved, sroot.resolve(strict=False)) for sroot in posix_sys):
+            raise PermissionError(f"Access denied: protected system path '{resolved}'.")
+
+
 def _validate_workspace_path(
     path: Path | str,
     allowed_roots: Optional[Sequence[Path]],
     must_exist: bool = False,
+    *,
+    for_write: bool = False,
+    authorized_write_dirs: Optional[Sequence[Path]] = None,
 ) -> Path:
-    """Resolve symlinks and verify containment in *allowed_roots* without importing NeoAdapter."""
+    """Resolve symlinks and enforce explicit allowed_roots or automatic recording-directory write scoping."""
     phys = _strip_protocol_suffix(path).expanduser()
     resolved = phys.resolve(strict=False)
+    _assert_not_sensitive_workspace_path(resolved, for_write=for_write)
     if allowed_roots is not None:
         if not allowed_roots or not any(_is_within_root(resolved, root) for root in allowed_roots):
             raise PermissionError(f"Access denied: path '{phys}' resolves outside allowed roots.")
+    elif for_write:
+        ext = resolved.suffix.lower()
+        if resolved.name.startswith(".") or ext not in _SAFE_EXPORT_EXTENSIONS:
+            raise PermissionError(
+                f"Export denied: unsupported output filename or extension '{resolved.name}'. "
+                f"Allowed export extensions: {', '.join(sorted(_SAFE_EXPORT_EXTENSIONS))}."
+            )
+        if authorized_write_dirs is not None and not any(
+            _is_within_root(resolved, wdir) for wdir in authorized_write_dirs
+        ):
+            raise PermissionError(
+                f"Export path '{phys}' is outside the active recording folder(s). "
+                f"Save inside the recording's directory tree, pass --allowed-dir <folder> to synaptipy-mcp, "
+                f"or add the folder once in Preferences -> Extensions -> Extra MCP Allowed Folders."
+            )
     if must_exist and not resolved.exists():
         raise SynaptipyFileNotFoundError(f"File not found: {phys}")
     return resolved
@@ -499,9 +584,12 @@ def _write_batch_csv_and_provenance(
     cross_file_average: bool,
     random_seed: Optional[int],
 ) -> Path:
-    """Write batch DataFrame CSV and companion *_provenance.json sidecar."""
+    """Write formula-safe batch DataFrame CSV and companion *_provenance.json sidecar."""
+    from synaptipy.infrastructure.exporters.csv_exporter import sanitize_dataframe_for_csv
+
     out_csv.parent.mkdir(parents=True, exist_ok=True)
-    export_df.to_csv(out_csv, index=False)
+    safe_df = sanitize_dataframe_for_csv(export_df)
+    safe_df.to_csv(out_csv, index=False)
     prov_path = out_csv.with_name(out_csv.stem + "_provenance.json")
     provenance = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -548,6 +636,7 @@ class HeadlessWorkspace:
             if allowed_roots is not None
             else None
         )
+        self._authorized_write_dirs: List[Path] = self._init_default_write_dirs()
         max_rec, ram_gb, workers = _resolve_workspace_budgets(
             self._limits,
             perf_cfg,
@@ -618,9 +707,59 @@ class HeadlessWorkspace:
                 self._template_mgr = ParameterTemplateManager(template_dir=self._template_dir)
             return self._template_mgr
 
-    def _validate_path(self, target: Path | str, must_exist: bool = False) -> Path:
-        """Enforce workspace allowed_roots sandbox on *target* without eager Neo imports."""
-        return _validate_workspace_path(target, allowed_roots=self.allowed_roots, must_exist=must_exist)
+    def _init_default_write_dirs(self) -> List[Path]:
+        """Seed initial session write directories (tempdir, writable non-root cwd, demo folder, configured MCP dirs)."""
+        import os as _os
+        import tempfile as _tempfile
+
+        dirs: List[Path] = [
+            Path(_tempfile.gettempdir()).resolve(strict=False),
+            (Path.home() / "Documents" / "SynaptiPy_Demo").resolve(strict=False),
+        ]
+        try:
+            cwd = Path.cwd().resolve(strict=False)
+            is_fs_root = bool(cwd.anchor) and cwd == Path(cwd.anchor)
+            if not is_fs_root and _os.access(cwd, _os.W_OK):
+                dirs.append(cwd)
+        except OSError:
+            pass
+        configured = get_configured_mcp_allowed_dirs(self._settings_path)
+        if configured:
+            for cdir in configured:
+                if cdir not in dirs:
+                    dirs.append(cdir)
+        return dirs
+
+    def _authorize_recording_parent(self, resolved_file: Path) -> None:
+        """Automatically authorize a validated recording's parent directory tree for session exports."""
+        parent = resolved_file.parent.resolve(strict=False)
+        with self._lock:
+            if parent not in self._authorized_write_dirs:
+                self._authorized_write_dirs.append(parent)
+
+    def _current_authorized_write_dirs(self) -> List[Path]:
+        """Return active session write directories merged with any newly saved MCP Allowed Folders in Preferences."""
+        with self._lock:
+            merged = list(self._authorized_write_dirs)
+        configured = get_configured_mcp_allowed_dirs(self._settings_path)
+        if configured:
+            for cdir in configured:
+                if cdir not in merged:
+                    merged.append(cdir)
+        return merged
+
+    def _validate_path(self, target: Path | str, must_exist: bool = False, *, for_write: bool = False) -> Path:
+        """Enforce workspace allowed_roots or automatic recording-folder write scoping on *target*."""
+        resolved = _validate_workspace_path(
+            target,
+            allowed_roots=self.allowed_roots,
+            must_exist=must_exist,
+            for_write=for_write,
+            authorized_write_dirs=self._current_authorized_write_dirs() if for_write else None,
+        )
+        if not for_write:
+            self._authorize_recording_parent(resolved)
+        return resolved
 
     def _resolve_entry(self, recording_id: str) -> _WorkspaceRecordingEntry:
         """Look up an open recording by ID or path and mark it most-recently-used."""
@@ -761,7 +900,10 @@ class HeadlessWorkspace:
         io_map: Dict[str, List[str]] = getattr(neo_mod, "IODict", _STATIC_IO_DICT)
         readers: Dict[str, List[str]] = {}
         ext_set: Set[str] = set()
+        allow_pickle = is_pickle_format_allowed(settings_path=self._settings_path)
         for reader_name, exts in sorted(io_map.items()):
+            if reader_name == "PickleIO" and not allow_pickle:
+                continue
             if not exts:
                 continue
             clean_exts = sorted({str(e).lower() for e in exts if str(e).strip()})
@@ -1330,7 +1472,11 @@ class HeadlessWorkspace:
 
         self._ensure_plugins_loaded()
         validated_files = self._validate_batch_files(files)
-        out_csv = self._validate_path(output_csv_path, must_exist=False) if output_csv_path is not None else None
+        out_csv = (
+            self._validate_path(output_csv_path, must_exist=False, for_write=True)
+            if output_csv_path is not None
+            else None
+        )
 
         workers = int(max_workers) if max_workers is not None else self.max_workers
         ram_budget = float(max_ram_gb) if max_ram_gb is not None else self.max_ram_gb
@@ -1340,6 +1486,7 @@ class HeadlessWorkspace:
             max_ram_allocation_gb=ram_budget,
             random_seed=random_seed,
             parallelize_sweeps=bool(parallelize_sweeps),
+            require_explicit_plugin_trust=self.require_explicit_plugin_trust,
         )
         df = engine.run_batch(
             validated_files,
@@ -1467,7 +1614,9 @@ class HeadlessWorkspace:
 
         if run_id is not None or analysis_name is not None:
             self._ensure_plugins_loaded()
-        out_file = self._validate_path(output_path, must_exist=False) if output_path is not None else None
+        out_file = (
+            self._validate_path(output_path, must_exist=False, for_write=True) if output_path is not None else None
+        )
         with self._lock:
             entry = self._resolve_entry(recording_id)
             resolved_cid, _ = _resolve_channel_entry(entry.recording, channel_id)
@@ -1534,7 +1683,7 @@ class HeadlessWorkspace:
         """Export cached analysis runs or explicit result dictionaries via CSVExporter + provenance JSON."""
         from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
 
-        out_path = self._validate_path(output_path, must_exist=False)
+        out_path = self._validate_path(output_path, must_exist=False, for_write=True)
         with self._lock:
             rows = list(results) if results is not None else self._collect_export_rows(run_ids)
         if not rows:
@@ -1561,7 +1710,7 @@ class HeadlessWorkspace:
         """Export an open recording (and optional cached run results) to a schema-valid NWB file."""
         from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
 
-        out_path = self._validate_path(output_path, must_exist=False)
+        out_path = self._validate_path(output_path, must_exist=False, for_write=True)
         with self._lock:
             entry = self._resolve_entry(recording_id)
             meta = _build_nwb_session_metadata(entry.recording, entry.path, session_metadata)

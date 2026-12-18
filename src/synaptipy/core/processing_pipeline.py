@@ -226,6 +226,9 @@ class SignalProcessingPipeline:
     ) -> np.ndarray:
         """Dispatch one pipeline step and return a newly allocated output array (or *result* if no-op)."""
         op_type = step.get("type")
+        if op_type == "ljp":
+            ljp_val = float(step.get("ljp_mv", step.get("ljp_correction_mv", step.get("offset_mv", 0.0))) or 0.0)
+            return _apply_ljp_offset(result.copy(), ljp_val, str(step.get("units", "mV"))) if ljp_val != 0.0 else result
         if op_type == "reference":
             return self._apply_reference_step(result, step, trial_index)
         if op_type == "baseline":

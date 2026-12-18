@@ -246,9 +246,14 @@ class TestPackagingConfigurations:
         assert "ArchitecturesAllowed=x64compatible" in iss
         assert "ArchitecturesInstallIn64BitMode=x64compatible" in iss
         assert "CloseApplications=yes" in iss
+        assert "CloseApplicationsFilter=*.exe,*.dll,*.pyd" in iss
+        assert "Compression=lzma2/fast" in iss
         assert "CompressionThreads=auto" in iss
-        assert "ChangesEnvironment=yes" in iss
-        assert "ChangesAssociations=yes" in iss
+        assert "LZMANumBlockThreads=auto" in iss
+        assert "SolidCompression=no" in iss
+        assert "ChangesEnvironment=ShouldRefreshEnvironment" in iss
+        assert "ChangesAssociations=ShouldRefreshAssociations" in iss
+        assert 'AppUserModelID: "com.anzalks.synaptipy"' in iss
         assert "[InstallDelete]" in iss
         assert r'Name: "{app}\_internal"' in iss
         assert 'Name: "addtopath"' in iss

@@ -136,13 +136,13 @@ def _check_gtk_theme_env() -> Optional[bool]:
 def _check_gsettings_color_scheme() -> Optional[bool]:
     """Query GNOME/freedesktop color-scheme via gsettings when available."""
     import shutil
-    import subprocess
+    import subprocess  # nosec B404 - read-only gsettings probe with resolved absolute path
 
     gsettings = shutil.which("gsettings")
     if not gsettings:
         return None
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # nosec B603 - fixed constant argument vector without shell
             [gsettings, "get", "org.gnome.desktop.interface", "color-scheme"],
             capture_output=True,
             text=True,

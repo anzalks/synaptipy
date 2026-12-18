@@ -10,10 +10,12 @@ for the current analysis context.
 
 import json
 import logging
+import sys
 import threading
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterator, Optional, Tuple
 
 import numpy as np
 
@@ -152,6 +154,8 @@ class DataCache:
             # A path alone is not a safe cache identity: acquisition/export
             # workflows can replace a recording without changing its name.
             self._signatures: Dict[Path, Optional[Tuple[int, int]]] = {}
+            self._pinned_counts: Dict[int, int] = {}
+            self._evicted_while_pinned: Dict[int, Recording] = {}
 
             # Active Trace State (Single Source of Truth for Live Analysis)
             # Tuple: (data_array, sampling_rate, metadata_dict)
@@ -232,8 +236,13 @@ class DataCache:
                 oldest_path, oldest_recording = self._cache.popitem(last=False)
                 self._signatures.pop(oldest_path, None)
                 log.debug(f"Evicted from cache: {oldest_path.name}")
-                # Clean up the evicted recording if needed
-                self._cleanup_recording(oldest_recording)
+                # Preserve live arrays/handles if external tabs, callers, or workers still hold oldest_recording.
+                # Inside this block oldest_recording has refcount == 2 (local var + getrefcount arg) when unshared.
+                is_pinned_now = self.is_pinned(oldest_recording)
+                has_external_refs = is_pinned_now or (sys.getrefcount(oldest_recording) > 2)
+                if is_pinned_now:
+                    self._evicted_while_pinned[id(oldest_recording)] = oldest_recording
+                self._cleanup_recording(oldest_recording, preserve_live_data=has_external_refs)
 
         log.debug(f"Cached recording: {path.name} (cache size: {len(self._cache)}/{self.max_size})")
 
@@ -265,10 +274,52 @@ class DataCache:
         with self._lock:
             log.debug(f"Clearing cache ({len(self._cache)} entries)")
             for recording in self._cache.values():
-                self._cleanup_recording(recording)
+                is_pinned_now = self.is_pinned(recording)
+                if is_pinned_now:
+                    self._evicted_while_pinned[id(recording)] = recording
+                self._cleanup_recording(recording, preserve_live_data=is_pinned_now)
             self._cache.clear()
             self._signatures.clear()
             self._active_trace = None
+
+    def pin(self, recording: Optional[Recording]) -> None:
+        """Acquire a live-use lease on *recording* so LRU eviction cannot close or clear it mid-operation."""
+        if not isinstance(recording, Recording):
+            return
+        with self._lock:
+            rec_id = id(recording)
+            self._pinned_counts[rec_id] = self._pinned_counts.get(rec_id, 0) + 1
+
+    def unpin(self, recording: Optional[Recording]) -> None:
+        """Release a live-use lease on *recording*, closing deferred handles if it was evicted while pinned."""
+        if not isinstance(recording, Recording):
+            return
+        with self._lock:
+            rec_id = id(recording)
+            remaining = self._pinned_counts.get(rec_id, 0) - 1
+            if remaining > 0:
+                self._pinned_counts[rec_id] = remaining
+                return
+            self._pinned_counts.pop(rec_id, None)
+            deferred = self._evicted_while_pinned.pop(rec_id, None)
+            if deferred is not None and sys.getrefcount(deferred) <= 3:
+                self._cleanup_recording(deferred, preserve_live_data=False)
+
+    def is_pinned(self, recording: Optional[Recording]) -> bool:
+        """Return True when *recording* currently holds at least one active pin lease."""
+        if not isinstance(recording, Recording):
+            return False
+        with self._lock:
+            return self._pinned_counts.get(id(recording), 0) > 0
+
+    @contextmanager
+    def pinned(self, recording: Optional[Recording]) -> Iterator[Optional[Recording]]:
+        """Context manager pinning *recording* against destructive eviction for the duration of an operation."""
+        self.pin(recording)
+        try:
+            yield recording
+        finally:
+            self.unpin(recording)
 
     def size(self) -> int:
         """Return the current number of cached recordings."""
@@ -345,46 +396,44 @@ class DataCache:
 
     @staticmethod
     def _file_signature(path: Path) -> Optional[Tuple[int, int]]:
-        """Return ``(size, mtime_ns)`` or ``None`` when the path is unavailable."""
+        """Return ``(size, mtime_ns)`` of the physical backing file (stripping ``::protocol``) or ``None``."""
         try:
-            stat = path.stat()
+            phys = Path(str(path).split("::", 1)[0])
+            stat = phys.stat()
             return stat.st_size, stat.st_mtime_ns
         except OSError:
             return None
 
-    def _cleanup_recording(self, recording: Recording) -> None:
-        """
-        Clean up a Recording object when it's evicted from cache.
+    def _cleanup_live_referenced_recording(self, recording: Recording) -> None:
+        """Close eager file handles on an evicted live recording while keeping lazy loaders and trial arrays intact."""
+        channels = getattr(recording, "channels", None) or {}
+        has_lazy_loader = any(getattr(ch, "loader", None) is not None for ch in channels.values())
+        if not has_lazy_loader and not self.is_pinned(recording) and hasattr(recording, "close"):
+            recording.close()
+        log.debug(f"Evicted live-referenced recording non-destructively: {recording.source_file.name}")
 
-        This method can be extended to perform any necessary cleanup
-        operations on the Recording object.
+    @staticmethod
+    def _clear_recording_buffers(recording: Recording) -> None:
+        """Clear loaded trial lists and detached Neo references on an unreferenced *recording*."""
+        for channel in (getattr(recording, "channels", None) or {}).values():
+            if hasattr(channel, "data_trials"):
+                channel.data_trials.clear()
+            if hasattr(channel, "current_data_trials"):
+                channel.current_data_trials.clear()
+        if hasattr(recording, "neo_block"):
+            recording.neo_block = None
+        if hasattr(recording, "neo_reader"):
+            recording.neo_reader = None
 
-        Args:
-            recording: Recording object to clean up
-        """
+    def _cleanup_recording(self, recording: Recording, *, preserve_live_data: bool = False) -> None:
+        """Clean up *recording* on cache eviction or removal, preserving buffers when live external holders exist."""
         try:
-            # Release any open file handles held by the source handle first.
-            # This covers lazy-loaded recordings whose Neo IO reader still holds
-            # a file descriptor to the source file on disk.
+            if preserve_live_data:
+                self._cleanup_live_referenced_recording(recording)
+                return
             if hasattr(recording, "close"):
                 recording.close()
-
-            # Clear any large data structures that might be held in memory
-            if hasattr(recording, "channels"):
-                for channel in recording.channels.values():
-                    # Clear loaded data from channels
-                    if hasattr(channel, "data_trials"):
-                        channel.data_trials.clear()
-                    # Clear any other cached data
-                    if hasattr(channel, "current_data_trials"):
-                        channel.current_data_trials.clear()
-
-            # Clear neo objects if they're no longer needed
-            if hasattr(recording, "neo_block"):
-                recording.neo_block = None
-            if hasattr(recording, "neo_reader"):
-                recording.neo_reader = None
-
+            self._clear_recording_buffers(recording)
             log.debug(f"Cleaned up recording: {recording.source_file.name}")
         except Exception as e:
             log.warning(f"Error during recording cleanup: {e}")

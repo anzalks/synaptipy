@@ -210,13 +210,16 @@ class NwbExportWorker(QtCore.QThread):
 
     def run(self) -> None:
         """Execute the NWB export - called automatically by :meth:`QThread.start`."""
+        from synaptipy.shared.data_cache import DataCache
+
         try:
-            self._exporter.export(
-                self._recording,
-                self._output_filepath,
-                self._nwb_metadata,
-                analysis_results=self._analysis_results,
-            )
+            with DataCache.get_instance().pinned(self._recording):
+                self._exporter.export(
+                    self._recording,
+                    self._output_filepath,
+                    self._nwb_metadata,
+                    analysis_results=self._analysis_results,
+                )
             self.export_finished.emit(str(self._output_filepath))
         except Exception:  # noqa: BLE001
             log.exception("NwbExportWorker: unhandled exception.")

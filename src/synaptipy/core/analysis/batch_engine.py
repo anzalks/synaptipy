@@ -127,6 +127,8 @@ _HUMAN_READABLE_ALIASES: Dict[str, str] = {
     "fi_slope": "fi_gain_hz_per_pa",
     "fi_r_squared": "fi_fit_r_squared",
     "iv_r_squared": "iv_fit_r_squared",
+    "mean_frequency": "intra_train_isi_rate_hz",
+    "mean_freq_hz": "intra_train_isi_rate_hz",
 }
 
 
@@ -281,7 +283,7 @@ def _compute_sweep_parallel_plan(
     return workers, chunk_size
 
 
-def _ensure_worker_registry_loaded() -> None:
+def _ensure_worker_registry_loaded(require_explicit_trust: bool = True) -> None:
     """Import built-in analyses and optional user plugins once per spawned worker."""
     global _WORKER_PLUGINS_LOADED
     if _WORKER_PLUGINS_LOADED:
@@ -289,7 +291,7 @@ def _ensure_worker_registry_loaded() -> None:
     import synaptipy.core.analysis  # noqa: F401,F811
     from synaptipy.application.plugin_manager import PluginManager
 
-    for failure in PluginManager.load_plugins():
+    for failure in PluginManager.load_plugins(require_explicit_trust=require_explicit_trust):
         log.warning("Worker did not load plugin %s: %s", failure.path.name, failure.reason)
     _WORKER_PLUGINS_LOADED = True
 
@@ -303,16 +305,54 @@ def _func_accepts_var_kw(func: Callable) -> bool:
         return False
 
 
+def _recording_has_ljp_applied(recording: Optional[Any], context: Optional[Dict[str, Any]] = None) -> bool:
+    """Return True when upstream preprocessing or recording provenance already subtracted LJP."""
+    if isinstance(context, dict) and bool(context.get("ljp_applied")):
+        return True
+    if recording is None:
+        return False
+    rec_meta = getattr(recording, "metadata", None)
+    if isinstance(rec_meta, dict) and float(rec_meta.get("ljp_applied_mv", 0.0) or 0.0) != 0.0:
+        return True
+    history = getattr(recording, "preprocessing_history", None) or []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        step_name = str(entry.get("step_name") or entry.get("type") or "").strip().lower()
+        params = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else entry
+        ljp_val = params.get("ljp_mv", params.get("ljp_correction_mv", 0.0))
+        if step_name in ("ljp", "ljp_correction") or float(ljp_val or 0.0) != 0.0:
+            return True
+    return False
+
+
+def _forward_recording_epoch_metadata(recording: Optional[Any], target_params: Dict[str, Any]) -> None:
+    """Copy ABF epoch metadata and ProtocolMap from *recording* onto *target_params*."""
+    if recording is None:
+        return
+    rec_meta = getattr(recording, "metadata", None)
+    if isinstance(rec_meta, dict) and "abf_epochs" in rec_meta:
+        target_params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
+        target_params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
+        target_params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
+    proto_map = getattr(recording, "protocol_map", None)
+    if proto_map is not None:
+        target_params.setdefault("_protocol_map", proto_map)
+
+
 def _inject_multi_trial_context_params(
     analysis_func: Callable,
     target_params: Dict[str, Any],
     recording: Optional[Any],
     channel: Any,
     selected_trial_indices: Optional[List[int]],
+    context: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Forward embedded command waveforms, per-trial timestamps, and epoch metadata to multi-trial analyses."""
     if not _func_accepts_var_kw(analysis_func):
         return
+    if _recording_has_ljp_applied(recording, context):
+        target_params.setdefault("_ljp_already_applied", True)
     n_total = getattr(channel, "num_trials", 0) or len(getattr(channel, "data_trials", []))
     idxs = selected_trial_indices if selected_trial_indices is not None else list(range(n_total))
 
@@ -329,16 +369,7 @@ def _inject_multi_trial_context_params(
         if len(ts_sel) == len(idxs):
             target_params["_trial_t_starts_s"] = ts_sel
 
-    if recording is not None:
-        rec_meta = getattr(recording, "metadata", None)
-        if isinstance(rec_meta, dict):
-            if "abf_epochs" in rec_meta:
-                target_params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
-                target_params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
-                target_params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
-        proto_map = getattr(recording, "protocol_map", None)
-        if proto_map is not None:
-            target_params.setdefault("_protocol_map", proto_map)
+    _forward_recording_epoch_metadata(recording, target_params)
 
 
 def _match_reference_channel(ref_rec: Any, channel: Any, channel_name: str) -> Any:
@@ -416,9 +447,14 @@ def _normalize_cell_prefix(file_name: str) -> str:
 
 
 def _build_batch_activation_lookup(df: pd.DataFrame) -> Dict[Tuple[str, str], Tuple[float, float]]:
-    """Build ``{(cell_prefix, channel): (v_half_mv, slope_k_mv)}`` from ``ion_activation`` rows."""
+    """Build ``{(cell_prefix, channel): (v_half_mv, slope_k_mv)}`` from QC-passing ``ion_activation`` rows."""
     act_lookup: Dict[Tuple[str, str], Tuple[float, float]] = {}
     for _, row in df[df["analysis"] == "ion_activation"].iterrows():
+        if bool(row.get("fit_at_bounds", False)):
+            continue
+        r2_val = row.get("r_squared")
+        if r2_val is not None and pd.notna(r2_val) and float(r2_val) < 0.50:
+            continue
         vh, sk = row.get("v_half_mv"), row.get("slope_k_mv")
         if vh is not None and sk is not None and pd.notna(vh) and pd.notna(sk) and float(sk) > 0:
             key = (_normalize_cell_prefix(str(row.get("file_name", ""))), str(row.get("channel", "")))
@@ -440,8 +476,33 @@ def _resolve_inactivation_window_bounds(df: pd.DataFrame, idx: Any, vh_act: floa
     return c_ped, -130.0, 60.0
 
 
+def _find_same_cell_activation_pair(
+    act_lookup: Dict[Tuple[str, str], Tuple[float, float]],
+    file_name: str,
+    channel: str,
+) -> Optional[Tuple[float, float]]:
+    """Look up ``(v_half_mv, slope_k_mv)`` strictly within the same normalized cell prefix."""
+    cell_prefix = _normalize_cell_prefix(file_name)
+    exact = act_lookup.get((cell_prefix, channel))
+    if exact is not None:
+        return exact
+    same_cell = [val for (act_prefix, _), val in act_lookup.items() if act_prefix == cell_prefix]
+    return same_cell[0] if len(same_cell) == 1 else None
+
+
+def _row_is_eligible_inactivation(df: pd.DataFrame, idx: Any) -> bool:
+    """Return True when an ``ion_inactivation`` row is valid, unbounded, and not yet window-paired."""
+    if "window_peak_v_mv" in df.columns and pd.notna(df.at[idx, "window_peak_v_mv"]):
+        return False
+    if "fit_at_bounds" in df.columns and pd.notna(df.at[idx, "fit_at_bounds"]) and bool(df.at[idx, "fit_at_bounds"]):
+        return False
+    vh_in = df.at[idx, "v_half_mv"] if "v_half_mv" in df.columns else np.nan
+    sk_in = df.at[idx, "slope_k_mv"] if "slope_k_mv" in df.columns else np.nan
+    return not (pd.isna(vh_in) or pd.isna(sk_in) or float(sk_in) <= 0)
+
+
 def _pair_batch_window_currents(df: pd.DataFrame) -> pd.DataFrame:
-    """Populate Window Current metrics on batch ``ion_inactivation`` rows from paired ``ion_activation`` rows."""
+    """Populate Window Current metrics on batch ``ion_inactivation`` rows from same-cell ``ion_activation`` rows."""
     if df.empty or "analysis" not in df.columns:
         return df
     analyses = set(df["analysis"].dropna().astype(str))
@@ -455,20 +516,21 @@ def _pair_batch_window_currents(df: pd.DataFrame) -> pd.DataFrame:
     from synaptipy.core.analysis.ion_channels.models import compute_window_current_metrics
 
     for idx in df.index[df["analysis"] == "ion_inactivation"]:
-        if "window_peak_v_mv" in df.columns and pd.notna(df.at[idx, "window_peak_v_mv"]):
+        if not _row_is_eligible_inactivation(df, idx):
             continue
-        vh_in = df.at[idx, "v_half_mv"] if "v_half_mv" in df.columns else np.nan
-        sk_in = df.at[idx, "slope_k_mv"] if "slope_k_mv" in df.columns else np.nan
-        if pd.isna(vh_in) or pd.isna(sk_in) or float(sk_in) <= 0:
-            continue
-        key = (_normalize_cell_prefix(str(df.at[idx, "file_name"])), str(df.at[idx, "channel"]))
-        pair = act_lookup.get(key) or (next(iter(act_lookup.values())) if len(act_lookup) == 1 else None)
+        pair = _find_same_cell_activation_pair(act_lookup, str(df.at[idx, "file_name"]), str(df.at[idx, "channel"]))
         if pair is None:
             continue
         vh_act, sk_act = pair
         c_ped, v_min_g, v_max_g = _resolve_inactivation_window_bounds(df, idx, vh_act)
         w_out = compute_window_current_metrics(
-            vh_act, sk_act, float(vh_in), float(sk_in), c_pedestal=c_ped, v_min_mv=v_min_g, v_max_mv=v_max_g
+            vh_act,
+            sk_act,
+            float(df.at[idx, "v_half_mv"]),
+            float(df.at[idx, "slope_k_mv"]),
+            c_pedestal=c_ped,
+            v_min_mv=v_min_g,
+            v_max_mv=v_max_g,
         )
         df.loc[idx, "act_v_half_mv"] = vh_act
         df.loc[idx, "act_k_mv"] = sk_act
@@ -476,6 +538,51 @@ def _pair_batch_window_currents(df: pd.DataFrame) -> pd.DataFrame:
         df.loc[idx, "window_peak_prob"] = w_out["window_peak_prob"]
         df.loc[idx, "window_area_mv"] = w_out["window_area_mv"]
     return df
+
+
+def _annotate_ensemble_ppr_ratio_of_means(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute Kim & Alger (2001) unbiased ensemble ``mean(R2_corrected)/mean(R1)`` across multi-sweep PPR rows."""
+    if df.empty or "analysis" not in df.columns:
+        return df
+    ppr_mask = df["analysis"] == "paired_pulse_ratio"
+    if not bool(ppr_mask.any()):
+        return df
+    r2_col = "r2_amplitude_corrected" if "r2_amplitude_corrected" in df.columns else "r2_amplitude_raw"
+    if "r1_amplitude" not in df.columns or r2_col not in df.columns:
+        return df
+
+    group_cols = [c for c in ("file_path", "file_name", "channel") if c in df.columns]
+    if not group_cols:
+        return df
+
+    for _, grp in df.loc[ppr_mask].groupby(group_cols, dropna=False):
+        if len(grp) < 2:
+            continue
+        r1_vals = pd.to_numeric(grp["r1_amplitude"], errors="coerce")
+        r2_vals = pd.to_numeric(grp[r2_col], errors="coerce")
+        valid = r1_vals.notna() & r2_vals.notna() & (r1_vals > 0.0)
+        if int(valid.sum()) < 2:
+            continue
+        r1_arr = r1_vals[valid].to_numpy(dtype=float)
+        r2_arr = r2_vals[valid].to_numpy(dtype=float)
+        mean_r1 = float(np.mean(r1_arr))
+        if mean_r1 <= 0.0:
+            continue
+        ensemble_ppr = float(np.mean(r2_arr) / mean_r1)
+        df.loc[grp.index, "ensemble_ppr_ratio_of_means"] = ensemble_ppr
+        cv_r1 = float(np.std(r1_arr, ddof=1) / mean_r1) if r1_arr.size >= 2 else 0.0
+        if cv_r1 > 0.25:
+            df.loc[grp.index, "ppr_spurious_facilitation_warning"] = (
+                f"High R1 trial-to-trial variability (CV={cv_r1:.2f} > 0.25); prefer "
+                f"ensemble_ppr_ratio_of_means ({ensemble_ppr:.3f}) over mean(R2/R1) (Kim & Alger, 2001)."
+            )
+    return df
+
+
+def _postprocess_batch_dataframe(df: pd.DataFrame) -> pd.DataFrame:
+    """Apply cross-row scientific post-processing (same-cell window currents and ensemble PPR)."""
+    df = _pair_batch_window_currents(df)
+    return _annotate_ensemble_ppr_ratio_of_means(df)
 
 
 def _format_sweep_export_row(
@@ -553,6 +660,7 @@ class BatchAnalysisEngine:
         max_ram_allocation_gb: Optional[float] = None,
         random_seed: Optional[int] = None,
         parallelize_sweeps: bool = False,
+        require_explicit_plugin_trust: bool = True,
     ):
         """
         Initialize the batch analysis engine.
@@ -580,6 +688,7 @@ class BatchAnalysisEngine:
         self._auto_workers = False
         self.random_seed: Optional[int] = int(random_seed) if random_seed is not None else None
         self.parallelize_sweeps: bool = bool(parallelize_sweeps)
+        self.require_explicit_plugin_trust: bool = bool(require_explicit_plugin_trust)
         self._sweep_executor: Optional[ProcessPoolExecutor] = None
         self._active_parallelize_sweeps: bool = False
         cpu_count = multiprocessing.cpu_count()
@@ -1002,6 +1111,7 @@ class BatchAnalysisEngine:
                     rs_tolerance,
                     self.random_seed,
                     orig_idx,
+                    self.require_explicit_plugin_trust,
                 )
                 future_to_idx[future] = orig_idx
 
@@ -1137,7 +1247,7 @@ class BatchAnalysisEngine:
         # Route to cross-file average mode when requested
         if cross_file_average:
             log.info("BatchAnalysisEngine: cross-file average mode enabled (%d files).", total_files)
-            return _pair_batch_window_currents(
+            return _postprocess_batch_dataframe(
                 self._run_cross_file_average(files, pipeline_config, progress_callback, channel_filter)
             )
 
@@ -1146,7 +1256,7 @@ class BatchAnalysisEngine:
         effective_workers = self._effective_worker_count(files)
 
         if use_sweep_parallel and self.max_workers > 1 and (not all_paths or total_files < self.max_workers):
-            return _pair_batch_window_currents(
+            return _postprocess_batch_dataframe(
                 self._run_with_sweep_pool(
                     files,
                     pipeline_config,
@@ -1161,7 +1271,7 @@ class BatchAnalysisEngine:
             log.info(
                 "BatchAnalysisEngine: starting parallel batch (%d workers, %d files).", effective_workers, total_files
             )
-            return _pair_batch_window_currents(
+            return _postprocess_batch_dataframe(
                 self._run_batch_parallel(
                     files,
                     pipeline_config,
@@ -1172,7 +1282,7 @@ class BatchAnalysisEngine:
                 )
             )
 
-        return _pair_batch_window_currents(
+        return _postprocess_batch_dataframe(
             self._run_batch_sequential(files, pipeline_config, progress_callback, channel_filter, rs_tolerance)
         )
 
@@ -2526,7 +2636,18 @@ class BatchAnalysisEngine:
                     modified_time = time
 
                 # Return empty results, but updated context
-                new_context = {"scope": scope, "data": modified_data, "time": modified_time}
+                ljp_flag = bool(context.get("ljp_applied")) if isinstance(context, dict) else False
+                if (
+                    str(analysis_name or "").lower() in ("ljp", "ljp_correction")
+                    or float(run_params.get("ljp_mv", run_params.get("ljp_correction_mv", 0.0)) or 0.0) != 0.0
+                ):
+                    ljp_flag = True
+                new_context = {
+                    "scope": scope,
+                    "data": modified_data,
+                    "time": modified_time,
+                    "ljp_applied": ljp_flag,
+                }
                 return [], new_context
 
             except Exception as e:
@@ -2597,6 +2718,8 @@ class BatchAnalysisEngine:
                     p.pop("trial_index", None)
                     p.pop("trial_indices", None)
                     _inject_channel_units_param(analysis_func, analysis_name, p, channel_units)
+                    if _recording_has_ljp_applied(recording, context) and _func_accepts_var_kw(analysis_func):
+                        p.setdefault("_ljp_already_applied", True)
                     if secondary_channel is not None:
                         trace = secondary_trace(trial_idx)
                         if trace is None:
@@ -2685,7 +2808,7 @@ class BatchAnalysisEngine:
                         list_params.pop("trial_index", None)
                         _inject_channel_units_param(analysis_func, analysis_name, list_params, channel_units)
                         _inject_multi_trial_context_params(
-                            analysis_func, list_params, recording, channel, selected_trial_indices
+                            analysis_func, list_params, recording, channel, selected_trial_indices, context=context
                         )
                         if secondary_channel is not None:
                             list_params[secondary_param_name] = secondary_trial_list()
@@ -2872,6 +2995,7 @@ class BatchAnalysisEngine:
                 "export_ctx": export_ctx,
                 "base_seed": self.random_seed,
                 "file_idx": file_idx,
+                "require_explicit_plugin_trust": self.require_explicit_plugin_trust,
                 "items": chunk,
             }
             futures.append(self._sweep_executor.submit(_worker_process_sweep_chunk, payload))
@@ -3058,7 +3182,9 @@ def _worker_process_sweep_chunk(
     """Execute a memory-bounded chunk of sweeps inside a spawned worker process."""
     import gc as _gc
 
-    _ensure_worker_registry_loaded()
+    _ensure_worker_registry_loaded(
+        require_explicit_trust=bool(chunk_payload.get("require_explicit_plugin_trust", True))
+    )
     analysis_name = chunk_payload["analysis_name"]
     sampling_rate = chunk_payload["sampling_rate"]
     base_params = chunk_payload["base_params"]
@@ -3094,6 +3220,7 @@ def _worker_process_file(
     rs_tolerance: float = 0.20,
     random_seed: Optional[int] = None,
     file_idx: int = 0,
+    require_explicit_plugin_trust: bool = True,
 ) -> List[Dict[str, Any]]:
     """Process a single file in an isolated worker process.
 
@@ -3112,6 +3239,7 @@ def _worker_process_file(
         rs_tolerance: Maximum fractional increase in series resistance before warning.
         random_seed: Optional base integer seed propagated per ``(file_idx, trial_idx)``.
         file_idx: 0-based index of this file in the parent batch input list.
+        require_explicit_plugin_trust: Require explicit SHA-256 acknowledgement for user plugins.
 
     Returns:
         List of result-row dicts ready for ``pd.DataFrame()``.
@@ -3122,14 +3250,15 @@ def _worker_process_file(
     import synaptipy.core.analysis  # noqa: F401,F811
     from synaptipy.application.plugin_manager import PluginManager
 
-    for failure in PluginManager.load_plugins():
+    for failure in PluginManager.load_plugins(require_explicit_trust=require_explicit_plugin_trust):
         log.warning("Worker did not load plugin %s: %s", failure.path.name, failure.reason)
 
-    engine = (
-        BatchAnalysisEngine(max_workers=1)
-        if random_seed is None
-        else BatchAnalysisEngine(max_workers=1, random_seed=random_seed)
-    )
+    engine_kwargs: Dict[str, Any] = {"max_workers": 1}
+    if random_seed is not None:
+        engine_kwargs["random_seed"] = random_seed
+    if not require_explicit_plugin_trust:
+        engine_kwargs["require_explicit_plugin_trust"] = False
+    engine = BatchAnalysisEngine(**engine_kwargs)
     try:
         df = engine._run_batch_sequential(
             [_Path(file_path_str)],

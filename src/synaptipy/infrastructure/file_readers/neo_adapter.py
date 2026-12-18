@@ -23,16 +23,18 @@ __copyright__ = "Copyright 2024-, Anzal K Shahul"
 __maintainer__ = "Anzal K Shahul"
 __email__ = "anzalks@ncbs.res.in"
 
+import io
 import logging
 import re
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Type
+from typing import Any, Dict, List, Optional, Tuple, Type
 
 import neo  # Added missing import
 import neo.io as nIO  # Keep original import style
 import numpy as np
 
+from synaptipy.application.headless.settings import is_pickle_format_allowed
 from synaptipy.core.data_model import Channel, Recording
 from synaptipy.core.protocols import ProtocolAssignment, ProtocolSource
 from synaptipy.core.signal_processor import validate_sampling_rate
@@ -130,6 +132,19 @@ class NeoAdapter:
     """
 
     _has_warned_nwbv1 = False
+
+    def __init__(self, *, allow_unsafe_pickle: Optional[bool] = None) -> None:
+        self._allow_unsafe_pickle: Optional[bool] = allow_unsafe_pickle
+
+    def _check_pickle_allowed(self, filepath: Path, override: Optional[bool] = None) -> None:
+        """Raise UnsupportedFormatError when .pkl/.pickle loading is disabled by security preferences."""
+        eff = override if override is not None else self._allow_unsafe_pickle
+        if not is_pickle_format_allowed(eff):
+            raise UnsupportedFormatError(
+                f"Opening '{filepath.name}' (PickleIO) is disabled by default because Python pickle files can "
+                "execute arbitrary code. Enable 'Allow Pickle (.pkl / .pickle) Recording Files' in "
+                "Preferences -> Extensions (or pass --allow-unsafe-pickle) only for trusted local files."
+            )
 
     _NWB_UNIT_MAP: Dict[str, str] = {
         "volts": "V",
@@ -249,17 +264,24 @@ class NeoAdapter:
             return default
         return cls._NWB_UNIT_MAP.get(unit_str.lower(), unit_str)
 
-    def _get_neo_io_class(self, filepath: Path) -> Type:  # Use generic Type hint
+    def _get_neo_io_class(self, filepath: Path, *, allow_unsafe_pickle: Optional[bool] = None) -> Type:
         """Determines appropriate neo IO class using neo.io.get_io first, then fallback to IODict."""
         if not filepath.is_file():
             raise SynaptipyFileNotFoundError(f"File not found: {filepath}")
+
+        if filepath.suffix.lower() in (".pkl", ".pickle"):
+            self._check_pickle_allowed(filepath, override=allow_unsafe_pickle)
 
         # Priority 1: Let Neo decide (Robust discovery)
         io_instance = None
         try:
             io_instance = neo.io.get_io(str(filepath))
             log.debug(f"neo.io.get_io detected class: {io_instance.__class__.__name__}")
+            if io_instance.__class__.__name__ == "PickleIO":
+                self._check_pickle_allowed(filepath, override=allow_unsafe_pickle)
             return io_instance.__class__
+        except UnsupportedFormatError:
+            raise
         except Exception as e:
             log.debug(f"neo.io.get_io failed to detect IO for {filepath}: {e}. Falling back to extension map.")
         finally:
@@ -305,7 +327,10 @@ class NeoAdapter:
         all_exts_wildcard = set()
         sorted_io_names = sorted(IODict.keys())
 
+        pickle_ok = is_pickle_format_allowed(self._allow_unsafe_pickle)
         for io_name in sorted_io_names:
+            if io_name == "PickleIO" and not pickle_ok:
+                continue
             extensions = IODict.get(io_name, [])
             if not extensions:
                 continue
@@ -332,7 +357,10 @@ class NeoAdapter:
         Used for filtering file views.
         """
         all_exts = {"pul"}
-        for exts in IODict.values():
+        pickle_ok = is_pickle_format_allowed(self._allow_unsafe_pickle)
+        for io_name, exts in IODict.items():
+            if io_name == "PickleIO" and not pickle_ok:
+                continue
             for ext in exts:
                 if ext and isinstance(ext, str):
                     all_exts.add(ext.lower())
@@ -609,19 +637,14 @@ class NeoAdapter:
         recording: Recording,
         lazy: bool,
     ) -> None:
-        """Populate channel.current_data_trials from ABF read_raw_protocol().
+        """Populate channel.current_data_trials from ABF read_raw_protocol() in both eager and lazy modes.
 
-        Called for every recording; silently exits for non-ABF readers, lazy
-        loads, or when no protocol data is available. Current-clamp channels
-        receive DAC command waveforms in ``"pA"``; voltage-clamp channels
-        receive DAC command waveforms in ``"mV"``.
-
-        ABF epoch parameters are also stored under
-        ``recording.metadata["abf_epochs"]`` for the NWB Attempt-2 synthetic
-        stimulus fallback.
+        Called for every recording; silently exits for non-ABF readers or when
+        no protocol data is available. Populating lightweight 1-D DAC command
+        waveforms and epoch metadata even when ``lazy=True`` ensures I-V, Rin,
+        and F-I analyses produce identical results regardless of lazy streaming.
         """
-        if lazy:
-            return
+        _ = lazy  # Command waveforms and epoch tables are lightweight and populated identically in lazy mode
 
         target_chs, cmd_units = self._detect_dac_command_units(reader, created_channels)
         if not target_chs:
@@ -718,6 +741,27 @@ class NeoAdapter:
         sampling_rate_hz: float = float(abf.dataRate)
         adc_names: List[str] = list(abf.adcNames) if hasattr(abf, "adcNames") else []
 
+        def _resolve_units_for_channel(units_str: str, ch_name: str) -> object:
+            """Resolve ABF unit string, disambiguating 1-character truncated prefixes ('u', 'm') with a warning."""
+            clean_u = units_str.strip()
+            if clean_u in ("p", "n", "u", "m"):
+                low_name = ch_name.lower()
+                if clean_u == "u" and any(tok in low_name for tok in ("v", "lfp", "eeg", "ecog", "field")):
+                    inferred = pq.uV
+                elif clean_u == "m" and any(tok in low_name for tok in ("i_", "im", "curr", "amp")):
+                    inferred = pq.mA
+                else:
+                    inferred = _ABF_PREFIX_UNITS[clean_u]
+                log.warning(
+                    "ABF file '%s' channel '%s' has truncated 1-char unit '%s'; inferred '%s'.",
+                    filepath.name,
+                    ch_name,
+                    clean_u,
+                    inferred.dimensionality.string,
+                )
+                return inferred
+            return _resolve_units(clean_u)
+
         log.warning(
             "neo AxonIO failed for '%s'; building neo Block via pyabf rescue " "(%d sweep(s), %d channel(s)).",
             filepath.name,
@@ -734,8 +778,8 @@ class NeoAdapter:
                     abf.setSweep(sweep_idx, channel=ch_idx)  # type: ignore[attr-defined]
                     raw_data = np.asarray(abf.sweepY, dtype=np.float64)  # type: ignore[attr-defined]
                     units_str = str(abf.sweepUnitsY) if hasattr(abf, "sweepUnitsY") else ""  # type: ignore
-                    sig_units = _resolve_units(units_str)
                     ch_name = adc_names[ch_idx] if ch_idx < len(adc_names) else f"ch{ch_idx}"
+                    sig_units = _resolve_units_for_channel(units_str, ch_name)
                     ch_id = str(ch_idx)
                     signal = neo.AnalogSignal(
                         raw_data * sig_units,
@@ -876,9 +920,7 @@ class NeoAdapter:
 
                 # Extract Voltage
                 v_data = acq_sweep["data"][:]
-                v_rate = (
-                    acq_sweep["starting_time"].attrs.get("rate", 200000.0) if "starting_time" in acq_sweep else 200000.0
-                )
+                v_rate = self._resolve_nwbv1_sweep_rate(acq_sweep, filepath.name, sweep_name)
                 v_unit = self._normalize_nwb_unit(acq_sweep["data"].attrs.get("unit", "V"), "V")
 
                 sweep_idx = int(sweep_name.split("_")[-1]) if "_" in sweep_name else 0
@@ -899,11 +941,7 @@ class NeoAdapter:
                     if "data" in stim_sweep:
                         has_current = True
                         i_data = stim_sweep["data"][:]
-                        i_rate = (
-                            stim_sweep["starting_time"].attrs.get("rate", 200000.0)
-                            if "starting_time" in stim_sweep
-                            else 200000.0
-                        )
+                        i_rate = self._resolve_nwbv1_sweep_rate(stim_sweep, filepath.name, sweep_name)
                         i_unit = self._normalize_nwb_unit(stim_sweep["data"].attrs.get("unit", "A"), "A")
 
                         i_sig = neo.AnalogSignal(
@@ -927,6 +965,26 @@ class NeoAdapter:
             header: Dict = {"signal_channels": header_channels}
 
         return block, _NwbFakeReader()
+
+    @staticmethod
+    def _resolve_nwbv1_sweep_rate(h5_sweep: Any, filename: str, sweep_name: str) -> float:
+        """Resolve sampling rate from NWBv1 starting_time.rate or timestamps array before fallback."""
+        if "starting_time" in h5_sweep and "rate" in h5_sweep["starting_time"].attrs:
+            rate = float(h5_sweep["starting_time"].attrs["rate"])
+            if rate > 0:
+                return rate
+        if "timestamps" in h5_sweep:
+            ts = np.asarray(h5_sweep["timestamps"][: min(2048, len(h5_sweep["timestamps"]))], dtype=np.float64).ravel()
+            if ts.size >= 2:
+                med_dt = float(np.median(np.diff(ts)))
+                if med_dt > 0:
+                    return round(1.0 / med_dt, 6)
+        log.warning(
+            "NWBv1 file '%s' sweep '%s' lacks starting_time.rate and timestamps; defaulting to 200000.0 Hz.",
+            filename,
+            sweep_name,
+        )
+        return 200000.0
 
     @staticmethod
     def _split_tabular_line(line: str, delimiter: Optional[str]) -> List[str]:
@@ -1011,21 +1069,31 @@ class NeoAdapter:
             raise FileReadError(f"Tabular trace file '{filepath.name}' has a header row but no numeric samples.")
 
         n_cols = len(headers)
-        rows_list: List[List[float]] = []
-        for line_idx, line_str in enumerate(numeric_lines):
-            toks = self._split_tabular_line(line_str, delimiter)
-            if len(toks) != n_cols:
-                raise FileReadError(
-                    f"Inconsistent column count in '{filepath.name}' at data row {line_idx + 1} "
-                    f"(expected {n_cols}, got {len(toks)})."
-                )
-            try:
-                rows_list.append([float(x) for x in toks])
-            except ValueError as exc:
-                msg = f"Non-numeric value in '{filepath.name}' at data row {line_idx + 1}: {exc}"
-                raise FileReadError(msg) from exc
+        mat: Optional[np.ndarray] = None
+        try:
+            clean_buf = io.StringIO("\n".join(line.replace('"', "").replace("'", "") for line in numeric_lines))
+            fast_mat = np.loadtxt(clean_buf, delimiter=delimiter, dtype=np.float64, ndmin=2)
+            if fast_mat.ndim == 2 and fast_mat.shape[1] == n_cols:
+                mat = fast_mat
+        except ValueError:
+            mat = None
 
-        mat = np.asarray(rows_list, dtype=np.float64)
+        if mat is None:
+            rows_list: List[List[float]] = []
+            for line_idx, line_str in enumerate(numeric_lines):
+                toks = self._split_tabular_line(line_str, delimiter)
+                if len(toks) != n_cols:
+                    raise FileReadError(
+                        f"Inconsistent column count in '{filepath.name}' at data row {line_idx + 1} "
+                        f"(expected {n_cols}, got {len(toks)})."
+                    )
+                try:
+                    rows_list.append([float(x) for x in toks])
+                except ValueError as exc:
+                    msg = f"Non-numeric value in '{filepath.name}' at data row {line_idx + 1}: {exc}"
+                    raise FileReadError(msg) from exc
+            mat = np.asarray(rows_list, dtype=np.float64)
+
         if mat.ndim != 2 or mat.shape[0] < 2:
             raise FileReadError(f"Tabular trace file '{filepath.name}' requires at least 2 sample rows.")
 
@@ -1311,6 +1379,7 @@ class NeoAdapter:
         force_kHz_to_Hz: bool = False,
         protocol: Optional[str] = None,
         allow_low_sampling_rate: bool = False,
+        allow_unsafe_pickle: Optional[bool] = None,
     ) -> Recording:
         """
         Reads any neo-supported electrophysiology file and translates it into a
@@ -1344,7 +1413,7 @@ class NeoAdapter:
             except Exception as heka_err:
                 raise FileReadError(f"Failed to read HEKA PatchMaster file '{filepath.name}': {heka_err}") from heka_err
 
-        io_class = None if _heka_native else self._get_neo_io_class(filepath)
+        io_class = None if _heka_native else self._get_neo_io_class(filepath, allow_unsafe_pickle=allow_unsafe_pickle)
         if (
             not _heka_native
             and filepath.suffix.lower() in (".csv", ".tsv", ".asc", ".txt")
@@ -1360,18 +1429,18 @@ class NeoAdapter:
             try:
                 reader = io_class(filename=str(filepath))  # type: ignore[misc]
 
-                if protocol is not None:
-                    # Read all blocks and find the one matching the protocol
+                def _read_neo_target(use_lazy: bool):
+                    if protocol is not None:
+                        try:
+                            blks = reader.read(lazy=use_lazy, signal_group_mode="split-all")
+                        except TypeError:
+                            blks = reader.read(lazy=use_lazy)
+                        found = next((b for b in blks if b.name == protocol), None)
+                        if found is None:
+                            raise ValueError(f"Protocol '{protocol}' not found in file {filepath.name}")
+                        return found
                     try:
-                        blocks = reader.read(lazy=lazy, signal_group_mode="split-all")
-                    except TypeError:
-                        blocks = reader.read(lazy=lazy)
-                    block = next((b for b in blocks if b.name == protocol), None)
-                    if block is None:
-                        raise ValueError(f"Protocol '{protocol}' not found in file {filepath.name}")
-                else:
-                    try:
-                        block = reader.read_block(lazy=lazy, signal_group_mode="split-all")
+                        return reader.read_block(lazy=use_lazy, signal_group_mode="split-all")
                     except TypeError as te:
                         if "signal_group_mode" in str(te) or "list indices must be integers or slices" in str(te):
                             log.debug(
@@ -1379,9 +1448,23 @@ class NeoAdapter:
                                 getattr(io_class, "__name__", str(io_class)),
                                 te,
                             )
-                            block = reader.read_block(lazy=lazy)
-                        else:
-                            raise
+                            return reader.read_block(lazy=use_lazy)
+                        raise
+
+                try:
+                    block = _read_neo_target(lazy)
+                except (AttributeError, NotImplementedError) as lazy_exc:
+                    if not lazy:
+                        raise
+                    log.debug(
+                        "Reader %s does not support Neo lazy proxies (%s); falling back to eager read.",
+                        getattr(io_class, "__name__", str(io_class)),
+                        lazy_exc,
+                    )
+                    self._safe_close_reader(reader)
+                    reader = io_class(filename=str(filepath))
+                    lazy = False
+                    block = _read_neo_target(False)
 
                 if filepath.suffix.lower() == ".nwb":
                     self._augment_nwb_optical_and_generic_series(filepath, block, reader)
@@ -1554,8 +1637,8 @@ class NeoAdapter:
 
         # Stage 3: Create Channel objects
         created_channels = self._build_channels(channel_metadata_map, lazy, recording)
-        if not lazy and filepath.suffix.lower() == ".nwb" and created_channels:
-            created_channels = self._coalesce_nwb_icephys_sweeps(filepath, created_channels)
+        if filepath.suffix.lower() == ".nwb" and created_channels:
+            created_channels = self._coalesce_nwb_icephys_sweeps(filepath, created_channels, lazy=lazy)
 
         # Stage 4: Populate command/stimulus waveforms for ABF files (and HEKA .pgf companion channel).
         # read_raw_protocol() is called here (after channel creation) so that
@@ -2008,13 +2091,30 @@ class NeoAdapter:
                         return [], None
                     ds = s_obj["data"]
                     conv = float(ds.attrs.get("conversion", 1.0) or 1.0)
-                    arr = np.asarray(ds[:], dtype=np.float64).ravel() * conv
+                    offset = float(ds.attrs.get("offset", 0.0) or 0.0)
+                    arr = np.asarray(ds[:], dtype=np.float64).ravel() * conv + offset
                     raw_u = self._decode_annotation_text(ds.attrs.get("unit", "")).strip().lower()
                     if raw_u in ("v", "volt", "volts"):
                         arr = arr * 1e3
                         cmd_unit = "mV"
+                    elif raw_u in ("mv", "millivolt", "millivolts"):
+                        cmd_unit = "mV"
+                    elif raw_u in ("uv", "microvolt", "microvolts"):
+                        arr = arr * 1e-3
+                        cmd_unit = "mV"
                     elif raw_u in ("a", "amp", "ampere", "amperes"):
                         arr = arr * 1e12
+                        cmd_unit = "pA"
+                    elif raw_u in ("ma", "milliampere", "milliamperes"):
+                        arr = arr * 1e9
+                        cmd_unit = "pA"
+                    elif raw_u in ("ua", "microampere", "microamperes"):
+                        arr = arr * 1e6
+                        cmd_unit = "pA"
+                    elif raw_u in ("na", "nanoampere", "nanoamperes"):
+                        arr = arr * 1e3
+                        cmd_unit = "pA"
+                    elif raw_u in ("pa", "picoampere", "picoamperes"):
                         cmd_unit = "pA"
                     elif raw_u:
                         cmd_unit = raw_u
@@ -2024,13 +2124,19 @@ class NeoAdapter:
             return [], None
         return stim_trials, cmd_unit
 
-    def _coalesce_nwb_icephys_sweeps(self, filepath: Path, channels: List[Channel]) -> List[Channel]:
+    def _coalesce_nwb_icephys_sweeps(
+        self,
+        filepath: Path,
+        channels: List[Channel],
+        lazy: bool = False,
+    ) -> List[Channel]:
         """Group NWB ``{channel}_trial_NNN`` series exported by ``NWBExporter`` back into multi-sweep channels."""
         grouped: Dict[Tuple[str, str, float], List[Tuple[int, Channel]]] = {}
         passthrough: List[Channel] = []
         for ch in channels:
             m = re.match(r"^(?P<base>.+)_trial_(?P<idx>\d+)$", ch.name or "")
-            if m and len(ch.data_trials) == 1:
+            is_single_sweep = (int(ch.num_trials) == 1) if lazy else (len(ch.data_trials) == 1)
+            if m and is_single_sweep:
                 key = (m.group("base"), ch.units, round(float(ch.sampling_rate), 3))
                 grouped.setdefault(key, []).append((int(m.group("idx")), ch))
             else:
@@ -2039,18 +2145,39 @@ class NeoAdapter:
         if not grouped or (max(len(v) for v in grouped.values()) < 2 and passthrough):
             return channels
 
+        def _make_coalesced_lazy_loader(per_sweep_channels: List[Channel]):
+            def _load_coalesced(trial_idx: int) -> Optional[np.ndarray]:
+                if 0 <= trial_idx < len(per_sweep_channels):
+                    sub_ch = per_sweep_channels[trial_idx]
+                    return sub_ch.get_data(0)
+                return None
+
+            return _load_coalesced
+
         merged: List[Channel] = []
         for (base_name, units, _), items in grouped.items():
             items_sorted = sorted(items, key=lambda pair: pair[0])
             first_ch = items_sorted[0][1]
             trial_indices = [pair[0] for pair in items_sorted]
-            new_ch = Channel(
-                id=str(len(merged)),
-                name=base_name,
-                units=units,
-                sampling_rate=first_ch.sampling_rate,
-                data_trials=[pair[1].data_trials[0] for pair in items_sorted],
-            )
+            sub_channels = [pair[1] for pair in items_sorted]
+            if lazy:
+                new_ch = Channel(
+                    id=str(len(merged)),
+                    name=base_name,
+                    units=units,
+                    sampling_rate=first_ch.sampling_rate,
+                    data_trials=[],
+                    loader=_make_coalesced_lazy_loader(sub_channels),
+                )
+                new_ch.metadata["num_trials"] = len(items_sorted)
+            else:
+                new_ch = Channel(
+                    id=str(len(merged)),
+                    name=base_name,
+                    units=units,
+                    sampling_rate=first_ch.sampling_rate,
+                    data_trials=[pair[1].data_trials[0] for pair in items_sorted],
+                )
             new_ch.t_start = first_ch.t_start
             new_ch.t_starts = [
                 float(pair[1].t_starts[0]) if pair[1].t_starts else float(pair[1].t_start) for pair in items_sorted

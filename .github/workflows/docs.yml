@@ -60,7 +60,8 @@ jobs:
         run: |
           sphinx-build -W --keep-going -b html docs docs/_build/html --no-color 2>&1
 
-      - name: Run Sphinx linkcheck
+      - name: Run Sphinx linkcheck (pushes and manual dispatch)
+        if: github.event_name != 'pull_request'
         run: |
           sphinx-build -b linkcheck docs docs/_build/linkcheck --no-color 2>&1
 

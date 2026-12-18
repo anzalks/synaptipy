@@ -535,10 +535,8 @@ class PluginManager:
                 _write_plugin_setting(acknowledged_key, f"DECLINED:{fingerprint}")
                 return False
         except Exception as exc:
-            if require_explicit_trust:
-                log.warning("Plugin security dialog could not be shown (%s); blocking untrusted plugins.", exc)
-                return False
-            log.warning("Plugin security dialog could not be shown (%s); proceeding.", exc)
+            log.warning("Plugin security dialog could not be shown (%s); blocking untrusted plugins.", exc)
+            return False
 
         _write_plugin_setting(acknowledged_key, fingerprint)
         return True

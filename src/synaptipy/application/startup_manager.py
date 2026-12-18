@@ -10,6 +10,7 @@ See the LICENSE file in the root of the repository for full license details.
 """
 
 import logging
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -64,8 +65,10 @@ class VersionCheckerWorker(QtCore.QThread):
                     "User-Agent": f"Synaptipy/{self._current_version}",
                 },
             )
-            with urllib.request.urlopen(req, timeout=3) as resp:
-                data = json.loads(resp.read().decode())
+            if not str(_RELEASES_API_URL).startswith("https://"):
+                return
+            with urllib.request.urlopen(req, timeout=3) as resp:  # nosec B310 - constant https:// GitHub API URL
+                data = json.loads(resp.read(262_144).decode())
         except ConnectionError:
             return  # offline / DNS failure -- silent
         except TimeoutError:
@@ -267,11 +270,11 @@ class StartupManager(QtCore.QObject):
                 # Hide welcome screen
                 self.welcome_screen.hide()
 
-                # Show and foreground main window (required for macOS LaunchServices)
+                # Show and foreground main window (required for non-frozen CLI/Conda macOS launches)
                 self.main_window.show()
                 self.main_window.raise_()
                 self.main_window.activateWindow()
-                if not self._headless_smoke_test:
+                if not self._headless_smoke_test and sys.platform == "darwin" and not getattr(sys, "frozen", False):
                     from synaptipy.shared.theme_manager import activate_macos_foreground_app
 
                     activate_macos_foreground_app(focus=True)

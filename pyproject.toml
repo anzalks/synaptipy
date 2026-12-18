@@ -210,9 +210,8 @@ omit = [
     "*/shared/draggable_text_item.py",
     # Application entry points (not unit-testable without subprocess)
     "*/__main__.py",
-    # Startup / plugin loader (requires full app context)
+    # Startup loader (requires full app context)
     "*/startup_manager.py",
-    "*/application/plugin_manager.py",
     # Controllers with tight GUI coupling
     "*/controllers/analysis_formatter.py",
     "*/controllers/analysis_plot_manager.py",

@@ -1,10 +1,20 @@
 # bandit.yaml — Bandit static security analysis configuration for Synaptipy.
 #
-# Run via CI:  bandit -r src/synaptipy/ -c bandit.yaml
-# Only HIGH-severity findings fail the CI step (see test.yml security job).
+# Run via CI:  bandit -r src/synaptipy/ -c bandit.yaml --severity-level medium
+# Medium and High findings fail the CI step (see test.yml security job).
 #
 # Skipped test IDs are documented below with the rationale for each skip so
-# reviewers can audit them without re-reading the source.
+# reviewers can audit them without re-reading the source. Subprocess and
+# urlopen sites in src/synaptipy/ carry explicit line-level `# nosec` comments.
+
+exclude_dirs:
+  - tests
+  - docs
+  - examples
+  - validation
+  - scripts
+  - paper
+  - graphify-out
 
 skips:
   # B101 – assert_used: pytest and internal guard assertions use `assert`.
@@ -18,16 +28,10 @@ skips:
   - B106
   - B107
 
+  # B110 – try_except_pass: used intentionally for optional imports (pyabf, scipy)
+  # and non-critical resource cleanup (file handle close, Qt widget teardown).
+  - B110
+
   # B311 – random: numpy.random and Python random are used for synthetic
   # test data only; they are never used for cryptographic operations.
   - B311
-
-  # B404 – import_subprocess: subprocess is called exactly once in the
-  # benchmark runner (scripts/), never in the application core.
-  - B404
-
-  # B603/B607 – subprocess_without_shell_equals_true / start_process_with_partial_path:
-  # Same subprocess call as above — arguments are hard-coded constants, not
-  # user-supplied strings, so shell injection is not possible.
-  - B603
-  - B607

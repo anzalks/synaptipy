@@ -144,11 +144,11 @@ jobs:
           python -c "import sys; sys.path.insert(0, 'scripts'); import verify_ci; sys.exit(0 if verify_ci.check_no_emojis() else 1)"
           python scripts/check_published_docs.py
 
-      - name: Run Bandit security scan (fail on HIGH severity)
+      - name: Run Bandit security scan (fail on MEDIUM and HIGH severity)
         run: |
           bandit -r src/synaptipy/ \
             -c bandit.yaml \
-            --severity-level high \
+            --severity-level medium \
             --confidence-level low \
             --format txt
 
@@ -166,6 +166,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.12"
 
     steps:
     - uses: actions/checkout@v5
@@ -306,8 +309,8 @@ jobs:
         from synaptipy.application.plugin_drafts.server import create_mcp_server
 
         async def check():
-            srv = create_mcp_server()
-            async with create_connected_server_and_client_session(getattr(srv, "_mcp_server", srv)) as session:
+            draft_srv = create_mcp_server(mode="drafts")
+            async with create_connected_server_and_client_session(getattr(draft_srv, "_mcp_server", draft_srv)) as session:
                 tools = await session.list_tools()
                 assert {tool.name for tool in tools.tools} == {
                     "get_plugin_context", "save_plugin_draft", "validate_plugin_draft",
@@ -316,6 +319,23 @@ jobs:
                 assert not result.isError, result
                 assert result.structuredContent["synaptipy_version"] == __version__
                 assert "baseline_start" in result.structuredContent["example"]["source"]
+
+            full_srv = create_mcp_server()
+            async with create_connected_server_and_client_session(getattr(full_srv, "_mcp_server", full_srv)) as session:
+                full_tools = await session.list_tools()
+                names = {tool.name for tool in full_tools.tools}
+                assert len(names) >= 35, f"Expected >= 35 full MCP tools, got {len(names)}"
+                assert {
+                    "get_system_status",
+                    "open_recording",
+                    "run_analysis",
+                    "run_batch_pipeline",
+                    "get_plugin_context",
+                    "save_plugin_draft",
+                    "validate_plugin_draft",
+                }.issubset(names)
+                status_res = await session.call_tool("get_system_status", {})
+                assert not status_res.isError, status_res
 
         anyio.run(check)
         PYTHON
@@ -367,11 +387,14 @@ jobs:
           "scipy==1.14.1" \
           "matplotlib==3.10.0" \
           "neo==0.14.0" \
+          "pynwb==3.1.0" \
+          "h5py==3.14.0" \
+          "hdmf==4.1.0" \
           "pyqtgraph==0.14.0" \
           "pyside6==6.11.3" \
           "pandas==2.3.0" \
           flake8 pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist \
-          -e .
+          -e ".[mcp]"
 
     - name: Lint (syntax + undefined names only)
       run: |
@@ -381,7 +404,10 @@ jobs:
       run: |
         python -m pytest -n auto --no-cov -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
         QT_QPA_PLATFORM=offscreen xvfb-run python -m pytest -p faulthandler \
+          tests/infrastructure/ \
           tests/core/test_error_handler.py \
+          tests/application/test_headless_unified.py \
+          tests/application/test_mcp_full_server.py \
           tests/application/test_plugin_drafts.py \
           tests/gui/test_plugin_draft_windows.py \
           tests/gui/test_e2e_gui.py::TestMainWindowInitialisation \
@@ -432,16 +458,19 @@ jobs:
       run: |
         PY_EXE="$(python -c 'import sys; print(sys.executable)')"
         uv pip install --system --python "$PY_EXE" -r requirements.txt
-        uv pip install --system --python "$PY_EXE" --upgrade numpy scipy neo pyqtgraph pandas
+        uv pip install --system --python "$PY_EXE" --upgrade numpy scipy neo pynwb h5py hdmf pyqtgraph pandas
         uv pip install --system --python "$PY_EXE" flake8 pytest pytest-qt pytest-mock pytest-cov pytest-timeout pytest-xdist
-        uv pip install --system --python "$PY_EXE" -e .
+        uv pip install --system --python "$PY_EXE" -e ".[mcp]"
 
     - name: Report installed versions
       run: |
-        python -c "import numpy, scipy, neo, pyqtgraph, pandas; \
+        python -c "import numpy, scipy, neo, pynwb, h5py, hdmf, pyqtgraph, pandas; \
           print('numpy', numpy.__version__); \
           print('scipy', scipy.__version__); \
           print('neo', neo.__version__); \
+          print('pynwb', pynwb.__version__); \
+          print('h5py', h5py.__version__); \
+          print('hdmf', hdmf.__version__); \
           print('pyqtgraph', pyqtgraph.__version__); \
           print('pandas', pandas.__version__)"
 
@@ -453,7 +482,10 @@ jobs:
       run: |
         python -m pytest -n auto --no-cov -q --tb=short tests/core/ --ignore=tests/core/test_error_handler.py
         QT_QPA_PLATFORM=offscreen xvfb-run python -m pytest -p faulthandler \
+          tests/infrastructure/ \
           tests/core/test_error_handler.py \
+          tests/application/test_headless_unified.py \
+          tests/application/test_mcp_full_server.py \
           tests/application/test_plugin_drafts.py \
           tests/gui/test_plugin_draft_windows.py \
           tests/gui/test_e2e_gui.py::TestMainWindowInitialisation \

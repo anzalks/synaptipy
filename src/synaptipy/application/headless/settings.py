@@ -25,7 +25,8 @@ from typing import Any, Dict, Optional
 
 log = logging.getLogger(__name__)
 
-HEADLESS_SETTINGS_FILE: Path = Path.home() / ".synaptipy" / "headless_settings.json"
+_INITIAL_HEADLESS_SETTINGS_FILE: Path = Path.home() / ".synaptipy" / "headless_settings.json"
+HEADLESS_SETTINGS_FILE: Path = _INITIAL_HEADLESS_SETTINGS_FILE
 
 _SETTINGS_LOCK = threading.RLock()
 _BYTES_PER_GB = float(1024**3)
@@ -145,7 +146,9 @@ def _resolve_settings_path(path: Optional[Path] = None) -> Path:
     env_override = os.environ.get("SYNAPTIPY_HEADLESS_SETTINGS")
     if env_override:
         return Path(env_override)
-    return HEADLESS_SETTINGS_FILE
+    if HEADLESS_SETTINGS_FILE != _INITIAL_HEADLESS_SETTINGS_FILE:
+        return HEADLESS_SETTINGS_FILE
+    return Path.home() / ".synaptipy" / "headless_settings.json"
 
 
 def _deep_merge_dicts(base: Dict[str, Any], updates: Dict[str, Any]) -> Dict[str, Any]:
@@ -201,3 +204,80 @@ def write_headless_settings(updates: Dict[str, Any], path: Optional[Path] = None
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
         return merged
+
+
+def _coerce_bool_flag(raw: Any, default: bool = False) -> bool:
+    """Coerce bool, string, or numeric preference representations to Python bool."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+    return bool(raw)
+
+
+def is_pickle_format_allowed(override: Optional[bool] = None, settings_path: Optional[Path] = None) -> bool:
+    """Return True only when unsafe Python PickleIO (.pkl/.pickle) loading is explicitly enabled."""
+    if override is not None:
+        return bool(override)
+    env_flag = os.environ.get("SYNAPTIPY_ALLOW_UNSAFE_PICKLE")
+    if env_flag is not None and env_flag.strip() != "":
+        return _coerce_bool_flag(env_flag, default=False)
+    if "PySide6.QtCore" in sys.modules:
+        try:
+            from PySide6.QtCore import QSettings
+
+            from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
+
+            qs = QSettings(APP_NAME, SETTINGS_SECTION)
+            if qs.contains("allow_unsafe_pickle_files"):
+                return _coerce_bool_flag(qs.value("allow_unsafe_pickle_files", False), default=False)
+        except (ImportError, RuntimeError, TypeError, ValueError):
+            pass
+    data = read_headless_settings(settings_path)
+    if "allow_unsafe_pickle_files" in data:
+        return _coerce_bool_flag(data.get("allow_unsafe_pickle_files"), default=False)
+    sec = data.get("security")
+    if isinstance(sec, dict) and "allow_unsafe_pickle_files" in sec:
+        return _coerce_bool_flag(sec.get("allow_unsafe_pickle_files"), default=False)
+    return False
+
+
+def parse_directory_list(raw: Any) -> list[Path]:
+    """Parse semicolon-, os.pathsep-, or newline-delimited directory strings or lists into resolved Paths."""
+    if not raw:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if item is not None and str(item).strip():
+                tokens.append(str(item).strip())
+    elif isinstance(raw, str):
+        normalized = raw.replace("\n", ";")
+        if os.pathsep != ";":
+            normalized = normalized.replace(os.pathsep, ";")
+        tokens = [part.strip() for part in normalized.split(";") if part.strip()]
+    out: list[Path] = []
+    seen: set[Path] = set()
+    for tok in tokens:
+        resolved = Path(tok).expanduser().resolve(strict=False)
+        if resolved not in seen:
+            seen.add(resolved)
+            out.append(resolved)
+    return out
+
+
+def get_configured_mcp_allowed_dirs(settings_path: Optional[Path] = None) -> Optional[list[Path]]:
+    """Return user-configured extra MCP allowed directories from env or settings, or None if unconfigured."""
+    env_dirs = os.environ.get("SYNAPTIPY_MCP_ALLOWED_DIRS", "").strip()
+    if env_dirs:
+        parsed_env = parse_directory_list(env_dirs)
+        if parsed_env:
+            return parsed_env
+    data = read_headless_settings(settings_path)
+    raw_dirs = data.get("mcp_allowed_dirs")
+    if raw_dirs is None and isinstance(data.get("mcp"), dict):
+        raw_dirs = data["mcp"].get("allowed_dirs")
+    parsed = parse_directory_list(raw_dirs)
+    return parsed if parsed else None

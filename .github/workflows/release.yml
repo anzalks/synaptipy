@@ -224,6 +224,18 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      - name: Verify Git tag matches pyproject.toml version
+        run: |
+          PYPROJECT_VER=$(grep -E '^version = ' pyproject.toml | cut -d'"' -f2)
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] || echo "${GITHUB_REF:-}" | grep -q '^refs/tags/v'; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VER}" != "${PYPROJECT_VER}" ]; then
+              echo "ERROR: Git tag '${GITHUB_REF_NAME}' (${TAG_VER}) does not match pyproject.toml version '${PYPROJECT_VER}'."
+              exit 1
+            fi
+            echo "Verified tag '${GITHUB_REF_NAME}' matches pyproject.toml version '${PYPROJECT_VER}'."
+          fi
+
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
@@ -339,68 +351,25 @@ jobs:
           echo "Failed to install from TestPyPI after 5 minutes of retries."
           exit 1
 
-  # ── 5. Publish to official PyPI (OIDC Trusted Publisher) ─────────────────────
-  pypi-publish:
-    name: Publish to PyPI
-    needs: smoke_test_testpypi
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    if: >-
-      always() &&
-      needs.smoke_test_testpypi.result == 'success' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)))
-    environment:
-      name: pypi
-      url: https://pypi.org/p/synaptipy
-    permissions:
-      id-token: write  # Mandatory for OIDC Trusted Publisher
-
-    steps:
-      - name: Download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: dist/
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-
-  # ── 6. Create GitHub Release ──────────────────────────────────────────────────
-  release:
-    name: Create GitHub Release
-    needs: [build, pypi-publish]
+  # ── 4b. Verify all 4 OS installers BEFORE irreversible PyPI publication ─────
+  wait-installers:
+    name: Verify cross-OS installers
+    needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 75
     if: >-
       always() &&
       needs.build.result == 'success' &&
-      (
-        needs.pypi-publish.result == 'success' ||
-        (
-          needs.pypi-publish.result == 'skipped' &&
-          github.event_name == 'workflow_dispatch' &&
-          !(github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)
-        )
-      ) &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))) &&
       !(github.event_name == 'workflow_dispatch' && (github.event.inputs.pypi_only == 'true' || github.event.inputs.pypi_only == true))
     permissions:
       actions: read
-      contents: write   # needed to create/update GitHub Releases
-
+      contents: read
+    outputs:
+      run_id: ${{ steps.installer_run.outputs.run_id }}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0               # needed to read full CHANGELOG
-
-      - name: Download build artifacts
-        uses: actions/download-artifact@v8
-        with:
-          name: dist
-          path: dist/
-
       - name: Find installer workflow run for this commit
         id: installer_run
-        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))
         uses: actions/github-script@v9
         with:
           script: |
@@ -409,7 +378,7 @@ jobs:
             let run = null;
 
             // Poll up to 60 minutes (120 * 30s) while installer.yml builds all 4 OS
-            // targets, failing immediately if a completed run did not succeed.
+            // targets, failing immediately before PyPI publish if a run did not succeed.
             for (let i = 0; i < 120; i++) {
               const runs = await github.rest.actions.listWorkflowRuns({
                 owner,
@@ -419,7 +388,10 @@ jobs:
                 per_page: 50,
               });
 
-              const latest = runs.data.workflow_runs[0];
+              const candidates = (runs.data.workflow_runs || []).filter(
+                (r) => r.event !== 'pull_request' && r.conclusion !== 'cancelled'
+              );
+              const latest = candidates[0] || runs.data.workflow_runs[0];
               if (latest && latest.status === 'completed') {
                 if (latest.conclusion === 'success') {
                   run = latest;
@@ -444,12 +416,79 @@ jobs:
             core.info(`Using installer run ID: ${run.id}`);
             core.setOutput('run_id', String(run.id));
 
+  # ── 5. Publish to official PyPI (OIDC Trusted Publisher) ─────────────────────
+  pypi-publish:
+    name: Publish to PyPI
+    needs: [smoke_test_testpypi, wait-installers]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      always() &&
+      needs.smoke_test_testpypi.result == 'success' &&
+      (
+        needs.wait-installers.result == 'success' ||
+        (
+          needs.wait-installers.result == 'skipped' &&
+          github.event_name == 'workflow_dispatch' &&
+          (github.event.inputs.pypi_only == 'true' || github.event.inputs.pypi_only == true)
+        )
+      ) &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)))
+    environment:
+      name: pypi
+      url: https://pypi.org/p/synaptipy
+    permissions:
+      id-token: write  # Mandatory for OIDC Trusted Publisher
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  # ── 6. Create GitHub Release ──────────────────────────────────────────────────
+  release:
+    name: Create GitHub Release
+    needs: [build, wait-installers, pypi-publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      (
+        (needs.pypi-publish.result == 'success' && needs.wait-installers.result == 'success') ||
+        (
+          needs.pypi-publish.result == 'skipped' &&
+          github.event_name == 'workflow_dispatch' &&
+          !(github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false)
+        )
+      ) &&
+      !(github.event_name == 'workflow_dispatch' && (github.event.inputs.pypi_only == 'true' || github.event.inputs.pypi_only == true))
+    permissions:
+      actions: read
+      contents: write   # needed to create/update GitHub Releases
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0               # needed to read full CHANGELOG
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
       - name: Download Synaptipy-Linux.AppImage artifact
         if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.dry_run == 'false' || github.event.inputs.dry_run == false))
         uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
-          run-id: ${{ steps.installer_run.outputs.run_id }}
+          run-id: ${{ needs.wait-installers.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           name: Synaptipy-Linux.AppImage
           path: installer-artifacts/
@@ -459,7 +498,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
-          run-id: ${{ steps.installer_run.outputs.run_id }}
+          run-id: ${{ needs.wait-installers.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           name: Synaptipy_Setup.exe
           path: installer-artifacts/
@@ -469,7 +508,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
-          run-id: ${{ steps.installer_run.outputs.run_id }}
+          run-id: ${{ needs.wait-installers.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           name: Synaptipy-macOS-arm64.dmg
           path: installer-artifacts/
@@ -479,7 +518,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           repository: ${{ github.repository }}
-          run-id: ${{ steps.installer_run.outputs.run_id }}
+          run-id: ${{ needs.wait-installers.outputs.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
           name: Synaptipy-macOS-x86_64.dmg
           path: installer-artifacts/

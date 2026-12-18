@@ -372,7 +372,14 @@ def test_additional_formats_e2e_neo_compliance_batch_csv_and_nwb_export(tmp_path
     fpath = tmp_path / f"fixture_rec.{ext}"
     _write_format_fixture(ext, fpath, sw0, sw1, fs)
 
-    adapter = NeoAdapter()
+    if ext in ("pkl", "pickle"):
+        from synaptipy.shared.error_handling import UnsupportedFormatError
+
+        with pytest.raises(UnsupportedFormatError, match="PickleIO"):
+            NeoAdapter().read_recording(fpath)
+        adapter = NeoAdapter(allow_unsafe_pickle=True)
+    else:
+        adapter = NeoAdapter()
     rec = adapter.read_recording(fpath)
     assert rec.source_handle is not None and rec.source_handle._block is not None
     assert_neo_object_is_compliant(rec.source_handle._block)

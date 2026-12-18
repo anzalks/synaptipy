@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from synaptipy.application.headless.execution import list_executable_analyses
 from synaptipy.application.headless.settings import read_headless_settings, recommended_low_end_limits
 from synaptipy.application.plugin_manager import PluginManager
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
+from synaptipy.infrastructure.exporters.csv_exporter import sanitize_dataframe_for_csv
 
 
 def _load_pipeline(path: Path) -> list:
@@ -85,21 +87,35 @@ def _run_batch(args: argparse.Namespace) -> int:
         return 2
 
     resolved_max_ram_gb = _resolve_max_ram_gb(getattr(args, "max_ram_gb", None))
-    engine = BatchAnalysisEngine(
-        max_workers=args.max_workers,
-        max_ram_allocation_gb=resolved_max_ram_gb,
-        random_seed=getattr(args, "random_seed", None),
-        parallelize_sweeps=bool(getattr(args, "parallelize_sweeps", False)),
-    )
-    df = engine.run_batch(
-        files,
-        pipeline,
-        channel_filter=args.channel,
-        cross_file_average=args.cross_file_average,
-    )
+    allow_pickle = bool(getattr(args, "allow_unsafe_pickle", False))
+    trust_plugins = bool(getattr(args, "trust_user_plugins", False))
+    prev_pickle_env = os.environ.get("SYNAPTIPY_ALLOW_UNSAFE_PICKLE")
+    if allow_pickle:
+        os.environ["SYNAPTIPY_ALLOW_UNSAFE_PICKLE"] = "1"
+    try:
+        engine = BatchAnalysisEngine(
+            max_workers=args.max_workers,
+            max_ram_allocation_gb=resolved_max_ram_gb,
+            random_seed=getattr(args, "random_seed", None),
+            parallelize_sweeps=bool(getattr(args, "parallelize_sweeps", False)),
+            require_explicit_plugin_trust=not trust_plugins,
+        )
+        df = engine.run_batch(
+            files,
+            pipeline,
+            channel_filter=args.channel,
+            cross_file_average=args.cross_file_average,
+        )
+    finally:
+        if allow_pickle:
+            if prev_pickle_env is None:
+                os.environ.pop("SYNAPTIPY_ALLOW_UNSAFE_PICKLE", None)
+            else:
+                os.environ["SYNAPTIPY_ALLOW_UNSAFE_PICKLE"] = prev_pickle_env
 
     private_cols = [col for col in df.columns if str(col).startswith("_")]
     export_df = df.drop(columns=private_cols) if private_cols else df
+    export_df = sanitize_dataframe_for_csv(export_df)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     export_df.to_csv(args.output, index=False)
@@ -114,20 +130,25 @@ def _list_analyses() -> int:
     return 0
 
 
-def _bootstrap_plugins_for_cli() -> None:
-    """Load the same approved optional plugins used by the GUI.
+def _bootstrap_plugins_for_cli(*, trust_user_plugins: bool = False) -> None:
+    """Load approved optional plugins matching the GUI SHA-256 trust store.
 
-    Plugin failures are diagnostic only: core analyses and every successfully
-    imported plugin remain usable.  The GUI presents failures in a dialog;
-    the headless CLI reports them to stderr instead.
+    Unacknowledged user plugins in ``~/.synaptipy/plugins/`` are blocked by
+    default unless previously approved in the GUI or ``--trust-user-plugins``
+    was explicitly supplied.
     """
-    for failure in PluginManager.load_plugins():
+    for failure in PluginManager.load_plugins(require_explicit_trust=not trust_user_plugins):
         print(f"Plugin not loaded: {failure.path.name}: {failure.reason}", file=sys.stderr)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Headless Synaptipy batch analysis CLI.")
     parser.add_argument("--version", action="version", version=f"synaptipy {__version__}")
+    parser.add_argument(
+        "--trust-user-plugins",
+        action="store_true",
+        help="Load unacknowledged user plugins from ~/.synaptipy/plugins/ without prior GUI approval.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     run_parser = subparsers.add_parser("run", help="Run a JSON analysis pipeline on one or more recordings.")
@@ -158,9 +179,24 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--cross-file-average", action="store_true", help="Pool trials across files before analysis."
     )
+    run_parser.add_argument(
+        "--trust-user-plugins",
+        action="store_true",
+        help="Load unacknowledged user plugins from ~/.synaptipy/plugins/ without prior GUI approval.",
+    )
+    run_parser.add_argument(
+        "--allow-unsafe-pickle",
+        action="store_true",
+        help="Allow loading trusted local .pkl/.pickle recordings via Neo PickleIO for this run.",
+    )
     run_parser.set_defaults(func=_run_batch)
 
     list_parser = subparsers.add_parser("list-analyses", help="Print registered analysis names.")
+    list_parser.add_argument(
+        "--trust-user-plugins",
+        action="store_true",
+        help="Include unacknowledged user plugins from ~/.synaptipy/plugins/ without prior GUI approval.",
+    )
     list_parser.set_defaults(func=lambda _args: _list_analyses())
     return parser
 
@@ -168,7 +204,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    _bootstrap_plugins_for_cli()
+    _bootstrap_plugins_for_cli(trust_user_plugins=bool(getattr(args, "trust_user_plugins", False)))
     return args.func(args)
 
 

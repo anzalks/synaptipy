@@ -14,13 +14,35 @@ References
 
 from __future__ import annotations
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 from scipy.optimize import curve_fit
 
 FARADAY_C_MOL: float = 96485.33212331002
 GAS_CONSTANT_J_MOL_K: float = 8.31446261815324
+
+
+def _evaluate_fit_qc(
+    popt: np.ndarray,
+    lower_bounds: Sequence[float],
+    upper_bounds: Sequence[float],
+    r2: float,
+    min_r2: float = 0.50,
+) -> Tuple[bool, Optional[str]]:
+    """Detect parameter boundary pinning or poor R^2 on bounded nonlinear curve fits."""
+    at_bounds = False
+    for val, lo, hi in zip(popt, lower_bounds, upper_bounds):
+        span = max(abs(float(hi) - float(lo)), 1e-9)
+        if abs(float(val) - float(lo)) <= 1e-4 * span or abs(float(hi) - float(val)) <= 1e-4 * span:
+            at_bounds = True
+            break
+    reasons: list[str] = []
+    if at_bounds:
+        reasons.append("one or more fitted parameters pinned to box bounds")
+    if not np.isfinite(r2) or float(r2) < min_r2:
+        reasons.append(f"low goodness-of-fit (R^2={r2:.3f} < {min_r2:.2f})")
+    return at_bounds, ("; ".join(reasons) if reasons else None)
 
 
 def compute_r_squared(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -128,6 +150,8 @@ def fit_boltzmann_activation(
         except Exception as exc:
             return {"fit_valid": False, "error": f"Single Boltzmann fit did not converge: {exc}"}
         pred = boltzmann_activation(vf, *popt)
+        r2_val = compute_r_squared(gf, pred)
+        at_bounds, qc_warn = _evaluate_fit_qc(popt, bounds[0], bounds[1], r2_val)
         v_dense = np.linspace(float(np.min(vf)), float(np.max(vf)), 200)
         g_dense = boltzmann_activation(v_dense, *popt)
         return {
@@ -136,7 +160,9 @@ def fit_boltzmann_activation(
             "g_max": float(popt[0]),
             "v_half_mv": float(popt[1]),
             "slope_k_mv": float(popt[2]),
-            "r_squared": compute_r_squared(gf, pred),
+            "r_squared": r2_val,
+            "fit_at_bounds": at_bounds,
+            "fit_quality_warning": qc_warn,
             "fit_v_mv": v_dense,
             "fit_g": g_dense,
             "fit_g_norm": g_dense / max(float(popt[0]), 1e-12),
@@ -249,6 +275,9 @@ def fit_boltzmann_ghk_current(
         return {"fit_valid": False, "error": f"Boltzmann-GHK fit did not converge: {exc}"}
 
     pred_i = _model(vf, *popt)
+    r2_ghk = compute_r_squared(ic, pred_i)
+    ghk_bounds = ([0.0, v_lo, 0.2], [p_init * 25.0 + 1e4, v_hi, 50.0])
+    at_bounds_ghk, qc_warn_ghk = _evaluate_fit_qc(popt, ghk_bounds[0], ghk_bounds[1], r2_ghk)
     v_dense = np.linspace(float(np.min(vf)), float(np.max(vf)), 200)
     i_dense = _model(v_dense, *popt)
     p_open_dense = boltzmann_activation(v_dense, 1.0, float(popt[1]), float(popt[2]))
@@ -261,7 +290,9 @@ def fit_boltzmann_ghk_current(
         "v_half_mv": float(popt[1]),
         "slope_k_mv": float(popt[2]),
         "e_rev_nernst_mv": nernst_mv,
-        "r_squared": compute_r_squared(ic, pred_i),
+        "r_squared": r2_ghk,
+        "fit_at_bounds": at_bounds_ghk,
+        "fit_quality_warning": qc_warn_ghk,
         "fit_v_mv": v_dense,
         "fit_i": i_dense,
         "fit_g": float(popt[0]) * p_open_dense,
@@ -335,6 +366,9 @@ def fit_boltzmann_inactivation(
         except Exception as exc:
             return {"fit_valid": False, "error": f"Inactivation Boltzmann fit did not converge: {exc}"}
         pred = boltzmann_inactivation(vf, *popt)
+        r2_in = compute_r_squared(hf, pred)
+        in_bounds = ([v_lo, 0.2, 0.0], [v_hi, 60.0, c_hi])
+        at_bounds_in, qc_warn_in = _evaluate_fit_qc(popt, in_bounds[0], in_bounds[1], r2_in)
         v_dense = np.linspace(float(np.min(vf)), float(np.max(vf)), 200)
         h_dense = boltzmann_inactivation(v_dense, *popt)
         c_val = float(popt[2]) if allow_pedestal else 0.0
@@ -345,7 +379,9 @@ def fit_boltzmann_inactivation(
             "slope_k_mv": float(popt[1]),
             "non_inactivating_pct": 100.0 * c_val,
             "c_pedestal": c_val,
-            "r_squared": compute_r_squared(hf, pred),
+            "r_squared": r2_in,
+            "fit_at_bounds": at_bounds_in,
+            "fit_quality_warning": qc_warn_in,
             "fit_v_mv": v_dense,
             "fit_h": h_dense,
         }

@@ -36,8 +36,14 @@ _MAX_ARRAY_PREVIEW = 10
 _HIGH_PRECISION_TIME_SUFFIXES = (
     "_time",
     "_time_s",
+    "_time_ms",
     "_times",
     "_times_s",
+    "_times_ms",
+    "_start_s",
+    "_end_s",
+    "_t_s",
+    "_t_ms",
     "_onset",
     "_onset_s",
     "_onsets",
@@ -49,6 +55,44 @@ _HIGH_PRECISION_TIME_SUFFIXES = (
     "isi_s",
     "isi_ms",
 )
+
+_FORMULA_PREFIX_CHARS = ("=", "+", "@", "\t", "\r")
+
+
+def neutralize_csv_formula_cell(val: Any) -> Any:
+    """Neutralize spreadsheet formula triggers on string cells while preserving numeric floats/ints."""
+    if not isinstance(val, str) or not val:
+        return val
+    stripped = val.lstrip(" ")
+    if not stripped:
+        return val
+    first = stripped[0]
+    if first in _FORMULA_PREFIX_CHARS:
+        return f"'{val}"
+    if first == "-":
+        try:
+            float(stripped)
+            return val
+        except ValueError:
+            return f"'{val}"
+    return val
+
+
+def sanitize_dataframe_for_csv(df: Any) -> Any:
+    """Return a copy of *df* with string/object cells neutralized against CSV formula injection (CWE-1236)."""
+    if df is None or getattr(df, "empty", True):
+        return df
+    out = df.copy()
+    for col in out.columns:
+        dtype_kind = getattr(out[col].dtype, "kind", "O")
+        if dtype_kind in ("O", "U", "S") or str(out[col].dtype) == "string":
+            out[col] = out[col].map(neutralize_csv_formula_cell)
+    return out
+
+
+def _sanitize_dict_rows_for_csv(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Neutralize string values in a list of row dictionaries prior to csv.DictWriter export."""
+    return [{k: neutralize_csv_formula_cell(v) for k, v in row.items()} for row in rows]
 
 
 def _round_sig(x: float, sig: int = _SIG_FIGS) -> float:
@@ -78,6 +122,9 @@ def _sanitize_elem(val: Any, sig: int = _SIG_FIGS) -> Any:
         return int(val)
     if isinstance(val, float):
         return _round_sig(val, sig=sig) if np.isfinite(val) else val
+    if isinstance(val, str):
+        return neutralize_csv_formula_cell(val)
+
     return val
 
 
@@ -86,7 +133,20 @@ def _is_high_precision_time_key(key: Optional[str]) -> bool:
     if not key:
         return False
     k_low = key.lower()
-    if k_low in ("time", "time_s", "spike_times", "event_times", "peak_times", "ap_delay"):
+    if k_low in (
+        "time",
+        "time_s",
+        "time_ms",
+        "t_peak",
+        "t_peak_s",
+        "t_peak_ms",
+        "timestamp",
+        "timestamps",
+        "spike_times",
+        "event_times",
+        "peak_times",
+        "ap_delay",
+    ):
         return True
     return k_low.endswith(_HIGH_PRECISION_TIME_SUFFIXES)
 
@@ -119,6 +179,9 @@ def _sanitize_csv_value(val: Any, key: Optional[str] = None) -> Any:
             preview = clean[:_MAX_ARRAY_PREVIEW]
             return f"{preview} ... ({len(clean)} total)"
         return str(clean)
+
+    if isinstance(val, str):
+        return neutralize_csv_formula_cell(val)
 
     return val
 
@@ -288,6 +351,9 @@ def _prism_get_value(row: Dict[str, Any], metric: str) -> Optional[float]:
         val = float(raw)
     except (TypeError, ValueError):
         return None
+    if isinstance(val, str):
+        return neutralize_csv_formula_cell(val)
+
     return val if math.isfinite(val) else None
 
 
@@ -686,7 +752,8 @@ class CSVExporter:
 
             # Ensure parent directory exists and create the CSV file
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            df.to_csv(output_path, index=False, encoding="utf-8", na_rep="")
+            safe_df = sanitize_dataframe_for_csv(df)
+            safe_df.to_csv(output_path, index=False, encoding="utf-8", na_rep="")
 
             log.info(f"Successfully exported {len(results)} analysis results to {output_path}")
 
@@ -822,13 +889,14 @@ class CSVExporter:
                 log.warning("export_tidy: no scalar metrics found; writing empty file.")
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_tidy = _sanitize_dict_rows_for_csv(tidy_rows)
             with open(output_path, "w", newline="", encoding="utf-8") as fh:
                 writer = _csv.DictWriter(
                     fh,
                     fieldnames=["File", "Group", "Channel", "Sweep", "Analysis", "Metric", "Value", "Unit"],
                 )
                 writer.writeheader()
-                writer.writerows(tidy_rows)
+                writer.writerows(safe_tidy)
 
             log.info("export_tidy: wrote %d rows to %s", len(tidy_rows), output_path)
 
@@ -903,10 +971,11 @@ class CSVExporter:
         fieldnames = base_fields + ordered_opt
         try:
             spikes_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_spikes = _sanitize_dict_rows_for_csv(spike_rows)
             with open(spikes_path, "w", newline="", encoding="utf-8") as fh:
                 writer = _csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(spike_rows)
+                writer.writerows(safe_spikes)
             log.info("export_separated_spikes: wrote %d spike rows to %s", len(spike_rows), spikes_path)
             return True
         except Exception as exc:
@@ -986,10 +1055,11 @@ class CSVExporter:
         fieldnames = base_fields + col_order
         try:
             curves_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_curves = _sanitize_dict_rows_for_csv(curve_rows)
             with open(curves_path, "w", newline="", encoding="utf-8") as fh:
                 writer = _csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(curve_rows)
+                writer.writerows(safe_curves)
             log.info("export_curves: wrote %d curve/dwell rows to %s", len(curve_rows), curves_path)
             return True
         except Exception as exc:
@@ -1149,10 +1219,11 @@ class CSVExporter:
         fieldnames = base_fields + type_cols + ordered_opt
         try:
             events_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_events = _sanitize_dict_rows_for_csv(event_rows)
             with open(events_path, "w", newline="", encoding="utf-8") as fh:
                 writer = _csv.DictWriter(fh, fieldnames=fieldnames, extrasaction="ignore")
                 writer.writeheader()
-                writer.writerows(event_rows)
+                writer.writerows(safe_events)
             log.info("export_events: wrote %d event rows to %s", len(event_rows), events_path)
             return True
         except Exception as exc:
@@ -1228,11 +1299,13 @@ class CSVExporter:
 
         try:
             prism_path.parent.mkdir(parents=True, exist_ok=True)
+            safe_group_map = {g: str(neutralize_csv_formula_cell(g)) for g in group_order}
+            safe_headers = [safe_group_map[g] for g in group_order]
             with open(prism_path, "w", newline="", encoding="utf-8") as fh:
-                writer = _csv.DictWriter(fh, fieldnames=group_order)
+                writer = _csv.DictWriter(fh, fieldnames=safe_headers)
                 writer.writeheader()
                 for i in range(max_n):
-                    writer.writerow({g: padded[g][i] for g in group_order})
+                    writer.writerow({safe_group_map[g]: padded[g][i] for g in group_order})
 
             log.info(
                 "export_to_prism_format: wrote %d groups x %d rows to %s",

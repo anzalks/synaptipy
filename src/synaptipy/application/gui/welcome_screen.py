@@ -42,9 +42,10 @@ class WelcomeScreen(QtWidgets.QWidget):
         super().__init__(parent)
         self.setObjectName("WelcomeScreen")
 
-        # Set window flags for instant display
+        # Use Tool window type so the transient loading splash never allocates and
+        # tears down a separate Windows taskbar button before MainWindow appears.
         self.setWindowFlags(
-            QtCore.Qt.WindowType.Window
+            QtCore.Qt.WindowType.Tool
             | QtCore.Qt.WindowType.WindowStaysOnTopHint
             | QtCore.Qt.WindowType.FramelessWindowHint
         )
@@ -281,8 +282,23 @@ class WelcomeScreen(QtWidgets.QWidget):
 # Demo data download — background thread + UI banner
 # ---------------------------------------------------------------------------
 
-#: Base URL for the demo data files hosted in the repository.
-_DEMO_BASE_URL = "https://raw.githubusercontent.com/anzalks/synaptipy/main/examples/data/"
+
+#: Release-pinned GitHub ref so installed builds fetch compatible, immutable assets rather than mutable main HEAD.
+def _release_git_ref() -> str:
+    try:
+        from synaptipy import __version__ as _ver
+
+        clean = str(_ver or "").strip().lstrip("v")
+        return f"v{clean}" if clean and clean != "unknown" else "main"
+    except Exception:
+        return "main"
+
+
+_PINNED_RAW_ROOT = f"https://raw.githubusercontent.com/anzalks/synaptipy/{_release_git_ref()}"
+
+#: Base URL for the demo data files hosted in the repository (pinned to release tag).
+_DEMO_BASE_URL = f"{_PINNED_RAW_ROOT}/examples/data/"
+_MAX_DEMO_DOWNLOAD_BYTES = 64 * 1024 * 1024  # 64 MiB per demo recording
 
 #: All example data files to be downloaded.  The first ``.abf`` entry is
 #: opened automatically in the Explorer Tab once the download completes.
@@ -297,8 +313,9 @@ _DEMO_FILES = [
 #: Destination folder inside the user's Documents directory.
 _DEMO_DEST_DIR = Path.home() / "Documents" / "SynaptiPy_Demo"
 
-#: Base URL for the example plugin files hosted in the repository.
-_PLUGIN_BASE_URL = "https://raw.githubusercontent.com/anzalks/synaptipy/main/examples/plugins/"
+#: Base URL for the example plugin files hosted in the repository (pinned to release tag).
+_PLUGIN_BASE_URL = f"{_PINNED_RAW_ROOT}/examples/plugins/"
+_MAX_PLUGIN_DOWNLOAD_BYTES = 512 * 1024  # 512 KiB per Python plugin source file
 
 #: All example plugin files to download.
 _PLUGIN_FILES = [
@@ -394,27 +411,37 @@ class DemoDataDownloader(QtCore.QThread):
                 fp.unlink(missing_ok=True)
 
     def _do_download(self, dest_file: Path, url: str) -> Optional[str]:
-        """Stream *url* into *dest_file*.
+        """Stream *url* over HTTPS into *dest_file* with a strict byte ceiling.
 
         Returns:
             ``None`` on success, or an error string on failure.
         """
+        if not str(url).startswith("https://"):
+            return f"Refusing non-HTTPS download URL: {url}"
+        tmp_dest = dest_file.with_suffix(dest_file.suffix + ".part")
         try:
             req = urllib.request.Request(
                 url,
                 headers={"User-Agent": "Synaptipy-DemoDownloader/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=60) as response:
-                with dest_file.open("wb") as fh:
+            received = 0
+            with urllib.request.urlopen(req, timeout=60) as response:  # nosec B310 - verified https:// scheme above
+                with tmp_dest.open("wb") as fh:
                     while True:
                         data = response.read(8192)
                         if not data:
                             break
+                        received += len(data)
+                        if received > _MAX_DEMO_DOWNLOAD_BYTES:
+                            raise ValueError(f"Download exceeded {_MAX_DEMO_DOWNLOAD_BYTES // (1024 * 1024)} MiB cap.")
                         fh.write(data)
+            tmp_dest.replace(dest_file)
             return None
         except urllib.error.URLError as exc:
+            tmp_dest.unlink(missing_ok=True)
             return f"Network error: {exc.reason}"
         except Exception as exc:
+            tmp_dest.unlink(missing_ok=True)
             return str(exc)
 
 
@@ -479,21 +506,18 @@ class PluginDownloader(QtCore.QThread):
         for idx, fname in enumerate(_PLUGIN_FILES):
             dest_file = dest_dir / fname
             self.download_progress.emit(idx, len(_PLUGIN_FILES))
+            bundled_src = (bundled_dir / fname) if bundled_dir is not None else None
+            # Prefer verified locally bundled example plugins shipped with this exact release
+            # (desktop installers & source checkouts), avoiding mutable remote downloads.
+            if bundled_src is not None and bundled_src.is_file():
+                try:
+                    shutil.copy2(bundled_src, dest_file)
+                    log.info("Installed release-bundled example plugin '%s' to %s.", fname, dest_dir)
+                    continue
+                except OSError as copy_exc:
+                    log.warning("Local bundled plugin copy failed for '%s' (%s); trying HTTPS.", fname, copy_exc)
             err = self._do_download(dest_file, _PLUGIN_BASE_URL + fname)
             if err:
-                bundled_src = (bundled_dir / fname) if bundled_dir is not None else None
-                if bundled_src is not None and bundled_src.is_file():
-                    try:
-                        shutil.copy2(bundled_src, dest_file)
-                        log.info(
-                            "Copied bundled example plugin '%s' to %s after network failure (%s).",
-                            fname,
-                            dest_dir,
-                            err,
-                        )
-                        continue
-                    except OSError as copy_exc:
-                        log.warning("Bundled plugin fallback failed for '%s': %s", fname, copy_exc)
                 return None, err
         self.download_progress.emit(len(_PLUGIN_FILES), len(_PLUGIN_FILES))
         return dest_dir, None
@@ -513,27 +537,43 @@ class PluginDownloader(QtCore.QThread):
             log.debug("Could not remove retired plugin '%s': %s", retired_file, exc)
 
     def _do_download(self, dest_file: Path, url: str) -> Optional[str]:
-        """Stream *url* into *dest_file*.
+        """Stream *url* over HTTPS into *dest_file*, enforcing size and Python AST validity.
 
         Returns:
             ``None`` on success, or an error string on failure.
         """
+        import ast
+
+        if not str(url).startswith("https://"):
+            return f"Refusing non-HTTPS plugin download URL: {url}"
+        tmp_dest = dest_file.with_suffix(dest_file.suffix + ".part")
         try:
             req = urllib.request.Request(
                 url,
                 headers={"User-Agent": "Synaptipy-PluginDownloader/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=60) as response:
-                with dest_file.open("wb") as fh:
-                    while True:
-                        data = response.read(8192)
-                        if not data:
-                            break
-                        fh.write(data)
+            chunks: list[bytes] = []
+            received = 0
+            with urllib.request.urlopen(req, timeout=60) as response:  # nosec B310 - verified https:// scheme above
+                while True:
+                    data = response.read(8192)
+                    if not data:
+                        break
+                    received += len(data)
+                    if received > _MAX_PLUGIN_DOWNLOAD_BYTES:
+                        raise ValueError(f"Plugin exceeded {_MAX_PLUGIN_DOWNLOAD_BYTES // 1024} KiB cap.")
+                    chunks.append(data)
+            payload = b"".join(chunks)
+            source_text = payload.decode("utf-8")
+            ast.parse(source_text, filename=dest_file.name)
+            tmp_dest.write_bytes(payload)
+            tmp_dest.replace(dest_file)
             return None
         except urllib.error.URLError as exc:
+            tmp_dest.unlink(missing_ok=True)
             return f"Network error: {exc.reason}"
         except Exception as exc:
+            tmp_dest.unlink(missing_ok=True)
             return str(exc)
 
 

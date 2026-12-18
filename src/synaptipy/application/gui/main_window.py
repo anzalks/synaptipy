@@ -80,7 +80,8 @@ class MainWindow(QtWidgets.QMainWindow):
         if icon_path.exists():
             app_icon = QtGui.QIcon(str(icon_path))
             self.setWindowIcon(app_icon)
-            QtWidgets.QApplication.setWindowIcon(app_icon)
+            if not (sys.platform == "darwin" and getattr(sys, "frozen", False)):
+                QtWidgets.QApplication.setWindowIcon(app_icon)
 
         # --- Calculate initial size based on screen (70%) ---
         screen = QtWidgets.QApplication.primaryScreen()

@@ -622,17 +622,25 @@ def _enforce_protocol_compatibility(
 
 
 def _read_sweep_streaming(channel: Channel, idx: int) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]:
-    """Fetch one sweep and record whether it was lazily loaded on demand."""
-    was_unloaded = bool(
-        channel.loader is not None and (idx >= len(channel.data_trials) or channel.data_trials[idx] is None)
-    )
-    return channel.get_data(idx), channel.get_relative_time_vector(idx), was_unloaded
+    """Fetch one sweep thread-safely and record whether it was lazily loaded on demand."""
+    if channel.loader is None:
+        return channel.get_data(idx), channel.get_relative_time_vector(idx), False
+    with channel._load_lock:
+        was_unloaded = idx >= len(channel.data_trials) or channel.data_trials[idx] is None
+        d_raw = channel.get_data(idx)
+        t_raw = channel.get_relative_time_vector(idx)
+        if was_unloaded and d_raw is not None:
+            d_raw = np.array(d_raw, dtype=float, copy=True)
+    return d_raw, t_raw, was_unloaded
 
 
 def _release_if_streamed(channel: Channel, idx: int, was_unloaded: bool) -> None:
-    """Evict a transiently loaded lazy sweep so multi-sweep streaming stays O(1) in RAM."""
-    if was_unloaded and 0 <= idx < len(channel.data_trials):
-        channel.data_trials[idx] = None
+    """Evict a transiently loaded lazy sweep thread-safely so multi-sweep streaming stays O(1) in RAM."""
+    if was_unloaded:
+        if hasattr(channel, "evict_loaded_trial"):
+            channel.evict_loaded_trial(idx)
+        elif 0 <= idx < len(channel.data_trials):
+            channel.data_trials[idx] = None
 
 
 def _accumulate_sweep_sum(
@@ -1009,6 +1017,33 @@ def _execute_single_sweep_trial(
         _release_if_streamed(channel, idx, was_unloaded)
 
 
+def _has_upstream_ljp(recording: Recording, pipeline: Optional[SignalProcessingPipeline]) -> bool:
+    """Return True when *recording* metadata/history or *pipeline* steps already subtracted LJP."""
+    if pipeline is not None:
+        for step in pipeline.get_steps():
+            if not isinstance(step, dict):
+                continue
+            if (
+                str(step.get("type", "")).strip().lower() == "ljp"
+                and float(step.get("ljp_mv", step.get("ljp_correction_mv", step.get("offset_mv", 0.0))) or 0.0) != 0.0
+            ):
+                return True
+    rec_meta = getattr(recording, "metadata", None)
+    if isinstance(rec_meta, dict) and float(rec_meta.get("ljp_applied_mv", 0.0) or 0.0) != 0.0:
+        return True
+    for entry in getattr(recording, "preprocessing_history", None) or []:
+        if not isinstance(entry, dict):
+            continue
+        step_name = str(entry.get("step_name") or entry.get("type") or "").strip().lower()
+        params = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else entry
+        if (
+            step_name in ("ljp", "ljp_correction")
+            or float(params.get("ljp_mv", params.get("ljp_correction_mv", 0.0)) or 0.0) != 0.0
+        ):
+            return True
+    return False
+
+
 def _dispatch_scoped_execution(
     recording: Recording,
     channel: Channel,
@@ -1026,6 +1061,10 @@ def _dispatch_scoped_execution(
     time_window: Optional[Tuple[float, float]],
 ) -> Tuple[Dict[str, Any], List[str], List[TrialQCDecision]]:
     """Route validated recording execution to average, multi-trial list, per-trial, or single-sweep paths."""
+    if _has_upstream_ljp(recording, pipeline) and _func_accepts_var_kwargs(analysis_func):
+        run_params = dict(run_params)
+        run_params.setdefault("_ljp_already_applied", True)
+
     if norm_scope == "average" and not expects_list:
         avg_d, avg_t, decisions, included = _stream_average_trace(
             channel, cand_indices, excluded_set, pipeline, sampling_rate

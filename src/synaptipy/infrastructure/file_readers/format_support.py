@@ -66,8 +66,14 @@ _VALIDATED = {
         "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
     ),
     "mat": "Validated with NeoMatlabIO multi-sweep recordings, Neo schema compliance, batch analysis, and NWB export.",
-    "pkl": "Validated with PickleIO multi-sweep Neo blocks, Neo schema compliance, batch analysis, and NWB export.",
-    "pickle": "Validated with PickleIO multi-sweep Neo blocks, Neo schema compliance, batch analysis, and NWB export.",
+    "pkl": (
+        "Disabled by default for security; enable in Preferences -> Extensions (or --allow-unsafe-pickle) "
+        "to load trusted local Neo PickleIO multi-sweep blocks."
+    ),
+    "pickle": (
+        "Disabled by default for security; enable in Preferences -> Extensions (or --allow-unsafe-pickle) "
+        "to load trusted local Neo PickleIO multi-sweep blocks."
+    ),
     "csv": (
         "Validated with tabular 1-D electrical and low-rate optical (dF/F, %, a.u.) multi-sweep fixtures, "
         "Neo schema compliance, batch analysis, and CSV/NWB 2.x export."
