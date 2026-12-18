@@ -25,8 +25,19 @@ from plot_utils import (  # noqa: E402
 )
 
 
+def _format_signed_bias(value: float, unit: str) -> str:
+    """Format 2-decimal mean difference using a typographic minus sign and unsigned zero."""
+    rounded = round(float(value), 2)
+    if rounded < 0:
+        return f"\u2212{abs(rounded):.2f} {unit}"
+    if rounded > 0:
+        return f"+{rounded:.2f} {unit}"
+    return f"0.00 {unit}"
+
+
 def main():
     set_paper_styles()
+    plt.rcParams["svg.fonttype"] = "none"
 
     repo_root = Path(__file__).resolve().parent.parent.parent.parent
     data_dir = repo_root / "paper" / "analysis_results"
@@ -62,7 +73,7 @@ def main():
         min_val = min(np.min(y_syn), np.min(x_efel), np.min(x_ipfx))
         max_val = max(np.max(y_syn), np.max(x_efel), np.max(x_ipfx))
         span = max_val - min_val
-        lims = [min_val - span * 0.06, max_val + span * 0.27]
+        lims = [min_val - span * 0.06, max_val + span * 0.20]
 
         # 1:1 unity line (noted in figure caption; omitted from legend per field standard)
         ax.plot(
@@ -88,7 +99,7 @@ def main():
             edgecolors=black_edge,
             linewidths=0.55,
             marker="o",
-            label=f"SynaptiPy vs. eFEL (r = {r_e:.4f}, bias {mb_e:+.2f} {unit})",
+            label=f"eFEL (r = {r_e:.4f}, bias {_format_signed_bias(mb_e, unit)})",
             zorder=2,
         )
 
@@ -100,7 +111,7 @@ def main():
             edgecolors=black_edge,
             linewidths=0.55,
             marker="s",
-            label=f"SynaptiPy vs. IPFX (r = {r_i:.4f}, bias {mb_i:+.2f} {unit})",
+            label=f"IPFX (r = {r_i:.4f}, bias {_format_signed_bias(mb_i, unit)})",
             zorder=3,
         )
 

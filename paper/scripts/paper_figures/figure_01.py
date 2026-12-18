@@ -4,14 +4,14 @@ Assembles the publication-ready eNeuro two-column Figure 1:
   (A) Top (full width): Vector scientific illustration of multi-modality
       inputs, SynaptiPy analytical core, and dual-mode GUI/batch execution
       (`figure_01_panel_a.draw_panel_a`).
-  (B) Middle-left: Focused live capture of the `Explorer` tab displaying 20
+  (B) Middle-left: Focused live capture of the `Explorer` tab displaying
       overlaid current-clamp sweeps (`2023_04_11_0021.abf`) and the queued
       multi-file `Analysis Set`, with editorial callout annotations.
   (C) Middle-right (aspect-matched to B): Focused live capture of the
       `Exporter` tab displaying saved measurements collected across files and
       analysis modules into a summary table for CSV and NWB 2.x export.
   (D) Bottom (full width): High-legibility live capture of the `Analyser` tab
-      (`Spike Analysis` on canonical Trial 18) scrolled to metadata-generated
+      (`Spike Analysis` on canonical Trial 18) scrolled to generated
       parameter controls, overlaid with a vector single-AP zoom inset (`Thr`,
       `HW`, `Peak`, `fAHP`) and editorial callouts.
 """
@@ -78,6 +78,7 @@ from synaptipy.application.gui.main_window import MainWindow  # noqa: E402
 from synaptipy.application.session_manager import SessionManager  # noqa: E402
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E402
 from synaptipy.infrastructure.file_readers import NeoAdapter  # noqa: E402
+from synaptipy.shared.plot_customization import get_plot_customization_manager  # noqa: E402
 from synaptipy.shared.theme_manager import ThemeMode, apply_theme  # noqa: E402
 
 SPIKING_SWEEP_0BASED = 17  # Canonical 1-based Trial 18
@@ -283,34 +284,46 @@ def _trim_explorer_chrome(explorer_tab) -> None:
 
 
 def _capture_explorer_panel(app: QApplication, win: MainWindow, data_dir: Path) -> np.ndarray:
-    """Capture Panel B: cropped Explorer view showing 20 overlaid sweeps and unclipped right sidebar."""
+    """Capture Panel B: cropped Explorer view showing overlaid sweeps, bold grand average, and right sidebar."""
     abf_19 = data_dir / "2023_04_11_0019.abf"
     abf_21 = data_dir / "2023_04_11_0021.abf"
     file_list = [p for p in sorted(data_dir.glob("*")) if p.suffix.lower() in {".abf", ".wcp"}]
     idx_21 = file_list.index(abf_21)
 
-    win.resize(1240, 560)
-    win.tab_widget.setCurrentIndex(0)
-    _pump(app, 8)
-    _set_explorer_splitters(win.explorer_tab, [250, 620, 350], [415, 95])
-    _pump(app, 8)
+    pcm = get_plot_customization_manager()
+    orig_avg_w = pcm.defaults["average"]["width"]
+    orig_trial_op = pcm.defaults["single_trial"]["opacity"]
+    pcm.defaults["average"]["width"] = 2.4
+    pcm.defaults["single_trial"]["opacity"] = 28
+    pcm._pen_cache.clear()
 
-    win.explorer_tab.load_recording_data(abf_21, file_list, idx_21)
-    _wait_explorer(app, win.explorer_tab)
+    try:
+        win.resize(1240, 560)
+        win.tab_widget.setCurrentIndex(0)
+        _pump(app, 8)
+        _set_explorer_splitters(win.explorer_tab, [250, 620, 350], [415, 95])
+        _pump(app, 8)
 
-    SessionManager().selected_analysis_items = [
-        {"path": abf_21, "target_type": "Recording", "trial_index": None},
-        {"path": abf_19, "target_type": "Recording", "trial_index": None},
-    ]
-    _trim_explorer_chrome(win.explorer_tab)
-    _set_explorer_splitters(win.explorer_tab, [240, 625, 355], [435, 75])
-    _pump(app, 20)
-    crop_x_logical = _set_explorer_splitters(win.explorer_tab, [240, 625, 355], [435, 75])
+        win.explorer_tab.load_recording_data(abf_21, file_list, idx_21)
+        _wait_explorer(app, win.explorer_tab)
 
-    full = _grab_to_numpy(win.explorer_tab)
-    scale = full.shape[1] / max(float(win.explorer_tab.width()), 1.0)
-    x0 = int(round(crop_x_logical * scale))
-    return full[:, x0:]
+        SessionManager().selected_analysis_items = [
+            {"path": abf_21, "target_type": "Recording", "trial_index": None},
+            {"path": abf_19, "target_type": "Recording", "trial_index": None},
+        ]
+        _trim_explorer_chrome(win.explorer_tab)
+        _set_explorer_splitters(win.explorer_tab, [240, 625, 355], [435, 75])
+        _pump(app, 20)
+        crop_x_logical = _set_explorer_splitters(win.explorer_tab, [240, 625, 355], [435, 75])
+
+        full = _grab_to_numpy(win.explorer_tab)
+        scale = full.shape[1] / max(float(win.explorer_tab.width()), 1.0)
+        x0 = int(round(crop_x_logical * scale))
+        return full[:, x0:]
+    finally:
+        pcm.defaults["average"]["width"] = orig_avg_w
+        pcm.defaults["single_trial"]["opacity"] = orig_trial_op
+        pcm._pen_cache.clear()
 
 
 def _capture_exporter_panel(
@@ -584,21 +597,22 @@ def build_figure_01() -> None:
     # Panel B (Middle-Left: Explorer)
     ax_b = fig.add_axes([pad_x_in / w_fig_in, y_bc_in / h_fig_in, w_half_in / w_fig_in, h_bc_in / h_fig_in])
     _style_image_panel(ax_b, img_b, aspect_mode="auto")
-    _callout_badge(ax_b, (0.33, 0.72), (0.455, 0.78), "20 overlaid\nsweeps", SLATE, SLATE_SOFT, fs=5.5)
-    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Analysis Set (2 files)", SAGE, SAGE_SOFT, fs=5.6)
+    _callout_badge(ax_b, (0.33, 0.76), (0.455, 0.82), "Overlaid\nsweeps", SLATE, SLATE_SOFT, fs=5.5)
+    _callout_badge(ax_b, (0.334, 0.482), (0.455, 0.56), "Average\nsweep", INK, SLATE_SOFT, fs=5.5)
+    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Multi-file Analysis Set", SAGE, SAGE_SOFT, fs=5.6)
     _place_label("B", pad_x_in, y_bc_in + h_bc_in)
 
     # Panel C (Middle-Right: Exporter, aspect-matched to Panel B so top, bottom & outer right edges align flush)
     ax_c = fig.add_axes([x_c_in / w_fig_in, y_bc_in / h_fig_in, w_half_in / w_fig_in, h_bc_in / h_fig_in])
     _style_image_panel(ax_c, img_c, aspect_mode="auto")
     _callout_badge(ax_c, (0.48, 0.94), (0.76, 0.94), "NWB 2.x & CSV export", OCHRE, OCHRE_SOFT, fs=5.6)
-    _callout_badge(ax_c, (0.49, 0.56), (0.49, 0.67), "6-module batch summary", SAGE, SAGE_SOFT, fs=5.6)
+    _callout_badge(ax_c, (0.49, 0.56), (0.49, 0.67), "Batch summary table", SAGE, SAGE_SOFT, fs=5.6)
     _place_label("C", x_c_in, y_bc_in + h_bc_in)
 
     # Panel D (Bottom, full two-column width: Analyser on Trial 18 + Single-AP Zoom Loupe)
     ax_d = fig.add_axes([pad_x_in / w_fig_in, y_d_in / h_fig_in, w_content_in / w_fig_in, h_d_in / h_fig_in])
     _style_image_panel(ax_d, img_d, aspect_mode="auto")
-    _callout_badge(ax_d, (0.275, 0.76), (0.43, 0.90), "Metadata-generated Qt controls", SLATE, SLATE_SOFT, fs=6.0)
+    _callout_badge(ax_d, (0.275, 0.76), (0.43, 0.90), "Generated parameter controls", SLATE, SLATE_SOFT, fs=6.0)
     _callout_badge(ax_d, (0.62, 0.77), (0.78, 0.90), "Detected AP peaks & thresholds", CORAL, CORAL_SOFT, fs=6.0)
     _overlay_ap_loupe(ax_d, data_dir)
     _place_label("D", pad_x_in, y_d_in + h_d_in)

@@ -263,11 +263,30 @@ def bland_altman_summary(x: np.ndarray, y: np.ndarray) -> dict:
 def fmt_p(p: float) -> str:
     if np.isnan(p):
         return "N/A"
-    if p < 1e-10:
-        return f"{p:.2e}"
+    if p < 1e-16:
+        return "< 1e-16"
     if p < 0.0001:
         return f"{p:.2e}"
     return f"{p:.4f}"
+
+
+def fmt_p_rel(symbol: str, p: float) -> str:
+    """Format 'symbol = val' or 'symbol < 1e-16' without '= <'."""
+    if np.isnan(p):
+        return f"{symbol} = N/A"
+    if p < 1e-16:
+        return f"{symbol} < 1e-16"
+    return f"{symbol} = {fmt_p(p)}"
+
+
+def _fmt_signed(val: float, decimals: int) -> str:
+    """Format signed float while rendering rounded zero without a '+' or '-' sign."""
+    rounded = round(float(val), decimals)
+    if rounded == 0:
+        return f"{0.0:.{decimals}f}"
+    if rounded > 0:
+        return f"+{rounded:.{decimals}f}"
+    return f"-{abs(rounded):.{decimals}f}"
 
 
 # ── Allen Helpers ─────────────────────────────────────────────────────────────
@@ -1137,7 +1156,7 @@ def _format_stat_entry(vs: dict, unit: str = "") -> tuple:
     n_cells = vs.get("n_cells", 0)
     if not np.isnan(sw_p) and n >= 8:
         norm_label = "Normal paired differences" if sw_p > 0.05 else "Non-normal paired differences"
-        sw_str = f"Shapiro-Wilk *W* = {sw_w:.4f} (*p* = {fmt_p(sw_p)})"
+        sw_str = f"Shapiro-Wilk *W* = {sw_w:.4f} ({fmt_p_rel('*p*', sw_p)})"
     elif n >= 8:
         norm_label = "Zero-variance paired differences"
         sw_str = "Shapiro-Wilk N/A (exact identity)"
@@ -1149,7 +1168,7 @@ def _format_stat_entry(vs: dict, unit: str = "") -> tuple:
     p_cell = vs.get("p_cell", np.nan)
     parts = []
     if not np.isnan(r_cell):
-        parts.append(f"cell-mean *r* = {r_cell:.4f} (*p*_cell = {fmt_p(p_cell)}, *N* = {n_cells} cells)")
+        parts.append(f"cell-mean *r* = {r_cell:.4f} ({fmt_p_rel('*p*_cell', p_cell)}, *N* = {n_cells} cells)")
     else:
         parts.append(f"cell-mean *r* = N/A (*N* = {n_cells} cell)")
     parts.append(f"sweep *r* = {vs['r']:.4f} (*n* = {n} sweeps)")
@@ -1158,7 +1177,7 @@ def _format_stat_entry(vs: dict, unit: str = "") -> tuple:
     ci_l, ci_u = vs.get("bias_ci_lower", np.nan), vs.get("bias_ci_upper", np.nan)
     if not np.isnan(ci_l) and not np.isnan(ci_u):
         u_sfx = f" {unit}" if unit else ""
-        parts.append(f"cell-cluster bias 95% CI [{ci_l:+.2f}, {ci_u:+.2f}]{u_sfx}")
+        parts.append(f"cell-cluster bias 95% CI [{_fmt_signed(ci_l, 2)}, {_fmt_signed(ci_u, 2)}]{u_sfx}")
     parts.append(sw_str)
     return norm_label, "; ".join(parts)
 
@@ -1182,7 +1201,7 @@ def _record_stat_cell(
     r_cell = vs.get("r_cell", np.nan)
     p_cell = vs.get("p_cell", np.nan)
     if not np.isnan(r_cell):
-        cell_part = f"*r*_cell = {r_cell:.4f}, *p*_cell = {fmt_p(p_cell)}"
+        cell_part = f"*r*_cell = {r_cell:.4f}, {fmt_p_rel('*p*_cell', p_cell)}"
     else:
         cell_part = "*r*_cell = N/A, *p*_cell = N/A"
     cnt_part = f"; *N* = {n_cells}, *n* = {n}" if show_counts else ""
@@ -1199,13 +1218,17 @@ def _record_stat_cell(
 
 
 def _fmt_bias_cell(vs: dict, unit: str) -> str:
-    return f"{vs['bias']:+.3f} {unit}" if not np.isnan(vs.get("bias", np.nan)) else "N/A"
+    if np.isnan(vs.get("bias", np.nan)):
+        return "N/A"
+    u_sfx = f" {unit}" if unit else ""
+    return f"{_fmt_signed(vs['bias'], 3)}{u_sfx}"
 
 
 def _fmt_rm_loa_cell(vs: dict, unit: str) -> str:
     if np.isnan(vs.get("rm_loa_upper", np.nan)):
         return "N/A"
-    return f"[{vs['rm_loa_lower']:+.2f}, {vs['rm_loa_upper']:+.2f}] {unit}"
+    u_sfx = f" {unit}" if unit else ""
+    return f"[{_fmt_signed(vs['rm_loa_lower'], 2)}, {_fmt_signed(vs['rm_loa_upper'], 2)}]{u_sfx}"
 
 
 def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx: list) -> str:
@@ -1216,22 +1239,21 @@ def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
         ("AP half-width (ms)", "syn_hw_ms", "efel_hw_ms", "ipfx_hw_ms", "ms"),
         ("Max dV/dt (V/s)", "syn_maxdvdt", "efel_maxdvdt", "ipfx_maxdvdt", "V/s"),
         ("Min dV/dt (V/s)", "syn_mindvdt", "efel_mindvdt", "ipfx_mindvdt", "V/s"),
-        ("AP Delay (Time to first spike) (ms)", "syn_ap_delay", "efel_ap_delay", "ipfx_ap_delay", "ms"),
+        ("First-spike delay (ms)", "syn_ap_delay", "efel_ap_delay", "ipfx_ap_delay", "ms"),
         (
-            "Upstroke/Downstroke Ratio",
+            "Upstroke/downstroke ratio",
             "syn_upstroke_downstroke_ratio",
             "efel_upstroke_downstroke_ratio",
             "ipfx_upstroke_downstroke_ratio",
-            "Ratio",
+            "",
         ),
         ("Fast AHP depth (mV)", "syn_fahp_mV", "efel_fahp_mV", "ipfx_fahp_mV", "mV"),
         ("ADP amplitude (mV)", "syn_adp_mV", "efel_adp_mV", "ipfx_adp_mV", "mV"),
-        ("Mean Firing Frequency (Hz)", "syn_rate_hz", "efel_rate_hz", "ipfx_rate_hz", "Hz"),
-        ("Spike Frequency Adaptation", "syn_sfa", "efel_sfa", "ipfx_sfa", "Ratio"),
+        ("Mean firing frequency (Hz)", "syn_rate_hz", "efel_rate_hz", "ipfx_rate_hz", "Hz"),
+        ("Spike-frequency adaptation", "syn_sfa", "efel_sfa", "ipfx_sfa", ""),
     ]
     md = (
-        "**Table 2-1: Statistical summary of SynaptiPy AP extraction vs. eFEL and IPFX "
-        "benchmarks (Allen Dataset, per-sweep means nested within cells).**\n\n"
+        "**Table 1: Comparison of action potential and spike-train measurements across SynaptiPy, IPFX and eFEL.**\n\n"
         "| Metric | SynaptiPy vs IPFX (*r*_sweep; *r*_cell, *p*_cell; *N*, *n*) | Mean bias vs IPFX | RM-LoA vs IPFX | "
         "SynaptiPy vs eFEL (*r*_sweep; *r*_cell, *p*_cell; *N*, *n*) | Mean bias vs eFEL | RM-LoA vs eFEL |\n"
         "|--------|-------------------------------|-------------------|-------------|"
@@ -1254,8 +1276,8 @@ def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     n_cells = int(cmp_df["cell_id"].nunique()) if "cell_id" in cmp_df.columns and not cmp_df.empty else 0
     md += (
         f"\n*Pooled sweep Pearson r and cell-averaged Pearson r_cell with two-sided p_cell (df = N - 2) "
-        f"across up to n = {n_sweeps} depolarising sweeps nested within N = {n_cells} cells (95% bias "
-        f"confidence intervals and Spearman rho in the Statistical Table). Bias: mean signed difference "
+        f"across up to n = {n_sweeps} depolarising sweeps nested within N = {n_cells} cells (Materials and Methods; "
+        f"95% bias confidence intervals and Spearman rho in the Statistical Table). Bias: mean signed difference "
         f"(SynaptiPy minus reference). RM-LoA: repeated-measures 95% Bland-Altman limits of agreement "
         f"(Bland and Altman, 2007). Superscripts refer to the Statistical Table. N/A indicates N < 3 cells "
         f"or no equivalent output.*"
@@ -1265,17 +1287,17 @@ def make_table1_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
 
 def make_table2_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx: list) -> str:
     metrics = [
-        ("Resting Membrane Potential (mV)", "syn_rmp_mV", "efel_rmp_mV", "ipfx_rmp_mV", "mV"),
-        ("Input Resistance - Steady-State (MOhm)", "syn_rin_mohm", "efel_rin_mohm", "ipfx_rin_mohm", "MOhm"),
-        ("Input Resistance - Peak (MOhm)", "syn_rin_peak_mohm", "efel_rin_peak_mohm", "ipfx_rin_peak_mohm", "MOhm"),
-        ("Membrane Time Constant (ms)", "syn_tau_ms", "efel_tau_ms", "ipfx_tau_ms", "ms"),
-        ("Sag Percentage (%)", "syn_sag_pct", "efel_sag_pct", "ipfx_sag_pct", "%"),
+        ("Pre-step baseline potential (mV)", "syn_rmp_mV", "efel_rmp_mV", "ipfx_rmp_mV", "mV"),
+        ("Steady-state input resistance (MΩ)", "syn_rin_mohm", "efel_rin_mohm", "ipfx_rin_mohm", "MΩ"),
+        ("Peak input resistance (MΩ)", "syn_rin_peak_mohm", "efel_rin_peak_mohm", "ipfx_rin_peak_mohm", "MΩ"),
+        ("Membrane time constant (ms)", "syn_tau_ms", "efel_tau_ms", "ipfx_tau_ms", "ms"),
+        ("Sag percentage (%)", "syn_sag_pct", "efel_sag_pct", "ipfx_sag_pct", "%"),
     ]
     md = (
-        "**Table 2-2: Subthreshold passive properties benchmark on hyperpolarising steps (Allen Dataset).**\n\n"
+        "**Table 2: Comparison of subthreshold passive measurements on hyperpolarising steps across SynaptiPy, IPFX and eFEL.**\n\n"
         "| Metric | Valid (*N*, *n*) | "
-        "SynaptiPy vs eFEL (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs eFEL | RM-LoA vs eFEL | "
-        "SynaptiPy vs IPFX (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs IPFX | RM-LoA vs IPFX |\n"
+        "SynaptiPy vs IPFX (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs IPFX | RM-LoA vs IPFX | "
+        "SynaptiPy vs eFEL (*r*_sweep; *r*_cell, *p*_cell) | Mean bias vs eFEL | RM-LoA vs eFEL |\n"
         "|--------|-------------------------|-------------------------------|-------------------"
         "|-------------|-------------------------------|-------------------|-------------|\n"
     )
@@ -1283,35 +1305,184 @@ def make_table2_md(cmp_df: pd.DataFrame, stat_table_rows: list, stat_letter_idx:
     for label, s_col, e_col, i_col, unit in metrics:
         if s_col not in cmp_df.columns:
             continue
-        vs_e = hierarchical_corr_summary(cmp_df, e_col, s_col)
         vs_i = hierarchical_corr_summary(cmp_df, i_col, s_col)
-        ref_vs = vs_e if vs_e.get("n", 0) > 0 else vs_i
+        vs_e = hierarchical_corr_summary(cmp_df, e_col, s_col)
+        ref_vs = vs_i if vs_i.get("n", 0) > 0 else vs_e
         n_str = f"*N* = {ref_vs.get('n_cells', 0)}, *n* = {ref_vs.get('n', 0)}"
-        fmt_efel = _record_stat_cell(vs_e, unit, stat_table_rows, stat_letter_idx, show_counts=False)
         fmt_ipfx = _record_stat_cell(vs_i, unit, stat_table_rows, stat_letter_idx, show_counts=False)
+        fmt_efel = _record_stat_cell(vs_e, unit, stat_table_rows, stat_letter_idx, show_counts=False)
         md += (
             f"| {label} | {n_str} | "
-            f"{fmt_efel} | {_fmt_bias_cell(vs_e, unit)} | {_fmt_rm_loa_cell(vs_e, unit)} | "
-            f"{fmt_ipfx} | {_fmt_bias_cell(vs_i, unit)} | {_fmt_rm_loa_cell(vs_i, unit)} |\n"
+            f"{fmt_ipfx} | {_fmt_bias_cell(vs_i, unit)} | {_fmt_rm_loa_cell(vs_i, unit)} | "
+            f"{fmt_efel} | {_fmt_bias_cell(vs_e, unit)} | {_fmt_rm_loa_cell(vs_e, unit)} |\n"
         )
 
     n_sweeps = len(cmp_df)
     n_cells = int(cmp_df["cell_id"].nunique()) if "cell_id" in cmp_df.columns and not cmp_df.empty else 0
     md += (
-        f"\n*Statistics and abbreviations as in Table 2-1 across n = {n_sweeps} hyperpolarising sweeps nested "
-        f"within N = {n_cells} cells. Steady-state input resistance compares terminal-20% step deflection "
-        f"against eFEL (not reported by IPFX, N/A). Peak input resistance compares maximum hyperpolarising "
-        f"deflection against IPFX (not reported by eFEL, N/A). Superscripts refer to the Statistical Table.*"
+        f"\n*Statistics and abbreviations as in Table 1 across n = {n_sweeps} hyperpolarising sweeps nested "
+        f"within N = {n_cells} cells. Peak input resistance compares maximum hyperpolarising "
+        f"deflection against IPFX (not reported by eFEL, N/A). Steady-state input resistance compares "
+        f"terminal-20% step deflection against eFEL (not reported by IPFX, N/A). "
+        f"Superscripts refer to the Statistical Table.*"
     )
     return md
 
 
 def make_stat_table_md(stat_table_rows: list) -> str:
     md = "\n\n**Statistical Table**\n\n"
-    md += "| | Data structure | Type of test | Statistical value |\n"
+    md += "| Ref | Data structure | Type of test | Statistical value |\n"
     md += "|---|---|---|---|\n"
     for row in stat_table_rows:
         md += f"| {row['letter']} | {row['data_structure']} | {row['test']} | {row['power']} |\n"
+    return md
+
+
+def make_table3_md() -> str:
+    """Generate clean Option 2 Markdown for Table 3 (versioned capability comparison)."""
+    import synaptipy
+    from synaptipy.infrastructure.file_readers.format_support import _VALIDATED
+
+    ver = getattr(synaptipy, "__version__", "0.1.11")
+    n_exts = len(_VALIDATED)
+    rows = [
+        (
+            f"**SynaptiPy (`v{ver}`)* **".replace("* **", "**\\*"),
+            "Open-source (`AGPL-3.0`), Python 3.11–3.13 / PySide6",
+            (
+                "All-sweep overlay + mean, single-sweep stepping, range/interleaved subset filter, "
+                "trial exclusion and cross-file trace averaging "
+                "(current- & voltage-clamp, extracellular and 1-D optical)"
+            ),
+            "In-GUI, CLI and parallel file/sweep headless `BatchAnalysisEngine` from saved parameter presets",
+            (
+                f"Validated across {n_exts} extensions (`.abf`, HEKA `.dat`/`.pul` series-split, `.wcp`, `.edr`, "
+                "`.axgx`/`.axgd`, `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, `.pkl`/`.pickle`, NWB v1 protocol-split, "
+                "NWB v2 `icephys`/`ophys` and `.csv`/`.tsv`/`.asc`/`.txt`), plus remaining Neo formats; "
+                "exports CSV, XLSX, Prism tables and validated NWB 2.x"
+            ),
+            (
+                "Single `@AnalysisRegistry` function drives GUI controls, trace overlays and headless batch "
+                "(includes `miniML` and `SpikeInterface` plugins); optional local plain-language plugin drafting "
+                "with offline synthetic-trace test and in-app code review"
+            ),
+            "Windows, macOS (`arm64`/`x86_64`), Linux (`pip` and standalone installers)",
+        ),
+        (
+            "**Clampfit (`pCLAMP 11.2`)**",
+            "Proprietary commercial, native Windows desktop",
+            "Multi-sweep overlay, sweep stepping and manual trace selection (current- & voltage-clamp)",
+            "In-GUI recorded macros and sequential folder batch mode; no headless Python/CLI runner",
+            "Native Axon `.abf` and `.atf` only (other formats require conversion); no NWB 2.x export",
+            "Built-in formula/macro expressions; no Python plugin API",
+            "Windows",
+        ),
+        (
+            "**Stimfit (`v0.17.1`)**",
+            "Open-source (`GPL-2.0`), C++ / wxWidgets / embedded Python",
+            "Multi-sweep overlay, sweep stepping and trace selection (current- & voltage-clamp)",
+            "Scriptable via embedded Python shell and `stfio` module",
+            "Reads `.abf`, `.axgd`/`.axgx`, `.dat`, `.wcp` (via Biosig), `.cfs`, `.ibw` and `.hdf5`; no NWB 2.x export",
+            "Custom Python functions via `stfio` shell; no auto-generated GUI parameter tab",
+            "Linux, Windows; macOS via source build",
+        ),
+        (
+            "**NeuroMatic (`v3.0c`, Igor Pro 8/9)**",
+            "Open-source scripts (`GPL-3.0`), requires commercial Igor Pro",
+            "Multi-sweep overlay, sweep stepping and group/set curation in Igor Pro panels (current- & voltage-clamp)",
+            "In-GUI and scripted multi-file batch routines inside Igor Pro",
+            "Reads `.abf`, `.axgd`/`.axgx`, `.dat` (via XOP), `.ibw`, `.hdf5` and `.mat`; no native NWB 2.x export",
+            "Igor Pro user functions and custom panel code",
+            "Windows, macOS (via Igor Pro)",
+        ),
+        (
+            "**EasyElectrophysiology (`v2.6+`)**",
+            "Commercial desktop GUI; earlier Python analysis core `GPL-2.0`",
+            "Multi-sweep overlay, sweep stepping and trace selection (current- & voltage-clamp)",
+            "Sequential in-GUI Batch Mode; no standalone headless CLI engine",
+            "Reads `.abf`, `.axgd`/`.axgx`, `.dat`, `.wcp`, `.ibw`, `.smr` and `.csv` via Neo; no NWB 2.x export",
+            "No end-user GUI plugin registry in desktop app (open-source core editable in Python)",
+            "Windows, macOS installers; Python core cross-platform",
+        ),
+        (
+            "**PatchView (`v0.3.7`)**\\*",
+            "Open-source (`BSD-3`), Python 3.10 / PyQt5",
+            (
+                "Multi-sweep block overlay and tree-based sweep selection "
+                "(no Prev/Next buttons or exclusion flag; current- & voltage-clamp)"
+            ),
+            "Interactive session workflow; no standalone headless multi-file CLI engine",
+            (
+                "Reads `.abf` and HEKA `.dat` (`.wcp` unsupported; generic NWB requires PatchView-specific metadata); "
+                "NWB export from HEKA `.dat` only"
+            ),
+            "No declarative end-user plugin registry",
+            "Windows, macOS, Linux (Python 3.10)",
+        ),
+        (
+            "**SanPy (`v0.2.3.post13`)**\\*",
+            "Open-source (`GPL-3.0`), Python `>= 3.8` / PyQt5",
+            (
+                "Single-sweep stepping, all-sweep dropdown and spike markers "
+                "(current-clamp focus; no GUI sweep-subset filter)"
+            ),
+            "In-GUI folder table and headless Python scripting",
+            (
+                "Reads `.abf`, `.atf` and `.sanpy` natively (`.wcp` and `.nwb` require a custom Python loader); "
+                "no NWB 2.x export"
+            ),
+            "Separate classes for headless per-spike stats and custom PyQt5 GUI widgets",
+            "Windows, macOS, Linux",
+        ),
+        (
+            "**Biophysical Essentials (`v1.0`)**",
+            "Open-source (`MIT`), Python / Qt with internal database",
+            "Multi-sweep inspection and protocol-structured trace review (current- & voltage-clamp)",
+            "Database-backed multi-file batch analysis module",
+            (
+                "Reads HEKA, Axon `.abf` and Sutter formats; structured database/table export "
+                "(no NWB 2.x export documented)"
+            ),
+            "Source-level Python module extension",
+            "Windows, macOS, Linux",
+        ),
+        (
+            "**Auto ANT (`v0.2.0`)**",
+            "Open-source, Python GUI wrapping eFEL and IPFX",
+            "Configuration and trace/feature preview GUI for current-clamp steps (current-clamp focus)",
+            "Automated folder-level batch extraction across same-protocol `.abf` files",
+            "Reads Axon `.abf` current-clamp recordings (no NWB 2.x export documented)",
+            "Fixed eFEL/IPFX feature GUI; custom metrics require Python source edits",
+            "Windows, macOS standalone apps; Python source cross-platform",
+        ),
+        (
+            "**Spyke Viewer (`v0.4.2`)**",
+            "Open-source (`BSD`), legacy Python 2.7 / PyQt4",
+            "Dockable Neo object, channel and trial browser (extracellular focus)",
+            "In-GUI multi-selection runs and headless CLI runner",
+            "Multi-format loading via Neo `0.3` loaders; no NWB 2.x support (predates NWB 2.x)",
+            "Single plugin class auto-generates parameter dialog and runs via CLI; separate Matplotlib plots",
+            "Cross-platform legacy Python 2.7 / PyQt4 (unmaintained)",
+        ),
+    ]
+    md = (
+        "**Table 3: Versioned capability comparison across SynaptiPy and existing "
+        "electrophysiology analysis packages.**\n\n"
+        "| Package (Version) | Licence & Runtime | Sweep GUI & Trial Curation | Batch Processing | "
+        "Multi-Format Loading & NWB 2.x Export | Custom Analysis Extension | Operating Systems |\n"
+        "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n"
+    )
+    for r in rows:
+        md += "| " + " | ".join(r) + " |\n"
+    md += (
+        "\n***Batch Processing** distinguishes in-GUI multi-file runs from headless CLI or Python execution "
+        "using GUI-saved settings. **Multi-Format Loading & NWB 2.x Export** denotes direct reading of at least "
+        "two vendor formats or archival standards without external conversion; all listed packages export tabular "
+        "or text summaries, and the column additionally notes standardised NWB 2.x export. "
+        "\\*Evaluated firsthand on shared test recordings; remaining entries compiled from versioned manuals "
+        f"and source repositories (additional file readers exposed upstream through Neo beyond SynaptiPy's "
+        f"{n_exts} end-to-end validated extensions lack local validation fixtures).*"
+    )
     return md
 
 
@@ -1355,43 +1526,46 @@ def main(argv=None):  # noqa: C901
         log.info("Manifest check passed for %d cells.", len(manifest_cell_targets))
         return 0
 
-    from allensdk.core.cell_types_cache import CellTypesCache
-
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    PLOTS_DIR.mkdir(parents=True, exist_ok=True)
-    ctc = CellTypesCache(manifest_file=str(CACHE_DIR / "manifest.json"))
-
-    log.info("Targeting %d manifest-listed high-quality cells...", len(manifest_cell_targets))
+    t1_csv = OUT_DIR / "benchmark_comparison.csv"
+    t2_csv = OUT_DIR / "passive_properties.csv"
+    use_cached_only = (not args.force) and t1_csv.exists() and t2_csv.exists() and args.skip_plots
 
     downloaded_cells = []
-    for cell_id, structure in manifest_cell_targets:
-        nwb_path = CACHE_DIR / f"cell_{cell_id}.nwb"
+    if not use_cached_only:
+        from allensdk.core.cell_types_cache import CellTypesCache
 
-        try:
-            if not nwb_path.exists():
-                log.info(
-                    f"[Download {len(downloaded_cells) + 1}/{len(manifest_cell_targets)}] "
-                    f"Fetching Cell {cell_id} ..."
-                )
-            ephys_data = ctc.get_ephys_data(cell_id, file_name=str(nwb_path))
-            downloaded_cells.append((cell_id, structure, ephys_data, nwb_path))
-        except Exception as exc:
-            log.warning(f"  Failed to download Cell {cell_id}: {exc}")
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        OUT_DIR.mkdir(parents=True, exist_ok=True)
+        PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+        ctc = CellTypesCache(manifest_file=str(CACHE_DIR / "manifest.json"))
+
+        log.info("Targeting %d manifest-listed high-quality cells...", len(manifest_cell_targets))
+
+        for cell_id, structure in manifest_cell_targets:
+            nwb_path = CACHE_DIR / f"cell_{cell_id}.nwb"
+
+            try:
+                if not nwb_path.exists():
+                    log.info(
+                        f"[Download {len(downloaded_cells) + 1}/{len(manifest_cell_targets)}] "
+                        f"Fetching Cell {cell_id} ..."
+                    )
+                ephys_data = ctc.get_ephys_data(cell_id, file_name=str(nwb_path))
+                downloaded_cells.append((cell_id, structure, ephys_data, nwb_path))
+            except Exception as exc:
+                log.warning(f"  Failed to download Cell {cell_id}: {exc}")
 
     log.info("Phase 2: Analysis")
 
     stat_table_rows = []
     stat_letter_idx = [0]
 
-    t1_csv = OUT_DIR / "benchmark_comparison.csv"
     if args.force or not t1_csv.exists():
         t1_df = build_table1(downloaded_cells)
     else:
         t1_df = pd.read_csv(t1_csv)
     t1_md = make_table1_md(t1_df, stat_table_rows, stat_letter_idx)
 
-    t2_csv = OUT_DIR / "passive_properties.csv"
     if args.force or not t2_csv.exists():
         t2_df = build_table2(downloaded_cells)
     else:
@@ -1399,15 +1573,19 @@ def main(argv=None):  # noqa: C901
     t2_md = make_table2_md(t2_df, stat_table_rows, stat_letter_idx)
 
     stat_md = make_stat_table_md(stat_table_rows)
+    t3_md = make_table3_md()
 
     if not args.skip_plots:
         plot_cell_summaries(downloaded_cells)
 
-    write_run_provenance(manifest, args, downloaded_cells)
+    if not use_cached_only:
+        write_run_provenance(manifest, args, downloaded_cells)
 
     tables_snapshot_path = REPO_ROOT / "paper" / "new_tables.md"
-    tables_snapshot_path.write_text(t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n", encoding="utf-8")
-    log.info("Wrote synchronized tables + Statistical Table snapshot to %s", tables_snapshot_path)
+    tables_snapshot_path.write_text(
+        t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n\n" + t3_md + "\n", encoding="utf-8"
+    )
+    log.info("Wrote synchronized tables + Statistical Table + Table 3 snapshot to %s", tables_snapshot_path)
 
     if args.no_paper_update:
         log.info("Skipping paper.md table-block update (--no-paper-update).")
@@ -1419,13 +1597,31 @@ def main(argv=None):  # noqa: C901
 
     T1_START = "<!-- TABLES_START -->"
     T1_END = "<!-- TABLES_END -->"
+    ST_START = "<!-- STAT_TABLE_START -->"
+    ST_END = "<!-- STAT_TABLE_END -->"
+    T3_START = "<!-- TABLE3_START -->"
+    T3_END = "<!-- TABLE3_END -->"
     idx1s = text.find(T1_START)
     idx1e = text.find(T1_END)
     if idx1s == -1 or idx1e == -1:
         log.error("Could not find <!-- TABLES_START --> or <!-- TABLES_END --> markers in paper.md")
         return
 
-    new_text = text[: idx1s + len(T1_START)] + "\n\n" + t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n" + text[idx1e:]
+    if ST_START in text and ST_END in text:
+        text = text[: idx1s + len(T1_START)] + "\n\n" + t1_md + "\n\n" + t2_md + "\n\n" + text[idx1e:]
+        idxs = text.find(ST_START)
+        idxe = text.find(ST_END)
+        new_text = text[: idxs + len(ST_START)] + "\n\n" + stat_md.strip() + "\n\n" + text[idxe:]
+    else:
+        new_text = (
+            text[: idx1s + len(T1_START)] + "\n\n" + t1_md + "\n\n" + t2_md + "\n" + stat_md + "\n" + text[idx1e:]
+        )
+
+    if T3_START in new_text and T3_END in new_text:
+        idx3s = new_text.find(T3_START)
+        idx3e = new_text.find(T3_END)
+        new_text = new_text[: idx3s + len(T3_START)] + "\n\n" + t3_md + "\n\n" + new_text[idx3e:]
+
     paper_path.write_text(new_text, encoding="utf-8")
     log.info(f"Success! Updated paper at {paper_path}")
     return 0
