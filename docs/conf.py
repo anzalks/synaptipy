@@ -2,9 +2,14 @@
 # Configuration file for the Sphinx documentation builder.
 # https://www.sphinx-doc.org/en/master/usage/configuration.html
 
+import concurrent.futures as _futures
 import datetime as _dt
 import os
 import sys
+import tempfile as _tempfile
+import time as _time
+import urllib.request as _urlreq
+from pathlib import Path as _Path
 from unittest.mock import MagicMock
 
 # ---------------------------------------------------------------------------
@@ -135,17 +140,69 @@ source_suffix = {
     ".md": "markdown",
 }
 
-# Intersphinx mapping
-intersphinx_timeout = 25
-intersphinx_mapping = {
-    "python": ("https://docs.python.org/3", None),
-    "numpy": ("https://numpy.org/doc/stable/", None),
-    "scipy": ("https://docs.scipy.org/doc/scipy/", None),
-    "pandas": ("https://pandas.pydata.org/docs/", None),
-    "neo": ("https://neo.readthedocs.io/en/latest/", None),
-    "pynwb": ("https://pynwb.readthedocs.io/en/stable/", None),
-    "pyqtgraph": ("https://pyqtgraph.readthedocs.io/en/latest/", None),
+# Intersphinx mapping - prefetch external objects.inv files concurrently with a
+# short timeout and pass validated local inventory files to Sphinx. This keeps
+# cross-references active whenever upstream hosts respond while guaranteeing
+# transient third-party outages (e.g. docs.scipy.org timeouts on CI runners) or
+# offline build environments never trigger untyped Sphinx fetch warnings under -W.
+intersphinx_timeout = 10
+_CANDIDATE_INTERSPHINX_URLS: dict[str, str] = {
+    "python": "https://docs.python.org/3",
+    "numpy": "https://numpy.org/doc/stable/",
+    "scipy": "https://docs.scipy.org/doc/scipy/",
+    "pandas": "https://pandas.pydata.org/docs/",
+    "neo": "https://neo.readthedocs.io/en/latest/",
+    "pynwb": "https://pynwb.readthedocs.io/en/stable/",
+    "pyqtgraph": "https://pyqtgraph.readthedocs.io/en/latest/",
 }
+_INTERSPHINX_CACHE_DIR = _Path(_tempfile.gettempdir()) / "synaptipy_intersphinx_cache"
+_INTERSPHINX_TTL_SECONDS = 3600
+
+
+def _fetch_single_inventory(name: str, base_url: str, timeout: float = 5.0) -> tuple[str, str] | None:
+    """Download and cache a valid Sphinx objects.inv file, returning (base_url, local_path) or None."""
+    cache_file = _INTERSPHINX_CACHE_DIR / f"{name}_objects.inv"
+    try:
+        if cache_file.is_file() and (_time.time() - cache_file.stat().st_mtime) < _INTERSPHINX_TTL_SECONDS:
+            if cache_file.read_bytes().startswith(b"# Sphinx inventory version"):
+                return (base_url, str(cache_file))
+    except OSError:
+        pass
+
+    inv_url = f"{base_url.rstrip('/')}/objects.inv"
+    req = _urlreq.Request(inv_url, headers={"User-Agent": "Synaptipy-Sphinx/1.0"})
+    try:
+        with _urlreq.urlopen(req, timeout=timeout) as resp:  # nosec B310
+            payload = resp.read()
+    except Exception:
+        return None
+
+    if not payload.startswith(b"# Sphinx inventory version"):
+        return None
+
+    try:
+        _INTERSPHINX_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp_file = _INTERSPHINX_CACHE_DIR / f".{name}_{os.getpid()}.tmp"
+        tmp_file.write_bytes(payload)
+        os.replace(tmp_file, cache_file)
+        return (base_url, str(cache_file))
+    except OSError:
+        return None
+
+
+def _build_intersphinx_mapping(candidates: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """Build intersphinx_mapping from all reachable, header-validated upstream inventories."""
+    with _futures.ThreadPoolExecutor(max_workers=max(1, len(candidates))) as pool:
+        futures = {name: pool.submit(_fetch_single_inventory, name, url) for name, url in candidates.items()}
+    resolved: dict[str, tuple[str, str]] = {}
+    for name in candidates:
+        spec = futures[name].result()
+        if spec is not None:
+            resolved[name] = spec
+    return resolved
+
+
+intersphinx_mapping = _build_intersphinx_mapping(_CANDIDATE_INTERSPHINX_URLS)
 
 # The master toctree document
 master_doc = "index"

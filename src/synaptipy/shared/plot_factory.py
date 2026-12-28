@@ -23,6 +23,35 @@ from .viewbox import SynaptipyViewBox
 log = logging.getLogger(__name__)
 
 
+class _OffscreenNoopWidgetAction(QtGui.QAction):
+    """Headless QAction stand-in retaining Ui_Form group boxes without QWidgetAction."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._retained_widget = None
+
+    def setDefaultWidget(self, widget):
+        self._retained_widget = widget
+        if widget is not None:
+            widget.setParent(None)
+
+
+class _OffscreenSafeMenu(QtWidgets.QMenu):
+    """Construct submenus in Python so Shiboken registers wrappers cleanly (avoids stale QLayoutItem reuse)."""
+
+    def addMenu(self, *args):  # type: ignore[override]
+        if len(args) == 1 and isinstance(args[0], str):
+            sub = _OffscreenSafeMenu(args[0], self)
+            self.addAction(sub.menuAction())
+            return sub
+        if len(args) == 2 and isinstance(args[0], QtGui.QIcon) and isinstance(args[1], str):
+            sub = _OffscreenSafeMenu(args[1], self)
+            sub.setIcon(args[0])
+            self.addAction(sub.menuAction())
+            return sub
+        return super().addMenu(*args)
+
+
 def install_offscreen_pyqtgraph_safeguards() -> None:
     """Prevent Qt6 QOffscreenIntegration QWidgetAction/QMenu crashes inside PlotItem.__init__.
 
@@ -50,30 +79,22 @@ def install_offscreen_pyqtgraph_safeguards() -> None:
     orig_init = plot_cls.__init__
     pg_qtwidgets = plotitem_mod.QtWidgets
 
-    class _OffscreenNoopWidgetAction(QtGui.QAction):
-        """Headless QAction stand-in retaining Ui_Form group boxes without QWidgetAction."""
-
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            self._retained_widget = None
-
-        def setDefaultWidget(self, widget):
-            self._retained_widget = widget
-            if widget is not None:
-                widget.setParent(None)
-
     def _guarded_plotitem_init(self, *args, **kwargs):
         if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
             return orig_init(self, *args, **kwargs)
         if len(args) < 7:
             kwargs.setdefault("enableMenu", False)
         saved_qwidget_action = pg_qtwidgets.QWidgetAction
+        saved_qmenu = pg_qtwidgets.QMenu
         pg_qtwidgets.QWidgetAction = _OffscreenNoopWidgetAction
+        pg_qtwidgets.QMenu = _OffscreenSafeMenu
         try:
             return orig_init(self, *args, **kwargs)
         finally:
             if saved_qwidget_action is not _OffscreenNoopWidgetAction:
                 pg_qtwidgets.QWidgetAction = saved_qwidget_action
+            if saved_qmenu is not _OffscreenSafeMenu:
+                pg_qtwidgets.QMenu = saved_qmenu
 
     _guarded_plotitem_init._synaptipy_offscreen_guarded = True  # type: ignore[attr-defined]
     plot_cls.__init__ = _guarded_plotitem_init

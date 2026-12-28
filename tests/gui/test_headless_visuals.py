@@ -191,3 +191,27 @@ class TestMultiplePlots:
         assert canvas.get_plot("test_plot") is canvas.plot_items["test_plot"]
         assert canvas.get_plot("plot_c") is canvas.plot_items["plot_c"]
         assert canvas.get_plot("nonexistent") is None
+
+    def test_explorer_rebuild_plots_in_grid_layout_preserves_menu_wrappers(self, qtbot):
+        """ExplorerPlotCanvas.rebuild_plots inside QGridLayout must not leave stale QWidgetItem pointers."""
+        from PySide6 import QtWidgets
+
+        from synaptipy.application.gui.explorer.plot_canvas import ExplorerPlotCanvas
+
+        host = QtWidgets.QWidget()
+        qtbot.addWidget(host)
+        grid = QtWidgets.QGridLayout(host)
+        exp_canvas = ExplorerPlotCanvas(parent=host)
+        grid.addWidget(exp_canvas.widget, 0, 0, 1, 2)
+
+        for _ in range(4):
+            exp_canvas.rebuild_plots(None)
+            assert grid.indexOf(exp_canvas.widget) >= 0
+            row, col, rspan, cspan = grid.getItemPosition(grid.indexOf(exp_canvas.widget))
+            assert (row, col, rspan, cspan) == (0, 0, 1, 2)
+
+        probe = SynaptipyPlotCanvas(parent=host)
+        plot_item = probe.add_plot("probe_after_rebuild", row=0, col=0)
+        assert isinstance(plot_item, pg.PlotItem)
+        probe._unlink_all_plots()
+        probe._close_all_plots()

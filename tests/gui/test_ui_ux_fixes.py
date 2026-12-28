@@ -28,16 +28,12 @@ def test_explorer_layout_uses_splitter(qtbot):
     tab = ExplorerTab(neo_adapter, nwb_exporter, status_bar)
     qtbot.addWidget(tab)
 
-    # The outer layout must hold exactly one QSplitter.
+    # The outer layout must hold a QSplitter without calling layout.itemAt()
+    # (which exposes non-owning C++ QWidgetItem pointers to Shiboken).
     layout = tab.layout()
-    splitter = None
-    for i in range(layout.count()):
-        item = layout.itemAt(i)
-        if item and isinstance(item.widget(), QtWidgets.QSplitter):
-            splitter = item.widget()
-            break
+    splitter = tab.findChild(QtWidgets.QSplitter)
 
-    assert splitter is not None, "ExplorerTab layout must contain a QSplitter"
+    assert splitter is not None and layout.indexOf(splitter) >= 0, "ExplorerTab layout must contain a QSplitter"
     assert splitter.orientation() == QtCore.Qt.Orientation.Horizontal
     assert splitter.count() == 3, "Splitter must have exactly 3 panels"
 
@@ -56,14 +52,9 @@ def test_explorer_splitter_sizes(qtbot):
     qtbot.addWidget(tab)
 
     layout = tab.layout()
-    splitter = None
-    for i in range(layout.count()):
-        item = layout.itemAt(i)
-        if item and isinstance(item.widget(), QtWidgets.QSplitter):
-            splitter = item.widget()
-            break
+    splitter = tab.findChild(QtWidgets.QSplitter)
 
-    assert splitter is not None
+    assert splitter is not None and layout.indexOf(splitter) >= 0
     sizes = splitter.sizes()
     assert len(sizes) == 3
     # Centre panel must be wider than either side panel (proportional to 800 vs 320/360).

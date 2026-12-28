@@ -305,22 +305,17 @@ class ExplorerPlotCanvas(SynaptipyPlotCanvas):
         parent_layout = None
         layout_pos = None
 
-        # Find the old widget's position in its parent layout
+        # Find the old widget's position in its parent layout without calling
+        # layout.itemAt(), which creates a Python QWidgetItem wrapper whose C++
+        # target is deleted by removeWidget() (PYSIDE-3469 pointer reuse hazard).
         if old_widget and old_widget.parentWidget():
             parent = old_widget.parentWidget()
             parent_layout = parent.layout()
-            if parent_layout is not None:
-                # Find position of old widget in the grid layout
-                for i in range(parent_layout.count()):
-                    item = parent_layout.itemAt(i)
-                    if item and item.widget() is old_widget:
-                        # For QGridLayout, get row/col/rowSpan/colSpan
-                        if isinstance(parent_layout, QtWidgets.QGridLayout):
-                            idx = parent_layout.indexOf(old_widget)
-                            if idx >= 0:
-                                row, col, rspan, cspan = parent_layout.getItemPosition(idx)
-                                layout_pos = (row, col, rspan, cspan)
-                        break
+            if isinstance(parent_layout, QtWidgets.QGridLayout):
+                idx = parent_layout.indexOf(old_widget)
+                if idx >= 0:
+                    row, col, rspan, cspan = parent_layout.getItemPosition(idx)
+                    layout_pos = (row, col, rspan, cspan)
 
         # Disconnect old ViewBox signals BEFORE deleting old widget.
         # Without this, old ViewBoxes scheduled for deleteLater() can still
