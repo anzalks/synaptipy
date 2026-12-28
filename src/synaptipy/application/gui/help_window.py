@@ -591,6 +591,9 @@ class HelpWindow(QtWidgets.QMainWindow):
             get_theme_signals().theme_changed.disconnect(self._on_theme_changed)
         except (TypeError, RuntimeError):
             pass
+        from synaptipy.application.gui.widgets.plot_canvas import SynaptipyPlotCanvas
+
+        SynaptipyPlotCanvas.retain_widget_for_macos_offscreen(self)
         super().closeEvent(event)
 
 

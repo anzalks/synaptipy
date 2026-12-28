@@ -1545,6 +1545,9 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as e:
             log.warning(f"Could not persist session on close: {e}")
 
+        from synaptipy.application.gui.widgets.plot_canvas import SynaptipyPlotCanvas
+
+        SynaptipyPlotCanvas.retain_widget_for_macos_offscreen(self)
         log.debug("Accepting close event.")
         event.accept()
 

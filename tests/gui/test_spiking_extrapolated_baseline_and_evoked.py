@@ -430,7 +430,7 @@ def test_10hz_2s_spiking_trace_ignore_spikes_and_3_baseline_modes(qapp):
     assert sc_res["Spikes_Ignored_Count"] >= 5
 
 
-def test_color_transparency_contract_and_fitted_values_in_gui_and_exports(qapp, tmp_path):
+def test_color_transparency_contract_and_fitted_values_in_gui_and_exports(qtbot, tmp_path):
     """Baseline and fit curves must use different colors; fit curve and AUC share #ff7f0e with different alphas."""
     mgr = get_plot_customization_manager()
     mgr.reset_to_defaults()
@@ -472,6 +472,7 @@ def test_color_transparency_contract_and_fitted_values_in_gui_and_exports(qapp, 
     ).as_dict()
 
     tab = MetadataDrivenAnalysisTab("stimulus_train_stp", NeoAdapter())
+    qtbot.addWidget(tab)
     try:
         tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
         tab._display_analysis_results(res)
@@ -653,7 +654,7 @@ def test_cross_mode_event_and_evoked_parity(qapp):
         assert len(stp_m["_blanked_spike_x"]) == 7
 
 
-def test_single_trial_view_enforces_100_percent_opacity_in_explorer_and_analyser(qapp):
+def test_single_trial_view_enforces_100_percent_opacity_in_explorer_and_analyser(qtbot):
     """Single-trial views must always render at 100% opacity while multi-trial overlays keep custom alpha."""
     from PySide6 import QtWidgets
 
@@ -678,7 +679,10 @@ def test_single_trial_view_enforces_100_percent_opacity_in_explorer_and_analyser
         rec.channels = {"0": ch}
 
         # 1. ExplorerTab: OVERLAY_AVG uses 35% background opacity; CYCLE_SINGLE forces 100% opacity (alpha == 255)
-        explorer = ExplorerTab(NeoAdapter(), NWBExporter(), QtWidgets.QStatusBar())
+        status_bar = QtWidgets.QStatusBar()
+        qtbot.addWidget(status_bar)
+        explorer = ExplorerTab(NeoAdapter(), NWBExporter(), status_bar)
+        qtbot.addWidget(explorer)
         try:
             explorer.show()
             explorer._display_recording(rec)
@@ -708,6 +712,7 @@ def test_single_trial_view_enforces_100_percent_opacity_in_explorer_and_analyser
 
         # 2. Analyser (MetadataDrivenAnalysisTab): 'average' uses 35% context trials; 'Trial 1' forces 100% opacity
         tab = MetadataDrivenAnalysisTab("rmp_analysis", NeoAdapter())
+        qtbot.addWidget(tab)
         try:
             tab.show()
             tab._selected_item_recording = rec
@@ -996,7 +1001,7 @@ def test_trial_22_individual_baseline_spike_on_rising_crest_zero_false_detection
             assert float(m["_event_fit_times"][idx_169][0]) < 1.678
 
 
-def test_separate_spike_and_event_identities_tail_subtraction_vertical_cut_and_exports(qapp, tmp_path):
+def test_separate_spike_and_event_identities_tail_subtraction_vertical_cut_and_exports(qtbot, tmp_path):
     """Spikes and Synaptic Events keep separate visual/saved identities; both Tail-Subtracted and Sharp-Cut work."""
     from datetime import datetime, timezone
 
@@ -1065,6 +1070,7 @@ def test_separate_spike_and_event_identities_tail_subtraction_vertical_cut_and_e
 
     # 3. GUI Canvas markers, Type column with separate Synaptic & Spike rows, and direct Save Separated button
     tab = MetadataDrivenAnalysisTab("stimulus_train_stp", NeoAdapter())
+    qtbot.addWidget(tab)
     try:
         tab._current_plot_data = {"time": t, "data": v, "sampling_rate": fs, "units": "mV"}
         tab._last_analysis_result = res_tail

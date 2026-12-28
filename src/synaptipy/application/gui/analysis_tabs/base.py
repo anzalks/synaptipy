@@ -3502,7 +3502,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
     def _connect_signals(self) -> None:
         pass  # Optional
 
-    def cleanup(self) -> None:
+    def cleanup(self) -> None:  # noqa: C901
         """Cleanup resources, stop threads, close popups."""
         log.debug(f"Cleaning up {self.__class__.__name__}")
 
@@ -3533,6 +3533,9 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         if self._analysis_thread and self._analysis_thread.isRunning():
             self._analysis_thread.quit()
             self._analysis_thread.wait()
+
+        if self.plot_canvas is not None:
+            self.plot_canvas.prepare_for_teardown(self)
 
     def create_popup_plot(self, title: str, x_label: str = None, y_label: str = None) -> pg.PlotWidget:
         """Create a popup window with a PlotWidget (delegates to ExportManager).

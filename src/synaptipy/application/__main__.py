@@ -60,6 +60,9 @@ def _dispatch_alternate_cli_modes() -> None:
         raise SystemExit(_run_batch_cli())
 
 
+if __name__ == "__main__":
+    _dispatch_alternate_cli_modes()
+
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
 warnings.filterwarnings("ignore", category=RuntimeWarning, module="pyqtgraph")

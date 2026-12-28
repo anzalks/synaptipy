@@ -402,6 +402,23 @@ class SynaptipyPlotCanvas(QtCore.QObject):
                 return True
         return False
 
+    @classmethod
+    def retain_widget_for_macos_offscreen(cls, widget: Any) -> None:
+        """Retain closed top-level/canvas-owning widgets on macOS offscreen CI until hard exit."""
+        if widget is None:
+            return
+        if sys.platform == "darwin" and os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+            cls._OFFSCREEN_RETIRED_WIDGETS.append(widget)
+
+    def prepare_for_teardown(self, owner_widget: Any = None) -> None:
+        """Unbind scrollbars, unlink plot axes, and retain *owner_widget* on macOS offscreen CI."""
+        try:
+            self._unbind_scrollbar_viewbox()
+            self._unlink_all_plots()
+        except Exception:
+            pass
+        self.retain_widget_for_macos_offscreen(owner_widget)
+
     @staticmethod
     def _retire_graphics_widget(old_widget) -> None:
         """Detach *old_widget* and schedule deletion (or retain safely in offscreen CI mode)."""

@@ -356,7 +356,7 @@ class ExplorerTab(QtWidgets.QWidget):
         self._lod_refresh_timer.setInterval(30)
         self._lod_refresh_timer.timeout.connect(self._refresh_multi_sweep_lod)
 
-    def cleanup(self) -> None:
+    def cleanup(self) -> None:  # noqa: C901
         """Disconnect singleton signals, stop timers, and wait for background workers."""
         if getattr(self, "_cleaned_up", False):
             return
@@ -387,6 +387,8 @@ class ExplorerTab(QtWidgets.QWidget):
                         pass
         if hasattr(self, "thread_pool") and self.thread_pool is not None:
             self.thread_pool.waitForDone(2000)
+        if getattr(self, "plot_canvas", None) is not None:
+            self.plot_canvas.prepare_for_teardown(self)
 
     def closeEvent(self, event):
         """Cleanup resources."""
