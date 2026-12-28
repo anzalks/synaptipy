@@ -15,13 +15,9 @@ import sys
 import pyqtgraph as pg
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .zoom_theme import (
-    apply_theme_to_plot_widget,
-)
-from .zoom_theme import apply_theme_with_custom_selection as customize_viewbox_selection_colors
-from .zoom_theme import (
-    get_system_accent_color,
-)
+from .zoom_theme import apply_theme_to_plot_widget, apply_theme_with_custom_selection, get_system_accent_color
+
+customize_viewbox_selection_colors = apply_theme_with_custom_selection
 
 log = logging.getLogger(__name__)
 
