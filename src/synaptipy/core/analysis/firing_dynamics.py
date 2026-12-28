@@ -166,8 +166,9 @@ def calculate_fi_curve(  # noqa: C901
 
     rheobase_pa = None
     rheobase_idx = -1
+    has_non_negative_steps = bool(len(sorted_currents) > 0 and np.any(sorted_currents >= -1e-9))
     for i, count in enumerate(sorted_counts):
-        if count > 0:
+        if count > 0 and (not has_non_negative_steps or float(sorted_currents[i]) >= -1e-9):
             rheobase_pa = float(sorted_currents[i])
             rheobase_idx = i
             break
@@ -320,7 +321,10 @@ def run_excitability_analysis_wrapper(  # noqa: C901
 
         num_sweeps = len(data_list)
         provided_steps = kwargs.get("current_steps")
-        manual_step_override = ("start_current" in kwargs) or ("step_current" in kwargs)
+        manual_step_override = bool(kwargs.get("use_manual_steps", False)) or (
+            ("start_current" in kwargs and not np.isclose(float(start_current), 0.0))
+            or ("step_current" in kwargs and not np.isclose(float(step_current), 10.0))
+        )
         cmd_steps: Optional[List[float]] = None
         cmd_epoch: Optional[tuple] = None
         if "_command_trials" in kwargs:
@@ -900,6 +904,9 @@ def run_train_dynamics_wrapper(  # noqa: C901
         else:
             spike_indices = np.array([], dtype=int)
             ap_times = np.array([])
+    elif analysis_end_s > analysis_start_s:
+        ap_arr = np.asarray(ap_times, dtype=float)
+        ap_times = ap_arr[(ap_arr >= analysis_start_s) & (ap_arr <= analysis_end_s)]
 
     result = calculate_train_dynamics(ap_times, analysis_start_s=delay_ref_s)
     if not result.is_valid:

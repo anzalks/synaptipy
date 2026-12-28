@@ -41,11 +41,15 @@ _DATA_FORMAT_ITEMSIZE: Dict[int, int] = {0: 2, 1: 4, 2: 4, 3: 8}
 
 
 def _cstr(raw: bytes) -> str:
-    """Decode a null-terminated byte field into a stripped UTF-8 string."""
+    """Decode a null-terminated HEKA byte field (UTF-8 with Windows-1252 fallback for 0xB5 micro sign)."""
     nul = raw.find(b"\x00")
     if nul >= 0:
         raw = raw[:nul]
-    return raw.decode("utf-8", errors="ignore").strip()
+    try:
+        decoded = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        decoded = raw.decode("cp1252", errors="replace")
+    return decoded.strip()
 
 
 def _pad_buf(raw: bytes, min_len: int) -> bytes:
@@ -549,6 +553,52 @@ def _read_trace_samples(fh: BinaryIO, trace: HekaTraceMeta, endian: str) -> np.n
     return raw_arr.astype(np.float64) * trace.data_scaler + trace.zero_data
 
 
+def _resolve_heka_pq_unit(u_raw: str) -> Any:
+    """Map a HEKA unit string (handling Latin-1/Greek micro signs and case variants) to a quantities unit."""
+    u_norm = str(u_raw or "").strip().replace("\u00b5", "u").replace("\u03bc", "u").lower()
+    pq_nv = getattr(pq, "nV", getattr(pq, "nanovolt", 1e-9 * pq.V))
+    unit_map = {
+        "v": pq.V,
+        "volt": pq.V,
+        "volts": pq.V,
+        "mv": pq.mV,
+        "millivolt": pq.mV,
+        "millivolts": pq.mV,
+        "uv": pq.uV,
+        "microvolt": pq.uV,
+        "microvolts": pq.uV,
+        "nv": pq_nv,
+        "nanovolt": pq_nv,
+        "nanovolts": pq_nv,
+        "a": pq.A,
+        "amp": pq.A,
+        "amps": pq.A,
+        "ampere": pq.A,
+        "amperes": pq.A,
+        "ma": pq.mA,
+        "milliampere": pq.mA,
+        "milliamperes": pq.mA,
+        "ua": pq.uA,
+        "microampere": pq.uA,
+        "microamperes": pq.uA,
+        "na": pq.nA,
+        "nanoampere": pq.nA,
+        "nanoamperes": pq.nA,
+        "pa": pq.pA,
+        "picoampere": pq.pA,
+        "picoamperes": pq.pA,
+    }
+    return unit_map.get(u_norm, pq.dimensionless)
+
+
+def _trace_dt_seconds(trace: HekaTraceMeta) -> float:
+    """Convert ``trace.x_interval`` into seconds according to ``trace.x_unit``."""
+    xu = str(trace.x_unit or "s").strip().replace("\u00b5", "u").replace("\u03bc", "u").lower()
+    scale = 1e-3 if xu == "ms" else (1e-6 if xu == "us" else (60.0 if xu == "min" else 1.0))
+    dt = float(trace.x_interval) * scale
+    return dt if dt > 0 else 1e-4
+
+
 def _synthesize_pgf_sweep_command(  # noqa: C901
     stim: HekaStimSeries,
     sweep_idx: int,
@@ -563,24 +613,30 @@ def _synthesize_pgf_sweep_command(  # noqa: C901
         return None
 
     sample_dt = stim.sample_interval if stim.sample_interval > 0 else dt_s
-    dac_u = stim.dac_unit.strip()
+    dac_u = stim.dac_unit.strip().replace("\u00b5", "u").replace("\u03bc", "u").lower()
     # PatchMaster StimScale convention: current-clamp DAC values in nA -> pA (* 1000),
     # voltage-clamp DAC values in V -> mV (* 1000).
-    if dac_u.lower() in ("a", "na"):
+    if dac_u in ("a", "na"):
         out_unit = "pA"
         scale = 1000.0
-    elif dac_u.lower() == "pa":
+    elif dac_u == "ua":
+        out_unit = "pA"
+        scale = 1e6
+    elif dac_u == "pa":
         out_unit = "pA"
         scale = 1.0
-    elif dac_u.lower() == "mv":
+    elif dac_u == "mv":
         out_unit = "mV"
         scale = 1.0
+    elif dac_u == "uv":
+        out_unit = "mV"
+        scale = 1e-3
     else:
         out_unit = "mV"
         scale = 1000.0
 
     hold_scaled = stim.holding * scale
-    relative = stim.stim_to_dac_id == 3
+    relative = (int(stim.stim_to_dac_id) & 2) != 0
     pieces: List[np.ndarray] = []
     n_segs = len(stim.segments)
     for seg_i, seg in enumerate(stim.segments):
@@ -639,22 +695,12 @@ def heka_to_neo_block(  # noqa: C901
             avail = [s.protocol_name for s in parsed.series_list]
             raise ValueError(f"Protocol '{protocol}' not found in '{Path(filepath).name}'. Available: {avail}")
 
-    pq_map = {
-        "V": pq.V,
-        "mV": pq.mV,
-        "uV": pq.uV,
-        "A": pq.A,
-        "pA": pq.pA,
-        "nA": pq.nA,
-        "uA": pq.uA,
-        "mA": pq.mA,
-    }
-
     first_sw = selected.sweeps[0]
-    n_adc = len(first_sw.traces)
-    stim_spec: Optional[HekaStimSeries] = (
-        parsed.stim_list[selected.flat_series_index] if selected.flat_series_index < len(parsed.stim_list) else None
-    )
+    stim_spec: Optional[HekaStimSeries] = None
+    if 1 <= first_sw.stim_count <= len(parsed.stim_list):
+        stim_spec = parsed.stim_list[first_sw.stim_count - 1]
+    elif 0 <= selected.flat_series_index < len(parsed.stim_list):
+        stim_spec = parsed.stim_list[selected.flat_series_index]
 
     block = neo.Block(name=selected.protocol_name or Path(filepath).stem)
     temps_c = [
@@ -672,10 +718,31 @@ def heka_to_neo_block(  # noqa: C901
         block_ann["recording_temperature"] = round(float(np.median(temps_c)), 2)
     block.annotate(**block_ann)
 
+    # Discover stable (adc_channel, label) channel identities across all sweeps in the series
+    channel_keys: List[Tuple[int, str]] = []
     header_channels: List[Dict[str, str]] = []
-    for ch_idx, tr_meta in enumerate(first_sw.traces):
-        ch_name = tr_meta.label or f"Ch{ch_idx}"
-        header_channels.append({"id": str(ch_idx), "name": ch_name})
+    for sw in selected.sweeps:
+        seen_in_sw: set = set()
+        for pos_idx, tr_meta in enumerate(sw.traces):
+            base_key = (int(tr_meta.adc_channel), tr_meta.label or "")
+            eff_key = (
+                base_key if base_key not in seen_in_sw else (int(tr_meta.adc_channel), f"{tr_meta.label}#{pos_idx}")
+            )
+            seen_in_sw.add(eff_key)
+            if eff_key not in channel_keys:
+                ch_idx = len(channel_keys)
+                channel_keys.append(eff_key)
+                ch_name = tr_meta.label or f"Ch{ch_idx}"
+                header_channels.append({"id": str(ch_idx), "name": ch_name})
+    key_to_ch_idx = {k: idx for idx, k in enumerate(channel_keys)}
+    n_adc = len(channel_keys)
+
+    # Resolve relative per-sweep hardware onset timestamps when timer_s or time_s varies
+    timer_vals = [sw.timer_s for sw in selected.sweeps if math.isfinite(sw.timer_s)]
+    time_vals = [sw.time_s for sw in selected.sweeps if math.isfinite(sw.time_s)]
+    use_timer = len(timer_vals) == len(selected.sweeps) and len(set(timer_vals)) > 1
+    use_time = not use_timer and len(time_vals) == len(selected.sweeps) and len(set(time_vals)) > 1
+    t0_ref = timer_vals[0] if use_timer else (time_vals[0] if use_time else 0.0)
 
     added_pgf_command = False
     pgf_cmd_id = str(n_adc)
@@ -683,23 +750,31 @@ def heka_to_neo_block(  # noqa: C901
 
     with open(parsed.dat_path, "rb") as dat_fh:
         for sw_i, sw in enumerate(selected.sweeps):
+            raw_sw_t = sw.timer_s if use_timer else (sw.time_s if use_time else 0.0)
+            sw_t_start_s = max(0.0, float(raw_sw_t - t0_ref)) if math.isfinite(raw_sw_t) else 0.0
             seg = neo.Segment(name=sw.label or f"Sweep_{sw_i}", index=sw_i)
-            for ch_idx, tr in enumerate(sw.traces):
-                if ch_idx >= n_adc:
-                    break
+            seen_in_sw = set()
+            for pos_idx, tr in enumerate(sw.traces):
+                base_key = (int(tr.adc_channel), tr.label or "")
+                eff_key = base_key if base_key not in seen_in_sw else (int(tr.adc_channel), f"{tr.label}#{pos_idx}")
+                seen_in_sw.add(eff_key)
+                ch_idx = key_to_ch_idx.get(eff_key)
+                if ch_idx is None or ch_idx >= n_adc:
+                    continue
                 samples = _read_trace_samples(dat_fh, tr, parsed.endian)
                 if samples.size == 0:
                     continue
-                fs_hz = 1.0 / tr.x_interval
+                dt_s = _trace_dt_seconds(tr)
+                fs_hz = 1.0 / dt_s
                 u_str = tr.y_unit.strip()
-                pq_unit = pq_map.get(u_str, pq.dimensionless)
+                pq_unit = _resolve_heka_pq_unit(u_str)
                 ch_id = str(ch_idx)
                 ch_name = header_channels[ch_idx]["name"]
 
                 sig = neo.AnalogSignal(
                     samples[:, None] * pq_unit,
                     sampling_rate=fs_hz * pq.Hz,
-                    t_start=0.0 * pq.s,
+                    t_start=sw_t_start_s * pq.s,
                     name=ch_name,
                 )
                 sig_ann: Dict[str, Any] = {
@@ -721,15 +796,17 @@ def heka_to_neo_block(  # noqa: C901
                     stim_spec,
                     sweep_idx=sw_i,
                     n_samples=int(primary_sig.shape[0]),
-                    dt_s=first_sw.traces[0].x_interval,
+                    dt_s=_trace_dt_seconds(first_sw.traces[0]),
                 )
                 if synth is not None:
                     cmd_wave, cmd_unit_str = synth
-                    cmd_pq = pq_map.get(cmd_unit_str, pq.pA)
+                    cmd_pq = _resolve_heka_pq_unit(cmd_unit_str)
+                    if cmd_pq == pq.dimensionless:
+                        cmd_pq = pq.pA
                     cmd_sig = neo.AnalogSignal(
                         cmd_wave[:, None] * cmd_pq,
                         sampling_rate=primary_sig.sampling_rate,
-                        t_start=0.0 * pq.s,
+                        t_start=sw_t_start_s * pq.s,
                         name=pgf_cmd_name,
                     )
                     cmd_sig.annotate(

@@ -89,6 +89,16 @@ def _common_clamp_params() -> List[Dict[str, Any]]:
     ]
 
 
+def _wrap_ion_result(raw_metrics: Dict[str, Any]) -> Dict[str, Any]:
+    """Promote nested ``warnings`` list to top-level wrapper payload for ``AnalysisResult``."""
+    metrics = dict(raw_metrics)
+    warn_list = list(metrics.pop("warnings", None) or [])
+    payload: Dict[str, Any] = {"module_used": "ion_channels", "metrics": metrics}
+    if warn_list:
+        payload["warnings"] = warn_list
+    return payload
+
+
 @AnalysisRegistry.register(
     "ion_activation",
     label="Activation (I-V & G-V)",
@@ -348,7 +358,7 @@ def _common_clamp_params() -> List[Dict[str, Any]]:
 def run_ion_activation_wrapper(data_list: Any, time_list: Any, sampling_rate: float, **kwargs: Any) -> Dict[str, Any]:
     """Registered wrapper for voltage-clamp Step Activation (I-V, G-V, Boltzmann/GHK, optional step Tau)."""
     metrics = analyze_step_activation(data_list, time_list, sampling_rate, **kwargs)
-    return {"module_used": "ion_channels", "metrics": metrics}
+    return _wrap_ion_result(metrics)
 
 
 @AnalysisRegistry.register(
@@ -527,7 +537,7 @@ def run_ion_activation_wrapper(data_list: Any, time_list: Any, sampling_rate: fl
 def run_ion_inactivation_wrapper(data_list: Any, time_list: Any, sampling_rate: float, **kwargs: Any) -> Dict[str, Any]:
     """Registered wrapper for Two-Pulse Steady-State Inactivation (h_inf & Window Current)."""
     metrics = analyze_steady_state_inactivation(data_list, time_list, sampling_rate, **kwargs)
-    return {"module_used": "ion_channels", "metrics": metrics}
+    return _wrap_ion_result(metrics)
 
 
 @AnalysisRegistry.register(
@@ -797,7 +807,7 @@ def run_ion_dynamic_kinetics_wrapper(
 ) -> Dict[str, Any]:
     """Registered wrapper for Dynamic Kinetics (Tail Currents, Recovery from Inactivation, Use-Dependence)."""
     metrics = analyze_dynamic_kinetics(data_list, time_list, sampling_rate, **kwargs)
-    return {"module_used": "ion_channels", "metrics": metrics}
+    return _wrap_ion_result(metrics)
 
 
 @AnalysisRegistry.register(
@@ -950,7 +960,7 @@ def run_ion_dynamic_kinetics_wrapper(
 def run_ion_voltage_ramp_wrapper(data_list: Any, time_list: Any, sampling_rate: float, **kwargs: Any) -> Dict[str, Any]:
     """Registered wrapper for continuous Voltage Ramp I-V and G-V extraction."""
     metrics = analyze_voltage_ramp(data_list, time_list, sampling_rate, **kwargs)
-    return {"module_used": "ion_channels", "metrics": metrics}
+    return _wrap_ion_result(metrics)
 
 
 @AnalysisRegistry.register(
@@ -1136,7 +1146,7 @@ def run_ion_unitary_pharmacology_wrapper(
 ) -> Dict[str, Any]:
     """Registered wrapper for Wash-In Diary + Hill IC50, Non-Stationary Noise, and Single-Channel Patch."""
     metrics = analyze_unitary_and_pharmacology(data_list, time_list, sampling_rate, **kwargs)
-    return {"module_used": "ion_channels", "metrics": metrics}
+    return _wrap_ion_result(metrics)
 
 
 @AnalysisRegistry.register(

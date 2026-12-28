@@ -100,7 +100,9 @@ class AnalysisConfigDialog(QtWidgets.QDialog):
             # Use ParameterWidgetGenerator to create UI
             # We use a NEW generator for each tab
             generator = ParameterWidgetGenerator(layout)
-            generator.generate_widgets(ui_params, callback=None)  # No callback needed for realtime updates here
+            container = generator.generate_widgets(ui_params, callback=None)
+            if hasattr(container, "update_visibility"):
+                container.update_visibility()
 
             # Store generator to gather params later
             self._generators[name] = generator
@@ -128,11 +130,31 @@ class AnalysisConfigDialog(QtWidgets.QDialog):
 
     def _apply_configuration(self, config: Dict[str, Dict[str, Any]]):
         """
-        Apply configuration to AnalysisRegistry.
+        Apply configuration to AnalysisRegistry, persist to QSettings, and notify open tabs.
         config: { analysis_name: { param_name: value } }
         """
         for name, defaults in config.items():
             AnalysisRegistry.update_default_params(name, defaults)
+        try:
+            from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
+
+            settings = QtCore.QSettings(APP_NAME, SETTINGS_SECTION)
+            settings.setValue("analysis_custom_defaults", json.dumps(config, default=str))
+            settings.sync()
+        except Exception as exc:
+            log.debug("Could not persist custom analysis defaults to QSettings: %s", exc)
+
+        parent_win = self.parent()
+        analyser = getattr(parent_win, "analyser_tab", None) if parent_win is not None else None
+        if analyser is not None and hasattr(analyser, "_iter_materialized_tabs"):
+            for tab in analyser._iter_materialized_tabs():
+                reg_name = getattr(tab, "analysis_name", None)
+                gen = getattr(tab, "_param_generator", None)
+                if reg_name in config and gen is not None and hasattr(gen, "set_params"):
+                    try:
+                        gen.set_params(config[reg_name])
+                    except Exception:
+                        pass
         log.info("Applied new analysis configuration defaults.")
 
     def _on_accepted(self):
@@ -152,7 +174,7 @@ class AnalysisConfigDialog(QtWidgets.QDialog):
             return
 
         try:
-            with open(file_path, "w") as f:
+            with open(file_path, "w", encoding="utf-8") as f:
                 json.dump(config, f, indent=4)
             QtWidgets.QMessageBox.information(self, "Success", f"Configuration saved to:\n{file_path}")
         except Exception as e:
@@ -167,7 +189,7 @@ class AnalysisConfigDialog(QtWidgets.QDialog):
             return
 
         try:
-            with open(file_path, "r") as f:
+            with open(file_path, "r", encoding="utf-8") as f:
                 config = json.load(f)
 
             # Apply to UI
@@ -193,8 +215,16 @@ class AnalysisConfigDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
         )
         if reply == QtWidgets.QMessageBox.StandardButton.Yes:
-            # 1. Reset Registry
+            # 1. Reset Registry and clear persisted QSettings overrides
             AnalysisRegistry.reset_to_factory()
+            try:
+                from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
+
+                settings = QtCore.QSettings(APP_NAME, SETTINGS_SECTION)
+                settings.remove("analysis_custom_defaults")
+                settings.sync()
+            except Exception:
+                pass
             # 2. Re-populate UI
             self._populate_tabs()
             QtWidgets.QMessageBox.information(self, "Restored", "Factory defaults restored.")

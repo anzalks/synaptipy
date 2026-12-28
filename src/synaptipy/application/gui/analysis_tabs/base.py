@@ -569,10 +569,17 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                     QtWidgets.QMessageBox.critical(self, "Export Error", f"Failed to save plot:\n{e}")
 
     def _init_cursor_manager(self):
-        if not self.cursor_manager and self.plot_canvas and self.plot_canvas.widget:
-            self.cursor_manager = CursorToolManager(
-                widget=self.plot_canvas.widget, scene=self.plot_canvas.widget.scene()
-            )
+        if self.plot_canvas and self.plot_canvas.widget:
+            if self.cursor_manager is not None and self.cursor_manager.widget is not self.plot_canvas.widget:
+                try:
+                    self.cursor_manager.clear()
+                except Exception:
+                    pass
+                self.cursor_manager = None
+            if not self.cursor_manager:
+                self.cursor_manager = CursorToolManager(
+                    widget=self.plot_canvas.widget, scene=self.plot_canvas.widget.scene()
+                )
 
     def _toggle_cursor_mode(self, state):
         is_checked = state == QtCore.Qt.CheckState.Checked.value
@@ -869,8 +876,11 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             # Slot-based format - apply all valid steps
             self._active_preprocessing_settings = _normalize_preprocessing_slots(settings)
             self._rebuild_pipeline_from_settings()
-            if self._active_preprocessing_settings is None and self.preprocessing_widget:
-                self.preprocessing_widget.reset_ui()
+            if self.preprocessing_widget:
+                if self._active_preprocessing_settings is None:
+                    self.preprocessing_widget.reset_ui()
+                elif hasattr(self.preprocessing_widget, "sync_from_settings"):
+                    self.preprocessing_widget.sync_from_settings(self._active_preprocessing_settings)
         else:
             # Single step format - accumulate by type
             step_copy = copy.deepcopy(settings)
@@ -903,8 +913,11 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
             self._active_preprocessing_settings = _normalize_preprocessing_slots(self._active_preprocessing_settings)
             self._rebuild_pipeline_from_settings()
-            if self._active_preprocessing_settings is None and self.preprocessing_widget:
-                self.preprocessing_widget.reset_ui()
+            if self.preprocessing_widget:
+                if self._active_preprocessing_settings is None:
+                    self.preprocessing_widget.reset_ui()
+                elif hasattr(self.preprocessing_widget, "sync_from_settings"):
+                    self.preprocessing_widget.sync_from_settings(self._active_preprocessing_settings)
 
         if tab_only:
             self._tab_local_preprocessing_settings = copy.deepcopy(self._active_preprocessing_settings)
@@ -1023,7 +1036,14 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         trials = [ref_ch.get_data(i) for i in range(n_tr)]
         valid = [np.asarray(t, dtype=np.float64) for t in trials if t is not None]
         if valid and self._selected_item_recording is not None:
-            prov_key = (id(self._selected_item_recording), ref_file, str(ref_cfg.get("method", "sweep_by_sweep")))
+            from synaptipy.shared.data_cache import get_object_cache_uid
+
+            prov_key = (
+                get_object_cache_uid(self._selected_item_recording),
+                str(target_id),
+                ref_file,
+                str(ref_cfg.get("method", "sweep_by_sweep")),
+            )
             if prov_key not in self._logged_ref_provenance_keys and hasattr(
                 self._selected_item_recording, "add_preprocessing_step"
             ):
@@ -1084,9 +1104,15 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             t_idx = int(data_src_val) if str(data_src_val).isdigit() else 0
             if data_src_val == "average" and "reference" in self._active_preprocessing_settings:
                 avg_pipe = copy.deepcopy(self.pipeline)
+                filt_idx = sorted(self._filtered_indices) if getattr(self, "_filtered_indices", None) else None
                 for st in avg_pipe._steps:
                     if st.get("type") == "reference":
                         st["method"] = "reference_mean"
+                        if filt_idx and isinstance(st.get("_reference_trials"), list):
+                            ref_list = st["_reference_trials"]
+                            sub_refs = [ref_list[i] for i in filt_idx if 0 <= i < len(ref_list)]
+                            if sub_refs:
+                                st["_reference_trials"] = sub_refs
                 result = avg_pipe.process(raw_data, fs, raw_time, trial_index=0)
             else:
                 result = self.pipeline.process(raw_data, fs, raw_time, trial_index=t_idx)
@@ -1120,7 +1146,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                 self._render_trial_sweep_items(bg_sweeps, trial_pen, tag_unindexed=False)
 
             # Plot average on top
-            avg_curve = self.plot_widget.plot(raw_time, processed_data, pen=avg_pen)
+            avg_curve = self.plot_widget.plot(raw_time, processed_data, pen=avg_pen, name="Average")
             _configure_fast_curve(avg_curve, is_batched=False)
         else:
             # Single trial - always plot at 100% opacity so lone trace is clearly visible
@@ -2172,7 +2198,9 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         log.debug(f"{self.__class__.__name__}: Data selection UI setup complete")
 
     def _on_signal_channel_combobox_changed(self, _index: int = -1):
-        """Update clamp-mode parameter visibility before re-plotting on channel switch."""
+        """Update clamp-mode parameter visibility and channel-matched reference trials before re-plotting."""
+        if self._active_preprocessing_settings and "reference" in self._active_preprocessing_settings:
+            self._rebuild_pipeline_from_settings()
         if hasattr(self, "_on_channel_changed"):
             try:
                 self._on_channel_changed(_index)
@@ -2416,6 +2444,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                     default_chan_idx = combo_idx
                     break
         self.signal_channel_combobox.setCurrentIndex(default_chan_idx)
+        if self._active_preprocessing_settings and "reference" in self._active_preprocessing_settings:
+            self._rebuild_pipeline_from_settings()
 
         # Populate Data Source ComboBox
         selected_item_details = (
@@ -2533,7 +2563,14 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         steps = self.pipeline.get_steps()
         if not steps:
             return trial_data
-        cache_key = (id(self._selected_item_recording), str(chan_id), int(trial_idx), pipeline_signature(steps))
+        from synaptipy.shared.data_cache import get_object_cache_uid
+
+        cache_key = (
+            get_object_cache_uid(self._selected_item_recording),
+            str(chan_id),
+            int(trial_idx),
+            pipeline_signature(steps),
+        )
         cached = _BASE_SWEEP_CACHE.get(cache_key)
         if cached is not None:
             return cached
@@ -3164,13 +3201,26 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         if not chan_name and self.signal_channel_combobox:
             chan_name = self.signal_channel_combobox.currentText()
         units = self._current_plot_data.get("units", "") if self._current_plot_data else ""
+        self._current_plot_data = {
+            "data": processed,
+            "time": time_arr,
+            "raw_data": grand_avg.copy(),
+            "raw_time": time_arr.copy(),
+            "data_source": "cross_file_average",
+            "sampling_rate": fs,
+            "channel_name": chan_name,
+            "units": units,
+            "channel_id": channel_id,
+        }
         exec_processed = processed
         exec_time = time_arr
+        window_offset_idx: Optional[int] = None
         if "t_start" in params and "t_end" in params and params["t_end"] > params["t_start"]:
             w_mask = (time_arr >= params["t_start"]) & (time_arr <= params["t_end"])
             if np.any(w_mask):
                 exec_processed = processed[w_mask]
                 exec_time = time_arr[w_mask]
+                window_offset_idx = int(np.argmax(w_mask))
         cross_data: Dict[str, Any] = {
             "data": exec_processed,
             "time": exec_time,
@@ -3180,7 +3230,10 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             "sampling_rate": fs,
             "channel_name": chan_name,
             "units": units,
+            "channel_id": channel_id,
         }
+        if window_offset_idx is not None:
+            cross_data["_window_offset_idx"] = window_offset_idx
 
         # Plot the cross-file average: per-file faint traces + bold grand average
         if self.plot_widget:

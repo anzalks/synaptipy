@@ -84,7 +84,7 @@ def canonical_unit_and_scale(units: Any) -> Tuple[Optional[str], Optional[float]
     voltage/current signal would make a numerical result look scientifically
     meaningful when its physical dimension is unknown.
     """
-    normalized = str(units or "").strip().lower().replace(" ", "")
+    normalized = str(units or "").strip().lower().replace(" ", "").replace("\u00b5", "u").replace("\u03bc", "u")
     aliases = {
         "v": ("mV", 1_000.0),
         "volt": ("mV", 1_000.0),
@@ -93,11 +93,22 @@ def canonical_unit_and_scale(units: Any) -> Tuple[Optional[str], Optional[float]
         "millivolt": ("mV", 1.0),
         "millivolts": ("mV", 1.0),
         "uv": ("mV", 0.001),
-        "µv": ("mV", 0.001),
+        "microvolt": ("mV", 0.001),
+        "microvolts": ("mV", 0.001),
+        "nv": ("mV", 1e-6),
+        "nanovolt": ("mV", 1e-6),
+        "nanovolts": ("mV", 1e-6),
         "a": ("pA", 1_000_000_000_000.0),
         "amp": ("pA", 1_000_000_000_000.0),
+        "amps": ("pA", 1_000_000_000_000.0),
         "ampere": ("pA", 1_000_000_000_000.0),
         "amperes": ("pA", 1_000_000_000_000.0),
+        "ma": ("pA", 1_000_000_000_000.0),
+        "milliampere": ("pA", 1_000_000_000_000.0),
+        "milliamperes": ("pA", 1_000_000_000_000.0),
+        "ua": ("pA", 1_000_000.0),
+        "microampere": ("pA", 1_000_000.0),
+        "microamperes": ("pA", 1_000_000.0),
         "na": ("pA", 1_000.0),
         "nanoampere": ("pA", 1_000.0),
         "nanoamperes": ("pA", 1_000.0),
@@ -147,9 +158,14 @@ def time_bases_compatible(reference_time: np.ndarray, candidate_time: np.ndarray
         # physical interval; callers interpolate before averaging.
         return True
     if reference.size < 2 or candidate.size < 2:
-        return False
+        return bool(same_start and same_end)
     reference_step = float(np.median(np.diff(reference)))
     candidate_step = float(np.median(np.diff(candidate)))
+    ref_duration = (float(reference[-1]) - float(reference[0])) + reference_step
+    cand_duration = (float(candidate[-1]) - float(candidate[0])) + candidate_step
+    same_duration = np.isclose(ref_duration, cand_duration, rtol=1e-6, atol=atol)
+    if same_start and same_duration:
+        return True
     return bool(same_start and np.isclose(reference_step, candidate_step, rtol=1e-6, atol=atol))
 
 
@@ -487,8 +503,13 @@ def build_averaged_recording(
     synthetic_path = Path(f"__mfa__/{label}")
     rec = Recording(source_file=synthetic_path)
     rec.channels = averaged_channels
-    rec.sampling_rate = reference_recording.sampling_rate
-    rec.duration = reference_recording.duration
+    first_avg_ch = next(iter(averaged_channels.values()))
+    rec.sampling_rate = first_avg_ch.sampling_rate or reference_recording.sampling_rate
+    rec.duration = (
+        float(first_avg_ch.num_samples) / float(first_avg_ch.sampling_rate)
+        if (first_avg_ch.sampling_rate and first_avg_ch.sampling_rate > 0 and first_avg_ch.num_samples > 0)
+        else reference_recording.duration
+    )
     rec.metadata["label"] = label
     rec.metadata["is_multifile_average"] = True
     rec.metadata["source_items"] = [str(item.get("path", "")) for item in items]

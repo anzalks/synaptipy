@@ -29,8 +29,9 @@ def _physical_path(p: Path) -> Path:
 def _mirror_headless_settings(
     performance: Dict[str, Any],
     enable_plugins: Optional[bool] = None,
+    plugin_security_acknowledged: Optional[str] = None,
 ) -> None:
-    """Mirror performance limits and optional plugin enablement to headless JSON settings."""
+    """Mirror performance limits and optional plugin trust/enablement to headless JSON settings."""
     try:
         perf_payload: Dict[str, Any] = {
             "max_cpu_cores": max(1, int(performance.get("max_cpu_cores", 1))),
@@ -41,6 +42,8 @@ def _mirror_headless_settings(
         updates: Dict[str, Any] = {"performance": perf_payload}
         if enable_plugins is not None:
             updates["enable_plugins"] = bool(enable_plugins)
+        if plugin_security_acknowledged:
+            updates["plugin_security_acknowledged"] = str(plugin_security_acknowledged)
         write_headless_settings(updates)
     except (OSError, TypeError, ValueError) as exc:
         log.debug("SessionManager: could not mirror headless settings (%s)", exc)
@@ -65,6 +68,14 @@ class SessionManager(QObject):
     preferences_changed = Signal(dict)  # Emits performance settings dict
 
     def __new__(cls, *args, **kwargs):
+        if cls._instance is not None:
+            try:
+                import shiboken6
+
+                if not shiboken6.isValid(cls._instance):
+                    cls._instance = None
+            except Exception:
+                pass
         if cls._instance is None:
             cls._instance = super(SessionManager, cls).__new__(cls, *args, **kwargs)
         return cls._instance
@@ -104,6 +115,7 @@ class SessionManager(QObject):
             seed_raw = int(qsettings.value("performance/random_seed", -1, type=int))
             opengl_exp = bool(qsettings.value("performance/enable_opengl_experimental", False, type=bool))
             enable_plugins = bool(qsettings.value("enable_plugins", True, type=bool))
+            plugin_ack = str(qsettings.value("plugin_security_acknowledged", "", type=str) or "")
             self._global_settings["enable_opengl_experimental"] = opengl_exp
             self._performance_settings = {
                 "max_cpu_cores": max_cores,
@@ -111,7 +123,11 @@ class SessionManager(QObject):
                 "parallelize_sweeps": par_sweeps,
                 "random_seed": None if seed_raw < 0 else seed_raw,
             }
-            _mirror_headless_settings(self._performance_settings, enable_plugins=enable_plugins)
+            _mirror_headless_settings(
+                self._performance_settings,
+                enable_plugins=enable_plugins,
+                plugin_security_acknowledged=plugin_ack or None,
+            )
         except Exception as exc:
             log.debug("SessionManager: falling back to default QSettings values (%s)", exc)
 
@@ -183,8 +199,10 @@ class SessionManager(QObject):
 
     @property
     def preprocessing_settings(self) -> Optional[Dict[str, Any]]:
-        """Returns the current global preprocessing settings as a dict with slots."""
-        return self._preprocessing_settings
+        """Returns a copy of the current global preprocessing settings as a dict with slots."""
+        import copy as _copy
+
+        return _copy.deepcopy(self._preprocessing_settings) if self._preprocessing_settings is not None else None
 
     @preprocessing_settings.setter
     def preprocessing_settings(self, settings: Optional[Dict[str, Any]]):
@@ -193,52 +211,56 @@ class SessionManager(QObject):
 
         Settings can be:
         - None: Clear all preprocessing
-        - A dict with 'type' key: Update specific slot (baseline or filter by method)
-        - A dict with 'baseline' and/or 'filters' keys: Set slots directly
+        - A dict with 'type' key: Update specific slot (reference, baseline, artifact, or filter)
+        - A dict with slot keys ('reference', 'baseline', 'artifact', 'artifacts', 'filters'): Set slots directly
         """
+        import copy as _copy
+
         if settings is None:
-            # Clear all
             self._preprocessing_settings = None
             log.debug("Preprocessing settings cleared")
             self.preprocessing_settings_changed.emit(None)
             return
 
-        # Check if this is a slot-based settings dict or a single step
-        if "baseline" in settings or "filters" in settings:
-            # Already in slot format
-            self._preprocessing_settings = settings
+        slot_keys = {"reference", "baseline", "filters", "artifact", "artifacts"}
+        if any(k in settings for k in slot_keys):
+            self._preprocessing_settings = _copy.deepcopy(settings)
         else:
-            # Single step format - merge into slots
             step_type = settings.get("type")
             if self._preprocessing_settings is None:
                 self._preprocessing_settings = {}
 
-            if step_type == "baseline":
-                self._preprocessing_settings["baseline"] = settings
+            if step_type in ("reference", "baseline", "artifact"):
+                self._preprocessing_settings[step_type] = _copy.deepcopy(settings)
             elif step_type == "filter":
-                # Multiple filters supported - keyed by method (lowpass, highpass, etc.)
                 filter_method = settings.get("method", "unknown")
                 if "filters" not in self._preprocessing_settings:
                     self._preprocessing_settings["filters"] = {}
-                # Same filter type replaces old one
-                self._preprocessing_settings["filters"][filter_method] = settings
+                self._preprocessing_settings["filters"][filter_method] = _copy.deepcopy(settings)
             else:
                 log.warning(f"Unknown preprocessing step type: {step_type}")
                 return
 
-        # Log current state
+        has_ref = self._preprocessing_settings.get("reference") is not None
         has_baseline = self._preprocessing_settings.get("baseline") is not None
         filter_count = len(self._preprocessing_settings.get("filters", {}))
-        log.debug(f"Preprocessing settings updated: baseline={has_baseline}, filters={filter_count}")
-        self.preprocessing_settings_changed.emit(self._preprocessing_settings)
+        log.debug(
+            "Preprocessing settings updated: reference=%s, baseline=%s, filters=%d",
+            has_ref,
+            has_baseline,
+            filter_count,
+        )
+        self.preprocessing_settings_changed.emit(_copy.deepcopy(self._preprocessing_settings))
 
     def clear_preprocessing_slot(self, slot_type: str, filter_method: str = None):
-        """Clear a specific preprocessing slot ('baseline' or a specific filter method)."""
+        """Clear a specific preprocessing slot ('reference', 'baseline', 'artifact', or a filter method)."""
+        import copy as _copy
+
         if not self._preprocessing_settings:
             return
 
-        if slot_type == "baseline" and "baseline" in self._preprocessing_settings:
-            del self._preprocessing_settings["baseline"]
+        if slot_type in ("reference", "baseline", "artifact") and slot_type in self._preprocessing_settings:
+            del self._preprocessing_settings[slot_type]
         elif slot_type == "filter" and filter_method and "filters" in self._preprocessing_settings:
             if filter_method in self._preprocessing_settings["filters"]:
                 del self._preprocessing_settings["filters"][filter_method]
@@ -248,24 +270,36 @@ class SessionManager(QObject):
         if not self._preprocessing_settings:
             self._preprocessing_settings = None
         log.debug(f"Cleared preprocessing slot: {slot_type} {filter_method or ''}")
-        self.preprocessing_settings_changed.emit(self._preprocessing_settings)
+        self.preprocessing_settings_changed.emit(
+            _copy.deepcopy(self._preprocessing_settings) if self._preprocessing_settings is not None else None
+        )
 
     def get_preprocessing_steps(self) -> List[Dict[str, Any]]:
         """
-        Returns preprocessing steps in the correct order:
-        1. Baseline first
-        2. Then all filters in consistent order (alphabetical by method)
-        This ensures consistent processing regardless of application order.
+        Returns preprocessing steps in canonical order:
+        1. Reference subtraction
+        2. Baseline subtraction
+        3. Artifact subtraction
+        4. Sorted digital filters
         """
-        steps = []
+        import copy as _copy
+
+        steps: List[Dict[str, Any]] = []
         if self._preprocessing_settings:
-            # Always apply baseline before filters
-            if "baseline" in self._preprocessing_settings:
-                steps.append(self._preprocessing_settings["baseline"])
-            # Add all filters in sorted order for consistency
-            if "filters" in self._preprocessing_settings:
+            for slot_key in ("reference", "baseline", "artifact"):
+                slot_val = self._preprocessing_settings.get(slot_key)
+                if isinstance(slot_val, dict):
+                    steps.append(_copy.deepcopy(slot_val))
+            raw_arts = self._preprocessing_settings.get("artifacts")
+            if isinstance(raw_arts, list):
+                for entry in raw_arts:
+                    if isinstance(entry, dict):
+                        steps.append(_copy.deepcopy(entry))
+            if "filters" in self._preprocessing_settings and isinstance(self._preprocessing_settings["filters"], dict):
                 for method in sorted(self._preprocessing_settings["filters"].keys()):
-                    steps.append(self._preprocessing_settings["filters"][method])
+                    f_val = self._preprocessing_settings["filters"][method]
+                    if isinstance(f_val, dict):
+                        steps.append(_copy.deepcopy(f_val))
         return steps
 
     # ------------------------------------------------------------------
@@ -293,7 +327,12 @@ class SessionManager(QObject):
         if not isinstance(settings, dict):
             log.warning("performance_settings must be a dict, got %s.", type(settings).__name__)
             return
-        self._performance_settings.update(settings)
+        sanitized = dict(settings)
+        if "max_cpu_cores" in sanitized and sanitized["max_cpu_cores"] is not None:
+            sanitized["max_cpu_cores"] = max(1, int(sanitized["max_cpu_cores"]))
+        if "max_ram_allocation_gb" in sanitized and sanitized["max_ram_allocation_gb"] is not None:
+            sanitized["max_ram_allocation_gb"] = max(0.5, float(sanitized["max_ram_allocation_gb"]))
+        self._performance_settings.update(sanitized)
         _mirror_headless_settings(self._performance_settings)
         log.debug(f"SessionManager: performance_settings updated: {self._performance_settings}")
         self.preferences_changed.emit(dict(self._performance_settings))

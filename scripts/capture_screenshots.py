@@ -2411,7 +2411,7 @@ def _load_bundled_plugins_only() -> None:
         plugin_manager.PLUGIN_DIR = original_plugin_dir
 
 
-def capture_group_only(output_dir: Path, group: str) -> bool:
+def capture_group_only(output_dir: Path, group: str, manifest_file: Optional[Path] = None) -> bool:
     """Capture one isolated documentation group without pruning other assets."""
     from PySide6.QtCore import QLocale, QTimer  # noqa: PLC0415
     from PySide6.QtWidgets import QApplication  # noqa: PLC0415
@@ -2474,6 +2474,10 @@ def capture_group_only(output_dir: Path, group: str) -> bool:
 
         window.close()
         _pump(3)
+        if manifest_file is not None and captured:
+            with open(manifest_file, "a", encoding="utf-8") as fh:
+                for name in captured:
+                    fh.write(f"{name}\n")
     except Exception:
         print(f"[ERROR] {group} screenshot capture raised an exception:", file=sys.stderr)
         traceback.print_exc()
@@ -2493,17 +2497,34 @@ def run(output_dir: Path) -> bool:
     """
     groups = ("core", "exporter", "dialogs", "plugins-core", "miniml", "spikeinterface")
     output_dir.mkdir(parents=True, exist_ok=True)
-    for group in groups:
-        result = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "--output-dir", str(output_dir), "--only", group],
-            env=os.environ.copy(),
-            text=True,
-        )
-        if result.returncode != 0:
-            print(f"[ERROR] Screenshot group failed: {group}", file=sys.stderr)
-            return False
+    with tempfile.TemporaryDirectory(prefix="synaptipy-shots-manifest-") as tmp_dir:
+        manifest_path = Path(tmp_dir) / "captured.txt"
+        manifest_path.write_text("", encoding="utf-8")
+        for group in groups:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve()),
+                    "--output-dir",
+                    str(output_dir),
+                    "--only",
+                    group,
+                    "--manifest-file",
+                    str(manifest_path),
+                ],
+                env=os.environ.copy(),
+                text=True,
+            )
+            if result.returncode != 0:
+                print(f"[ERROR] Screenshot group failed: {group}", file=sys.stderr)
+                return False
 
-    captured = [path.name for path in output_dir.glob("*.png")]
+        captured = list(
+            dict.fromkeys(
+                line.strip() for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()
+            )
+        )
+
     _remove_stale(output_dir, captured)
     print(f"\n[done] {len(captured)} screenshot(s) written to: {output_dir}")
     return bool(captured)
@@ -2534,13 +2555,19 @@ def main() -> int:
         ),
         help="Capture one documentation image without pruning the existing screenshot set.",
     )
+    parser.add_argument(
+        "--manifest-file",
+        type=Path,
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args()
     if args.only == "protocol-map":
         success = capture_protocol_map_only(args.output_dir)
     elif args.only == "batch-compatible-average":
         success = capture_batch_compatible_average_only(args.output_dir)
     elif args.only:
-        success = capture_group_only(args.output_dir, args.only)
+        success = capture_group_only(args.output_dir, args.only, manifest_file=args.manifest_file)
     else:
         success = run(args.output_dir)
     return 0 if success else 1

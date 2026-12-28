@@ -136,6 +136,7 @@ def _reconstruct_abf_epoch_trials(
     n_samples: int,
     holding_level: float = 0.0,
     pre_epoch_samples: int = 0,
+    sweep_offset: int = 0,
 ) -> List[np.ndarray]:
     """Synthesize per-trial DAC waveforms from cached ABF EpochSections when available."""
     if not abf_epochs or num_sweeps <= 0 or n_samples <= 0:
@@ -144,7 +145,8 @@ def _reconstruct_abf_epoch_trials(
         from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
 
         out: List[np.ndarray] = []
-        for idx in range(num_sweeps):
+        start_idx = max(0, int(sweep_offset))
+        for idx in range(start_idx, start_idx + num_sweeps):
             arr = NWBExporter._build_stim_from_abf_epochs(
                 abf_epochs,
                 idx,
@@ -172,6 +174,7 @@ def resolve_command_waveforms(
     abf_epochs: Any = None,
     abf_holding_level: float = 0.0,
     abf_pre_epoch_samples: int = 0,
+    abf_sweep_offset: int = 0,
 ) -> Tuple[List[np.ndarray], str, bool]:
     """Return *(command_waveforms_mv, source_label, already_ljp_corrected)* using 3-tier priority."""
     src_req = str(v_source or "auto").strip().lower()
@@ -192,7 +195,12 @@ def resolve_command_waveforms(
             return waves, "dac_protocol", False
         n_pts = len(time_list[0]) if time_list else 0
         epoch_waves = _reconstruct_abf_epoch_trials(
-            abf_epochs, num_sweeps, n_pts, abf_holding_level, abf_pre_epoch_samples
+            abf_epochs,
+            num_sweeps,
+            n_pts,
+            abf_holding_level,
+            abf_pre_epoch_samples,
+            sweep_offset=abf_sweep_offset,
         )
         if len(epoch_waves) == num_sweeps:
             return epoch_waves, "abf_epochs", False
@@ -213,6 +221,7 @@ def resolve_step_command_voltages(
     abf_epochs: Any = None,
     abf_holding_level: float = 0.0,
     abf_pre_epoch_samples: int = 0,
+    abf_sweep_offset: int = 0,
     start_v_mv: float = -80.0,
     step_v_mv: float = 10.0,
 ) -> Tuple[np.ndarray, str, List[np.ndarray]]:
@@ -228,6 +237,7 @@ def resolve_step_command_voltages(
         abf_epochs=abf_epochs,
         abf_holding_level=abf_holding_level,
         abf_pre_epoch_samples=abf_pre_epoch_samples,
+        abf_sweep_offset=abf_sweep_offset,
     )
     if waves:
         v_steps = np.array([_mean_in_window(w, t, step_window_s) for w, t in zip(waves, time_list)], dtype=np.float64)

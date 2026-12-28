@@ -8,6 +8,8 @@ manages the 'Active Trace' state, serving as the Single Source of Truth
 for the current analysis context.
 """
 
+import hashlib
+import itertools
 import json
 import logging
 import sys
@@ -24,6 +26,22 @@ from synaptipy.core.data_model import Recording
 log = logging.getLogger(__name__)
 
 DEFAULT_PROCESSED_SWEEP_CACHE_BYTES: int = 32 * 1024 * 1024  # 32 MiB
+_CACHE_UID_COUNTER = itertools.count(1)
+
+
+def get_object_cache_uid(obj: Any) -> int:
+    """Return a process-unique monotonic integer UID attached to *obj* (never recycled after GC)."""
+    if obj is None:
+        return 0
+    uid = getattr(obj, "_synaptipy_cache_uid", None)
+    if isinstance(uid, int):
+        return uid
+    uid = next(_CACHE_UID_COUNTER)
+    try:
+        setattr(obj, "_synaptipy_cache_uid", uid)
+    except (AttributeError, TypeError):
+        return id(obj)
+    return uid
 
 
 def _default_max_cached_recordings() -> int:
@@ -39,12 +57,23 @@ def _default_max_cached_recordings() -> int:
         return 10
 
 
+def _sig_json_default(obj: Any) -> Any:
+    """Deterministic JSON fallback that hashes full ndarray buffers without ellipsis truncation."""
+    if isinstance(obj, np.ndarray):
+        contig = np.ascontiguousarray(obj)
+        digest = hashlib.blake2b(contig.view(np.uint8).data, digest_size=12).hexdigest()
+        return {"__ndarray__": True, "shape": list(contig.shape), "dtype": str(contig.dtype), "hash": digest}
+    if isinstance(obj, np.generic):
+        return obj.item()
+    return str(obj)
+
+
 def pipeline_signature(steps_or_settings: Any) -> str:
     """Return a deterministic string signature for preprocessing steps or slot settings."""
     if not steps_or_settings:
         return ""
     try:
-        return json.dumps(steps_or_settings, sort_keys=True, default=str)
+        return json.dumps(steps_or_settings, sort_keys=True, default=_sig_json_default)
     except (TypeError, ValueError):
         return repr(steps_or_settings)
 
@@ -151,9 +180,10 @@ class DataCache:
             resolved_max = int(max_size) if max_size is not None else _default_max_cached_recordings()
             self.max_size = max(1, resolved_max)
             self._cache: OrderedDict[Path, Recording] = OrderedDict()
+            self._display_paths: Dict[Path, str] = {}
             # A path alone is not a safe cache identity: acquisition/export
             # workflows can replace a recording without changing its name.
-            self._signatures: Dict[Path, Optional[Tuple[int, int]]] = {}
+            self._signatures: Dict[Path, Optional[Tuple[Any, ...]]] = {}
             self._pinned_counts: Dict[int, int] = {}
             self._evicted_while_pinned: Dict[int, Recording] = {}
 
@@ -177,6 +207,16 @@ class DataCache:
         with cls._lock:
             cls._instance = None
 
+    @staticmethod
+    def _canonical_key(path: Any) -> Path:
+        """Resolve *path* to a canonical ``Path`` key while preserving any ``::protocol`` suffix."""
+        raw = str(path)
+        if "::" in raw:
+            phys_str, proto = raw.split("::", 1)
+            phys = Path(phys_str).expanduser().resolve(strict=False)
+            return Path(f"{phys}::{proto}")
+        return Path(path).expanduser().resolve(strict=False)
+
     def get(self, path: Path) -> Optional[Recording]:
         """
         Retrieve a Recording object from the cache.
@@ -187,24 +227,28 @@ class DataCache:
         Returns:
             Recording object if found, None otherwise
         """
-        if not isinstance(path, Path):
-            path = Path(path)
+        raw_path = Path(path) if not isinstance(path, Path) else path
+        key = self._canonical_key(raw_path)
 
         with self._lock:
-            if path in self._cache:
-                if self._signatures.get(path) != self._file_signature(path):
-                    recording = self._cache.pop(path)
-                    self._signatures.pop(path, None)
-                    self._cleanup_recording(recording)
-                    log.info("Invalidated stale cache entry for: %s", path.name)
+            if key in self._cache:
+                if self._signatures.get(key) != self._file_signature(key):
+                    recording = self._cache.pop(key)
+                    self._display_paths.pop(key, None)
+                    self._signatures.pop(key, None)
+                    is_pinned_now = self.is_pinned(recording)
+                    if is_pinned_now:
+                        self._evicted_while_pinned[id(recording)] = recording
+                    self._cleanup_recording(recording, preserve_live_data=is_pinned_now)
+                    log.info("Invalidated stale cache entry for: %s", raw_path.name)
                     return None
                 # Move to end (most recently used)
-                recording = self._cache.pop(path)
-                self._cache[path] = recording
-                log.debug(f"Cache hit for: {path.name}")
+                recording = self._cache.pop(key)
+                self._cache[key] = recording
+                log.debug(f"Cache hit for: {raw_path.name}")
                 return recording
 
-        log.debug(f"Cache miss for: {path.name}")
+        log.debug(f"Cache miss for: {raw_path.name}")
         return None
 
     def put(self, path: Path, recording: Recording) -> None:
@@ -215,27 +259,35 @@ class DataCache:
             path: File path to use as key
             recording: Recording object to cache
         """
-        if not isinstance(path, Path):
-            path = Path(path)
+        raw_path = Path(path) if not isinstance(path, Path) else path
+        key = self._canonical_key(raw_path)
 
         if not isinstance(recording, Recording):
             log.warning(f"Attempted to cache non-Recording object: {type(recording)}")
             return
 
         with self._lock:
-            # Remove existing entry if present
-            if path in self._cache:
-                del self._cache[path]
+            # Cleanly evict displaced entry if present and distinct
+            if key in self._cache:
+                displaced = self._cache.pop(key)
+                if displaced is not recording:
+                    is_pinned_disp = self.is_pinned(displaced)
+                    has_ext_disp = is_pinned_disp or (sys.getrefcount(displaced) > 2)
+                    if is_pinned_disp:
+                        self._evicted_while_pinned[id(displaced)] = displaced
+                    self._cleanup_recording(displaced, preserve_live_data=has_ext_disp)
 
             # Add new entry
-            self._cache[path] = recording
-            self._signatures[path] = self._file_signature(path)
+            self._cache[key] = recording
+            self._display_paths[key] = str(raw_path)
+            self._signatures[key] = self._file_signature(key)
 
             # Evict oldest entries if cache is full
             while len(self._cache) > self.max_size:
-                oldest_path, oldest_recording = self._cache.popitem(last=False)
-                self._signatures.pop(oldest_path, None)
-                log.debug(f"Evicted from cache: {oldest_path.name}")
+                oldest_key, oldest_recording = self._cache.popitem(last=False)
+                self._display_paths.pop(oldest_key, None)
+                self._signatures.pop(oldest_key, None)
+                log.debug(f"Evicted from cache: {oldest_key.name}")
                 # Preserve live arrays/handles if external tabs, callers, or workers still hold oldest_recording.
                 # Inside this block oldest_recording has refcount == 2 (local var + getrefcount arg) when unshared.
                 is_pinned_now = self.is_pinned(oldest_recording)
@@ -244,7 +296,7 @@ class DataCache:
                     self._evicted_while_pinned[id(oldest_recording)] = oldest_recording
                 self._cleanup_recording(oldest_recording, preserve_live_data=has_external_refs)
 
-        log.debug(f"Cached recording: {path.name} (cache size: {len(self._cache)}/{self.max_size})")
+        log.debug(f"Cached recording: {raw_path.name} (cache size: {len(self._cache)}/{self.max_size})")
 
     def remove(self, path: Path) -> bool:
         """
@@ -256,15 +308,19 @@ class DataCache:
         Returns:
             True if removed, False if not found
         """
-        if not isinstance(path, Path):
-            path = Path(path)
+        raw_path = Path(path) if not isinstance(path, Path) else path
+        key = self._canonical_key(raw_path)
 
         with self._lock:
-            if path in self._cache:
-                recording = self._cache.pop(path)
-                self._signatures.pop(path, None)
-                self._cleanup_recording(recording)
-                log.debug(f"Removed from cache: {path.name}")
+            if key in self._cache:
+                recording = self._cache.pop(key)
+                self._display_paths.pop(key, None)
+                self._signatures.pop(key, None)
+                is_pinned_now = self.is_pinned(recording)
+                if is_pinned_now:
+                    self._evicted_while_pinned[id(recording)] = recording
+                self._cleanup_recording(recording, preserve_live_data=is_pinned_now)
+                log.debug(f"Removed from cache: {raw_path.name}")
                 return True
 
         return False
@@ -279,6 +335,7 @@ class DataCache:
                     self._evicted_while_pinned[id(recording)] = recording
                 self._cleanup_recording(recording, preserve_live_data=is_pinned_now)
             self._cache.clear()
+            self._display_paths.clear()
             self._signatures.clear()
             self._active_trace = None
 
@@ -302,8 +359,11 @@ class DataCache:
                 return
             self._pinned_counts.pop(rec_id, None)
             deferred = self._evicted_while_pinned.pop(rec_id, None)
-            if deferred is not None and sys.getrefcount(deferred) <= 3:
-                self._cleanup_recording(deferred, preserve_live_data=False)
+            if deferred is not None:
+                # Inside unpin(self, recording), caller + recording arg + deferred + getrefcount arg == 4
+                # (or 5 when called via `with cache.pinned(rec):`). Preserve buffers if other tabs hold it.
+                has_other_holders = sys.getrefcount(deferred) > 5
+                self._cleanup_recording(deferred, preserve_live_data=has_other_holders)
 
     def is_pinned(self, recording: Optional[Recording]) -> bool:
         """Return True when *recording* currently holds at least one active pin lease."""
@@ -333,16 +393,20 @@ class DataCache:
 
     def contains(self, path: Path) -> bool:
         """Check whether *path* has a current, non-stale cache entry."""
-        if not isinstance(path, Path):
-            path = Path(path)
+        raw_path = Path(path) if not isinstance(path, Path) else path
+        key = self._canonical_key(raw_path)
         with self._lock:
-            if path not in self._cache:
+            if key not in self._cache:
                 return False
-            if self._signatures.get(path) != self._file_signature(path):
-                recording = self._cache.pop(path)
-                self._signatures.pop(path, None)
-                self._cleanup_recording(recording)
-                log.info("Invalidated stale cache entry for: %s", path.name)
+            if self._signatures.get(key) != self._file_signature(key):
+                recording = self._cache.pop(key)
+                self._display_paths.pop(key, None)
+                self._signatures.pop(key, None)
+                is_pinned_now = self.is_pinned(recording)
+                if is_pinned_now:
+                    self._evicted_while_pinned[id(recording)] = recording
+                self._cleanup_recording(recording, preserve_live_data=is_pinned_now)
+                log.info("Invalidated stale cache entry for: %s", raw_path.name)
                 return False
             return True
 
@@ -358,7 +422,7 @@ class DataCache:
                 "size": len(self._cache),
                 "max_size": self.max_size,
                 "utilization": len(self._cache) / self.max_size if self.max_size > 0 else 0,
-                "cached_files": [str(path) for path in self._cache.keys()],
+                "cached_files": [self._display_paths.get(k, str(k)) for k in self._cache.keys()],
             }
 
     # --- Active Trace Management (Single Source of Truth) ---
@@ -394,13 +458,30 @@ class DataCache:
 
     # --- Internal Cleanup ---
 
-    @staticmethod
-    def _file_signature(path: Path) -> Optional[Tuple[int, int]]:
-        """Return ``(size, mtime_ns)`` of the physical backing file (stripping ``::protocol``) or ``None``."""
+    _COMPANION_EXTENSIONS: Dict[str, Tuple[str, ...]] = {
+        ".pul": (".dat", ".pgf"),
+        ".dat": (".pul", ".pgf"),
+        ".vhdr": (".eeg", ".vmrk"),
+        ".meta": (".bin",),
+    }
+
+    @classmethod
+    def _file_signature(cls, path: Path) -> Optional[Tuple[Any, ...]]:
+        """Return ``(size, mtime_ns, ...)`` of the backing file and any companion binary files, or ``None``."""
         try:
             phys = Path(str(path).split("::", 1)[0])
             stat = phys.stat()
-            return stat.st_size, stat.st_mtime_ns
+            sig_parts = [stat.st_size, stat.st_mtime_ns]
+            for comp_ext in cls._COMPANION_EXTENSIONS.get(phys.suffix.lower(), ()):
+                for cand in (phys.with_suffix(comp_ext), phys.with_suffix(comp_ext.upper())):
+                    try:
+                        if cand.is_file():
+                            cstat = cand.stat()
+                            sig_parts.extend([cand.suffix.lower(), cstat.st_size, cstat.st_mtime_ns])
+                            break
+                    except OSError:
+                        continue
+            return tuple(sig_parts)
         except OSError:
             return None
 

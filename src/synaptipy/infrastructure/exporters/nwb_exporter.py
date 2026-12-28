@@ -10,7 +10,9 @@ __copyright__ = "Copyright 2024-, Anzal K Shahul"
 __maintainer__ = "Anzal K Shahul"
 __email__ = "anzalks@ncbs.res.in"
 
+import json
 import logging
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -235,7 +237,7 @@ class NWBExporter:
         return data
 
     @staticmethod
-    def _make_stim_series(
+    def _make_stim_series(  # noqa: C901
         cmd_data: np.ndarray,
         cmd_units_raw: str,
         stim_name: str,
@@ -252,7 +254,7 @@ class NWBExporter:
         Selects ``CurrentClampStimulusSeries`` for current-units commands and
         ``VoltageClampStimulusSeries`` for voltage-units commands.
         """
-        units_lower = cmd_units_raw.lower()
+        units_lower = str(cmd_units_raw or "").strip().replace("\u00b5", "u").replace("\u03bc", "u").lower()
         scale = 1.0
         if units_lower in ("mv", "millivolt", "millivolts"):
             scale = 1e-3
@@ -261,6 +263,25 @@ class NWBExporter:
         elif units_lower in ("v", "volt", "volts"):
             stim_unit = "volts"
             StimulusClass = VoltageClampStimulusSeries
+        elif units_lower in ("uv", "microvolt", "microvolts"):
+            scale = 1e-6
+            stim_unit = "volts"
+            StimulusClass = VoltageClampStimulusSeries
+        elif units_lower in ("nv", "nanovolt", "nanovolts"):
+            scale = 1e-9
+            stim_unit = "volts"
+            StimulusClass = VoltageClampStimulusSeries
+        elif units_lower in ("a", "amp", "amps", "ampere", "amperes"):
+            stim_unit = "amperes"
+            StimulusClass = CurrentClampStimulusSeries
+        elif units_lower in ("ma", "milliampere", "milliamperes"):
+            scale = 1e-3
+            stim_unit = "amperes"
+            StimulusClass = CurrentClampStimulusSeries
+        elif units_lower in ("ua", "microampere", "microamperes"):
+            scale = 1e-6
+            stim_unit = "amperes"
+            StimulusClass = CurrentClampStimulusSeries
         elif units_lower in ("na", "nanoampere", "nanoamperes"):
             scale = 1e-9
             stim_unit = "amperes"
@@ -535,6 +556,7 @@ class NWBExporter:
         channel_rate: float,
         n_samples: int,
         nwbfile: Any,
+        stim_base_override: Optional[str] = None,
     ) -> "Tuple[Optional[Any], str]":
         """Resolve the stimulus series for one trial using a 3-step fallback.
 
@@ -546,7 +568,10 @@ class NWBExporter:
             available; the caller should append the warning to the response
             trace description.
         """
-        stim_name_base = f"{channel.name}_stim_trial_{trial_idx:03d}"
+        base_lbl = stim_base_override or NWBExporter._sanitize_nwb_object_name(
+            getattr(channel, "name", "") or "ch", "ch"
+        )
+        stim_name_base = f"{base_lbl}_stim_trial_{trial_idx:03d}"
         t_start = NWBExporter._resolve_trial_t_start(channel, trial_idx)
 
         # ------ Attempt 1: raw digitized command waveform ------
@@ -585,8 +610,33 @@ class NWBExporter:
                 pre_epoch_samples=pre_epoch_samples,
             )
             if synth is not None:
-                resp_units = str(getattr(channel, "units", "") or "").strip().lower()
-                synth_units = "mV" if resp_units in ("pa", "picoampere", "picoamperes", "na", "a", "amperes") else "pA"
+                resp_units = (
+                    str(getattr(channel, "units", "") or "")
+                    .strip()
+                    .replace("\u00b5", "u")
+                    .replace("\u03bc", "u")
+                    .lower()
+                )
+                is_current_resp = resp_units in (
+                    "pa",
+                    "picoampere",
+                    "picoamperes",
+                    "na",
+                    "nanoampere",
+                    "nanoamperes",
+                    "ua",
+                    "microampere",
+                    "microamperes",
+                    "ma",
+                    "milliampere",
+                    "milliamperes",
+                    "a",
+                    "amp",
+                    "amps",
+                    "ampere",
+                    "amperes",
+                )
+                synth_units = "mV" if is_current_resp else "pA"
                 stim = NWBExporter._make_stim_series(
                     synth,
                     synth_units,
@@ -704,6 +754,77 @@ class NWBExporter:
         return arr if (arr.ndim == 1 and arr.size > 0) else None
 
     @staticmethod
+    def _sanitize_nwb_object_name(raw_name: str, fallback: str = "ch") -> str:
+        """Sanitize HDF5/PyNWB object names so ``/`` or control characters never raise ValueError."""
+        cleaned = re.sub(r"[/\\\x00-\x1f]+", "_", str(raw_name or "").strip()).strip("_")
+        return cleaned or fallback
+
+    @staticmethod
+    def _filter_analysis_rows_for_recording(  # noqa: C901
+        recording: Recording,
+        analysis_results: Any,
+        *,
+        strict: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """Filter *analysis_results* rows to those matching ``recording.source_file`` (preventing cross-cell bleed)."""
+        raw_rows = analysis_results if isinstance(analysis_results, list) else [analysis_results]
+        rows = [r for r in raw_rows if isinstance(r, dict)]
+        if not rows:
+            return []
+
+        rec_src = getattr(recording, "source_file", None)
+        rec_raw_str = str(rec_src or "").strip()
+        if not rec_raw_str or rec_raw_str.lower() in ("unknown", "."):
+            return rows
+
+        rec_phys_str, rec_proto = rec_raw_str.split("::", 1) if "::" in rec_raw_str else (rec_raw_str, "")
+        if not rec_proto:
+            rec_proto = str(getattr(recording, "imported_protocol_label", "") or "").strip()
+        rec_phys_canon = Path(rec_phys_str).expanduser().resolve(strict=False)
+        rec_phys_name = Path(rec_phys_str).name
+        rec_valid_names = {rec_phys_name, Path(rec_raw_str).name}
+        if rec_proto:
+            rec_valid_names.add(f"{rec_phys_name}::{rec_proto}")
+
+        filtered: List[Dict[str, Any]] = []
+        for row in rows:
+            row_path = row.get("source_file_path") or row.get("file_path")
+            row_name = row.get("source_file_name") or row.get("file_name") or row.get("file")
+            if not row_path and not row_name:
+                filtered.append(row)
+                continue
+
+            if row_path:
+                rp_str = str(row_path).strip()
+                rp_phys, rp_proto = rp_str.split("::", 1) if "::" in rp_str else (rp_str, "")
+                if not rp_proto:
+                    rp_proto = str(row.get("protocol") or "").strip()
+                rp_canon = Path(rp_phys).expanduser().resolve(strict=False)
+                if rp_canon != rec_phys_canon:
+                    continue
+                if rec_proto and rp_proto and rp_proto != rec_proto:
+                    continue
+                filtered.append(row)
+                continue
+
+            rn_str = str(row_name).strip()
+            rn_base, rn_proto = rn_str.split("::", 1) if "::" in rn_str else (rn_str, "")
+            if rn_str in rec_valid_names or Path(rn_base).name == rec_phys_name:
+                if rec_proto and rn_proto and rn_proto != rec_proto:
+                    continue
+                filtered.append(row)
+
+        if (
+            not filtered
+            and not strict
+            and not Path(rec_phys_str).exists()
+            and not any(r.get("source_file_path") or r.get("source_file_name") or r.get("file_path") for r in rows)
+            and len({str(r.get("file_name") or r.get("file") or "") for r in rows}) == 1
+        ):
+            return rows
+        return filtered
+
+    @staticmethod
     def _add_curve_or_dwell_table_to_pm(
         pm: Any,
         raw: Dict[str, Any],
@@ -716,7 +837,7 @@ class NWBExporter:
             (str(k), arr)
             for k, v in raw.items()
             if not str(k).startswith("_")
-            and k != "separated_spike_times"
+            and not str(k).startswith("separated_spike_")
             and (arr := NWBExporter._coerce_nwb_1d_array(v)) is not None
         ]
         if not arrays:
@@ -724,7 +845,7 @@ class NWBExporter:
 
         n_rows = len(arrays[0][1])
         aligned = [(k, a) for k, a in arrays if len(a) == n_rows]
-        base_name = f"{chan_label}_{analysis_label}"
+        base_name = NWBExporter._sanitize_nwb_object_name(f"{chan_label}_{analysis_label}", "curve_table")
         suffix = table_counts.get(base_name, 0)
         table_counts[base_name] = suffix + 1
         tbl_name = f"{base_name}_{suffix}" if suffix else base_name
@@ -744,15 +865,29 @@ class NWBExporter:
         log.debug("NWB ProcessingModule: added curve/dwell table '%s' (%d rows)", tbl_name, n_rows)
 
     @staticmethod
-    def _extract_unit_entries_from_rows(rows: List[Any]) -> List[Tuple[str, str, int, np.ndarray]]:
-        """Extract ``(channel_name, analysis_name, trial_index, sorted_spike_times)`` tuples from *rows*."""
+    def _resolve_channel_for_row(recording: Optional[Recording], chan_label: str) -> Optional[Any]:
+        """Locate the ``Channel`` matching *chan_label* by ID or display name."""
+        if recording is None or not isinstance(getattr(recording, "channels", None), dict) or not recording.channels:
+            return None
+        if chan_label in recording.channels:
+            return recording.channels[chan_label]
+        for ch in recording.channels.values():
+            if getattr(ch, "name", None) == chan_label or str(getattr(ch, "id", "")) == chan_label:
+                return ch
+        return next(iter(recording.channels.values()), None)
+
+    @staticmethod
+    def _extract_unit_entries_from_rows(  # noqa: C901
+        rows: List[Any], recording: Optional[Recording] = None
+    ) -> List[Tuple[str, str, int, np.ndarray]]:
+        """Extract ``(channel_name, analysis_name, trial_index, sorted_session_spike_times)`` tuples from *rows*."""
         unit_entries: List[Tuple[str, str, int, np.ndarray]] = []
         for row_idx, row in enumerate(rows):
             if not isinstance(row, dict):
                 continue
             raw = row.get("_raw_arrays") if isinstance(row.get("_raw_arrays"), dict) else {}
             metrics_d = row.get("metrics") if isinstance(row.get("metrics"), dict) else {}
-            chan_label = str(row.get("channel_name") or row.get("channel") or "ch")
+            chan_label = str(row.get("channel_name") or row.get("channel") or row.get("channel_id") or "ch")
             analysis_label = str(
                 row.get("analysis") or row.get("analysis_type") or row.get("analysis_name") or "spike_detection"
             )
@@ -761,6 +896,17 @@ class NWBExporter:
                 trial_idx = int(raw_trial) if raw_trial is not None else -1
             except (TypeError, ValueError):
                 trial_idx = row_idx
+
+            trial_offset_s = 0.0
+            sweep_dur_s = 0.0
+            if trial_idx >= 0 and recording is not None:
+                ch_obj = NWBExporter._resolve_channel_for_row(recording, chan_label)
+                if ch_obj is not None:
+                    trial_offset_s = NWBExporter._resolve_trial_t_start(ch_obj, trial_idx)
+                    fs_ch = float(getattr(ch_obj, "sampling_rate", 0.0) or 0.0)
+                    n_smp = int(getattr(ch_obj, "num_samples", 0) or 0)
+                    if fs_ch > 0 and n_smp > 0:
+                        sweep_dur_s = n_smp / fs_ch
 
             primary_sp = raw.get("spike_times") if raw.get("spike_times") is not None else metrics_d.get("spike_times")
             for sp_raw, src_label in (
@@ -772,6 +918,8 @@ class NWBExporter:
                 sp_arr = np.asarray(sp_raw, dtype=np.float64).ravel()
                 sp_arr = sp_arr[np.isfinite(sp_arr)]
                 if sp_arr.size > 0:
+                    if trial_offset_s > 0.0 and (sweep_dur_s <= 0.0 or float(np.max(sp_arr)) <= sweep_dur_s + 1e-6):
+                        sp_arr = sp_arr + trial_offset_s
                     unit_entries.append((chan_label, src_label, trial_idx, np.sort(sp_arr)))
         return unit_entries
 
@@ -779,9 +927,10 @@ class NWBExporter:
     def _populate_units_table(
         nwbfile: Any,
         rows: List[Any],
+        recording: Optional[Recording] = None,
     ) -> None:
         """Populate top-level ``nwbfile.units`` whenever *rows* contain detected or separated spike timestamps."""
-        unit_entries = NWBExporter._extract_unit_entries_from_rows(rows)
+        unit_entries = NWBExporter._extract_unit_entries_from_rows(rows, recording=recording)
         if not unit_entries:
             return
 
@@ -885,7 +1034,7 @@ class NWBExporter:
             raise ValueError(f"session_start_time must be a datetime object, got {type(start_time)}.")
 
         # Ensure session_start_time is timezone-aware
-        if start_time.tzinfo is None:
+        if start_time.tzinfo is None or start_time.tzinfo.utcoffset(start_time) is None:
             log.warning("NWB session_start_time is timezone naive. Attempting to localize.")
             try:
                 import tzlocal
@@ -1012,7 +1161,11 @@ class NWBExporter:
 
             # --- Add Channels ---
             num_channels_processed = 0
-            sequential_recording_rows: List[int] = []
+            total_series_written = 0
+            had_nonempty_trial = False
+            icr_rows_by_trial: Dict[int, List[int]] = {}
+            seq_stim_type_detected = "unknown"
+            used_chan_bases: set = set()
             if not recording.channels:
                 log.warning("Recording contains no channels to export.")
 
@@ -1023,13 +1176,21 @@ class NWBExporter:
                 if n_trials <= 0:
                     continue
 
+                raw_base = self._sanitize_nwb_object_name(channel.name or str(chan_id), f"ch_{chan_id}")
+                chan_ts_base = (
+                    f"{raw_base}_{self._sanitize_nwb_object_name(str(chan_id), 'id')}"
+                    if raw_base in used_chan_bases
+                    else raw_base
+                )
+                used_chan_bases.add(chan_ts_base)
+
                 log.debug(f"Processing channel '{channel.name}' (ID: {chan_id})")
                 raw_chan_unit = str(getattr(channel, "units", "unknown") or "unknown").strip()
                 is_optical_channel = raw_chan_unit.lower() in _OPTICAL_EXPORT_UNITS
                 ic_electrode = None
                 if not is_optical_channel:
                     # --- Create/Get IntracellularElectrode ---
-                    electrode_name = f"electrode_{chan_id}"
+                    electrode_name = f"electrode_{self._sanitize_nwb_object_name(str(chan_id), '0')}"
 
                     # Check for specific channel overrides (if any in future) -> currently use defaults from dialog
                     # unless channel object has specific metadata populated
@@ -1084,16 +1245,20 @@ class NWBExporter:
                     )
                     if trial_data is None or trial_data.size == 0:
                         continue
+                    had_nonempty_trial = True
 
-                    ts_name = f"{channel.name}_trial_{trial_idx:03d}"
+                    ts_name = f"{chan_ts_base}_trial_{trial_idx:03d}"
                     ts_desc = f"Raw data for channel '{channel.name}', trial {trial_idx + 1}"
                     channel_rate = getattr(channel, "sampling_rate", recording.sampling_rate)
                     trial_t_start = NWBExporter._resolve_trial_t_start(channel, trial_idx)
 
                     if is_optical_channel:
                         opt_data = NWBExporter._prepare_scaled_float64(trial_data, scale=1.0)
-                        if was_unloaded and trial_idx < len(channel.data_trials):
-                            channel.data_trials[trial_idx] = None
+                        if was_unloaded:
+                            if hasattr(channel, "evict_loaded_trial"):
+                                channel.evict_loaded_trial(trial_idx)
+                            elif trial_idx < len(channel.data_trials):
+                                channel.data_trials[trial_idx] = None
                         try:
                             opt_ts = TimeSeries(
                                 name=ts_name,
@@ -1105,11 +1270,18 @@ class NWBExporter:
                                 conversion=1.0,
                             )
                             nwbfile.add_acquisition(opt_ts)
+                            total_series_written += 1
                         except Exception as e_opt:
                             log.error(f"Failed to add optical/generic series '{ts_name}': {e_opt}")
                         continue
 
-                    units = getattr(channel, "units", "unknown").lower()
+                    units = (
+                        str(getattr(channel, "units", "unknown") or "unknown")
+                        .strip()
+                        .replace("\u00b5", "u")
+                        .replace("\u03bc", "u")
+                        .lower()
+                    )
 
                     # --- SI unit conversion and series class selection ---
                     # NWB best practice: store data directly in SI base units (volts, amperes)
@@ -1130,6 +1302,10 @@ class NWBExporter:
                         scale_si = 1e-6  # uV -> V
                         final_units = "volts"
                         SeriesClass = CurrentClampSeries
+                    elif units in ("nv", "nanovolt", "nanovolts"):
+                        scale_si = 1e-9  # nV -> V
+                        final_units = "volts"
+                        SeriesClass = CurrentClampSeries
                     elif units in ("pa", "picoampere", "picoamperes"):
                         scale_si = 1e-12  # pA -> A
                         final_units = "amperes"
@@ -1142,7 +1318,11 @@ class NWBExporter:
                         scale_si = 1e-6  # uA -> A
                         final_units = "amperes"
                         SeriesClass = VoltageClampSeries
-                    elif units in ("a", "ampere", "amperes"):
+                    elif units in ("ma", "milliampere", "milliamperes"):
+                        scale_si = 1e-3  # mA -> A
+                        final_units = "amperes"
+                        SeriesClass = VoltageClampSeries
+                    elif units in ("a", "amp", "amps", "ampere", "amperes"):
                         final_units = "amperes"
                         SeriesClass = VoltageClampSeries
                     else:
@@ -1155,8 +1335,11 @@ class NWBExporter:
 
                     export_data = NWBExporter._prepare_scaled_float64(trial_data, scale=scale_si)
                     n_export_samples = int(export_data.size)
-                    if was_unloaded and trial_idx < len(channel.data_trials):
-                        channel.data_trials[trial_idx] = None
+                    if was_unloaded:
+                        if hasattr(channel, "evict_loaded_trial"):
+                            channel.evict_loaded_trial(trial_idx)
+                        elif trial_idx < len(channel.data_trials):
+                            channel.data_trials[trial_idx] = None
 
                     # --- Stimulus Series (3-step fallback) ---
                     stim_series, stim_note = NWBExporter._resolve_stimulus_series(
@@ -1167,6 +1350,7 @@ class NWBExporter:
                         float(channel_rate) if channel_rate else 1000.0,
                         n_export_samples,
                         nwbfile,
+                        stim_base_override=chan_ts_base,
                     )
                     if stim_note:
                         ts_desc = ts_desc + " " + stim_note
@@ -1186,11 +1370,15 @@ class NWBExporter:
                         )
                         time_series = SeriesClass(**series_kwargs)
                         nwbfile.add_acquisition(time_series)
+                        total_series_written += 1
+
+                        if seq_stim_type_detected == "unknown":
+                            if SeriesClass is CurrentClampSeries:
+                                seq_stim_type_detected = "current_clamp"
+                            elif SeriesClass is VoltageClampSeries:
+                                seq_stim_type_detected = "voltage_clamp"
 
                         # --- Relational linking via IntracellularRecordingsTable ---
-                        # Links each acquired series to its electrode in the NWB
-                        # icephys table.  stimulus=None documents that the command
-                        # waveform was not captured (valid per NWB:N 2.0 spec).
                         try:
                             _icr_kwargs: Dict[str, Any] = dict(
                                 electrode=ic_electrode,
@@ -1204,29 +1392,7 @@ class NWBExporter:
                                 _icr_kwargs["stimulus_start_index"] = 0
                                 _icr_kwargs["stimulus_index_count"] = int(len(raw_stim_arr))
                             icr_row = nwbfile.add_intracellular_recording(**_icr_kwargs)
-
-                            # --- NWB 2.x Sweep Grouping ---
-                            # Group each (electrode, trial) as a simultaneous recording
-                            # then all trials of the same trial_idx across channels
-                            # as a sequential recording for FAIR sweep linkage.
-                            try:
-                                sim_row = nwbfile.add_icephys_simultaneous_recording(recordings=[icr_row])
-                                seq_row = nwbfile.add_icephys_sequential_recording(
-                                    simultaneous_recordings=[sim_row],
-                                    stimulus_type=(
-                                        "current_clamp"
-                                        if SeriesClass is CurrentClampSeries
-                                        else ("voltage_clamp" if SeriesClass is VoltageClampSeries else "unknown")
-                                    ),
-                                )
-                                sequential_recording_rows.append(int(seq_row))
-                            except Exception as e_grp:
-                                log.debug(
-                                    "Sweep grouping failed for '%s' trial %d: %s",
-                                    ts_name,
-                                    trial_idx,
-                                    e_grp,
-                                )
+                            icr_rows_by_trial.setdefault(int(trial_idx), []).append(int(icr_row))
                         except Exception as e_icr:
                             log.debug(
                                 "Could not add intracellular_recording entry for '%s': %s",
@@ -1239,25 +1405,38 @@ class NWBExporter:
 
                 num_channels_processed += 1
 
-            if sequential_recording_rows:
+            # --- NWB 2.x Sweep Grouping: Simultaneous channels per trial -> Sequential sweep table ---
+            if icr_rows_by_trial:
                 try:
-                    rep_row = nwbfile.add_icephys_repetition(sequential_recordings=sequential_recording_rows)
+                    sim_rows: List[int] = []
+                    for tr_key in sorted(icr_rows_by_trial.keys()):
+                        sim_r = nwbfile.add_icephys_simultaneous_recording(recordings=icr_rows_by_trial[tr_key])
+                        sim_rows.append(int(sim_r))
+                    seq_row = nwbfile.add_icephys_sequential_recording(
+                        simultaneous_recordings=sim_rows,
+                        stimulus_type=seq_stim_type_detected,
+                    )
+                    rep_row = nwbfile.add_icephys_repetition(sequential_recordings=[int(seq_row)])
                     nwbfile.add_icephys_experimental_condition(repetitions=[int(rep_row)])
                 except Exception as e_rep:
-                    log.debug("NWB icephys repetition/condition grouping skipped: %s", e_rep)
+                    log.debug("NWB icephys simultaneous/sequential/repetition grouping skipped: %s", e_rep)
 
+            if had_nonempty_trial and total_series_written == 0:
+                raise ExportError("All recording channels failed to export into NWB acquisition series.")
             if num_channels_processed == 0:
                 log.warning("No valid channels exported.")
 
             # --- Top-Level Units Table & Analysis Embedding (ProcessingModule) ---
-            # Ingest pre-computed ``_raw_arrays`` from batch-engine results.
-            # No analysis is re-run; spike timestamps populate ``nwbfile.units``
-            # while discrete-event and scalar tables are written to ``/processing/analysis``.
-            if analysis_results is not None:
-                _rows_for_units = analysis_results if isinstance(analysis_results, list) else [analysis_results]
-                NWBExporter._populate_units_table(nwbfile, _rows_for_units)
-            if analysis_results is not None and HDMF_AVAILABLE:
-                rows = analysis_results if isinstance(analysis_results, list) else [analysis_results]
+            # Filter analysis rows to this source recording to prevent cross-cell contamination.
+            filtered_analysis_rows: List[Dict[str, Any]] = (
+                NWBExporter._filter_analysis_rows_for_recording(recording, analysis_results, strict=False)
+                if analysis_results is not None
+                else []
+            )
+            if filtered_analysis_rows:
+                NWBExporter._populate_units_table(nwbfile, filtered_analysis_rows, recording=recording)
+            if filtered_analysis_rows and HDMF_AVAILABLE:
+                rows = filtered_analysis_rows
                 try:
                     pm = nwbfile.create_processing_module(
                         name="analysis",
@@ -1270,12 +1449,14 @@ class NWBExporter:
                             raw = row["metrics"].get("_raw_arrays")
                         if not isinstance(raw, dict):
                             continue
-                        chan_label = row.get("channel_name") or row.get("channel") or "ch"
+                        chan_label = row.get("channel_name") or row.get("channel") or row.get("channel_id") or "ch"
                         analysis_label = (
                             row.get("analysis") or row.get("analysis_type") or row.get("analysis_name") or "events"
                         )
+                        safe_chan_lbl = NWBExporter._sanitize_nwb_object_name(str(chan_label), "ch")
+                        safe_ana_lbl = NWBExporter._sanitize_nwb_object_name(str(analysis_label), "events")
                         NWBExporter._add_separated_spike_table_to_pm(
-                            pm, raw, str(chan_label), str(analysis_label), _table_counts
+                            pm, raw, safe_chan_lbl, safe_ana_lbl, _table_counts
                         )
                         event_times = (
                             raw.get("peak_times")
@@ -1291,10 +1472,10 @@ class NWBExporter:
                             event_amplitudes = raw.get("spike_amplitudes")
                         if event_times is None:
                             NWBExporter._add_curve_or_dwell_table_to_pm(
-                                pm, raw, str(chan_label), str(analysis_label), _table_counts
+                                pm, raw, safe_chan_lbl, safe_ana_lbl, _table_counts
                             )
                             continue
-                        base_name = f"{chan_label}_{analysis_label}"
+                        base_name = f"{safe_chan_lbl}_{safe_ana_lbl}"
                         suffix = _table_counts.get(base_name, 0)
                         _table_counts[base_name] = suffix + 1
                         tbl_name = f"{base_name}_{suffix}" if suffix else base_name
@@ -1368,8 +1549,8 @@ class NWBExporter:
                         for col_n, raw_col, col_desc in extra_nwb_specs:
                             if raw_col is None:
                                 continue
-                            c_arr = np.asarray(raw_col, dtype=np.float64)
-                            if c_arr.ndim == 1 and len(c_arr) == n_ev_rows:
+                            c_arr = NWBExporter._coerce_nwb_1d_array(raw_col)
+                            if c_arr is not None and len(c_arr) == n_ev_rows:
                                 dt.add_column(name=col_n, description=col_desc)
                                 valid_extra_cols.append((col_n, c_arr))
                         for r_idx in range(n_ev_rows):
@@ -1448,7 +1629,9 @@ class NWBExporter:
                         parameters = VectorData(
                             name="parameters",
                             description="JSON-encoded parameters for the operation",
-                            data=[str(step.get("parameters", {})) for step in history],
+                            data=[
+                                json.dumps(step.get("parameters", {}), sort_keys=True, default=str) for step in history
+                            ],
                         )
 
                         preproc_table = DynamicTable(

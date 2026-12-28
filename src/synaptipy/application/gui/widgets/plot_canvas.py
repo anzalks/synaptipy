@@ -8,7 +8,7 @@ Wraps PyQtGraph's GraphicsLayoutWidget with standard Synaptipy configuration.
 import logging
 import os
 import sys
-from typing import Dict, Optional
+from typing import Any, Dict, Optional
 
 import pyqtgraph as pg
 from PySide6 import QtCore
@@ -52,7 +52,7 @@ class SynaptipyPlotCanvas(QtCore.QObject):
             return next(iter(self.plot_items.values()))
         return None
 
-    def add_plot(self, plot_id: str, row: int = None, col: int = None, **kwargs) -> pg.PlotItem:
+    def add_plot(self, plot_id: str, row: int = None, col: int = None, **kwargs) -> pg.PlotItem:  # noqa: C901
         """
         Add a plot item to the layout.
 
@@ -128,6 +128,12 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         self.plot_items[plot_id] = plot_item
         if self._main_plot_id is None:
             self._main_plot_id = plot_id
+        if (
+            getattr(self, "_x_scrollbar", None) is not None
+            and getattr(self, "_connected_vb", None) is None
+            and (getattr(self, "_scrollbar_plot_id", None) in (None, plot_id) or plot_id == self._main_plot_id)
+        ):
+            self._bind_scrollbar_viewbox(plot_item.getViewBox())
 
         return plot_item
 
@@ -455,7 +461,9 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         if not self.plot_items and not has_ci_items:
             return
 
-        # Step 1: Break axis links between plots.
+        # Step 1: Disconnect any scrollbar ViewBox bindings before closing plots.
+        self._unbind_scrollbar_viewbox()
+        # Step 1b: Break axis links between plots.
         self._unlink_all_plots()
         # Step 2: Disconnect ctrl/ViewBox signals and call PlotItem.close() while scene is live.
         self._close_all_plots()
@@ -504,6 +512,32 @@ class SynaptipyPlotCanvas(QtCore.QObject):
     # ------------------------------------------------------------------
     # Scrollbar synchronisation (Phase 3 delegation)
     # ------------------------------------------------------------------
+
+    def _unbind_scrollbar_viewbox(self) -> None:
+        """Disconnect scrollbar listeners from the current ViewBox prior to plot swap."""
+        vb = getattr(self, "_connected_vb", None)
+        self._connected_vb = None
+        if vb is None:
+            return
+        for sig_name, slot in (
+            ("sigXRangeChanged", self._on_viewbox_x_range_changed),
+            ("sigYRangeChanged", self._on_viewbox_y_range_changed),
+        ):
+            try:
+                getattr(vb, sig_name).disconnect(slot)
+            except (TypeError, RuntimeError, AttributeError):
+                pass
+
+    def _bind_scrollbar_viewbox(self, vb: Any) -> None:
+        """Connect scrollbar listeners to *vb*."""
+        self._unbind_scrollbar_viewbox()
+        if vb is not None:
+            try:
+                vb.sigXRangeChanged.connect(self._on_viewbox_x_range_changed)
+                vb.sigYRangeChanged.connect(self._on_viewbox_y_range_changed)
+                self._connected_vb = vb
+            except (TypeError, RuntimeError, AttributeError):
+                self._connected_vb = None
 
     def setup_scrollbars(self, layout, plot_id: Optional[str] = None):
         """Create X and Y scrollbars and wire them to the ViewBox of *plot_id*.
@@ -565,9 +599,8 @@ class SynaptipyPlotCanvas(QtCore.QObject):
         self._y_scrollbar.valueChanged.connect(self._on_y_scrollbar_changed)
 
         # Connect ViewBox range signals
-        if vb:
-            vb.sigXRangeChanged.connect(self._on_viewbox_x_range_changed)
-            vb.sigYRangeChanged.connect(self._on_viewbox_y_range_changed)
+        self._scrollbar_plot_id = plot_id
+        self._bind_scrollbar_viewbox(vb)
 
     def set_data_ranges(
         self,

@@ -5,6 +5,7 @@ This file is part of Synaptipy, licensed under the GNU Affero General Public Lic
 See the LICENSE file in the root of the repository for full license details.
 """
 
+import atexit
 import threading
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
@@ -55,6 +56,17 @@ class _LazyWorkspaceProvider:
         """Return True once the underlying HeadlessWorkspace instance exists."""
         return self._workspace is not None
 
+    def close(self) -> None:
+        """Close the lazily instantiated HeadlessWorkspace if it was created."""
+        with self._lock:
+            ws = self._workspace
+            self._workspace = None
+        if ws is not None and hasattr(ws, "close_all"):
+            try:
+                ws.close_all()
+            except Exception:
+                pass
+
     def __call__(self) -> Any:
         """Return the active HeadlessWorkspace, instantiating it lazily on first use."""
         if self._workspace is not None:
@@ -69,6 +81,7 @@ class _LazyWorkspaceProvider:
                     max_ram_gb=self._max_ram_gb,
                     require_explicit_plugin_trust=True,
                 )
+                atexit.register(self.close)
             return self._workspace
 
 

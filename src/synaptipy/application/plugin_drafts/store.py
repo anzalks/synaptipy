@@ -39,7 +39,14 @@ def _atomic_write(path: Path, contents: bytes, *, replace: bool = True) -> None:
             if replace:
                 temporary.replace(path)
             else:
-                os.link(temporary, path)
+                try:
+                    os.link(temporary, path)
+                except FileExistsError:
+                    raise
+                except (AttributeError, NotImplementedError, OSError):
+                    if path.exists():
+                        raise FileExistsError(path)
+                    temporary.replace(path)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -124,6 +131,7 @@ def install_review(review: dict) -> Path:
     from synaptipy.application.plugin_manager import PLUGIN_DIR, PluginManager
     from synaptipy.core.analysis.registry import AnalysisRegistry
 
+    PluginManager._ensure_core_registry_snapshot()
     current = read_review(review["draft_id"])
     if current != review or not (current["validation"] or {}).get("passed"):
         raise ValueError("This revision needs a current passing validation report.")

@@ -11,10 +11,12 @@ from typing import Optional
 
 from synaptipy import __version__
 from synaptipy.application.headless.execution import list_executable_analyses
+from synaptipy.application.headless.loader import physical_path
 from synaptipy.application.headless.settings import read_headless_settings, recommended_low_end_limits
 from synaptipy.application.plugin_manager import PluginManager
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
-from synaptipy.infrastructure.exporters.csv_exporter import sanitize_dataframe_for_csv
+from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter, sanitize_dataframe_for_csv
 
 
 def _load_pipeline(path: Path) -> list:
@@ -72,7 +74,7 @@ def _write_provenance(
     path.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
 
 
-def _run_batch(args: argparse.Namespace) -> int:
+def _run_batch(args: argparse.Namespace) -> int:  # noqa: C901
     try:
         pipeline = _load_pipeline(args.pipeline)
     except (OSError, json.JSONDecodeError, ValueError) as exc:
@@ -80,10 +82,15 @@ def _run_batch(args: argparse.Namespace) -> int:
         return 2
 
     files = [Path(p) for p in args.files]
-    missing = [path for path in files if not path.exists()]
+    missing = [path for path in files if not physical_path(path).exists()]
     if missing:
         for path in missing:
             print(f"Input file not found: {path}", file=sys.stderr)
+        return 2
+    non_files = [path for path in files if not physical_path(path).is_file()]
+    if non_files:
+        for path in non_files:
+            print(f"Input path is not a file: {path}", file=sys.stderr)
         return 2
 
     resolved_max_ram_gb = _resolve_max_ram_gb(getattr(args, "max_ram_gb", None))
@@ -113,20 +120,41 @@ def _run_batch(args: argparse.Namespace) -> int:
             else:
                 os.environ["SYNAPTIPY_ALLOW_UNSAFE_PICKLE"] = prev_pickle_env
 
+    raw_records = df.to_dict(orient="records") if not df.empty else []
     private_cols = [col for col in df.columns if str(col).startswith("_")]
     export_df = df.drop(columns=private_cols) if private_cols else df
     export_df = sanitize_dataframe_for_csv(export_df)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     export_df.to_csv(args.output, index=False)
+    if raw_records:
+        csv_exp = CSVExporter()
+        csv_exp.export_events(raw_records, args.output)
+        csv_exp.export_curves(raw_records, args.output)
     _write_provenance(args.output, args, pipeline, max_ram_gb=resolved_max_ram_gb)
+
+    if export_df.empty:
+        print(f"Batch run produced 0 result rows (wrote empty output to {args.output}).", file=sys.stderr)
+        return 1
+    if "error" in export_df.columns:
+        err_col = export_df["error"]
+        non_empty_errs = err_col.notna() & (err_col.astype(str).str.strip() != "")
+        if bool(non_empty_errs.all()):
+            print(f"All {len(export_df)} batch result row(s) failed (see {args.output}).", file=sys.stderr)
+            return 1
+
     print(f"Wrote {len(export_df)} rows to {args.output}")
     return 0
 
 
 def _list_analyses() -> int:
+    seen: set[str] = set()
     for entry in list_executable_analyses():
+        seen.add(entry["name"])
         print(entry["name"])
+    for prep_name in sorted(AnalysisRegistry.list_preprocessing()):
+        if prep_name not in seen:
+            print(prep_name)
     return 0
 
 
@@ -182,6 +210,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser.add_argument(
         "--trust-user-plugins",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Load unacknowledged user plugins from ~/.synaptipy/plugins/ without prior GUI approval.",
     )
     run_parser.add_argument(
@@ -195,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     list_parser.add_argument(
         "--trust-user-plugins",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Include unacknowledged user plugins from ~/.synaptipy/plugins/ without prior GUI approval.",
     )
     list_parser.set_defaults(func=lambda _args: _list_analyses())

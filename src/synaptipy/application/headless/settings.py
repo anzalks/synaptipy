@@ -224,7 +224,18 @@ def is_pickle_format_allowed(override: Optional[bool] = None, settings_path: Opt
     env_flag = os.environ.get("SYNAPTIPY_ALLOW_UNSAFE_PICKLE")
     if env_flag is not None and env_flag.strip() != "":
         return _coerce_bool_flag(env_flag, default=False)
-    if "PySide6.QtCore" in sys.modules:
+    has_explicit_headless_path = (
+        settings_path is not None
+        or bool(os.environ.get("SYNAPTIPY_HEADLESS_SETTINGS"))
+        or HEADLESS_SETTINGS_FILE != _INITIAL_HEADLESS_SETTINGS_FILE
+    )
+    data = read_headless_settings(settings_path)
+    if "allow_unsafe_pickle_files" in data:
+        return _coerce_bool_flag(data.get("allow_unsafe_pickle_files"), default=False)
+    sec = data.get("security")
+    if isinstance(sec, dict) and "allow_unsafe_pickle_files" in sec:
+        return _coerce_bool_flag(sec.get("allow_unsafe_pickle_files"), default=False)
+    if not has_explicit_headless_path and "PySide6.QtCore" in sys.modules:
         try:
             from PySide6.QtCore import QSettings
 
@@ -235,12 +246,6 @@ def is_pickle_format_allowed(override: Optional[bool] = None, settings_path: Opt
                 return _coerce_bool_flag(qs.value("allow_unsafe_pickle_files", False), default=False)
         except (ImportError, RuntimeError, TypeError, ValueError):
             pass
-    data = read_headless_settings(settings_path)
-    if "allow_unsafe_pickle_files" in data:
-        return _coerce_bool_flag(data.get("allow_unsafe_pickle_files"), default=False)
-    sec = data.get("security")
-    if isinstance(sec, dict) and "allow_unsafe_pickle_files" in sec:
-        return _coerce_bool_flag(sec.get("allow_unsafe_pickle_files"), default=False)
     return False
 
 

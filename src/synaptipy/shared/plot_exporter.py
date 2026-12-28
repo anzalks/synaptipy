@@ -8,6 +8,7 @@ Matplotlib (for vector quality) or PyQtGraph (for raster WYSIWYG).
 
 import json
 import logging
+import re as _re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -23,33 +24,102 @@ from synaptipy.shared.plot_customization import get_average_pen, get_force_opaqu
 
 log = logging.getLogger(__name__)
 
+_SVG_TOKEN_RE = _re.compile(r"[MmLlHhVvCcQqSsTtZz]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
-def _strip_svg_closepath_tokens(node: Any) -> List[Tuple[Any, Set[int]]]:
-    """Strip standalone ``Z``/``z`` tokens from ``<path d="...">`` before pyqtgraph coordinate scaling.
 
-    Qt 6.11 ``QSvgGenerator`` appends ``Z`` closepath commands to closed rectangle
-    and polygon paths (e.g. ``M0,0 L600,0 L600,400 L0,400 Z``), whereas
-    ``pyqtgraph.exporters.SVGExporter.correctCoordinates`` assumes every
-    space-delimited token in ``d`` contains an ``x,y`` pair.
+def _strip_svg_closepath_tokens(node: Any) -> List[Tuple[Any, Set[int]]]:  # noqa: C901
+    """Normalize ``<path d="...">`` tokens into ``[Cmd]x,y`` and record ``Z``/``z`` boundaries.
+
+    ``pyqtgraph.exporters.SVGExporter.correctCoordinates`` splits ``d`` on single
+    spaces and requires every token to have the form ``[CmdLetter]x,y`` with no
+    standalone command letters and no ``Z``/``z`` closepath tokens (neither
+    standalone ``Z`` nor attached ``400Z``).
     """
     recorded: List[Tuple[Any, Set[int]]] = []
     if not hasattr(node, "getElementsByTagName"):
         return recorded
+
+    arity_map = {"M": 2, "L": 2, "T": 2, "H": 1, "V": 1, "S": 4, "Q": 4, "C": 6}
     for path_el in node.getElementsByTagName("path"):
         raw_d = path_el.getAttribute("d").strip()
         if not raw_d:
             continue
+        lex_tokens = _SVG_TOKEN_RE.findall(raw_d)
+        if not lex_tokens:
+            continue
+
         coord_tokens: List[str] = []
         close_after: Set[int] = set()
-        for tok in raw_d.split():
-            if tok in ("Z", "z"):
-                if coord_tokens:
-                    close_after.add(len(coord_tokens) - 1)
-            elif "," in tok:
-                coord_tokens.append(tok)
-        if close_after or len(coord_tokens) != len(raw_d.split(" ")):
-            path_el.setAttribute("d", " ".join(coord_tokens))
-            recorded.append((path_el, close_after))
+        cur_x, cur_y = 0.0, 0.0
+        sub_x, sub_y = 0.0, 0.0
+        cmd = "M"
+        idx = 0
+        parse_ok = True
+        while idx < len(lex_tokens):
+            tok = lex_tokens[idx]
+            if len(tok) == 1 and tok.isalpha():
+                cmd = tok
+                idx += 1
+                if cmd in ("Z", "z"):
+                    if coord_tokens:
+                        close_after.add(len(coord_tokens) - 1)
+                    cur_x, cur_y = sub_x, sub_y
+                continue
+
+            up = cmd.upper()
+            is_rel = cmd.islower()
+            need = arity_map.get(up, 0)
+            if need == 0 or idx + need > len(lex_tokens):
+                parse_ok = False
+                break
+            try:
+                nums = [float(lex_tokens[idx + k]) for k in range(need)]
+            except ValueError:
+                parse_ok = False
+                break
+            idx += need
+
+            if up in ("M", "L", "T"):
+                nx = (cur_x + nums[0]) if is_rel else nums[0]
+                ny = (cur_y + nums[1]) if is_rel else nums[1]
+                coord_tokens.append(f"{up}{nx},{ny}")
+                cur_x, cur_y = nx, ny
+                if up == "M":
+                    sub_x, sub_y = nx, ny
+                    cmd = "l" if is_rel else "L"
+            elif up == "H":
+                nx = (cur_x + nums[0]) if is_rel else nums[0]
+                coord_tokens.append(f"L{nx},{cur_y}")
+                cur_x = nx
+            elif up == "V":
+                ny = (cur_y + nums[0]) if is_rel else nums[0]
+                coord_tokens.append(f"L{cur_x},{ny}")
+                cur_y = ny
+            elif up in ("S", "Q"):
+                x1 = (cur_x + nums[0]) if is_rel else nums[0]
+                y1 = (cur_y + nums[1]) if is_rel else nums[1]
+                nx = (cur_x + nums[2]) if is_rel else nums[2]
+                ny = (cur_y + nums[3]) if is_rel else nums[3]
+                coord_tokens.append(f"{up}{x1},{y1}")
+                coord_tokens.append(f"{nx},{ny}")
+                cur_x, cur_y = nx, ny
+            elif up == "C":
+                x1 = (cur_x + nums[0]) if is_rel else nums[0]
+                y1 = (cur_y + nums[1]) if is_rel else nums[1]
+                x2 = (cur_x + nums[2]) if is_rel else nums[2]
+                y2 = (cur_y + nums[3]) if is_rel else nums[3]
+                nx = (cur_x + nums[4]) if is_rel else nums[4]
+                ny = (cur_y + nums[5]) if is_rel else nums[5]
+                coord_tokens.append(f"C{x1},{y1}")
+                coord_tokens.append(f"{x2},{y2}")
+                coord_tokens.append(f"{nx},{ny}")
+                cur_x, cur_y = nx, ny
+
+        if parse_ok and coord_tokens:
+            new_d = " ".join(coord_tokens)
+            if close_after or new_d != raw_d:
+                path_el.setAttribute("d", new_d)
+                recorded.append((path_el, close_after))
     return recorded
 
 
@@ -347,7 +417,9 @@ class PlotExporter:
 
                 # Scale for DPI (Screen DPI is usually ~96)
                 scale_factor = max(0.5, float(dpi or 300) / 96.0)
-                exporter.parameters()["width"] = max(64, int(float(target_item.width()) * scale_factor))
+                raw_w = float(target_item.width()) if hasattr(target_item, "width") else 0.0
+                base_w = raw_w if raw_w > 0 else 800.0
+                exporter.parameters()["width"] = max(64, int(base_w * scale_factor))
 
                 exporter.export(filename)
                 log.info(f"Exported raster plot to {filename}")
@@ -390,19 +462,14 @@ class PlotExporter:
         """
         import matplotlib
 
-        # Use the non-interactive Agg backend for off-screen rendering before importing pyplot.
-        # This avoids "matplotlib not found" errors or QtAgg initialization when PySide6 is loaded
-        # in a headless / embedded context.
-        matplotlib.use("Agg")
+        if "matplotlib.pyplot" not in sys.modules:
+            try:
+                matplotlib.use("Agg")
+            except Exception:
+                pass
         import matplotlib.pyplot as plt
 
-        # Embed TrueType fonts, rather than Type 3 glyph outlines, so labels
-        # remain editable text in Illustrator, Affinity Designer, and Inkscape.
-        # This applies only to the vector PDF route; SVG uses PyQtGraph's native
-        # SVG exporter, which emits ``<text>`` elements directly.
-        if fmt == "pdf":
-            matplotlib.rcParams["pdf.fonttype"] = 42
-            matplotlib.rcParams["ps.fonttype"] = 42
+        rc_overrides = {"pdf.fonttype": 42, "ps.fonttype": 42} if fmt == "pdf" else {}
 
         # 1. Setup Figure - accept ExplorerPlotCanvas wrapper, PlotWidget, PlotItem, or GraphicsLayoutWidget
         plots_to_export = []
@@ -615,7 +682,10 @@ class PlotExporter:
                             x1, y1 = curves[0].getData()
                             x2, y2 = curves[1].getData()
                             if x1 is not None and y1 is not None and y2 is not None and len(x1) == len(y1) == len(y2):
-                                fc, fa = brush_to_mpl(getattr(item, "brush", None))
+                                raw_brush = getattr(item, "brush", None)
+                                if callable(raw_brush):
+                                    raw_brush = raw_brush()
+                                fc, fa = brush_to_mpl(raw_brush)
                                 ax.fill_between(x1, y1, y2, color=fc, alpha=fa, zorder=3, rasterized=use_rasterized)
 
                     elif isinstance(item, pg.PlotCurveItem):
@@ -662,8 +732,14 @@ class PlotExporter:
 
                     elif isinstance(item, pg.LinearRegionItem):
                         r0, r1 = item.getRegion()
-                        rc, ra = brush_to_mpl(getattr(item, "brush", None))
-                        ax.axvspan(r0, r1, color=rc, alpha=ra, zorder=1)
+                        raw_brush = getattr(item, "brush", None)
+                        if callable(raw_brush):
+                            raw_brush = raw_brush()
+                        rc, ra = brush_to_mpl(raw_brush)
+                        if getattr(item, "orientation", "vertical") == "horizontal":
+                            ax.axhspan(r0, r1, color=rc, alpha=ra, zorder=1)
+                        else:
+                            ax.axvspan(r0, r1, color=rc, alpha=ra, zorder=1)
 
                     elif isinstance(item, pg.TextItem):
                         txt = item.toPlainText().strip()
@@ -726,13 +802,14 @@ class PlotExporter:
 
         plt.tight_layout()
 
-        fig.savefig(
-            filename,
-            format=fmt,
-            dpi=export_dpi,
-            facecolor="white",
-            transparent=False,
-        )
+        with matplotlib.rc_context(rc_overrides):
+            fig.savefig(
+                filename,
+                format=fmt,
+                dpi=export_dpi,
+                facecolor="white",
+                transparent=False,
+            )
         plt.close(fig)
         log.info(f"Exported vector plot to {filename} (hybrid rendering, dpi={export_dpi})")
         return True

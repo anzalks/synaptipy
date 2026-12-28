@@ -37,24 +37,28 @@ from synaptipy.shared.logging_config import ensure_stdio_streams_support_fileno,
 ensure_stdio_streams_support_fileno()
 multiprocessing.freeze_support()
 
-if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
-    len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server", "synaptipy-mcp")
-):
-    if len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server", "synaptipy-mcp"):
-        del sys.argv[1]
-    from synaptipy.application.plugin_drafts.server import main as _run_mcp_server
 
-    _run_mcp_server()
-    raise SystemExit(0)
+def _dispatch_alternate_cli_modes() -> None:
+    """Dispatch frozen/CLI sub-modes (--mcp, --batch) only when invoked as an entry point."""
+    if Path(sys.argv[0]).stem.lower().startswith("synaptipy-mcp") or (
+        len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server", "synaptipy-mcp")
+    ):
+        if len(sys.argv) > 1 and sys.argv[1] in ("--mcp", "--mcp-server", "synaptipy-mcp"):
+            del sys.argv[1]
+        from synaptipy.application.plugin_drafts.server import main as _run_mcp_server
 
-if Path(sys.argv[0]).stem.lower().startswith("synaptipy-batch") or (
-    len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli", "synaptipy-batch")
-):
-    if len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli", "synaptipy-batch"):
-        del sys.argv[1]
-    from synaptipy.application.cli.main import main as _run_batch_cli
+        _run_mcp_server()
+        raise SystemExit(0)
 
-    raise SystemExit(_run_batch_cli())
+    if Path(sys.argv[0]).stem.lower().startswith("synaptipy-batch") or (
+        len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli", "synaptipy-batch")
+    ):
+        if len(sys.argv) > 1 and sys.argv[1] in ("--batch", "--batch-cli", "synaptipy-batch"):
+            del sys.argv[1]
+        from synaptipy.application.cli.main import main as _run_batch_cli
+
+        raise SystemExit(_run_batch_cli())
+
 
 from PySide6 import QtCore, QtGui, QtWidgets  # noqa: E402
 
@@ -80,7 +84,7 @@ _KNOWN_BOOL_FLAGS = frozenset({"--dev", "--verbose", "-v", "--smoke-test", "--ve
 
 
 def _extract_positional_file(cleaned_argv: Sequence[str]) -> Optional[str]:
-    """Return an OS-supplied file path from ``cleaned_argv``, ignoring ``-flag value`` pairs."""
+    """Return an OS- or CLI-supplied positional path from ``cleaned_argv``, ignoring ``-flag value`` pairs."""
     skip_next = False
     for token in cleaned_argv:
         if skip_next:
@@ -94,7 +98,7 @@ def _extract_positional_file(cleaned_argv: Sequence[str]) -> Optional[str]:
             # consume the next non-option token as their value.
             skip_next = True
             continue
-        if Path(token).is_file():
+        if token:
             return token
     return None
 
@@ -317,7 +321,8 @@ def _install_excepthook(headless: bool = False) -> None:
         log.critical("Unhandled exception:\n%s", tb_str)
 
         app = QtWidgets.QApplication.instance()
-        if headless:
+        is_offscreen = headless or os.environ.get("QT_QPA_PLATFORM", "").strip().lower() in ("offscreen", "minimal")
+        if is_offscreen:
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             if app is not None:
                 app.exit(1)
@@ -532,11 +537,18 @@ def _handle_cli_file_arg(raw_file: Optional[str], startup_manager) -> None:
     """Validate and schedule opening of ``--file`` or positional CLI file path."""
     if not raw_file:
         return
-    initial_file = Path(raw_file).resolve()
-    if not initial_file.exists():
-        log.error("File not found: %s", initial_file)
-        sys.stderr.write(f"Error: File not found: {initial_file}\n")
+    raw_str = str(raw_file)
+    phys_str, sep, proto = raw_str.partition("::")
+    phys_file = Path(phys_str).resolve()
+    if not phys_file.exists():
+        log.error("File not found: %s", phys_file)
+        sys.stderr.write(f"Error: File not found: {phys_file}\n")
         sys.exit(1)
+    if not phys_file.is_file():
+        log.error("Not a regular file: %s", phys_file)
+        sys.stderr.write(f"Error: Not a regular file: {phys_file}\n")
+        sys.exit(1)
+    initial_file = Path(f"{phys_file}::{proto}") if sep else phys_file
     _schedule_initial_file_open(startup_manager, initial_file)
 
 
@@ -587,6 +599,7 @@ def run_gui():
         int: The application exit code
     """
     multiprocessing.freeze_support()
+    _dispatch_alternate_cli_modes()
     _configure_frozen_environment()
     args = parse_arguments()
 

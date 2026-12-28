@@ -4296,27 +4296,16 @@ def characterize_detected_events(  # noqa: C901
 # ---------------------------------------------------------------------------
 
 
-def _fit_p1_decay_residual(
+def _fit_p1_decay_residual(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
     peak1_idx: int,
     s2_t: float,
     global_baseline: float,
     sample_rate: float,
+    eval_t: Optional[float] = None,
 ) -> Tuple[float, float]:
-    """Fit P1 decay tail; attempt bi-exponential first, fall back to mono-exp.
-
-    A bi-exponential model captures both fast and slow decay components
-    (e.g., AMPA fast-deactivation + NMDA slow-deactivation) and yields a
-    more accurate residual estimate at P2 onset when two components are
-    present.  If bi-exp optimisation fails to converge, the function falls
-    back gracefully to a mono-exponential fit.
-
-    Returns:
-        Tuple of (residual_at_p2, tau_dominant_ms) where ``tau_dominant_ms``
-        is the amplitude-weighted mean time constant for the bi-exp case or
-        the single tau for the mono-exp case.
-    """
+    """Fit P1 decay tail (bi-exp, mono-exp fallback) and predict residual at P2 peak (*eval_t*, fallback *s2_t*)."""
     nan = float("nan")
     # Guard against negative max_decay_samples when stim2 is very close to peak1
     time_to_s2_samples = int((s2_t - time[peak1_idx]) * sample_rate) - 1
@@ -4328,7 +4317,8 @@ def _fit_p1_decay_residual(
 
     t_decay = time[peak1_idx:decay_end_idx] - time[peak1_idx]
     i_decay = data[peak1_idx:decay_end_idx] - global_baseline
-    t_at_s2 = s2_t - time[peak1_idx]
+    target_t = float(eval_t) if (eval_t is not None and np.isfinite(eval_t) and eval_t >= s2_t) else float(s2_t)
+    t_at_eval = max(0.0, target_t - float(time[peak1_idx]))
 
     A0 = float(i_decay[0]) if i_decay.size > 0 else 1.0
     tau_guess = float(t_decay[-1] / 3.0) if t_decay[-1] > 0 else 0.01
@@ -4343,10 +4333,17 @@ def _fit_p1_decay_residual(
         tau_fast_guess = tau_guess * 0.2
         tau_slow_guess = tau_guess
         p0_bi = [A0 * 0.6, tau_fast_guess, A0 * 0.4, tau_slow_guess]
-        bounds_bi = (
-            [-np.inf, 1e-5, -np.inf, 1e-4],
-            [np.inf, tau_guess * 2.0, np.inf, 2.0],
-        )
+        amp_lim = max(abs(A0) * 5.0, 1.0)
+        if A0 >= 0.0:
+            bounds_bi = (
+                [0.0, 1e-5, 0.0, 1e-4],
+                [amp_lim, max(tau_guess * 2.0, 2e-5), amp_lim, 2.0],
+            )
+        else:
+            bounds_bi = (
+                [-amp_lim, 1e-5, -amp_lim, 1e-4],
+                [0.0, max(tau_guess * 2.0, 2e-5), 0.0, 2.0],
+            )
         try:
             popt_bi, _ = curve_fit(
                 _bi_exp_ppr,
@@ -4357,10 +4354,9 @@ def _fit_p1_decay_residual(
                 maxfev=4000,
             )
             A_f, tau_f, A_s, tau_s = popt_bi
-            residual_at_p2 = float(_bi_exp_ppr(t_at_s2, *popt_bi))
-            # Amplitude-weighted dominant tau for reporting
+            residual_at_p2 = float(_bi_exp_ppr(t_at_eval, *popt_bi))
             total_amp = abs(A_f) + abs(A_s)
-            if total_amp > 0:
+            if total_amp > 1e-12:
                 tau_dominant_ms = (abs(A_f) * tau_f + abs(A_s) * tau_s) / total_amp * 1000.0
             else:
                 tau_dominant_ms = tau_guess * 1000.0
@@ -4386,7 +4382,7 @@ def _fit_p1_decay_residual(
             maxfev=2000,
         )
         tau_p1_ms = float(popt[1]) * 1000.0
-        residual_at_p2 = float(_mono_exp_ppr(t_at_s2, *popt))
+        residual_at_p2 = float(_mono_exp_ppr(t_at_eval, *popt))
         return residual_at_p2, tau_p1_ms
     except (RuntimeError, ValueError):
         log.debug("PPR: mono-exp decay fit did not converge; using zero residual.")
@@ -4488,8 +4484,9 @@ def calculate_paired_pulse_ratio(
 
     resp_samples = max(2, int(response_window_ms / 1000.0 * sample_rate))
 
-    def _measure_peak(onset_s: float, baseline: float) -> Tuple[float, int]:
-        return _measure_ppr_peak(data, time, onset_s, baseline, resp_samples, polarity)
+    def _measure_peak(onset_s: float, baseline: float, max_samples: Optional[int] = None) -> Tuple[float, int]:
+        eff_samples = min(resp_samples, max_samples) if (max_samples is not None and max_samples > 0) else resp_samples
+        return _measure_ppr_peak(data, time, onset_s, baseline, eff_samples, polarity)
 
     try:
         s1_t = float(stimulus_onsets_s[0])
@@ -4504,9 +4501,12 @@ def calculate_paired_pulse_ratio(
             return result
         global_baseline = float(np.mean(data[base_mask]))
 
-        # P1 amplitude
-        amp_p1, peak1_idx = _measure_peak(s1_t, global_baseline)
-        if np.isnan(amp_p1) or amp_p1 == 0.0:
+        # P1 amplitude (clamped strictly before S2 onset so short-ISI P2 never contaminates P1)
+        s1_idx = int(np.searchsorted(time, s1_t, side="left"))
+        s2_idx = int(np.searchsorted(time, s2_t, side="left"))
+        p1_cap = max(1, s2_idx - s1_idx) if s2_idx > s1_idx else resp_samples
+        amp_p1, peak1_idx = _measure_peak(s1_t, global_baseline, max_samples=p1_cap)
+        if np.isnan(amp_p1) or abs(amp_p1) < 1e-12:
             result["error"] = "P1 amplitude is zero or NaN."
             return result
         result["amplitude_p1"] = amp_p1
@@ -4514,24 +4514,26 @@ def calculate_paired_pulse_ratio(
         # Naive P2 amplitude (no correction)
         amp_p2_naive, peak2_idx = _measure_peak(s2_t, global_baseline)
         result["amplitude_p2_naive"] = amp_p2_naive
-        if amp_p1 != 0.0:
+        if abs(amp_p1) >= 1e-12:
             result["ppr_naive"] = float(amp_p2_naive / amp_p1)
 
         # ------------------------------------------------------------------ #
-        # Fit mono-exponential decay to P1 tail to predict residual at S2    #
+        # Fit exponential decay to P1 tail to predict residual at P2 peak    #
         # ------------------------------------------------------------------ #
-        residual_at_p2, tau_p1_ms = _fit_p1_decay_residual(data, time, peak1_idx, s2_t, global_baseline, sample_rate)
+        eval_t_p2 = float(time[peak2_idx]) if 0 <= peak2_idx < len(time) else s2_t
+        residual_at_p2, tau_p1_ms = _fit_p1_decay_residual(
+            data, time, peak1_idx, s2_t, global_baseline, sample_rate, eval_t=eval_t_p2
+        )
         if not np.isnan(tau_p1_ms):
             result["tau_p1_ms"] = tau_p1_ms
 
         result["residual_at_p2"] = residual_at_p2
 
-        # Corrected P2 amplitude: subtract the predicted residual from the baseline
-        corrected_p2_baseline = global_baseline + residual_at_p2
-        amp_p2_corrected, _ = _measure_peak(s2_t, corrected_p2_baseline)
+        # Corrected P2 amplitude: subtract the predicted residual at P2 peak
+        amp_p2_corrected = float(amp_p2_naive - residual_at_p2)
         result["amplitude_p2_corrected"] = amp_p2_corrected
 
-        if amp_p1 != 0.0:
+        if abs(amp_p1) >= 1e-12:
             result["ppr"] = float(amp_p2_corrected / amp_p1)
 
     except (ValueError, TypeError, IndexError) as e:
@@ -5567,6 +5569,7 @@ def _merge_reconstructed_spiked_events(
         direction,
         noise_rms,
         removal_mode,
+        stim_onsets_s=stim_onsets_s,
     )
     return final_idx, bl_final, rec_map
 
@@ -5582,6 +5585,7 @@ def _refit_merged_spiked_entries(
     direction: str,
     noise_rms: float,
     removal_mode: str,
+    stim_onsets_s: Optional[np.ndarray] = None,
 ) -> None:
     """Re-fit merged spiked-event waveforms against the finalized baseline curves in-place."""
     for k, (_, rec_old, lo_s, hi_s) in enumerate(merged_entries):
@@ -5605,10 +5609,55 @@ def _refit_merged_spiked_entries(
             hi_s,
             noise_rms,
             removal_mode=removal_mode,
+            stim_onsets_s=stim_onsets_s,
         )
         if rec_refit is not None:
             rec_map[k] = rec_refit
             final_idx[k] = int(rec_refit["peak_idx"])
+
+    if len(final_idx) > 1 and np.any(np.diff(final_idx) < 0):
+        order = np.argsort(final_idx, kind="mergesort")
+        final_idx[:] = final_idx[order]
+        remapped = {new_pos: rec_map[int(old_pos)] for new_pos, old_pos in enumerate(order) if int(old_pos) in rec_map}
+        rec_map.clear()
+        rec_map.update(remapped)
+        lbs = bl_final.get("local_baselines")
+        if isinstance(lbs, np.ndarray) and len(lbs) == len(order):
+            bl_final["local_baselines"] = lbs[order]
+        bcs = bl_final.get("baseline_curves")
+        if isinstance(bcs, list) and len(bcs) == len(order):
+            bl_final["baseline_curves"] = [bcs[int(old_pos)] for old_pos in order]
+
+
+def _resolve_aligned_wrapper_amplitudes(
+    result: Any,
+    char_arrays: Dict[str, Any],
+    peak_indices: np.ndarray,
+    direction: str,
+    *,
+    has_reconstructed_spikes: bool = False,
+    explicit_baseline_mode: bool = False,
+) -> Tuple[List[float], float, float]:
+    """Return ``(event_amplitudes_list, mean_amplitude, amplitude_sd)`` aligned to *peak_indices* with stable sign."""
+    local_amps = np.asarray(char_arrays.get("event_local_amplitudes", []), dtype=float)
+    raw_idx = getattr(result, "event_indices", None)
+    raw_amps = getattr(result, "event_amplitudes", None)
+    if (
+        not has_reconstructed_spikes
+        and not explicit_baseline_mode
+        and raw_idx is not None
+        and raw_amps is not None
+        and len(raw_amps) == len(peak_indices)
+    ):
+        amps_arr = np.asarray(raw_amps, dtype=float)
+        return amps_arr.tolist(), float(result.mean_amplitude), float(result.amplitude_sd)
+
+    sign = -1.0 if str(direction or "negative").strip().lower() == "negative" else 1.0
+    signed = sign * local_amps
+    finite = signed[np.isfinite(signed)]
+    mean_v = float(np.mean(finite)) if finite.size > 0 else float("nan")
+    sd_v = float(np.std(finite)) if finite.size > 0 else float("nan")
+    return signed.tolist(), mean_v, sd_v
 
 
 _OPTIONAL_EVENT_TTL_CHANNEL: Dict[str, Any] = {
@@ -6027,27 +6076,29 @@ def run_event_detection_threshold_wrapper(
     dur_s = float(time[-1] - time[0]) if len(time) > 1 else 0.0
     eff_count = len(char["arrays"]["event_times"])
     eff_freq = (eff_count / dur_s) if dur_s > 0 else 0.0
+    eff_amps, eff_mean_amp, eff_amp_sd = _resolve_aligned_wrapper_amplitudes(
+        result,
+        char["arrays"],
+        _idx,
+        direction,
+        has_reconstructed_spikes=bool(rec_map),
+        explicit_baseline_mode=(
+            "baseline_mode" in kwargs and not str(baseline_mode).strip().lower().startswith("rolling")
+        ),
+    )
 
     metrics_out: Dict[str, Any] = {
         "event_count": eff_count,
         "frequency_hz": eff_freq,
-        "mean_amplitude": char["summary"]["mean_local_amplitude"] if do_reconstruct else result.mean_amplitude,
-        "amplitude_sd": result.amplitude_sd,
+        "mean_amplitude": eff_mean_amp,
+        "amplitude_sd": eff_amp_sd,
         "resting_baseline": bl_bundle["resting_baseline"],
         "baseline_mode": baseline_mode,
         "spikes_ignored_count": n_spikes_ignored,
         **char["summary"],
         "mean_event_charge": mean_charge,
         **char["arrays"],
-        "event_amplitudes": (
-            list(char["arrays"]["event_local_amplitudes"])
-            if do_reconstruct
-            else (
-                result.event_amplitudes.tolist()
-                if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
-                else []
-            )
-        ),
+        "event_amplitudes": eff_amps,
         "event_charges": event_charges,
         **char["overlays"],
         **blanked_ov,
@@ -6722,12 +6773,22 @@ def run_event_detection_template_wrapper(
     dur_s = float(time[-1] - time[0]) if len(time) > 1 else 0.0
     eff_count = len(char["arrays"]["event_times"])
     eff_freq = (eff_count / dur_s) if dur_s > 0 else 0.0
+    eff_amps, eff_mean_amp, eff_amp_sd = _resolve_aligned_wrapper_amplitudes(
+        result,
+        char["arrays"],
+        _idx,
+        direction,
+        has_reconstructed_spikes=bool(rec_map),
+        explicit_baseline_mode=(
+            "baseline_mode" in kwargs and not str(baseline_mode).strip().lower().startswith("rolling")
+        ),
+    )
 
     metrics_out: Dict[str, Any] = {
         "event_count": eff_count,
         "frequency_hz": eff_freq,
-        "mean_amplitude": char["summary"]["mean_local_amplitude"] if do_reconstruct else result.mean_amplitude,
-        "amplitude_sd": result.amplitude_sd,
+        "mean_amplitude": eff_mean_amp,
+        "amplitude_sd": eff_amp_sd,
         "resting_baseline": bl_bundle["resting_baseline"],
         "baseline_mode": baseline_mode,
         "spikes_ignored_count": n_spikes_ignored,
@@ -6738,15 +6799,7 @@ def run_event_detection_template_wrapper(
         "threshold_sd": result.threshold_sd,
         **char["summary"],
         **char["arrays"],
-        "event_amplitudes": (
-            list(char["arrays"]["event_local_amplitudes"])
-            if do_reconstruct
-            else (
-                result.event_amplitudes.tolist()
-                if result.event_amplitudes is not None and hasattr(result.event_amplitudes, "tolist")
-                else []
-            )
-        ),
+        "event_amplitudes": eff_amps,
         **char["overlays"],
         **blanked_ov,
         "_stim_onsets": (stim_arr.tolist() if stim_arr is not None and len(stim_arr) > 0 else None),

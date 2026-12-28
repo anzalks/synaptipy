@@ -9,12 +9,12 @@ Usage
 
 Required update targets
 -----------------------
-- pyproject.toml             — version = "X.Y.Z"
-- src/synaptipy/__init__.py  — __version__ = "X.Y.Z"
-- CITATION.cff               — version: "X.Y.Z" and date-released → today
-- installer/windows_setup.iss — installer version string
-- installer/linux/synaptipy.desktop — X-AppVersion field
-- CHANGELOG.md               — prepends a new [X.Y.Z] section under [Unreleased]
+- pyproject.toml             - version = "X.Y.Z"
+- src/synaptipy/__init__.py  - __version__ = "X.Y.Z"
+- CITATION.cff               - version: "X.Y.Z" and date-released -> today
+- installer/windows_setup.iss - installer version string
+- installer/linux/synaptipy.desktop - X-AppVersion field
+- CHANGELOG.md               - prepends a new [X.Y.Z] section under [Unreleased]
 
 The script also updates matching release references in ``docs/references.md``,
 the cross-platform installer guide, ``paper/envs/*.txt``, the manuscript
@@ -141,6 +141,30 @@ def _replace_all(path: Path, old: str, new: str, *, dry_run: bool = False) -> No
         print(f"  updated {path.relative_to(ROOT)} ({count} occurrence(s))")
 
 
+def _replace_synaptipy_version_refs(path: Path, old: str, new: str, *, dry_run: bool = False) -> None:
+    """Replace *old* with *new* only in Synaptipy-anchored version contexts."""
+    if not path.exists():
+        print(f"  WARNING: file not found: {path.relative_to(ROOT)}")
+        return
+    text = path.read_text(encoding="utf-8")
+    pattern = re.compile(
+        rf"(?i)(synaptipy(?:[_-]setup)?[\s_`(-]*v?"
+        rf"|/anzalks/synaptipy/releases/(?:download|tag)/v"
+        rf"|badge/version-v?)"
+        rf"({re.escape(old)})"
+        rf"(?!(?:\.\d|\d|(?:a|b|rc|post|dev)\d))"
+    )
+    new_text, count = pattern.subn(lambda m: f"{m.group(1)}{new}", text)
+    if count == 0:
+        print(f"  {path.relative_to(ROOT)} has no anchored Synaptipy '{old}' references to update")
+        return
+    if dry_run:
+        print(f"  [dry-run] would update {path.relative_to(ROOT)} ({count} anchored occurrence(s))")
+    else:
+        path.write_text(new_text, encoding="utf-8")
+        print(f"  updated {path.relative_to(ROOT)} ({count} anchored occurrence(s))")
+
+
 def _bump_manuscript(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
     """Update the SynaptiPy version cited in the manuscript and its table snapshot."""
     old_marker = f"SynaptiPy (`v{old_version}`)"
@@ -189,7 +213,7 @@ def bump(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
         dry_run=dry_run,
     )
 
-    # docs/conf.py — version is now read dynamically from pyproject.toml;
+    # docs/conf.py - version is now read dynamically from pyproject.toml;
     # no hardcoded string to bump.
 
     # docs/references.md
@@ -200,13 +224,11 @@ def bump(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
         dry_run=dry_run,
     )
 
-    # Cross-platform setup guide — update any versioned installer filename
-    # examples when present. The guide deliberately uses wildcard filenames in
-    # normal prose, but this keeps historical/versioned release instructions
-    # correct if a maintainer adds a concrete example.
+    # Cross-platform setup guide - update any Synaptipy-anchored installer filename
+    # examples when present without touching third-party version strings.
     cross_platform_guide = ROOT / "docs" / "development" / "manuals" / "CROSS_PLATFORM_SETUP.md"
-    if cross_platform_guide.exists() and old_version in cross_platform_guide.read_text(encoding="utf-8"):
-        _replace_all(cross_platform_guide, old_version, new_version, dry_run=dry_run)
+    if cross_platform_guide.exists():
+        _replace_synaptipy_version_refs(cross_platform_guide, old_version, new_version, dry_run=dry_run)
     else:
         print("  cross-platform installer guide has no versioned examples to update")
 
@@ -240,10 +262,10 @@ def bump(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
         dry_run=dry_run,
     )
 
-    # README.md — replace all inline version references in the Standalone section
-    _replace_all(ROOT / "README.md", old_version, new_version, dry_run=dry_run)
+    # README.md - replace Synaptipy-anchored inline version references only
+    _replace_synaptipy_version_refs(ROOT / "README.md", old_version, new_version, dry_run=dry_run)
 
-    # CHANGELOG.md — promote [Unreleased] content into the new version section
+    # CHANGELOG.md - promote [Unreleased] content into the new version section
     changelog = ROOT / "CHANGELOG.md"
     text = changelog.read_text(encoding="utf-8")
     marker = "## [Unreleased]"
@@ -281,13 +303,13 @@ def bump(old_version: str, new_version: str, *, dry_run: bool = False) -> None:
         new_anchor = f"[{new_version}]: https://github.com/anzalks/synaptipy/compare/v{old_version}...v{new_version}"
         old_anchor_key = f"[{old_version}]:"
         if old_anchor_key in new_text:
-            # Anchors already exist — prepend the new version's compare link
+            # Anchors already exist - prepend the new version's compare link
             new_text = new_text.replace(old_anchor_key, f"{new_anchor}\n{old_anchor_key}", 1)
             # Update the [Unreleased]: line to point at the new tag
             new_text = re.sub(r"\[Unreleased\]:.*", unreleased_anchor, new_text)
             anchor_action = "updated existing anchors"
         else:
-            # No anchors yet — seed a fresh block at the end of the file.
+            # No anchors yet - seed a fresh block at the end of the file.
             # [old_version] gets a tag link (no prior version known); future bumps
             # will replace it with a compare link automatically.
             old_tag_anchor = f"[{old_version}]: https://github.com/anzalks/synaptipy/releases/tag/v{old_version}"

@@ -26,38 +26,36 @@ def apply_winwcp_patch():  # noqa: C901
 
         with open(self.filename, "rb") as fid:
 
-            headertext = fid.read(1024)
-            headertext = headertext.decode("ascii", errors="ignore")  # Added errors="ignore" for robustness
-            header = {}
-            for line in headertext.split("\r\n"):
-                if "=" not in line:
-                    continue
-                key, val = line.split("=", 1)
-                if key in [
-                    "VER",
-                    "NC",
-                    "NR",
-                    "NBH",
-                    "NBA",
-                    "NBD",
-                    "ADCMAX",
-                    "NP",
-                    "NZ",
-                ]:
-                    try:
-                        val = int(val)
-                    except Exception:
-                        val = 0  # Fallback
-                elif key in [
-                    "AD",
-                    "DT",
-                ]:
-                    val = val.replace(",", ".")
-                    try:
-                        val = float(val)
-                    except Exception:
-                        val = 0.0
-                header[key] = val
+            def _parse_wcp_header_bytes(raw_bytes: bytes) -> dict:
+                decoded = raw_bytes.decode("ascii", errors="ignore")
+                parsed: dict = {}
+                for line in decoded.split("\r\n"):
+                    if "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    if key in ["VER", "NC", "NR", "NBH", "NBA", "NBD", "ADCMAX", "NP", "NZ"]:
+                        try:
+                            val = int(val)
+                        except Exception:
+                            val = 0
+                    elif key in ["AD", "DT"]:
+                        val = val.replace(",", ".")
+                        try:
+                            val = float(val)
+                        except Exception:
+                            val = 0.0
+                    parsed[key] = val
+                return parsed
+
+            header = _parse_wcp_header_bytes(fid.read(1024))
+            raw_nbh = int(header.get("NBH", 0) or 0)
+            if 0 < raw_nbh < SECTORSIZE:
+                nbh_bytes = max(1024, raw_nbh * SECTORSIZE)
+            else:
+                nbh_bytes = max(1024, raw_nbh)
+            if nbh_bytes > 1024:
+                fid.seek(0)
+                header = _parse_wcp_header_bytes(fid.read(nbh_bytes))
 
             # Validations for missing keys
             if "NR" not in header:
@@ -71,6 +69,8 @@ def apply_winwcp_patch():  # noqa: C901
             if "ADCMAX" not in header:
                 header["ADCMAX"] = 1
 
+            nba_bytes = header["NBA"] * SECTORSIZE if header["NBA"] > 0 else 1024
+
             # --- FIX START: Estimate NR from file size if 0 ---
             import os
 
@@ -81,10 +81,8 @@ def apply_winwcp_patch():  # noqa: C901
 
             if header["NR"] == 0 and file_size is not None:
                 try:
-                    # Block Size = AnalysisHeader (1024) + Data (SECTORSIZE * NBD)
-                    block_size = 1024 + (SECTORSIZE * header["NBD"])
-                    # Header is 1024 bytes
-                    data_area_size = file_size - 1024
+                    block_size = nba_bytes + (SECTORSIZE * header["NBD"])
+                    data_area_size = file_size - nbh_bytes
                     if data_area_size > 0 and block_size > 0:
                         estimated_nr = data_area_size // block_size
                         if estimated_nr > 0:
@@ -112,7 +110,7 @@ def apply_winwcp_patch():  # noqa: C901
             # loop for record number, indexing valid segments contiguously
             valid_seg_idx = 0
             for seg_index in range(header["NR"]):
-                offset = 1024 + seg_index * (SECTORSIZE * header["NBD"] + 1024)
+                offset = nbh_bytes + seg_index * (SECTORSIZE * header["NBD"] + nba_bytes)
 
                 try:
                     # read analysis zone
@@ -130,7 +128,7 @@ def apply_winwcp_patch():  # noqa: C901
                     NP = 0
 
                 NC = header["NC"]
-                ind0 = offset + header["NBA"] * SECTORSIZE
+                ind0 = offset + nba_bytes
                 if file_size is not None and (ind0 + NP * NC * 2) > file_size:
                     log.warning(
                         f"Truncated data block for segment {seg_index} "
@@ -159,10 +157,11 @@ def apply_winwcp_patch():  # noqa: C901
             # --- FIX START: Handling missing analysisHeader ---
             if analysisHeader is None:
                 log.warning(
-                    "analysisHeader was not populated (NR=0 or read failed). Attempting fallback read at offset 1024."
+                    "analysisHeader was not populated (NR=0 or read failed). "
+                    f"Attempting fallback read at offset {nbh_bytes}."
                 )
                 try:
-                    analysisHeader = HeaderReader(fid, AnalysisDescription).read_f(offset=1024)
+                    analysisHeader = HeaderReader(fid, AnalysisDescription).read_f(offset=nbh_bytes)
                     if "SamplingInterval" in analysisHeader:
                         all_sampling_interval.append(analysisHeader["SamplingInterval"])
                 except Exception as e:
@@ -190,7 +189,12 @@ def apply_winwcp_patch():  # noqa: C901
         signal_channels = []
         for c in range(header["NC"]):
             YG_key = f"YG{c}"
-            YG = float(header[YG_key].replace(",", ".")) if YG_key in header else 1.0
+            try:
+                YG = float(str(header[YG_key]).replace(",", ".")) if YG_key in header else 1.0
+                if YG == 0.0 or not np.isfinite(YG):
+                    YG = 1.0
+            except (ValueError, TypeError):
+                YG = 1.0
             ADCMAX = header["ADCMAX"]
 
             # Safe Access to VMax

@@ -423,6 +423,66 @@ class PreprocessingWidget(QtWidgets.QWidget):
             if topo is not None:
                 topo.setCurrentIndex(0)  # "Butterworth"
 
+    def sync_from_settings(self, settings: Optional[Dict[str, Any]]) -> None:  # noqa: C901
+        """Synchronize UI dropdowns and parameter inputs from a slot-based settings dictionary."""
+        if not isinstance(settings, dict) or not settings:
+            self.reset_ui()
+            return
+
+        # 1. Reference slot
+        ref_cfg = settings.get("reference")
+        if isinstance(ref_cfg, dict) and ref_cfg.get("reference_file"):
+            ref_path = str(ref_cfg["reference_file"])
+            idx = self.reference_file_combo.findData(ref_path)
+            if idx >= 0:
+                self.reference_file_combo.setCurrentIndex(idx)
+            mode_val = str(ref_cfg.get("method") or ref_cfg.get("mode") or "sweep_by_sweep")
+            m_idx = self.reference_mode_combo.findData(mode_val)
+            if m_idx >= 0:
+                self.reference_mode_combo.setCurrentIndex(m_idx)
+        else:
+            self.reference_file_combo.setCurrentIndex(0)
+
+        # 2. Baseline slot
+        bl_cfg = settings.get("baseline")
+        bl_rev = {"none": 0, "mode": 1, "mean": 2, "median": 3, "linear": 4}
+        if isinstance(bl_cfg, dict):
+            bl_method = str(bl_cfg.get("method", "none")).strip().lower()
+            self.baseline_type_combo.setCurrentIndex(bl_rev.get(bl_method, 0))
+            if "start_t" in bl_cfg and bl_cfg["start_t"] is not None:
+                self.bl_tw_start.setText(str(bl_cfg["start_t"]))
+            if "end_t" in bl_cfg and bl_cfg["end_t"] is not None:
+                self.bl_tw_end.setText(str(bl_cfg["end_t"]))
+            if bl_method == "mode" and "decimals" in bl_cfg and "decimals" in self.page_bl_mode.inputs:
+                self.page_bl_mode.inputs["decimals"].setText(str(bl_cfg["decimals"]))
+        else:
+            self.baseline_type_combo.setCurrentIndex(0)
+
+        # 3. Filter slot (reflect first/latest active filter)
+        filt_map = settings.get("filters")
+        rev_filter = {v: k for k, v in self._FILTER_METHOD_MAP.items()}
+        active_f: Optional[Dict[str, Any]] = None
+        if isinstance(filt_map, dict) and filt_map:
+            for f_val in filt_map.values():
+                if isinstance(f_val, dict) and str(f_val.get("method", "")).strip().lower() not in ("", "none"):
+                    active_f = f_val
+        if active_f is not None:
+            f_method = str(active_f.get("method", "none")).strip().lower()
+            f_idx = rev_filter.get(f_method, 0)
+            self.filter_type_combo.setCurrentIndex(f_idx)
+            page = self.param_stack.widget(f_idx)
+            for key, line_edit in getattr(page, "inputs", {}).items():
+                if key in active_f and active_f[key] is not None:
+                    line_edit.setText(str(active_f[key]))
+            topo = getattr(page, "topology_combo", None)
+            if topo is not None and active_f.get("filter_type"):
+                t_name = str(active_f["filter_type"]).strip().capitalize()
+                t_idx = topo.findText(t_name)
+                if t_idx >= 0:
+                    topo.setCurrentIndex(t_idx)
+        else:
+            self.filter_type_combo.setCurrentIndex(0)
+
     def _on_baseline_type_changed(self, index):
         self.bl_param_stack.setCurrentIndex(index)
         # Apply button remains enabled at all times; selecting "None" + Apply removes the baseline.

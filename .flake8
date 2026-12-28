@@ -17,7 +17,6 @@ exclude =
     docs,
     paper,
     examples,
-    scripts,
     graphify-out
 ignore = E203, W503, E226
 per-file-ignores =
@@ -32,3 +31,4 @@ per-file-ignores =
     src/synaptipy/core/analysis/passive_properties.py:C901
     src/synaptipy/infrastructure/file_readers/neo_adapter.py:C901
     src/synaptipy/application/gui/main_window.py:C901
+    scripts/*.py:C901

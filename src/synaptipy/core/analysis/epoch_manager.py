@@ -303,10 +303,19 @@ class EpochManager:
                 result[epoch.name] = (np.array([]), np.array([]))
             return result
 
+        abs_time: Optional[np.ndarray] = None
         for epoch in self.epochs:
             if not epoch.applies_to_trial(trial_index):
                 continue
             mask = (time >= epoch.start_time) & (time <= epoch.end_time)
+            if not np.any(mask) and hasattr(channel, "get_time_vector"):
+                if abs_time is None:
+                    abs_time = channel.get_time_vector(trial_index)
+                if abs_time is not None and abs_time.shape == data.shape:
+                    abs_mask = (abs_time >= epoch.start_time) & (abs_time <= epoch.end_time)
+                    if np.any(abs_mask):
+                        result[epoch.name] = (data[abs_mask], abs_time[abs_mask])
+                        continue
             result[epoch.name] = (data[mask], time[mask])
 
         return result

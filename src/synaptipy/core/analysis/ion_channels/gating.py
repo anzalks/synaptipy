@@ -122,21 +122,21 @@ def _prepare_activation_sweeps(
     leak_mode: str,
     kwargs: Dict[str, Any],
     warnings: List[str],
-) -> Tuple[List[np.ndarray], List[np.ndarray], Any, Any]:
+) -> Tuple[List[np.ndarray], List[np.ndarray], Any, Any, int]:
     """Apply optional P/N sub-pulse subtraction and trim aligned command lists."""
     sec_trials = kwargs.get("command_voltage_data")
     dac_trials = kwargs.get("_command_trials")
     if leak_mode != "pn_subpulse":
-        return sweeps_pa, times, sec_trials, dac_trials
+        return sweeps_pa, times, sec_trials, dac_trials, 0
 
     n_sub = max(1, int(kwargs.get("pn_sub_sweeps", 4)))
     cleaned, pn_warn = apply_pn_subpulse_sweeps(sweeps_pa, n_sub, float(kwargs.get("pn_scale", 4.0)))
     if pn_warn:
         warnings.append(pn_warn)
-        return sweeps_pa, times, sec_trials, dac_trials
+        return sweeps_pa, times, sec_trials, dac_trials, 0
     sec_out = sec_trials[n_sub:] if (isinstance(sec_trials, list) and len(sec_trials) > n_sub) else sec_trials
     dac_out = dac_trials[n_sub:] if (isinstance(dac_trials, list) and len(dac_trials) > n_sub) else dac_trials
-    return cleaned, times[n_sub:], sec_out, dac_out
+    return cleaned, times[n_sub:], sec_out, dac_out, n_sub
 
 
 def _fit_activation_model(
@@ -240,7 +240,9 @@ def analyze_step_activation(
 
     warnings: List[str] = []
     leak_mode = str(kwargs.get("leak_mode", "none")).strip().lower()
-    sweeps_pa, times, sec_trials, dac_trials = _prepare_activation_sweeps(sweeps_pa, times, leak_mode, kwargs, warnings)
+    sweeps_pa, times, sec_trials, dac_trials, abf_offset = _prepare_activation_sweeps(
+        sweeps_pa, times, leak_mode, kwargs, warnings
+    )
 
     base_win = (float(kwargs.get("baseline_start_s", 0.0)), float(kwargs.get("baseline_end_s", 0.02)))
     resp_win = (float(kwargs.get("response_start_s", 0.025)), float(kwargs.get("response_end_s", 0.10)))
@@ -259,6 +261,7 @@ def analyze_step_activation(
         abf_epochs=kwargs.get("_abf_epochs"),
         abf_holding_level=float(kwargs.get("_abf_holding_level", 0.0) or 0.0),
         abf_pre_epoch_samples=int(kwargs.get("_abf_pre_epoch_samples", 0) or 0),
+        abf_sweep_offset=abf_offset,
         start_v_mv=float(kwargs.get("start_v_mv", -80.0)),
         step_v_mv=float(kwargs.get("step_v_mv", 10.0)),
     )
@@ -316,6 +319,8 @@ def analyze_step_activation(
     )
     if not fit_res.get("fit_valid") and fit_res.get("error"):
         warnings.append(str(fit_res["error"]))
+    elif fit_res.get("fit_quality_warning"):
+        warnings.append(str(fit_res["fit_quality_warning"]))
 
     g_max_val = float(fit_res.get("g_max", np.nan))
     g_norm = g_chord / g_max_val if (np.isfinite(g_max_val) and g_max_val > 1e-12) else np.full_like(g_chord, np.nan)
@@ -332,6 +337,7 @@ def analyze_step_activation(
         "slope_k_mv": float(fit_res.get("slope_k_mv", np.nan)),
         "e_rev_mv": float(e_rev_mv),
         "boltzmann_r2": float(fit_res.get("r_squared", np.nan)),
+        "fit_at_bounds": bool(fit_res.get("fit_at_bounds", False)),
         "peak_current": float(i_scaled[pk_curr_idx]) if len(i_scaled) else float("nan"),
         "v_at_peak_current_mv": float(v_true[pk_curr_idx]) if len(v_true) else float("nan"),
         "r_leak_gohm": r_leak_gohm,
@@ -451,6 +457,8 @@ def analyze_steady_state_inactivation(
     )
     if not fit_res.get("fit_valid") and fit_res.get("error"):
         warnings.append(str(fit_res["error"]))
+    elif fit_res.get("fit_quality_warning"):
+        warnings.append(str(fit_res["fit_quality_warning"]))
 
     badge_lines = []
     if fit_res.get("fit_valid"):
@@ -490,6 +498,7 @@ def analyze_steady_state_inactivation(
         "slope_k_mv": float(fit_res.get("slope_k_mv", np.nan)),
         "non_inactivating_pct": float(fit_res.get("non_inactivating_pct", np.nan)),
         "boltzmann_r2": float(fit_res.get("r_squared", np.nan)),
+        "fit_at_bounds": bool(fit_res.get("fit_at_bounds", False)),
         "i_test_max": float(-max_mag if is_inward else max_mag),
         "i_unit": corr["i_unit"],
         "window_peak_v_mv": win_peak_v,

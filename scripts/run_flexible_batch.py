@@ -34,7 +34,7 @@ def main():  # noqa: C901
 
     if not registered:
         print("  (No functions registered yet)")
-        return
+        return 1
 
     # Define the pipeline configuration
     # This demonstrates running the same analysis (spike_detection) on different scopes
@@ -64,13 +64,13 @@ def main():  # noqa: C901
     if not examples_dir.exists():
         print(f"\nError: Examples directory not found at {examples_dir}")
         print("Please ensure the examples/data directory exists and contains .abf files.")
-        return
+        return 1
 
     abf_files = list(examples_dir.glob("*.abf"))
     if not abf_files:
         print(f"\nNo .abf files found in {examples_dir}")
         print("Please add some .abf files to the examples/data directory.")
-        return
+        return 1
 
     print(f"\nFound {len(abf_files)} .abf file(s):")
     for f in abf_files:
@@ -119,6 +119,7 @@ def main():  # noqa: C901
                     print(scope_summary)
         else:
             print("\nNo results generated. Check logs for errors.")
+            return 1
 
     except Exception as e:
         print(f"\nError during batch analysis: {e}")

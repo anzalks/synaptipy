@@ -989,8 +989,10 @@ class AnalyserTab(QtWidgets.QWidget):
                             task_entry["secondary_channel"] = str(sec_combo.currentData())
                         pipeline_config = [task_entry]
 
-                        # --- PREPEND Global Preprocessing ---
+                        # --- PREPEND Global or Tab-Local Preprocessing ---
                         global_prep = self.get_global_preprocessing()
+                        if not global_prep:
+                            global_prep = getattr(current_tab, "_active_preprocessing_settings", None)
                         start_steps = []
                         if global_prep:
                             # Convert settings to steps (reference subtraction first, then baseline, then filters)

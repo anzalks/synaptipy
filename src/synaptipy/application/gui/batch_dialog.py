@@ -1325,6 +1325,11 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             )
 
             if reply == QtWidgets.QMessageBox.StandardButton.Yes:
+                for sig in (self.worker.progress, self.worker.batch_finished, self.worker.batch_error):
+                    try:
+                        sig.disconnect()
+                    except (TypeError, RuntimeError):
+                        pass
                 self.worker.cancel()
                 self.worker.wait(5000)  # Wait up to 5 seconds
                 event.accept()
@@ -1350,32 +1355,37 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
 
         from synaptipy.core.analysis.registry import AnalysisRegistry
 
+        now_iso = datetime.now().isoformat()
+        label_cache: Dict[str, str] = {}
+        prepared_rows: List[Dict[str, Any]] = []
+
         for _, row in df.iterrows():
-            # Convert row to dict
             result_data = row.to_dict()
 
-            # --- 1. Map File Name ---
+            # --- 1. Map File Name & Source File Path ---
+            if "file_path" in result_data and "source_file_path" not in result_data and result_data["file_path"]:
+                result_data["source_file_path"] = str(result_data["file_path"])
+            elif "file" in result_data and "source_file_path" not in result_data and result_data["file"]:
+                result_data["source_file_path"] = str(result_data["file"])
+
             if "file_name" in result_data and "source_file_name" not in result_data:
                 result_data["source_file_name"] = result_data["file_name"]
+            elif "file_path" in result_data and "source_file_name" not in result_data and result_data["file_path"]:
+                result_data["source_file_name"] = Path(str(result_data["file_path"]).split("::", 1)[0]).name
             elif "file" in result_data and "source_file_name" not in result_data:
-                result_data["source_file_name"] = Path(str(result_data["file"])).name
+                result_data["source_file_name"] = Path(str(result_data["file"]).split("::", 1)[0]).name
 
             # --- 2. Map Analysis Type (Registry Key -> Display Name) ---
             if "analysis" in result_data:
-                registry_key = result_data["analysis"]
-                # Try to get display label from metadata
-                try:
-                    metadata = AnalysisRegistry.get_metadata(registry_key)
-                    label = metadata.get("label")
+                registry_key = str(result_data["analysis"])
+                if registry_key not in label_cache:
+                    try:
+                        metadata = AnalysisRegistry.get_metadata(registry_key)
+                        label_cache[registry_key] = metadata.get("label") or registry_key.replace("_", " ").title()
+                    except Exception:
+                        label_cache[registry_key] = registry_key.replace("_", " ").title()
+                result_data["analysis_type"] = label_cache[registry_key]
 
-                    if label:
-                        result_data["analysis_type"] = label
-                    else:
-                        result_data["analysis_type"] = registry_key.replace("_", " ").title()
-                except Exception:
-                    result_data["analysis_type"] = registry_key.replace("_", " ").title()
-
-            # Fallback if analysis_type still missing
             if "analysis_type" not in result_data:
                 if self.pipeline_steps:
                     analyses = [s.get("analysis", "Unknown") for s in self.pipeline_steps]
@@ -1395,19 +1405,22 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
                 elif scope == "channel_set":
                     result_data["data_source_used"] = "Channel Set"
                 else:
-                    result_data["data_source_used"] = scope.capitalize()
+                    result_data["data_source_used"] = str(scope).capitalize()
 
             # --- 4. Map Trial Index ---
             if "trial_index" in result_data:
                 result_data["trial_index_used"] = result_data["trial_index"]
-            # Implicit trial index for all_trials/first_trial if the engine didn't provide it explicitly,
-            # but usually engine provides it in the row if iterating.
 
             # --- 5. Add Timestamp ---
             if "timestamp_saved" not in result_data:
-                result_data["timestamp_saved"] = datetime.now().isoformat()
+                result_data["timestamp_saved"] = now_iso
 
-            # Add to main window
-            main_window.add_saved_result(result_data)
+            prepared_rows.append(result_data)
+
+        if callable(getattr(type(main_window), "add_saved_results_bulk", None)):
+            main_window.add_saved_results_bulk(prepared_rows)
+        else:
+            for item in prepared_rows:
+                main_window.add_saved_result(item)
 
         log.debug("Batch results saved to MainWindow successfully.")

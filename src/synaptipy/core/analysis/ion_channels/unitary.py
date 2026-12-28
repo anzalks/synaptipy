@@ -442,19 +442,23 @@ def _sigworth_sine_dwell_histogram(
         return centers, sqrt_counts, tau_mle_ms, x_dense, _ss_sqrt_pdf(x_dense, float(valid.size), tau_mle_ms)
 
 
-def analyze_single_channel_patch(
+def analyze_single_channel_patch(  # noqa: C901
     sweeps_pa: Sequence[np.ndarray],
     times: Sequence[np.ndarray],
     sampling_rate: float,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """All-points Gaussian EM, 50% threshold dead-time idealization, NPo, and Sigworth-Sine dwell-time analysis."""
+    from synaptipy.core.analysis.ion_channels.conditioning import normalize_sweep_lists
+
+    sweeps_pa, times = normalize_sweep_lists(sweeps_pa, times, kwargs.get("channel_units", "pA"))
     fs = max(float(sampling_rate), 1.0)
     base_win = (float(kwargs.get("baseline_start_s", 0.0)), float(kwargs.get("baseline_end_s", 0.02)))
     r0, r1 = float(kwargs.get("response_start_s", 0.0)), float(kwargs.get("response_end_s", 0.0))
     use_window = r1 > r0
 
     segments: List[np.ndarray] = []
+    seg_times_list: List[np.ndarray] = []
     first_t: Optional[np.ndarray] = None
     first_seg: Optional[np.ndarray] = None
     first_bl: float = 0.0
@@ -474,6 +478,7 @@ def analyze_single_channel_patch(
             seg = tr - bl
             seg_t = tv
         segments.append(seg)
+        seg_times_list.append(seg_t)
         if first_seg is None:
             first_seg, first_t, first_bl = seg, seg_t, bl
 
@@ -498,7 +503,33 @@ def analyze_single_channel_patch(
     dead_time_s = max(user_dead_us * 1e-6, 0.179 / fc_hz)
     min_samples = max(1, int(round(dead_time_s * fs)))
 
-    states, run_starts, run_lens, run_levels = _idealize_50pct_with_deadtime(concat_pa, means, min_samples)
+    # Idealize each sweep independently so discontinuous inter-sweep boundaries never fuse states
+    all_states: List[np.ndarray] = []
+    all_starts: List[np.ndarray] = []
+    all_onsets_s: List[np.ndarray] = []
+    all_lens: List[np.ndarray] = []
+    all_levels: List[np.ndarray] = []
+    sample_cursor = 0
+    for seg_k, seg_t_k in zip(segments, seg_times_list):
+        st_k, rs_k, rl_k, rlv_k = _idealize_50pct_with_deadtime(seg_k, means, min_samples)
+        all_states.append(st_k)
+        all_starts.append(rs_k + sample_cursor)
+        t0_k = float(seg_t_k[0]) if len(seg_t_k) > 0 else 0.0
+        onsets_k = (
+            np.array([float(seg_t_k[i]) if 0 <= i < len(seg_t_k) else (t0_k + i / fs) for i in rs_k], dtype=np.float64)
+            if len(rs_k) > 0
+            else np.array([], dtype=np.float64)
+        )
+        all_onsets_s.append(onsets_k)
+        all_lens.append(rl_k)
+        all_levels.append(rlv_k)
+        sample_cursor += len(seg_k)
+
+    states = np.concatenate(all_states) if all_states else np.array([], dtype=int)
+    run_starts = np.concatenate(all_starts) if all_starts else np.array([], dtype=int)
+    onset_times_s = np.concatenate(all_onsets_s) if all_onsets_s else np.array([], dtype=np.float64)
+    run_lens = np.concatenate(all_lens) if all_lens else np.array([], dtype=int)
+    run_levels = np.concatenate(all_levels) if all_levels else np.array([], dtype=int)
     total_dur_s = float(len(concat_pa)) / fs
     npo = float(np.sum(states)) / float(len(states))
     obs_max_level = max(1, int(np.max(states)))
@@ -574,7 +605,7 @@ def analyze_single_channel_patch(
         "_secondary_plot_style": "histogram",
         "_raw_arrays": {
             "transition_onset_sample": run_starts.astype(int),
-            "onset_time_s": run_starts.astype(np.float64) / fs,
+            "onset_time_s": onset_times_s,
             "state_level": run_levels.astype(int),
             "amplitude_pa": means[run_levels],
             "dwell_time_ms": dwell_ms,

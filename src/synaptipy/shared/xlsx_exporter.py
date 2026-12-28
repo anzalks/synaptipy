@@ -12,7 +12,9 @@ from xml.sax.saxutils import escape
 
 import numpy as np
 
-_INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F]")
+_INVALID_XML_CHARS = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\uD800-\uDFFF\uFFFE\uFFFF]")
+_EXCEL_MAX_CELL_CHARS = 32767
+_MAX_EXACT_EXCEL_INT = 9_007_199_254_740_992  # 2**53 (IEEE-754 float64 exact integer limit)
 
 
 def write_dataframe_to_xlsx(dataframe: Any, output_path: str | Path, sheet_name: str = "Results") -> None:
@@ -89,16 +91,21 @@ def _cell_xml(reference: str, value: Any) -> str:
         return f'<c r="{reference}"/>'
     if isinstance(value, (bool, np.bool_)):
         return f'<c r="{reference}" t="b"><v>{int(bool(value))}</v></c>'
-    if isinstance(value, (int, float, np.integer, np.floating)):
+    if isinstance(value, (int, np.integer)):
+        int_val = int(value)
+        if abs(int_val) <= _MAX_EXACT_EXCEL_INT:
+            return f'<c r="{reference}"><v>{int_val}</v></c>'
+        return f'<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{int_val}</t></is></c>'
+    if isinstance(value, (float, np.floating)):
         try:
             f_val = float(value)
         except OverflowError:
             f_val = math.inf
         if math.isfinite(f_val):
-            num_val = int(value) if isinstance(value, (int, np.integer)) else f_val
-            return f'<c r="{reference}"><v>{num_val}</v></c>'
+            return f'<c r="{reference}"><v>{f_val}</v></c>'
 
-    text = escape(_INVALID_XML_CHARS.sub("", str(value)))
+    raw_text = _INVALID_XML_CHARS.sub("", str(value))[:_EXCEL_MAX_CELL_CHARS]
+    text = escape(raw_text)
     return f'<c r="{reference}" t="inlineStr"><is><t xml:space="preserve">{text}</t></is></c>'
 
 
@@ -106,7 +113,7 @@ def _normalise_value(value: Any) -> Any:
     """Convert NumPy, pandas missing sentinels, and date-like values to XML-safe scalars."""
     if _is_scalar_missing(value):
         return None
-    if hasattr(value, "item") and not isinstance(value, (str, bytes)):
+    if isinstance(value, np.generic) or (isinstance(value, np.ndarray) and value.ndim == 0):
         try:
             value = value.item()
         except ValueError:
@@ -132,9 +139,12 @@ def _column_name(index: int) -> str:
 def _normalise_sheet_name(sheet_name: str) -> str:
     """Apply Excel's sheet-name constraints without rejecting an export."""
     cleaned = _INVALID_XML_CHARS.sub("", str(sheet_name or ""))
-    cleaned = re.sub(r"[\\/*?:\[\]]", "_", cleaned).strip().strip("'")
-    cleaned = cleaned[:31].strip("'")
-    return cleaned or "Results"
+    cleaned = re.sub(r"[\t\r\n]+", " ", cleaned)
+    cleaned = re.sub(r"[\\/*?:\[\]]", "_", cleaned).strip().strip("'").strip()
+    cleaned = cleaned[:31].strip("'").strip()
+    if not cleaned or cleaned.lower() == "history":
+        return "Results"
+    return cleaned
 
 
 _CONTENT_TYPES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>

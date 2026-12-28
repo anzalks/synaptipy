@@ -97,7 +97,7 @@ def _fit_single_tail_trace(
         return float(y_seg[0]), float("nan"), float("nan"), None, None
 
 
-def analyze_tail_currents(
+def analyze_tail_currents(  # noqa: C901
     sweeps_pa: Sequence[np.ndarray],
     times: Sequence[np.ndarray],
     **kwargs: Any,
@@ -188,6 +188,8 @@ def analyze_tail_currents(
         )
         if not fit_res.get("fit_valid") and fit_res.get("error"):
             warnings.append(str(fit_res["error"]))
+        elif fit_res.get("fit_quality_warning"):
+            warnings.append(str(fit_res["fit_quality_warning"]))
         badge = (
             f"V0.5,tail = {fit_res['v_half_mv']:.1f} mV | k = {fit_res['slope_k_mv']:.1f} mV\n"
             f"R^2 = {fit_res['r_squared']:.3f}"

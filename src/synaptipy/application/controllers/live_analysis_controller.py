@@ -30,7 +30,9 @@ class AnalysisRunnable(QtCore.QRunnable):
 
     def __init__(self, data: np.ndarray, fs: float, params: Dict[str, Any], metadata: Dict[str, Any] = None):
         super().__init__()
-        self.signals = self.Signals()
+        app = QtCore.QCoreApplication.instance()
+        sig_parent = app if (app is not None and QtCore.QThread.currentThread() == app.thread()) else None
+        self.signals = self.Signals(parent=sig_parent)
         self.data = data
         self.fs = fs
         self.params = params
@@ -46,14 +48,10 @@ class AnalysisRunnable(QtCore.QRunnable):
             fs = self.fs if self.fs > 0 else 10000.0
             refractory_samples = int(refractory_sec * fs)
 
-            # Generate time vector if needed by detection (usually it generates indices)
-            # detect_spikes_threshold expects time array or we can adapt it.
-            # Looking at signature: (data, time_vector, ...)
-            # We can generate relative time vector from fs
+            # Generate relative time vector from fs
             time_vector = np.arange(len(self.data)) / fs
 
             # Run Vectorized Detection
-            # Note: We pass the params dict as 'parameters' to be stored in result
             result = detect_spikes_threshold(
                 self.data, time_vector, threshold, refractory_samples, parameters={**self.params, **self.metadata}
             )
@@ -63,6 +61,9 @@ class AnalysisRunnable(QtCore.QRunnable):
         except Exception as e:
             log.error(f"Error in AnalysisRunnable: {e}", exc_info=True)
             self.signals.error.emit(str(e))
+        finally:
+            if self.signals.parent() is not None:
+                self.signals.deleteLater()
 
 
 class LiveAnalysisController(QtCore.QObject):
@@ -78,7 +79,7 @@ class LiveAnalysisController(QtCore.QObject):
         super().__init__(parent)
 
         # Debounce Timer
-        self.debounce_timer = QtCore.QTimer()
+        self.debounce_timer = QtCore.QTimer(self)
         self.debounce_timer.setSingleShot(True)
         self.debounce_timer.setInterval(50)  # 50ms wait
         self.debounce_timer.timeout.connect(self._execute_analysis)

@@ -85,12 +85,12 @@ class VersionCheckerWorker(QtCore.QThread):
 
     @staticmethod
     def _is_newer(remote: str, local: str) -> bool:
-        """Return ``True`` if *remote* is strictly newer than *local*."""
+        """Return ``True`` if *remote* is strictly newer than *local* under PEP 440."""
         try:
-            r = tuple(int(x) for x in remote.split("."))
-            lo = tuple(int(x) for x in local.split("."))
-            return r > lo
-        except ValueError:
+            from packaging.version import InvalidVersion, Version
+
+            return Version(remote.strip()) > Version(local.strip())
+        except (InvalidVersion, ValueError, TypeError):
             return False
 
 
@@ -197,7 +197,7 @@ class StartupManager(QtCore.QObject):
             if self.app:
                 self.app.processEvents()
 
-    def _load_gui_components(self):
+    def _load_gui_components(self):  # noqa: C901
         """Load GUI components efficiently."""
         try:
             # Create main window
@@ -217,6 +217,24 @@ class StartupManager(QtCore.QObject):
             log.error(f"Main window creation failed: {e}", exc_info=True)
             if self.welcome_screen:
                 self.welcome_screen.set_status(f"Error: {str(e)}")
+                try:
+                    self.welcome_screen.close()
+                except Exception:
+                    pass
+            is_offscreen = self._headless_smoke_test or (
+                self.app is not None and self.app.platformName().lower() in ("offscreen", "minimal")
+            )
+            if not is_offscreen:
+                try:
+                    QtWidgets.QMessageBox.critical(
+                        None,
+                        "Synaptipy Startup Error",
+                        f"Failed to initialize the main window:\n{e}",
+                    )
+                except Exception:
+                    pass
+            if self.app is not None:
+                self.app.exit(1)
 
     def _configure_pyqtgraph(self):
         """Configure PyQtGraph with minimal overhead."""

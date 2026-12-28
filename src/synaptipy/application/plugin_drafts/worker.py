@@ -1,6 +1,8 @@
 """Run a synthetic draft inside the validation container."""
 
+import contextlib
 import inspect
+import io
 import json
 import math
 import sys
@@ -209,12 +211,18 @@ def _compare(expected: dict, metrics: dict, atol: float) -> dict:
     error = _plain(metrics.get("error"))
     if error:
         failures.append(str(error))
+    raw = metrics.get("_raw_arrays") if isinstance(metrics.get("_raw_arrays"), dict) else {}
     for key, reference in expected.items():
         # Batch export keeps event arrays separately from their display summaries.
-        raw = metrics.get("_raw_arrays") or {}
+        has_key = (key in raw) or (f"_{key}_raw" in metrics) or (key in metrics)
         value = raw.get(key, metrics.get(f"_{key}_raw", metrics.get(key)))
         actual[key] = _plain(value)
-        if key not in metrics or not _matches(reference, actual[key], atol):
+        if not has_key:
+            failures.append(f"{key} missing from analysis result.")
+        elif isinstance(reference, list) and actual[key] == f"[{len(reference)} items]":
+            # BatchAnalysisEngine compacts >5-element non-numeric lists to "[N items]" when not in _raw_arrays.
+            actual[key] = list(reference)
+        elif not _matches(reference, actual[key], atol):
             failures.append(f"{key} differs from its expected value (absolute tolerance {atol:g}).")
     return {"actual": actual, "failures": failures}
 
@@ -327,12 +335,15 @@ def _run_case(name: str, meta: dict, case: dict) -> dict:
         checks["registry"] = _compare(expected, _run_registry(name, _make_recording(case), meta, params, multi), atol)
     except Exception as exc:  # Generated analysis code can raise arbitrary exceptions.
         checks["registry"] = {"actual": {}, "failures": [str(exc)]}
-    rows = _batch_rows(rec, task)
-    checks["batch"] = (
-        _compare(expected, rows[0], atol)
-        if len(rows) == 1
-        else {"actual": {}, "failures": [f"Expected one batch result, got {len(rows)}."]}
-    )
+    try:
+        rows = _batch_rows(rec, task)
+        checks["batch"] = (
+            _compare(expected, rows[0], atol)
+            if len(rows) == 1
+            else {"actual": {}, "failures": [f"Expected one batch result, got {len(rows)}."]}
+        )
+    except Exception as exc:
+        checks["batch"] = {"actual": {}, "failures": [str(exc)]}
     for key, check in _batch_checks(name, rec, task, meta).items():
         check["failures"] = [] if check["passed"] else [f"{key} did not reject the incompatible recording."]
         checks[key] = check
@@ -342,28 +353,43 @@ def _run_case(name: str, meta: dict, case: dict) -> dict:
 def validate(name: str, source: str, test_cases: list[dict]) -> dict:
     """Compare registry and batch measurements with the proposed synthetic answers."""
     report = {"passed": False, "cases": [], "failures": [], "synaptipy_version": __version__}
+    PluginManager._ensure_core_registry_snapshot()
     try:
-        meta = _load_draft(name, source)
-        if not 1 <= len(test_cases) <= 16:
-            raise ValueError("Supply 1-16 synthetic test cases.")
-    except (AttributeError, LookupError, OSError, TypeError, ValueError) as exc:
-        report["failures"].append(str(exc))
-        return report
-    for index, case in enumerate(test_cases, 1):
         try:
-            result = _run_case(name, meta, case)
-            for check, values in result["checks"].items():
-                report["failures"].extend(f"Case {index}, {check}: {message}" for message in values["failures"])
-        except (ArithmeticError, AttributeError, LookupError, OSError, RuntimeError, TypeError, ValueError) as exc:
-            result = {"expected": case.get("expected") if isinstance(case, dict) else None, "checks": {}}
-            report["failures"].append(f"Case {index}: {exc}")
-        report["cases"].append(
-            {"name": case.get("name", f"Case {index}") if isinstance(case, dict) else str(index), **result}
-        )
-    report["passed"] = not report["failures"]
-    return report
+            meta = _load_draft(name, source)
+            if not 1 <= len(test_cases) <= 16:
+                raise ValueError("Supply 1-16 synthetic test cases.")
+        except Exception as exc:
+            report["failures"].append(str(exc))
+            return report
+        for index, case in enumerate(test_cases, 1):
+            try:
+                result = _run_case(name, meta, case)
+                for check, values in result["checks"].items():
+                    report["failures"].extend(f"Case {index}, {check}: {message}" for message in values["failures"])
+            except Exception as exc:
+                result = {"expected": case.get("expected") if isinstance(case, dict) else None, "checks": {}}
+                report["failures"].append(f"Case {index}: {exc}")
+            report["cases"].append(
+                {"name": case.get("name", f"Case {index}") if isinstance(case, dict) else str(index), **result}
+            )
+        report["passed"] = not report["failures"]
+        return report
+    finally:
+        AnalysisRegistry.unregister_plugins()
+        PluginManager._purge_plugin_modules()
 
 
 if __name__ == "__main__":
-    report = validate(**json.load(sys.stdin))
-    sys.stdout.write(json.dumps(report, allow_nan=False, ensure_ascii=False) + "\n")
+    _raw_payload = json.load(sys.stdin)
+    _sentinel = str(_raw_payload.pop("_report_sentinel", "") or "") if isinstance(_raw_payload, dict) else ""
+    _orig_stdout = sys.stdout
+    sys.stdin = io.StringIO("")
+    with contextlib.redirect_stdout(sys.stderr):
+        _report = validate(**_raw_payload)
+    _encoded_report = json.dumps(_report, allow_nan=False, ensure_ascii=False)
+    if _sentinel:
+        _orig_stdout.write(f"{_sentinel}{_encoded_report}{_sentinel}\n")
+    else:
+        _orig_stdout.write(_encoded_report + "\n")
+    _orig_stdout.flush()

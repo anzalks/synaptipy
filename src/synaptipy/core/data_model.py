@@ -213,13 +213,10 @@ class Channel:
 
         Returns 0 if no trials are present.
         """
-        if not self.data_trials:
-            return 0
-
         first_trial_len = 0
         lengths = set()
         valid_trial_found = False
-        for arr in self.data_trials:
+        for arr in self.data_trials or []:
             if arr is None:
                 continue
             if _is_valid_trial_array(arr):
@@ -231,7 +228,19 @@ class Channel:
                 log.warning(f"Channel '{self.name}' contains invalid trial data type: {type(arr)}")
 
         if not valid_trial_found:
-            log.warning(f"Channel '{self.name}' contains no valid NumPy array trials.")
+            if isinstance(self.metadata, dict) and int(self.metadata.get("num_samples", 0) or 0) > 0:
+                return int(self.metadata["num_samples"])
+            if self.loader is not None and self.num_trials > 0:
+                was_unloaded = not self.data_trials or self.data_trials[0] is None
+                arr0 = self.get_data(0)
+                try:
+                    if arr0 is not None and _is_valid_trial_array(arr0):
+                        return int(arr0.shape[0])
+                finally:
+                    if was_unloaded:
+                        self.evict_loaded_trial(0)
+            if self.data_trials:
+                log.warning(f"Channel '{self.name}' contains no valid NumPy array trials.")
             return 0
 
         if len(lengths) > 1:
@@ -247,13 +256,21 @@ class Channel:
         Raises ValueError if trials have different lengths.
         Returns 0 if no trials.
         """
-        if not self.data_trials:
-            return 0
-
         lengths = set()
-        for arr in self.data_trials:
+        for arr in self.data_trials or []:
             if arr is not None and _is_valid_trial_array(arr):
                 lengths.add(int(arr.shape[0]))
+
+        if not lengths and self.loader is not None and self.num_trials > 0:
+            for idx in range(self.num_trials):
+                was_unloaded = idx >= len(self.data_trials) or self.data_trials[idx] is None
+                arr = self.get_data(idx)
+                try:
+                    if arr is not None and _is_valid_trial_array(arr):
+                        lengths.add(int(arr.shape[0]))
+                finally:
+                    if was_unloaded:
+                        self.evict_loaded_trial(idx)
 
         if len(lengths) == 0:
             return 0
@@ -320,7 +337,7 @@ class Channel:
 
                 return data
 
-            except (TypeError, ValueError, IndexError) as e:
+            except (TypeError, ValueError, IndexError, OSError, KeyError, RuntimeError) as e:
                 log.error(f"Failed to load trial {trial_index} data lazily for channel {self.id}: {e}")
             return None
 
@@ -340,7 +357,15 @@ class Channel:
         if data is not None and self.sampling_rate and self.sampling_rate > 0:
             num_samples = len(data)
             duration = num_samples / self.sampling_rate
-            trial_t_start = self.t_start + trial_index * duration  # Approximate start time
+            if (
+                self.t_starts
+                and 0 <= trial_index < len(self.t_starts)
+                and self.t_starts[trial_index] is not None
+                and np.isfinite(float(self.t_starts[trial_index]))
+            ):
+                trial_t_start = float(self.t_starts[trial_index])
+            else:
+                trial_t_start = self.t_start + trial_index * duration
             return np.linspace(trial_t_start, trial_t_start + duration, num_samples, endpoint=False)
         return None
 
@@ -355,7 +380,7 @@ class Channel:
 
     def get_averaged_data(self, trial_indices: Optional[List[int]] = None) -> Optional[np.ndarray]:
         """Return the canonical time-aware average for selected trials."""
-        average = self.get_time_aligned_average(trial_indices if trial_indices else None)
+        average = self.get_time_aligned_average(trial_indices)
         return average.data
 
     def get_time_aligned_average(self, trial_indices: Optional[List[int]] = None) -> TimeAlignedAverage:
@@ -365,9 +390,18 @@ class Channel:
         invalid_indices = [index for index in requested if index not in valid_indices]
         if invalid_indices:
             log.warning("Channel %s: ignored invalid trial indices %s", self.id, invalid_indices)
-        traces = [self.get_data(index) for index in valid_indices]
-        times = [self.get_relative_time_vector(index) for index in valid_indices]
-        average = compute_time_aligned_average(traces, times, valid_indices)
+        unloaded_before: List[int] = []
+        if self.loader is not None:
+            for index in valid_indices:
+                if index >= len(self.data_trials) or self.data_trials[index] is None:
+                    unloaded_before.append(index)
+        try:
+            traces = [self.get_data(index) for index in valid_indices]
+            times = [self.get_relative_time_vector(index) for index in valid_indices]
+            average = compute_time_aligned_average(traces, times, valid_indices)
+        finally:
+            for index in unloaded_before:
+                self.evict_loaded_trial(index)
         if average.is_empty:
             log.warning("Channel %s: no eligible trials available for averaging", self.id)
         return average
@@ -406,28 +440,46 @@ class Channel:
     def get_primary_data_label(self) -> str:
         """Determines a suitable label ('Voltage', 'Current', 'Signal') based on units."""
         if self.units:
-            units_lower = self.units.lower()
-            if "v" in units_lower:
+            u_norm = self.units.strip().lower().replace(" ", "").replace("\u00b5", "u").replace("\u03bc", "u")
+            voltage_units = {"v", "mv", "uv", "nv", "kv"}
+            current_units = {"a", "ma", "ua", "na", "pa", "fa", "amps"}
+            if u_norm in voltage_units or "volt" in u_norm:
                 return "Voltage"
-            elif "a" in units_lower:  # Check for 'amp' or 'a'
+            if u_norm in current_units or "amp" in u_norm:
                 return "Current"
-        return "Signal"  # Default if no units or not recognized
+        return "Signal"
 
     # --- END ADDED HELPER ---
 
+    def _iter_trial_arrays_streaming(self):
+        """Yield valid 1D trial arrays across eager, Dask, or lazy channels without retaining unloaded sweeps."""
+        yielded = False
+        for trial in self.data_trials or []:
+            if trial is not None and _is_valid_trial_array(trial) and int(trial.size) > 0:
+                yielded = True
+                yield np.asarray(trial)
+        if not yielded and self.loader is not None and self.num_trials > 0:
+            for idx in range(self.num_trials):
+                was_unloaded = idx >= len(self.data_trials) or self.data_trials[idx] is None
+                arr = self.get_data(idx)
+                try:
+                    if arr is not None and _is_valid_trial_array(arr) and int(arr.size) > 0:
+                        yield np.asarray(arr)
+                finally:
+                    if was_unloaded:
+                        self.evict_loaded_trial(idx)
+
     def get_data_bounds(self) -> Optional[Tuple[float, float]]:
         """Returns the min and max values across all trials for this channel."""
-        valid_trials = [
-            np.asarray(trial)
-            for trial in self.data_trials
-            if trial is not None and _is_valid_trial_array(trial) and trial.size > 0
-        ]
-        if not valid_trials:
+        min_val: Optional[float] = None
+        max_val: Optional[float] = None
+        for arr in self._iter_trial_arrays_streaming():
+            t_min = float(np.min(arr))
+            t_max = float(np.max(arr))
+            min_val = t_min if min_val is None else min(min_val, t_min)
+            max_val = t_max if max_val is None else max(max_val, t_max)
+        if min_val is None or max_val is None:
             return None
-
-        min_val = min(float(np.min(trial)) for trial in valid_trials)
-        max_val = max(float(np.max(trial)) for trial in valid_trials)
-
         return float(min_val), float(max_val)
 
     def get_finite_data_bounds(self) -> Optional[Tuple[float, float]]:
@@ -435,28 +487,21 @@ class Channel:
         Returns the min and max values across all trials, ensuring they are finite.
         Returns None if no finite data is found.
         """
-        if not self.data_trials:
-            return None
-
         try:
-            finite_chunks = []
-            for trial in self.data_trials:
-                if trial is None or not hasattr(trial, "size") or trial.size == 0:
-                    continue
-                arr = np.asarray(trial)
+            min_val: Optional[float] = None
+            max_val: Optional[float] = None
+            for arr in self._iter_trial_arrays_streaming():
                 fin = arr[np.isfinite(arr)]
-                if fin.size > 0:
-                    finite_chunks.append(fin)
-
-            if not finite_chunks:
+                if fin.size == 0:
+                    continue
+                c_min = float(np.min(fin))
+                c_max = float(np.max(fin))
+                min_val = c_min if min_val is None else min(min_val, c_min)
+                max_val = c_max if max_val is None else max(max_val, c_max)
+            if min_val is None or max_val is None:
                 return None
-
-            min_val = min(float(np.min(chunk)) for chunk in finite_chunks)
-            max_val = max(float(np.max(chunk)) for chunk in finite_chunks)
-
             return float(min_val), float(max_val)
         except (ValueError, TypeError):
-            # Handles cases where there's no data left after filtering
             return None
 
     # --- Undo support (non-destructive editing) ---
@@ -552,8 +597,8 @@ class Recording:
         self.recording_temperature: Optional[float] = None
 
         # --- Lazy Loading Support ---
-        # --- Lazy Loading Support ---
         self.source_handle: Optional[SourceHandle] = None  # Decoupled handle for lazy loading
+        self._closed: bool = False
 
     def add_preprocessing_step(self, operation: str, parameters: Dict[str, Any]) -> None:
         """
@@ -585,6 +630,7 @@ class Recording:
         Must be called when a recording is removed from the workspace to
         prevent Neo IO readers from keeping the source file locked.
         """
+        self._closed = True
         if self.source_handle is not None and hasattr(self.source_handle, "close"):
             try:
                 self.source_handle.close()

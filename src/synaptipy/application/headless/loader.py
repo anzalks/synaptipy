@@ -12,6 +12,7 @@ import logging
 from pathlib import Path
 from typing import Optional, Sequence, Tuple
 
+from synaptipy.application.headless.settings import recommended_low_end_limits
 from synaptipy.core.data_model import Recording
 from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
 from synaptipy.shared.data_cache import DataCache
@@ -63,7 +64,11 @@ def should_lazy_load(
     """Return True when *file_path* should be opened in lazy (out-of-core) mode."""
     if lazy_load:
         return True
-    effective_threshold = int(threshold_bytes) if threshold_bytes is not None else DEFAULT_LARGE_FILE_THRESHOLD_BYTES
+    if threshold_bytes is not None:
+        effective_threshold = int(threshold_bytes)
+    else:
+        hw_thresh = int(recommended_low_end_limits().get("lazy_threshold_bytes", DEFAULT_LARGE_FILE_THRESHOLD_BYTES))
+        effective_threshold = min(DEFAULT_LARGE_FILE_THRESHOLD_BYTES, hw_thresh)
     try:
         phys = physical_path(file_path)
         file_size = phys.stat().st_size
@@ -116,6 +121,7 @@ def load_recording_cached(
     if not isinstance(recording, Recording):
         raise FileReadError(f"NeoAdapter returned invalid data type: {type(recording)}")
     if not recording.channels:
+        recording.close()
         raise FileReadError(f"No channels found in file: {raw_target}")
 
     if cache is not None:

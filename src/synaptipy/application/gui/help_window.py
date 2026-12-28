@@ -583,6 +583,16 @@ class HelpWindow(QtWidgets.QMainWindow):
         """Navigate to *url* when a keyword index entry is activated."""
         self._browser.setSource(url)
 
+    def closeEvent(self, event) -> None:
+        """Disconnect singleton theme signals when the help window closes."""
+        try:
+            from synaptipy.shared.theme_manager import get_theme_signals
+
+            get_theme_signals().theme_changed.disconnect(self._on_theme_changed)
+        except (TypeError, RuntimeError):
+            pass
+        super().closeEvent(event)
+
 
 # ---------------------------------------------------------------------------
 # Convenience: re-use a single instance per session

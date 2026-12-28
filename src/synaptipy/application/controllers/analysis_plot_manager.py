@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from synaptipy.core.data_model import Channel, Recording
-from synaptipy.shared.data_cache import ByteBoundedSweepCache, pipeline_signature
+from synaptipy.shared.data_cache import ByteBoundedSweepCache, get_object_cache_uid, pipeline_signature
 
 log = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ class AnalysisPlotManager:
         # 3. Apply Preprocessing (with byte-bounded LRU sweep cache)
         if preprocessing_settings and process_callback:
             cache_key = (
-                id(recording),
+                get_object_cache_uid(recording),
                 str(channel_id),
                 data_source,
                 tuple(sorted(filtered_indices)) if filtered_indices else (),
@@ -130,7 +130,7 @@ class AnalysisPlotManager:
             if ctx_d is not None and ctx_t is not None:
                 if settings and callback:
                     sig = pipeline_signature(settings)
-                    ctx_key = (id(channel), "ctx", int(idx), sig)
+                    ctx_key = (get_object_cache_uid(channel), "ctx", int(idx), sig)
                     cached_ctx = _PROCESSED_PLOT_CACHE.get(ctx_key)
                     if cached_ctx is not None and len(cached_ctx) == len(ctx_d):
                         ctx_d = cached_ctx

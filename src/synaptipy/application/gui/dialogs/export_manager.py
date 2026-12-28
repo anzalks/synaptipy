@@ -194,7 +194,7 @@ class ExportManager(QtCore.QObject):
             log.error("[ExportManager] Popup plot save error: %s", exc)
             QtWidgets.QMessageBox.critical(popup, "Save Error", str(exc))
 
-    def _export_popup_data(
+    def _export_popup_data(  # noqa: C901
         self,
         plot_widget: pg.PlotWidget,
         title: str,
@@ -212,15 +212,29 @@ class ExportManager(QtCore.QObject):
             if not filename:
                 return
 
+            series_rows = []
+            for idx_item, item in enumerate(plot_widget.getPlotItem().items):
+                if hasattr(item, "getData"):
+                    xs, ys = item.getData()
+                    if xs is not None and ys is not None and len(xs) > 0:
+                        raw_lbl = item.name() if callable(getattr(item, "name", None)) else None
+                        if not raw_lbl:
+                            raw_lbl = (getattr(item, "opts", {}) or {}).get("name")
+                        lbl = str(raw_lbl).strip() if raw_lbl else f"series_{len(series_rows) + 1}"
+                        series_rows.append((lbl, xs, ys))
+
             with open(filename, "w", newline="", encoding="utf-8") as fh:
                 writer = csv.writer(fh)
-                writer.writerow(["x", "y"])
-                for item in plot_widget.getPlotItem().items:
-                    if hasattr(item, "getData"):
-                        xs, ys = item.getData()
-                        if xs is not None and ys is not None:
-                            for x, y in zip(xs, ys):
-                                writer.writerow([x, y])
+                if len(series_rows) > 1:
+                    writer.writerow(["series", "x", "y"])
+                    for lbl, xs, ys in series_rows:
+                        for x, y in zip(xs, ys):
+                            writer.writerow([lbl, x, y])
+                else:
+                    writer.writerow(["x", "y"])
+                    for _lbl, xs, ys in series_rows:
+                        for x, y in zip(xs, ys):
+                            writer.writerow([x, y])
 
         except Exception as exc:
             log.error("[ExportManager] Popup data export error: %s", exc)

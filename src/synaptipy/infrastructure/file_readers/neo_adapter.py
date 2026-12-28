@@ -27,6 +27,7 @@ import io
 import logging
 import re
 import sys
+import weakref
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type
 
@@ -230,12 +231,18 @@ class NeoAdapter:
 
     @staticmethod
     def _safe_close_reader(reader: object) -> None:
-        """Close a Neo IO reader/instance without raising if close() fails or is absent."""
-        if reader is not None and hasattr(reader, "close"):
+        """Close a Neo IO reader/instance and release any RawIO memmap buffers without raising."""
+        if reader is None:
+            return
+        if hasattr(reader, "close"):
             try:
                 reader.close()  # type: ignore[attr-defined]
             except Exception:
                 pass
+        for attr_name in ("_raw_signals", "_buffers"):
+            buf_obj = getattr(reader, attr_name, None)
+            if isinstance(buf_obj, (dict, list)):
+                buf_obj.clear()
 
     @staticmethod
     def _to_seconds(val: object, default: float = 0.0) -> float:
@@ -403,36 +410,22 @@ class NeoAdapter:
         # --- Injected Current ---
         try:
             if hasattr(reader, "read_raw_protocol"):
-                protocol_raw_list = reader.read_raw_protocol()
-                if isinstance(protocol_raw_list, list) and protocol_raw_list:
-                    all_command_signals = []
-                    for seg_protocol in protocol_raw_list:
-                        if isinstance(seg_protocol, (list, tuple)) and len(seg_protocol) > 0:
-                            command_signal_data = seg_protocol[0]
-                            if isinstance(command_signal_data, (np.ndarray, list)):
-                                command_signal_array = np.asarray(command_signal_data).ravel()
-                                if command_signal_array.size > 0:
-                                    all_command_signals.append(command_signal_array)
-                    # --- Corrected Indentation for Current Calculation --- START ---
-                    if all_command_signals:
-                        all_command_points = np.concatenate(all_command_signals)
-                        if all_command_points.size > 0:
-                            current_range = np.ptp(all_command_points)
-                            injected_current = np.around(current_range, decimals=3)
-                            log.debug(f"Estimated injected current range (PTP): {injected_current}")
-                        else:
-                            log.debug("Concatenated command signals were empty.")  # Aligned with inner if
+                sigs_by_seg, _sig_names, sig_units = self._unpack_raw_protocol_output(reader.read_raw_protocol())
+                trials_raw, dac_idx = self._extract_protocol_trials_with_dac(sigs_by_seg)
+                if trials_raw:
+                    raw_u = sig_units[dac_idx] if dac_idx < len(sig_units) else ""
+                    trials_scaled, _ = self._rescale_dac_waveform_units(trials_raw, raw_u, "pA")
+                    all_command_points = np.concatenate(trials_scaled)
+                    if all_command_points.size > 0:
+                        current_range = np.ptp(all_command_points)
+                        injected_current = float(np.around(current_range, decimals=3))
+                        log.debug(f"Estimated injected current range (PTP): {injected_current}")
                     else:
-                        log.debug(
-                            "No suitable command signals found in protocol structure."
-                        )  # Aligned with 'if all_command_signals'
-                    # --- Corrected Indentation for Current Calculation --- END ---
+                        log.debug("Concatenated command signals were empty.")
                 else:
-                    log.debug(
-                        "'read_raw_protocol()' returned empty list or non-list structure."
-                    )  # Aligned with outer if
+                    log.debug("No suitable command signals found in protocol structure.")
             else:
-                log.debug("AxonIO reader instance does not have 'read_raw_protocol()' method.")  # Aligned with hasattr
+                log.debug("AxonIO reader instance does not have 'read_raw_protocol()' method.")
         except (KeyError, TypeError, ValueError, IndexError) as e:
             log.warning(f"Failed during injected current estimation: {e}")
             injected_current = None
@@ -440,32 +433,148 @@ class NeoAdapter:
         return protocol_name, injected_current
 
     @staticmethod
-    def _extract_protocol_trials(protocol_raw_list: list) -> List[np.ndarray]:
-        """Return per-trial command arrays from a read_raw_protocol() list.
+    def _unpack_raw_protocol_output(raw_proto: Any) -> Tuple[List[Any], List[str], List[str]]:
+        """Normalize ``AxonRawIO.read_raw_protocol()`` 3-tuple or legacy mock list into ``(segments, names, units)``."""
+        if isinstance(raw_proto, tuple) and len(raw_proto) >= 1 and isinstance(raw_proto[0], list):
+            sigs = raw_proto[0]
+            names = [
+                (x.decode("utf-8", "ignore").strip() if isinstance(x, bytes) else str(x).strip())
+                for x in (raw_proto[1] if len(raw_proto) > 1 and isinstance(raw_proto[1], (list, tuple)) else [])
+            ]
+            units = [
+                (x.decode("utf-8", "ignore").strip() if isinstance(x, bytes) else str(x).strip())
+                for x in (raw_proto[2] if len(raw_proto) > 2 and isinstance(raw_proto[2], (list, tuple)) else [])
+            ]
+            return sigs, names, units
+        if isinstance(raw_proto, list):
+            return raw_proto, [], []
+        return [], [], []
 
-        Each element of *protocol_raw_list* is a (list|tuple) whose first
-        element is the command waveform array for that segment/trial.
-        """
-        trials: List[np.ndarray] = []
-        for seg_proto in protocol_raw_list:
-            if not (isinstance(seg_proto, (list, tuple)) and len(seg_proto) > 0):
-                continue
-            cmd = seg_proto[0]
-            if not isinstance(cmd, (np.ndarray, list)):
-                continue
-            arr = np.asarray(cmd, dtype=np.float64).ravel()
-            if arr.size > 0:
-                trials.append(arr)
+    @staticmethod
+    def _extract_protocol_trials_with_dac(protocol_raw_list: list) -> Tuple[List[np.ndarray], int]:
+        """Return ``(per_trial_command_arrays, chosen_dac_idx)`` from ``sigs_by_segments``."""
+        if not protocol_raw_list:
+            return [], 0
+        max_dacs = max(
+            (len(seg_p) for seg_p in protocol_raw_list if isinstance(seg_p, (list, tuple))),
+            default=0,
+        )
+        if max_dacs <= 0:
+            return [], 0
+
+        candidates: List[Tuple[int, List[np.ndarray], float]] = []
+        for dac_i in range(max_dacs):
+            trials_i: List[np.ndarray] = []
+            for seg_proto in protocol_raw_list:
+                if not (isinstance(seg_proto, (list, tuple)) and len(seg_proto) > dac_i):
+                    continue
+                cmd = seg_proto[dac_i]
+                if not isinstance(cmd, (np.ndarray, list)):
+                    continue
+                arr = np.asarray(cmd, dtype=np.float64).ravel()
+                if arr.size > 0:
+                    trials_i.append(arr)
+            if trials_i:
+                concat_i = np.concatenate(trials_i)
+                span_i = float(np.ptp(concat_i)) if concat_i.size > 0 else 0.0
+                candidates.append((dac_i, trials_i, span_i))
+
+        if not candidates:
+            return [], 0
+        for dac_i, trials_i, span_i in candidates:
+            if span_i > 0.0:
+                return trials_i, dac_i
+        return candidates[0][1], candidates[0][0]
+
+    @classmethod
+    def _extract_protocol_trials(cls, protocol_raw_list: Any) -> List[np.ndarray]:
+        """Return per-trial command arrays from a ``read_raw_protocol()`` tuple or list."""
+        sigs, _, _ = cls._unpack_raw_protocol_output(protocol_raw_list)
+        trials, _ = cls._extract_protocol_trials_with_dac(sigs)
         return trials
 
     @staticmethod
+    def _rescale_dac_waveform_units(
+        trials: List[np.ndarray], raw_unit: str, fallback_unit: str
+    ) -> Tuple[List[np.ndarray], str]:
+        """Rescale DAC command waveforms from SI/sub-SI units into canonical ``mV`` or ``pA``."""
+        u = str(raw_unit or "").strip().replace("\u00b5", "u").replace("\u03bc", "u").lower()
+        scale_map: Dict[str, Tuple[float, str]] = {
+            "mv": (1.0, "mV"),
+            "millivolt": (1.0, "mV"),
+            "millivolts": (1.0, "mV"),
+            "v": (1e3, "mV"),
+            "volt": (1e3, "mV"),
+            "volts": (1e3, "mV"),
+            "uv": (1e-3, "mV"),
+            "microvolt": (1e-3, "mV"),
+            "microvolts": (1e-3, "mV"),
+            "nv": (1e-6, "mV"),
+            "nanovolt": (1e-6, "mV"),
+            "nanovolts": (1e-6, "mV"),
+            "pa": (1.0, "pA"),
+            "picoampere": (1.0, "pA"),
+            "picoamperes": (1.0, "pA"),
+            "na": (1e3, "pA"),
+            "nanoampere": (1e3, "pA"),
+            "nanoamperes": (1e3, "pA"),
+            "ua": (1e6, "pA"),
+            "microampere": (1e6, "pA"),
+            "microamperes": (1e6, "pA"),
+            "ma": (1e9, "pA"),
+            "milliampere": (1e9, "pA"),
+            "milliamperes": (1e9, "pA"),
+            "a": (1e12, "pA"),
+            "amp": (1e12, "pA"),
+            "amps": (1e12, "pA"),
+            "ampere": (1e12, "pA"),
+            "amperes": (1e12, "pA"),
+        }
+        if u not in scale_map:
+            return trials, fallback_unit
+        factor, canon_u = scale_map[u]
+        if factor == 1.0:
+            return trials, canon_u
+        return [arr * factor for arr in trials], canon_u
+
+    @staticmethod
     def _cache_abf_epochs(reader: object, recording: Recording) -> None:
-        """Store ABF EpochSections from reader._axon_info into recording.metadata."""
+        """Store ABF epoch tables from ``reader._axon_info`` into ``recording.metadata``."""
         try:
             axon_info = getattr(reader, "_axon_info", None)
-            if axon_info and "EpochSections" in axon_info:
+            if not isinstance(axon_info, dict):
+                return
+            if axon_info.get("EpochSections"):
                 recording.metadata["abf_epochs"] = axon_info["EpochSections"]
-                log.debug("_populate_command_signals: stored ABF epoch sections.")
+                log.debug("_populate_command_signals: stored ABF EpochSections.")
+                return
+            epoch_per_dac = axon_info.get("dictEpochInfoPerDAC")
+            if isinstance(epoch_per_dac, dict) and epoch_per_dac:
+                for dac_num in sorted(epoch_per_dac.keys()):
+                    ep_map = epoch_per_dac.get(dac_num)
+                    if isinstance(ep_map, dict) and ep_map:
+                        epochs_list = [ep_map[k] for k in sorted(ep_map.keys())]
+                        recording.metadata["abf_epochs"] = epochs_list
+                        dac_info = axon_info.get("listDACInfo")
+                        if isinstance(dac_info, (list, tuple)) and dac_num < len(dac_info):
+                            hold = dac_info[dac_num].get("fDACHoldingLevel", 0.0)
+                            recording.metadata["abf_holding_level"] = float(hold or 0.0)
+                        proto = axon_info.get("protocol") or {}
+                        adc_sec = (axon_info.get("sections") or {}).get("ADCSection") or {}
+                        n_adc = int(adc_sec.get("llNumEntries", 0) or 0)
+                        n_ep_sam = int(proto.get("lNumSamplesPerEpisode", 0) or 0)
+                        if n_adc > 0 and n_ep_sam > 0:
+                            n_sam = n_ep_sam // n_adc
+                            recording.metadata["abf_pre_epoch_samples"] = int(n_sam * 15625 // 1_000_000)
+                        log.debug("_populate_command_signals: stored ABF dictEpochInfoPerDAC (DAC %s).", dac_num)
+                        return
+            sections = axon_info.get("sections")
+            if isinstance(sections, dict):
+                for sec_key in ("EpochPerDACSection", "EpochSection"):
+                    sec_val = sections.get(sec_key)
+                    if isinstance(sec_val, list) and sec_val:
+                        recording.metadata["abf_epochs"] = sec_val
+                        return
         except Exception as exc:
             log.debug("ABF epoch extraction failed (non-fatal): %s", exc)
 
@@ -584,29 +693,92 @@ class NeoAdapter:
             }
 
     @staticmethod
-    def _detect_dac_command_units(reader: object, created_channels: List[Channel]) -> Tuple[List[Channel], str]:
-        """Resolve target recording channel(s) and command units ('pA' vs 'mV') for DAC protocols."""
-        current_unit_set = {"pa", "na", "ua", "ma", "a", "picoampere", "picoamperes", "nanoampere", "ampere", "amperes"}
-        voltage_unit_set = {"mv", "v", "uv", "millivolt", "millivolts", "volt", "volts", "microvolt", "microvolts"}
-        current_chs = [ch for ch in created_channels if ch.units.strip().lower() in current_unit_set]
-        voltage_chs = [ch for ch in created_channels if ch.units.strip().lower() in voltage_unit_set]
-
-        dac_unit_hint = ""
+    def _extract_axon_dac_unit_hint(reader: object, dac_idx: int = 0) -> str:
+        """Read raw DAC unit string from ``reader._axon_info`` (handling both real AxonRawIO and test mocks)."""
         axon_info = getattr(reader, "_axon_info", None)
-        if isinstance(axon_info, dict):
-            dac_list = axon_info.get("listDACInfo") or axon_info.get("DACSection") or []
-            if isinstance(dac_list, (list, tuple)):
-                for dac_entry in dac_list:
-                    if isinstance(dac_entry, dict):
+        if not isinstance(axon_info, dict):
+            return ""
+        dac_list = axon_info.get("listDACInfo") or axon_info.get("DACSection") or []
+        if isinstance(dac_list, (list, tuple)) and dac_list:
+            ordered = (
+                [dac_list[dac_idx]] + [e for i, e in enumerate(dac_list) if i != dac_idx]
+                if 0 <= dac_idx < len(dac_list)
+                else list(dac_list)
+            )
+            for dac_entry in ordered:
+                if isinstance(dac_entry, dict):
+                    raw_u = dac_entry.get("DACChUnits")
+                    if raw_u is None:
                         raw_u = dac_entry.get("sDACChannelUnits", b"")
-                        u_txt = (
-                            raw_u.decode("utf-8", "ignore").strip() if isinstance(raw_u, bytes) else str(raw_u).strip()
-                        )
-                        if u_txt:
-                            dac_unit_hint = u_txt.lower()
-                            break
-            proto_sec = axon_info.get("ProtocolSection")
-            if not dac_unit_hint and isinstance(proto_sec, dict) and "nExperimentType" in proto_sec:
+                    u_txt = (
+                        raw_u.decode("utf-8", "ignore").strip()
+                        if isinstance(raw_u, bytes)
+                        else str(raw_u or "").strip()
+                    )
+                    if u_txt:
+                        return u_txt
+        return ""
+
+    @classmethod
+    def _detect_dac_command_units(
+        cls, reader: object, created_channels: List[Channel], raw_unit_override: str = ""
+    ) -> Tuple[List[Channel], str]:
+        """Resolve target recording channel(s) and canonical command units ('pA' vs 'mV') for DAC protocols."""
+        current_unit_set = {
+            "pa",
+            "na",
+            "ua",
+            "ma",
+            "a",
+            "amp",
+            "amps",
+            "picoampere",
+            "picoamperes",
+            "nanoampere",
+            "nanoamperes",
+            "microampere",
+            "microamperes",
+            "milliampere",
+            "milliamperes",
+            "ampere",
+            "amperes",
+        }
+        voltage_unit_set = {
+            "mv",
+            "v",
+            "uv",
+            "nv",
+            "millivolt",
+            "millivolts",
+            "volt",
+            "volts",
+            "microvolt",
+            "microvolts",
+            "nanovolt",
+            "nanovolts",
+        }
+        current_chs = [
+            ch
+            for ch in created_channels
+            if ch.units.strip().replace("\u00b5", "u").replace("\u03bc", "u").lower() in current_unit_set
+        ]
+        voltage_chs = [
+            ch
+            for ch in created_channels
+            if ch.units.strip().replace("\u00b5", "u").replace("\u03bc", "u").lower() in voltage_unit_set
+        ]
+
+        dac_unit_hint = (
+            (raw_unit_override or cls._extract_axon_dac_unit_hint(reader))
+            .strip()
+            .replace("\u00b5", "u")
+            .replace("\u03bc", "u")
+            .lower()
+        )
+        axon_info = getattr(reader, "_axon_info", None)
+        if isinstance(axon_info, dict) and not dac_unit_hint:
+            proto_sec = axon_info.get("ProtocolSection") or axon_info.get("protocol")
+            if isinstance(proto_sec, dict) and "nExperimentType" in proto_sec:
                 # Axon ABF: nExperimentType == 0 is Voltage-Clamp (DAC in mV), 1 is Current-Clamp (DAC in pA)
                 exp_type = proto_sec.get("nExperimentType")
                 if exp_type == 0 and current_chs:
@@ -621,7 +793,7 @@ class NeoAdapter:
 
         # Fallback: inspect the primary (first electrical) recorded channel's clamp domain
         if created_channels:
-            first_u = created_channels[0].units.strip().lower()
+            first_u = created_channels[0].units.strip().replace("\u00b5", "u").replace("\u03bc", "u").lower()
             if first_u in current_unit_set and current_chs:
                 return current_chs, "mV"
         if voltage_chs:
@@ -637,30 +809,31 @@ class NeoAdapter:
         recording: Recording,
         lazy: bool,
     ) -> None:
-        """Populate channel.current_data_trials from ABF read_raw_protocol() in both eager and lazy modes.
-
-        Called for every recording; silently exits for non-ABF readers or when
-        no protocol data is available. Populating lightweight 1-D DAC command
-        waveforms and epoch metadata even when ``lazy=True`` ensures I-V, Rin,
-        and F-I analyses produce identical results regardless of lazy streaming.
-        """
+        """Populate channel.current_data_trials from ABF read_raw_protocol() in both eager and lazy modes."""
         _ = lazy  # Command waveforms and epoch tables are lightweight and populated identically in lazy mode
 
-        target_chs, cmd_units = self._detect_dac_command_units(reader, created_channels)
-        if not target_chs:
+        if not created_channels:
             return
 
         command_trials: List[np.ndarray] = []
         command_channel_ids: List[str] = []
         if hasattr(reader, "read_raw_protocol"):
             try:
-                protocol_raw_list = reader.read_raw_protocol()  # type: ignore[attr-defined]
-                if not isinstance(protocol_raw_list, list) or not protocol_raw_list:
-                    protocol_raw_list = []
-                command_trials = self._extract_protocol_trials(protocol_raw_list)
-                if command_trials:
+                raw_proto = reader.read_raw_protocol()  # type: ignore[attr-defined]
+                sigs_by_seg, _sig_names, sig_units = self._unpack_raw_protocol_output(raw_proto)
+                raw_trials, dac_idx = self._extract_protocol_trials_with_dac(sigs_by_seg)
+                raw_dac_u = (
+                    sig_units[dac_idx]
+                    if dac_idx < len(sig_units)
+                    else self._extract_axon_dac_unit_hint(reader, dac_idx=dac_idx)
+                )
+                target_chs, cmd_units = self._detect_dac_command_units(
+                    reader, created_channels, raw_unit_override=raw_dac_u
+                )
+                if raw_trials and target_chs:
+                    command_trials, cmd_units = self._rescale_dac_waveform_units(raw_trials, raw_dac_u, cmd_units)
                     for ch in target_chs:
-                        ch.current_data_trials = command_trials
+                        ch.current_data_trials = [arr.copy() for arr in command_trials]
                         ch.current_units = cmd_units
                     command_channel_ids = [channel.id for channel in target_chs]
                     log.debug(
@@ -770,13 +943,43 @@ class NeoAdapter:
         )
 
         block = neo.Block(name=filepath.stem)
+        if getattr(abf, "abfDateTime", None) is not None:
+            block.rec_datetime = abf.abfDateTime
+        if getattr(abf, "protocol", None):
+            block.annotate(protocol=str(abf.protocol))
+
+        sweep_times = getattr(abf, "sweepTimesSec", None)
+        dac_sigs_by_seg: List[List[np.ndarray]] = []
+        dac_unit_detected = ""
+        dac_name_detected = "Cmd 0"
+        dac_names = list(getattr(abf, "dacNames", []) or [])
+        dac_units = list(getattr(abf, "dacUnits", []) or [])
+        if dac_names:
+            dac_name_detected = str(dac_names[0] or "Cmd 0")
+        if dac_units:
+            dac_unit_detected = str(dac_units[0] or "")
 
         for sweep_idx in abf.sweepList:  # type: ignore[attr-defined]
             seg = neo.Segment(name=f"sweep_{sweep_idx}", index=sweep_idx)
+            sw_t0 = (
+                float(sweep_times[sweep_idx])
+                if (sweep_times is not None and 0 <= int(sweep_idx) < len(sweep_times))
+                else 0.0
+            )
+            captured_cmd: Optional[np.ndarray] = None
             for ch_idx in range(num_channels):
                 try:
                     abf.setSweep(sweep_idx, channel=ch_idx)  # type: ignore[attr-defined]
                     raw_data = np.asarray(abf.sweepY, dtype=np.float64)  # type: ignore[attr-defined]
+                    if ch_idx == 0 and hasattr(abf, "sweepC"):
+                        try:
+                            cmd_arr = np.asarray(abf.sweepC, dtype=np.float64).ravel()
+                            if cmd_arr.size > 0:
+                                captured_cmd = cmd_arr
+                                if not dac_unit_detected and hasattr(abf, "sweepUnitsC"):
+                                    dac_unit_detected = str(abf.sweepUnitsC or "")
+                        except Exception:
+                            captured_cmd = None
                     units_str = str(abf.sweepUnitsY) if hasattr(abf, "sweepUnitsY") else ""  # type: ignore
                     ch_name = adc_names[ch_idx] if ch_idx < len(adc_names) else f"ch{ch_idx}"
                     sig_units = _resolve_units_for_channel(units_str, ch_name)
@@ -785,7 +988,7 @@ class NeoAdapter:
                         raw_data * sig_units,
                         sampling_rate=sampling_rate_hz * pq.Hz,
                         name=ch_name,
-                        t_start=0.0 * pq.s,
+                        t_start=sw_t0 * pq.s,
                     )
                     signal.annotate(channel_id=ch_id, channel_names=[ch_name], channel_ids=[ch_id])
                     seg.analogsignals.append(signal)
@@ -797,6 +1000,8 @@ class NeoAdapter:
                         filepath.name,
                         exc,
                     )
+            if captured_cmd is not None:
+                dac_sigs_by_seg.append([captured_cmd])
             block.segments.append(seg)
 
         block.create_relationship()
@@ -806,11 +1011,18 @@ class NeoAdapter:
         header_channels = [
             {"id": str(i), "name": adc_names[i] if i < len(adc_names) else f"ch{i}"} for i in range(num_channels)
         ]
+        has_pyabf_dac = len(dac_sigs_by_seg) == len(block.segments) and len(dac_sigs_by_seg) > 0
 
         class _PyABFFakeReader:
-            """Minimal reader shim that satisfies the downstream header interface."""
+            """Minimal reader shim that satisfies the downstream header and DAC protocol interfaces."""
 
             header: Dict = {"signal_channels": header_channels}
+
+            @staticmethod
+            def read_raw_protocol():
+                if not has_pyabf_dac:
+                    return [], [], []
+                return dac_sigs_by_seg, [dac_name_detected], [dac_unit_detected]
 
         return block, _PyABFFakeReader()
 
@@ -897,7 +1109,9 @@ class NeoAdapter:
 
             sweep_names = list(acq_group.keys())
 
-            for sweep_name in sweep_names:
+            primary_ch_label = "Response"
+            stim_ch_label = "Stimulus"
+            for seg_ord, sweep_name in enumerate(sweep_names):
                 acq_sweep = acq_group[sweep_name]
 
                 # Check if this sweep belongs to the requested protocol
@@ -918,48 +1132,68 @@ class NeoAdapter:
                 if "data" not in acq_sweep:
                     continue
 
-                # Extract Voltage
-                v_data = acq_sweep["data"][:]
+                # Extract acquired primary signal applying HDF5 conversion and offset attributes
+                acq_ds = acq_sweep["data"]
+                v_conv = float(acq_ds.attrs.get("conversion", 1.0) or 1.0)
+                v_off = float(acq_ds.attrs.get("offset", 0.0) or 0.0)
+                v_data = np.asarray(acq_ds[:], dtype=np.float64) * v_conv + v_off
                 v_rate = self._resolve_nwbv1_sweep_rate(acq_sweep, filepath.name, sweep_name)
-                v_unit = self._normalize_nwb_unit(acq_sweep["data"].attrs.get("unit", "V"), "V")
+                v_unit = self._normalize_nwb_unit(acq_ds.attrs.get("unit", "V"), "V")
+                is_primary_current = v_unit.lower() in ("a", "ma", "ua", "na", "pa")
+                primary_ch_label = "Current" if is_primary_current else "Voltage"
 
-                sweep_idx = int(sweep_name.split("_")[-1]) if "_" in sweep_name else 0
+                try:
+                    sweep_idx = int(sweep_name.rsplit("_", 1)[-1]) if "_" in sweep_name else seg_ord
+                except ValueError:
+                    sweep_idx = seg_ord
                 seg = neo.Segment(name=sweep_name, index=sweep_idx)
 
+                pq_nv = getattr(pq, "nV", getattr(pq, "nanovolt", 1e-9 * pq.V))
+                v_pq = pq_nv if v_unit == "nV" else getattr(pq, v_unit, pq.V)
                 v_sig = neo.AnalogSignal(
-                    v_data * getattr(pq, v_unit, pq.V),
+                    v_data * v_pq,
                     sampling_rate=float(v_rate) * pq.Hz,
-                    name="Voltage",
+                    name=primary_ch_label,
                     t_start=0.0 * pq.s,
                 )
-                v_sig.annotate(channel_id="0", channel_names=["Voltage"], channel_ids=["0"])
+                v_sig.annotate(channel_id="0", channel_names=[primary_ch_label], channel_ids=["0"])
                 seg.analogsignals.append(v_sig)
 
-                # Extract Current (if available)
+                # Extract companion stimulus series (if available), applying conversion and offset
                 if stim_group and sweep_name in stim_group:
                     stim_sweep = stim_group[sweep_name]
                     if "data" in stim_sweep:
                         has_current = True
-                        i_data = stim_sweep["data"][:]
+                        stim_ds = stim_sweep["data"]
+                        i_conv = float(stim_ds.attrs.get("conversion", 1.0) or 1.0)
+                        i_off = float(stim_ds.attrs.get("offset", 0.0) or 0.0)
+                        i_data = np.asarray(stim_ds[:], dtype=np.float64) * i_conv + i_off
                         i_rate = self._resolve_nwbv1_sweep_rate(stim_sweep, filepath.name, sweep_name)
-                        i_unit = self._normalize_nwb_unit(stim_sweep["data"].attrs.get("unit", "A"), "A")
+                        i_unit = self._normalize_nwb_unit(stim_ds.attrs.get("unit", "A"), "A")
+                        is_stim_current = i_unit.lower() in ("a", "ma", "ua", "na", "pa")
+                        stim_ch_label = (
+                            ("Stimulus_Current" if is_primary_current else "Current")
+                            if is_stim_current
+                            else ("Voltage" if is_primary_current else "Stimulus_Voltage")
+                        )
 
+                        i_pq = pq_nv if i_unit == "nV" else getattr(pq, i_unit, pq.A)
                         i_sig = neo.AnalogSignal(
-                            i_data * getattr(pq, i_unit, pq.A),
+                            i_data * i_pq,
                             sampling_rate=float(i_rate) * pq.Hz,
-                            name="Current",
+                            name=stim_ch_label,
                             t_start=0.0 * pq.s,
                         )
-                        i_sig.annotate(channel_id="1", channel_names=["Current"], channel_ids=["1"])
+                        i_sig.annotate(channel_id="1", channel_names=[stim_ch_label], channel_ids=["1"])
                         seg.analogsignals.append(i_sig)
 
                 block.segments.append(seg)
 
         block.create_relationship()
 
-        header_channels = [{"id": "0", "name": "Voltage"}]
+        header_channels = [{"id": "0", "name": primary_ch_label}]
         if has_current:
-            header_channels.append({"id": "1", "name": "Current"})
+            header_channels.append({"id": "1", "name": stim_ch_label})
 
         class _NwbFakeReader:
             header: Dict = {"signal_channels": header_channels}
@@ -1002,7 +1236,7 @@ class NeoAdapter:
             base_name = match.group(1).strip() or text
             unit_part = cls._normalize_signal_unit_label(match.group(2), fallback_unit)
             return base_name, unit_part
-        suffix_match = re.match(r"^(.*?)_(mV|V|uV|pA|nA|uA|A|dF/F|dff)$", text, flags=re.IGNORECASE)
+        suffix_match = re.match(r"^(.*?)_(mV|V|uV|nV|pA|nA|uA|mA|A|dF/F|dff)$", text, flags=re.IGNORECASE)
         if suffix_match and suffix_match.group(1).strip():
             return suffix_match.group(1).strip(), cls._normalize_signal_unit_label(suffix_match.group(2), fallback_unit)
         return (text or "ch"), fallback_unit
@@ -1196,10 +1430,12 @@ class NeoAdapter:
                 ch_name, ch_unit = f"ch_{sig_ord}", fallback_u
             ch_specs.append((col_i, str(sig_ord), ch_name, ch_unit))
 
+        pq_nv = getattr(pq, "nV", getattr(pq, "nanovolt", 1e-9 * pq.V))
         pq_unit_lookup = {
             "V": pq.V,
             "mV": pq.mV,
             "uV": pq.uV,
+            "nV": pq_nv,
             "A": pq.A,
             "mA": pq.mA,
             "uA": pq.uA,
@@ -1341,7 +1577,10 @@ class NeoAdapter:
                     if fs_val is None or fs_val <= 0:
                         continue
 
-                    raw_arr = np.asarray(s_grp["data"][:], dtype=np.float64)
+                    ds_opt = s_grp["data"]
+                    opt_conv = float(ds_opt.attrs.get("conversion", 1.0) or 1.0)
+                    opt_off = float(ds_opt.attrs.get("offset", 0.0) or 0.0)
+                    raw_arr = np.asarray(ds_opt[:], dtype=np.float64) * opt_conv + opt_off
                     if raw_arr.ndim == 1:
                         raw_arr = raw_arr[:, None]
                     if raw_arr.ndim != 2 or raw_arr.shape[0] < 2:
@@ -1648,14 +1887,24 @@ class NeoAdapter:
         self._populate_command_signals(reader, created_channels, recording, lazy)
         if _heka_native and len(created_channels) == 2 and created_channels[1].name == "Stimulus":
             primary_ch, stim_ch = created_channels[0], created_channels[1]
-            if not primary_ch.current_data_trials and stim_ch.data_trials:
-                primary_ch.current_data_trials = list(stim_ch.data_trials)
+            stim_trials_resolved = (
+                list(stim_ch.data_trials)
+                if stim_ch.data_trials
+                else [stim_ch.get_data(i) for i in range(stim_ch.num_trials)]
+            )
+            stim_trials_valid = [arr for arr in stim_trials_resolved if arr is not None]
+            if not primary_ch.current_data_trials and stim_trials_valid:
+                primary_ch.current_data_trials = stim_trials_valid
                 primary_ch.current_units = stim_ch.units
+            # Remove synthesized .pgf DAC stimulus channel from acquired channels so NWB export
+            # records it exclusively under /stimulus/presentation instead of /acquisition.
+            created_channels = [primary_ch]
 
         if created_channels:
-            # Link channels to parent recording for lazy loading access
+            # Weakly link channels to parent recording to avoid Recording <-> Channel reference cycles
+            rec_weak = weakref.ref(recording)
             for ch in created_channels:
-                ch._recording_ref = recording
+                ch._recording_ref = rec_weak
 
             first_ch = created_channels[0]
             recording.sampling_rate = first_ch.sampling_rate
@@ -1677,6 +1926,7 @@ class NeoAdapter:
                     log.debug(f"Could not extract recording duration: {e}")
 
         if not lazy:
+            source_handle._reader = None
             self._safe_close_reader(reader)
 
         # Store block reference on recording (Crucial for keeping lazy file handles alive/accessible)
@@ -1892,9 +2142,13 @@ class NeoAdapter:
 
                 channel_metadata_map[map_key].setdefault("t_starts", [])
 
-                # --- Populate Handle Map ---
-                if handle_map is not None and anasig_id not in handle_map:
-                    handle_map[anasig_id] = {"signal_index": anasig_idx, "channel_offset": col_idx}
+                # --- Populate Handle Map (per-trial (seg_idx, sig_idx, col_idx) for sparse signals) ---
+                if handle_map is not None:
+                    entry = handle_map.get(anasig_id)
+                    if entry is None:
+                        entry = {"signal_index": anasig_idx, "channel_offset": col_idx, "trial_locations": []}
+                        handle_map[anasig_id] = entry
+                    entry.setdefault("trial_locations", []).append((seg_idx, anasig_idx, col_idx))
 
                 # Extract Data/Ref
                 ann_sig = getattr(anasig, "annotations", None) or {}
@@ -1960,7 +2214,14 @@ class NeoAdapter:
                 # Metadata Extraction (First encounter)
                 if "sampling_rate" not in channel_metadata_map[map_key]:
                     try:
-                        raw_fs = float(anasig.sampling_rate)
+                        fs_obj = anasig.sampling_rate
+                        if not force_kHz_to_Hz and hasattr(fs_obj, "rescale"):
+                            try:
+                                raw_fs = float(fs_obj.rescale("Hz").magnitude)
+                            except Exception:
+                                raw_fs = float(fs_obj)
+                        else:
+                            raw_fs = float(fs_obj)
 
                         signal_units = channel_metadata_map[map_key].get(
                             "_rescaled_unit",
@@ -2149,7 +2410,9 @@ class NeoAdapter:
             def _load_coalesced(trial_idx: int) -> Optional[np.ndarray]:
                 if 0 <= trial_idx < len(per_sweep_channels):
                     sub_ch = per_sweep_channels[trial_idx]
-                    return sub_ch.get_data(0)
+                    arr = sub_ch.get_data(0)
+                    sub_ch.evict_loaded_trial(0)
+                    return arr
                 return None
 
             return _load_coalesced

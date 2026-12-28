@@ -75,11 +75,9 @@ class NeoSourceHandle(SourceHandle):
                 log.warning("NeoSourceHandle: No block loaded, cannot load data.")
                 return None
 
-            if trial_index < 0 or trial_index >= len(self._block.segments):
+            if trial_index < 0:
                 log.warning(f"NeoSourceHandle: Trial index {trial_index} out of range.")
                 return None
-
-            segment = self._block.segments[trial_index]
 
             # Retrieve location info from map
             mapping = self._channel_map.get(channel_id)
@@ -87,8 +85,23 @@ class NeoSourceHandle(SourceHandle):
                 log.warning(f"NeoSourceHandle: No mapping found for channel '{channel_id}'.")
                 return None
 
-            sig_idx = mapping.get("signal_index")
-            ch_offset = mapping.get("channel_offset", 0)
+            trial_locs = mapping.get("trial_locations")
+            if isinstance(trial_locs, list):
+                if trial_index >= len(trial_locs):
+                    log.warning(f"NeoSourceHandle: Trial index {trial_index} out of range for '{channel_id}'.")
+                    return None
+                seg_idx, sig_idx, ch_offset = trial_locs[trial_index]
+                if seg_idx < 0 or seg_idx >= len(self._block.segments):
+                    log.warning(f"NeoSourceHandle: Segment index {seg_idx} out of range.")
+                    return None
+                segment = self._block.segments[seg_idx]
+            else:
+                if trial_index >= len(self._block.segments):
+                    log.warning(f"NeoSourceHandle: Trial index {trial_index} out of range.")
+                    return None
+                segment = self._block.segments[trial_index]
+                sig_idx = mapping.get("signal_index")
+                ch_offset = mapping.get("channel_offset", 0)
 
             if sig_idx is None or sig_idx >= len(segment.analogsignals):
                 log.debug(f"NeoSourceHandle: Signal index {sig_idx} invalid for segment {trial_index}.")
@@ -108,11 +121,16 @@ class NeoSourceHandle(SourceHandle):
             reader = self._reader
             self._reader = None
             self._block = None
-            if reader is not None and hasattr(reader, "close"):
-                try:
-                    reader.close()
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("NeoSourceHandle.close ignored reader error: %s", exc)
+            if reader is not None:
+                if hasattr(reader, "close"):
+                    try:
+                        reader.close()
+                    except Exception as exc:  # noqa: BLE001
+                        log.debug("NeoSourceHandle.close ignored reader error: %s", exc)
+                for attr_name in ("_raw_signals", "_buffers"):
+                    buf_obj = getattr(reader, attr_name, None)
+                    if isinstance(buf_obj, (dict, list)):
+                        buf_obj.clear()
 
     def __del__(self):
         try:

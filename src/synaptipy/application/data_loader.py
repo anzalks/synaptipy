@@ -73,15 +73,19 @@ class DataLoader(QtCore.QObject):
 
     @staticmethod
     def _should_lazy_load(file_path: Path, lazy_load: bool) -> bool:
-        """Return ``True`` when the file should be loaded lazily.
+        """Return ``True`` when the file should be loaded lazily."""
+        eff_threshold = _LARGE_FILE_THRESHOLD_BYTES
+        try:
+            from synaptipy.application.headless.settings import recommended_low_end_limits
 
-        Promotes *lazy_load* to ``True`` automatically for files whose size is
-        at or above :data:`_LARGE_FILE_THRESHOLD_BYTES` (default 500 MB).
-        """
+            hw_lim = int(recommended_low_end_limits().get("lazy_threshold_bytes", eff_threshold))
+            eff_threshold = min(eff_threshold, hw_lim)
+        except Exception:
+            pass
         return should_lazy_load(
             file_path,
             lazy_load=lazy_load,
-            threshold_bytes=_LARGE_FILE_THRESHOLD_BYTES,
+            threshold_bytes=eff_threshold,
         )
 
     def _emit_error(self, file_path: Path, message: str) -> None:
@@ -156,6 +160,8 @@ class DataLoader(QtCore.QObject):
                 return
 
             if not recording_data.channels:
+                if hasattr(recording_data, "close"):
+                    recording_data.close()
                 error_msg = f"No channels found in file: {file_path}"
                 log.error(error_msg)
                 self._emit_error(file_path, error_msg)
@@ -184,10 +190,6 @@ class DataLoader(QtCore.QObject):
             error_msg = f"Unexpected error loading {file_path}: {e}"
             log.error(error_msg, exc_info=True)
             self._emit_error(file_path, error_msg)
-
-        finally:
-            # Ensure progress is complete
-            self.loading_progress.emit(100)
 
     def cleanup(self) -> None:
         """

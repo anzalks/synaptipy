@@ -929,7 +929,7 @@ def _subtract_templates_from_upsampled(
             if src_hi > src_lo:
                 t_lo = src_lo - start
                 t_hi = t_lo + (src_hi - src_lo)
-                corrected[sw, src_lo:src_hi] = data_up[sw, src_lo:src_hi] - tmpl[t_lo:t_hi]
+                corrected[sw, src_lo:src_hi] -= tmpl[t_lo:t_hi]
     return corrected
 
 

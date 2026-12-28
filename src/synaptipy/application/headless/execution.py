@@ -336,7 +336,7 @@ def _collect_aligned_event_columns(metrics: Dict[str, Any], n_events: int) -> Li
     return cols
 
 
-def extract_per_event_rows(
+def extract_per_event_rows(  # noqa: C901
     metrics: Dict[str, Any],
     offset: int = 0,
     limit: int = 100,
@@ -347,6 +347,32 @@ def extract_per_event_rows(
     empty = {"total_events": 0, "offset": safe_offset, "limit": req_limit, "columns": [], "rows": []}
     if not isinstance(metrics, dict):
         return empty
+
+    per_trial_raw = metrics.get("_per_trial_raw")
+    if isinstance(per_trial_raw, list) and per_trial_raw:
+        all_rows: List[Dict[str, Any]] = []
+        col_order: List[str] = ["trial_index", "event_index"]
+        for sw_idx, sw_m in per_trial_raw:
+            if not isinstance(sw_m, dict):
+                continue
+            sub = extract_per_event_rows(sw_m, offset=0, limit=1_000_000)
+            for c_name in sub["columns"]:
+                if c_name not in col_order:
+                    col_order.append(c_name)
+            for r_item in sub["rows"]:
+                all_rows.append({"trial_index": int(sw_idx), **r_item})
+        total_ev = len(all_rows)
+        if total_ev == 0:
+            return empty
+        start = min(safe_offset, total_ev)
+        end = min(start + req_limit, total_ev)
+        return {
+            "total_events": total_ev,
+            "offset": safe_offset,
+            "limit": req_limit,
+            "columns": col_order,
+            "rows": all_rows[start:end],
+        }
 
     n_events = _detect_event_count(metrics)
     cols = _collect_aligned_event_columns(metrics, n_events) if n_events > 0 else []
@@ -438,7 +464,18 @@ def sanitize_public_metrics(metrics: Dict[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for key, val in metrics.items():
         k_str = str(key)
-        if not k_str.startswith("_") and k_str != "plot_payload":
+        if k_str.startswith("_") or k_str == "plot_payload":
+            continue
+        if k_str == "per_trial_metrics" and isinstance(val, list):
+            out[k_str] = [
+                (
+                    {"trial_index": int(item["trial_index"]), "metrics": sanitize_public_metrics(item["metrics"])}
+                    if isinstance(item, dict) and "trial_index" in item and isinstance(item.get("metrics"), dict)
+                    else _json_safe(item)
+                )
+                for item in val
+            ]
+        else:
             out[k_str] = _sanitize_metric_value(val)
     return out
 
@@ -693,7 +730,12 @@ def _stream_average_trace(
             d_arr = np.asarray(raw_d, dtype=np.float64)
             t_arr = np.asarray(raw_t, dtype=np.float64)
             if has_steps and pipeline is not None:
-                proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
+                try:
+                    proc = pipeline.process(
+                        d_arr, sampling_rate, time_vector=t_arr, trial_index=idx, units=channel.units
+                    )
+                except TypeError:
+                    proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
                 if proc is not None:
                     d_arr = np.asarray(proc, dtype=np.float64)
             if context_traces_out is not None and len(context_traces_out) < context_max_sweeps:
@@ -787,6 +829,62 @@ def _inject_multi_trial_context(
         run_params.setdefault("_protocol_map", recording.protocol_map)
 
 
+def _ensure_raw_arrays_attached(raw_metrics: Dict[str, Any]) -> None:
+    """Populate ``_raw_arrays`` on *raw_metrics* when 1-D event/spike/curve vectors are present."""
+    if not isinstance(raw_metrics, dict):
+        return
+    existing = raw_metrics.get("_raw_arrays")
+    if isinstance(existing, dict) and existing:
+        return
+    candidate_keys = (
+        "spike_times",
+        "spike_voltages",
+        "spike_amplitudes",
+        "event_times",
+        "peak_times",
+        "event_amplitudes",
+        "event_local_amplitudes",
+        "event_fitted_amplitudes",
+        "event_peaks",
+        "event_raw_summated_peaks",
+        "event_peeled_rest_peaks",
+        "event_raw_summated_times_s",
+        "event_baselines",
+        "event_onset_times_s",
+        "event_end_times_s",
+        "event_stim_onsets_s",
+        "event_stim_to_peak_ms",
+        "event_onset_to_peak_ms",
+        "event_rise_times_ms",
+        "event_tau_rise_ms",
+        "event_decay_times_ms",
+        "event_tau_decay_ms",
+        "event_tau_fast_ms",
+        "event_tau_slow_ms",
+        "event_fwhm_ms",
+        "event_aucs",
+        "event_charges",
+        "event_types",
+        "separated_spike_times",
+        "separated_spike_peaks",
+        "separated_spike_thresholds",
+        "separated_spike_amplitudes",
+        "separated_spike_half_widths_ms",
+        "separated_spike_cut_starts_s",
+        "separated_spike_shoulder_ends_s",
+        "separated_spike_stim_to_peak_ms",
+        "separated_spike_falloff_taus_ms",
+        "separated_spike_aucs",
+    )
+    extracted: Dict[str, Any] = {}
+    for k in candidate_keys:
+        val = raw_metrics.get(k)
+        if isinstance(val, (list, tuple, np.ndarray)) and len(val) > 0:
+            extracted[k] = np.asarray(val)
+    if extracted:
+        raw_metrics["_raw_arrays"] = extracted
+
+
 def _execute_single_or_average(
     analysis_name: str,
     full_data: np.ndarray,
@@ -825,11 +923,12 @@ def _execute_single_or_average(
 
     if win_offset > 0 or len(d_exec) < len(full_data):
         remap_window_sliced_metrics(raw_metrics, win_offset, full_trace=full_data)
+    _ensure_raw_arrays_attached(raw_metrics)
 
     return raw_metrics, list(res.warnings)
 
 
-def _collect_eligible_trials(
+def _collect_eligible_trials(  # noqa: C901
     channel: Channel,
     candidate_indices: Sequence[int],
     excluded_set: Set[int],
@@ -855,7 +954,12 @@ def _collect_eligible_trials(
             d_arr = np.asarray(raw_d, dtype=float)
             t_arr = np.asarray(raw_t, dtype=float)
             if has_steps and pipeline is not None:
-                proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
+                try:
+                    proc = pipeline.process(
+                        d_arr, sampling_rate, time_vector=t_arr, trial_index=idx, units=channel.units
+                    )
+                except TypeError:
+                    proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
                 if proc is not None:
                     d_arr = np.asarray(proc, dtype=float)
             d_win, t_win, win_off = _slice_trace_window(d_arr, t_arr, time_window)
@@ -914,10 +1018,11 @@ def _execute_multi_trial_list(
     raw_metrics = dict(res.metrics)
     for pk, pv in res.plot_payload.items():
         raw_metrics.setdefault(pk, pv)
+    _ensure_raw_arrays_attached(raw_metrics)
     return raw_metrics, list(res.warnings)
 
 
-def _execute_per_trial_loop(
+def _execute_per_trial_loop(  # noqa: C901
     analysis_name: str,
     channel: Channel,
     candidate_indices: Sequence[int],
@@ -933,8 +1038,10 @@ def _execute_per_trial_loop(
     has_steps = bool(pipeline is not None and pipeline.get_steps())
     decisions: List[TrialQCDecision] = []
     trial_summaries: List[Dict[str, Any]] = []
+    per_trial_raw: List[Tuple[int, Dict[str, Any]]] = []
     warnings_acc: List[str] = []
-    last_raw: Dict[str, Any] = {}
+    first_raw: Optional[Dict[str, Any]] = None
+    first_idx: int = 0
 
     for idx in candidate_indices:
         raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, idx)
@@ -946,7 +1053,12 @@ def _execute_per_trial_loop(
             d_arr = np.asarray(raw_d, dtype=float)
             t_arr = np.asarray(raw_t, dtype=float)
             if has_steps and pipeline is not None:
-                proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
+                try:
+                    proc = pipeline.process(
+                        d_arr, sampling_rate, time_vector=t_arr, trial_index=idx, units=channel.units
+                    )
+                except TypeError:
+                    proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
                 if proc is not None:
                     d_arr = np.asarray(proc, dtype=float)
             raw_m, warns = _execute_single_or_average(
@@ -962,17 +1074,39 @@ def _execute_per_trial_loop(
                 time_window,
             )
             warnings_acc.extend(warns)
-            last_raw = raw_m
-            trial_summaries.append({"trial_index": idx, "metrics": sanitize_public_metrics(raw_m)})
+            if first_raw is None:
+                first_raw = raw_m
+                first_idx = int(idx)
+            per_trial_raw.append((int(idx), raw_m))
+            trial_summaries.append({"trial_index": int(idx), "metrics": sanitize_public_metrics(raw_m)})
         finally:
             _release_if_streamed(channel, idx, was_unloaded)
 
-    if not trial_summaries:
+    if not trial_summaries or first_raw is None:
         raise AnalysisError(f"No eligible trials available on channel '{channel.id}' after trial QC.")
 
-    combined_raw = dict(last_raw)
+    combined_raw = dict(first_raw)
+    if len(per_trial_raw) > 1:
+        for m_key, first_val in first_raw.items():
+            if str(m_key).startswith("_") or isinstance(first_val, (bool, np.bool_)):
+                continue
+            if isinstance(first_val, (int, float, np.integer, np.floating)):
+                vals = [
+                    float(sw_m[m_key])
+                    for _, sw_m in per_trial_raw
+                    if isinstance(sw_m.get(m_key), (int, float, np.integer, np.floating))
+                    and not isinstance(sw_m.get(m_key), (bool, np.bool_))
+                    and math.isfinite(float(sw_m[m_key]))
+                ]
+                if m_key in ("spike_count", "event_count", "burst_count", "spikes_ignored_count"):
+                    combined_raw[m_key] = int(sum(vals))
+                elif vals:
+                    combined_raw[m_key] = float(np.mean(vals))
     combined_raw["trial_count_analyzed"] = len(trial_summaries)
+    combined_raw["analyzed_trial_indices"] = [int(idx) for idx, _ in per_trial_raw]
     combined_raw["per_trial_metrics"] = trial_summaries
+    combined_raw["_per_trial_raw"] = per_trial_raw
+    combined_raw["_effective_trial_index"] = first_idx
     return combined_raw, warnings_acc, decisions
 
 
@@ -997,7 +1131,10 @@ def _execute_single_sweep_trial(
         d_arr = np.asarray(raw_d, dtype=float)
         t_arr = np.asarray(raw_t, dtype=float)
         if pipeline is not None and pipeline.get_steps():
-            proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
+            try:
+                proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx, units=channel.units)
+            except TypeError:
+                proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
             if proc is not None:
                 d_arr = np.asarray(proc, dtype=float)
         raw_metrics, warnings = _execute_single_or_average(
@@ -1012,12 +1149,13 @@ def _execute_single_sweep_trial(
             False,
             time_window,
         )
+        raw_metrics["_effective_trial_index"] = int(idx)
         return raw_metrics, warnings, [decision]
     finally:
         _release_if_streamed(channel, idx, was_unloaded)
 
 
-def _has_upstream_ljp(recording: Recording, pipeline: Optional[SignalProcessingPipeline]) -> bool:
+def _has_upstream_ljp(recording: Recording, pipeline: Optional[SignalProcessingPipeline]) -> bool:  # noqa: C901
     """Return True when *recording* metadata/history or *pipeline* steps already subtracted LJP."""
     if pipeline is not None:
         for step in pipeline.get_steps():
@@ -1031,13 +1169,18 @@ def _has_upstream_ljp(recording: Recording, pipeline: Optional[SignalProcessingP
     rec_meta = getattr(recording, "metadata", None)
     if isinstance(rec_meta, dict) and float(rec_meta.get("ljp_applied_mv", 0.0) or 0.0) != 0.0:
         return True
-    for entry in getattr(recording, "preprocessing_history", None) or []:
+    history_sources = []
+    if isinstance(rec_meta, dict) and isinstance(rec_meta.get("processing_history"), list):
+        history_sources.extend(rec_meta["processing_history"])
+    if isinstance(getattr(recording, "preprocessing_history", None), list):
+        history_sources.extend(getattr(recording, "preprocessing_history"))
+    for entry in history_sources:
         if not isinstance(entry, dict):
             continue
-        step_name = str(entry.get("step_name") or entry.get("type") or "").strip().lower()
+        step_name = str(entry.get("operation") or entry.get("step_name") or entry.get("type") or "").strip().lower()
         params = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else entry
         if (
-            step_name in ("ljp", "ljp_correction")
+            step_name in ("ljp", "ljp_correction", "apply_ljp_correction")
             or float(params.get("ljp_mv", params.get("ljp_correction_mv", 0.0)) or 0.0) != 0.0
         ):
             return True
@@ -1204,12 +1347,24 @@ def execute_recording_analysis(
     qc_summary = summarise_trial_qc(decisions)
     qc_summary["decisions"] = [d.as_dict() for d in decisions]
     total_events = int(extract_per_event_rows(raw_metrics, offset=0, limit=1)["total_events"])
+    eff_trial_idx = int(
+        raw_metrics.get(
+            "_effective_trial_index",
+            (-1 if (expects_list or norm_scope == "average") else (cand_indices[0] if cand_indices else trial_index)),
+        )
+    )
+    eff_public_params = {
+        str(k): copy.deepcopy(v) for k, v in run_params.items() if not str(k).startswith("_") and k != "channel_units"
+    }
 
     return {
         "analysis_name": str(analysis_name),
         "channel_id": resolved_cid,
+        "channel_name": str(getattr(channel, "name", "") or resolved_cid),
         "channel_units": channel_units,
         "scope": norm_scope,
+        "effective_trial_index": eff_trial_idx,
+        "effective_params": eff_public_params,
         "sampling_rate": sampling_rate,
         "public_metrics": sanitize_public_metrics(raw_metrics),
         "raw_metrics": raw_metrics,

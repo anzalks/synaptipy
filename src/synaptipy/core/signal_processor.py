@@ -96,14 +96,17 @@ def check_trace_quality(data: np.ndarray, sampling_rate: float) -> Dict[str, Any
     """
     if data is None or len(data) == 0:
         return {"is_good": False, "error": "Empty data"}
+    if sampling_rate <= 0:
+        return {"is_good": False, "error": f"Invalid sampling rate: {sampling_rate}"}
 
-    # Ensure C-contiguous, float64 layout before any scipy/LAPACK call.
-    # ABF (and many other formats) return strided numpy views whose base
-    # pointer is not 64-byte aligned.  numpy.linalg.solve (used internally
-    # by scipy.signal.sosfiltfilt → lfilter_zi) triggers a SIGBUS on macOS
-    # when given a non-aligned buffer.  np.ascontiguousarray copies only
-    # when needed (no-op for arrays that are already contiguous float64).
     data = np.ascontiguousarray(data, dtype=np.float64)
+    if not np.all(np.isfinite(data)):
+        return {
+            "is_good": False,
+            "error": "Data contains NaN or Inf values",
+            "warnings": ["Trace contains non-finite (NaN/Inf) samples"],
+            "metrics": {},
+        }
 
     results = {"is_good": True, "warnings": [], "metrics": {}}
 
@@ -286,8 +289,8 @@ def _validate_filter_input(data: np.ndarray, fs: float, order: int = 5) -> tuple
         return False, data if data is not None else np.array([])
 
     # Sampling rate check
-    if fs <= 0:
-        log.error(f"Sampling rate must be positive, got {fs}")
+    if not np.isfinite(fs) or fs <= 0:
+        log.error(f"Sampling rate must be finite and positive, got {fs}")
         return False, data
 
     # Order validation
@@ -568,13 +571,20 @@ def comb_filter(data: np.ndarray, freq: float, Q: float, fs: float) -> np.ndarra
     nyq = 0.5 * fs
     freq_norm = freq / nyq
 
-    if freq_norm <= 0 or freq_norm >= 1:
+    if not np.isfinite(freq_norm) or freq_norm <= 0 or freq_norm >= 1:
         log.warning(f"Comb fundamental frequency {freq} Hz out of bounds for fs={fs} Hz. Returning original.")
         return data
 
-    if Q <= 0:
+    if not np.isfinite(Q) or Q <= 0:
         log.warning(f"Q factor must be positive, got {Q}. Using Q=30.")
         Q = 30.0
+
+    # scipy.signal.iircomb requires fs to be an exact integer multiple of freq
+    # (fails for e.g. 60 Hz at 10/20/25/50/100 kHz); delegate non-integer ratios
+    # directly to constant-bandwidth cascaded harmonic notch filters.
+    ratio = float(fs) / float(freq)
+    if abs(ratio - round(ratio)) > 1e-6:
+        return multi_harmonic_notch(data, fundamental_hz=freq, fs=fs, max_harmonics=None, Q=Q)
 
     try:
         # scipy.signal.iircomb removes harmonics of the base frequency; evaluate directly
@@ -689,7 +699,7 @@ def subtract_baseline_region(data: np.ndarray, t: np.ndarray, start_t: float, en
     return data - baseline_offset
 
 
-def blank_artifact(
+def blank_artifact(  # noqa: C901
     data: np.ndarray,
     time_vector: np.ndarray,
     onset_time: float,
@@ -744,15 +754,29 @@ def blank_artifact(
         result[idx_start:idx_end] = 0.0
 
     elif method == "hold":
-        hold_value = result[max(0, idx_start - 1)]
+        if idx_start > 0:
+            hold_value = result[idx_start - 1]
+        elif idx_end < len(result):
+            hold_value = result[idx_end]
+        else:
+            hold_value = 0.0
         result[idx_start:idx_end] = hold_value
 
     elif method == "linear":
-        pre_value = result[max(0, idx_start - 1)]
-        post_value = result[min(len(result) - 1, idx_end)]
         n_samples = idx_end - idx_start
         if n_samples > 0:
-            result[idx_start:idx_end] = np.linspace(pre_value, post_value, n_samples)
+            has_pre = idx_start > 0
+            has_post = idx_end < len(result)
+            if has_pre and has_post:
+                pre_value = result[idx_start - 1]
+                post_value = result[idx_end]
+                result[idx_start:idx_end] = np.linspace(pre_value, post_value, n_samples + 2)[1:-1]
+            elif has_pre:
+                result[idx_start:idx_end] = result[idx_start - 1]
+            elif has_post:
+                result[idx_start:idx_end] = result[idx_end]
+            else:
+                result[idx_start:idx_end] = 0.0
 
     log.debug(
         "Artifact blanked: onset=%.4fs, duration=%.2fms, method=%s, " "samples=%d",
@@ -883,7 +907,7 @@ def compute_psd(
 # ---------------------------------------------------------------------------
 
 
-def multi_harmonic_notch(
+def multi_harmonic_notch(  # noqa: C901
     data: np.ndarray,
     fundamental_hz: float,
     fs: float,
@@ -919,30 +943,41 @@ def multi_harmonic_notch(
     if data is None or len(data) == 0:
         return data
 
-    if fundamental_hz <= 0 or fs <= 0:
+    if not np.isfinite(fundamental_hz) or not np.isfinite(fs) or fundamental_hz <= 0 or fs <= 0:
         log.warning("Invalid fundamental_hz or fs for multi_harmonic_notch.")
         return data
+
+    is_valid, validated = _validate_filter_input(data, fs, order=2)
+    if not is_valid:
+        return validated
+
+    if not np.isfinite(Q) or Q <= 0:
+        log.warning("Q factor must be positive, got %s. Using Q=30.", Q)
+        Q = 30.0
 
     # Try the efficient IIR comb approach first when all harmonics below Nyquist are requested.
     nyq = 0.5 * fs
     freq_norm = fundamental_hz / nyq
     if max_harmonics is None and 0 < freq_norm < 1:
-        try:
-            b, a = scipy_signal.iircomb(fundamental_hz, Q, ftype="notch", fs=fs)
-            return _filtfilt_comb_safe(scipy_signal, b, a, data)
-        except Exception as exc:
-            log.debug("iircomb unavailable or failed (%s); falling back to cascaded notch.", exc)
+        ratio = float(fs) / float(fundamental_hz)
+        if abs(ratio - round(ratio)) <= 1e-6:
+            try:
+                b, a = scipy_signal.iircomb(fundamental_hz, Q, ftype="notch", fs=fs)
+                return _filtfilt_comb_safe(scipy_signal, b, a, data)
+            except Exception as exc:
+                log.debug("iircomb unavailable or failed (%s); falling back to cascaded notch.", exc)
 
-    # Cascaded notch fallback: apply a notch at each harmonic individually.
+    # Cascaded notch fallback: scale Q linearly with harmonic number (Q_k = k * Q)
+    # so -3 dB notch bandwidth df = f_k / Q_k = f_0 / Q remains constant across harmonics.
     result = np.copy(data)
     harmonic = 1
     while True:
         freq = harmonic * fundamental_hz
-        if freq >= nyq:
+        if not np.isfinite(freq) or freq >= nyq:
             break
         if max_harmonics is not None and harmonic > max_harmonics:
             break
-        result = notch_filter(result, freq, Q, fs)
+        result = notch_filter(result, freq, Q * harmonic, fs)
         harmonic += 1
 
     return result

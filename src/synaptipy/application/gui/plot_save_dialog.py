@@ -253,8 +253,17 @@ def save_plot_as_image(plot_widget, file_path: str, format_type: str = "png") ->
             return True
 
         elif format_type.lower() == "pdf":
-            # Save as PDF using high-quality image conversion
-            # This approach captures the plot as a high-quality image first, then converts to PDF
+            try:
+                from synaptipy.shared.plot_exporter import PlotExporter
+
+                PlotExporter(recording=None, plot_canvas_widget=plot_widget).export(file_path, "pdf", 300)
+                if Path(file_path).is_file() and Path(file_path).stat().st_size > 0:
+                    log.debug(f"Plot saved as vector PDF: {file_path}")
+                    return True
+            except Exception as vec_err:
+                log.debug(f"Vector PDF export fell back to QPrinter: {vec_err}")
+
+            # Fallback: save as PDF using high-quality pixmap conversion
             try:
                 from PySide6.QtCore import QSizeF
                 from PySide6.QtGui import QPainter

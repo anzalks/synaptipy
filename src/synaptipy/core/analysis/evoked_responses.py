@@ -151,8 +151,17 @@ def extract_ttl_epochs(
     if len(rising_edges_idx) > len(falling_edges_idx):
         falling_edges_idx = np.append(falling_edges_idx, len(ttl_data) - 1)
 
-    onsets = time[rising_edges_idx]
-    offsets = time[falling_edges_idx]
+    if len(ttl_data) == len(time):
+        ttl_time = time
+    elif len(ttl_data) > 1 and len(time) > 1:
+        ttl_time = np.linspace(float(time[0]), float(time[-1]), len(ttl_data))
+    else:
+        ttl_time = np.full(len(ttl_data), float(time[0]))
+
+    rising_edges_idx = rising_edges_idx[(rising_edges_idx >= 0) & (rising_edges_idx < len(ttl_time))]
+    falling_edges_idx = falling_edges_idx[(falling_edges_idx >= 0) & (falling_edges_idx < len(ttl_time))]
+    onsets = ttl_time[rising_edges_idx]
+    offsets = ttl_time[falling_edges_idx]
     return onsets, offsets
 
 
@@ -409,7 +418,9 @@ def calculate_paired_pulse_ratio(  # noqa: C901
         segment = data[i0:i1]
         return float(np.mean(segment)) if segment.size > 0 else float(data[_nearest_idx(stim_onset_s)])
 
-    def _response_peak(stim_onset_s: float, baseline: float) -> Tuple[float, float, float]:
+    def _response_peak(
+        stim_onset_s: float, baseline: float, max_end_s: Optional[float] = None
+    ) -> Tuple[float, float, float]:
         """Return (peak_amplitude, raw_peak_value, peak_time_s) relative to baseline.
 
         Data within ``artifact_blanking_ms`` of the stimulus onset are excluded
@@ -417,7 +428,11 @@ def calculate_paired_pulse_ratio(  # noqa: C901
         """
         blank_s = artifact_blanking_ms / 1000.0
         win_start = _nearest_idx(stim_onset_s + blank_s)
-        win_end = min(_nearest_idx(stim_onset_s + response_window_ms / 1000.0) + 1, len(data))
+        target_end_s = stim_onset_s + response_window_ms / 1000.0
+        if max_end_s is not None and max_end_s > stim_onset_s:
+            win_end = min(_nearest_idx(target_end_s) + 1, _nearest_idx(max_end_s), len(data))
+        else:
+            win_end = min(_nearest_idx(target_end_s) + 1, len(data))
         if win_end <= win_start:
             return 0.0, baseline, float(stim_onset_s)
         segment = data[win_start:win_end]
@@ -431,7 +446,7 @@ def calculate_paired_pulse_ratio(  # noqa: C901
 
     # --- R1 ---
     bl1 = _local_baseline(stim1_onset_s)
-    r1_amp, _, _ = _response_peak(stim1_onset_s, bl1)
+    r1_amp, _, _ = _response_peak(stim1_onset_s, bl1, max_end_s=stim2_onset_s)
     out["r1_amplitude"] = r1_amp
 
     if r1_amp <= 0:
@@ -1741,13 +1756,14 @@ def _resolve_evoked_stim_onsets(
             )
 
     n_before_clip = len(stim_onsets)
-    stim_onsets = stim_onsets[stim_onsets < float(time[-1])]
+    t_min, t_max = float(time[0]), float(time[-1])
+    stim_onsets = stim_onsets[(stim_onsets >= t_min) & (stim_onsets < t_max)]
     if len(stim_onsets) < min_pulses:
         return None, "No stimulus onsets lie within the recording duration", warnings
     if len(stim_onsets) < n_before_clip:
         warnings.append(
-            f"{n_before_clip - len(stim_onsets)} stimulus onset(s) fall beyond the end of "
-            f"the recording ({float(time[-1]):.4g} s) and were dropped."
+            f"{n_before_clip - len(stim_onsets)} stimulus onset(s) fall outside the recording window "
+            f"[{t_min:.4g}, {t_max:.4g}) s and were dropped."
         )
     return stim_onsets, None, warnings
 
@@ -2352,13 +2368,14 @@ def _build_stim_onsets(
         stim_onsets = _align_manual_onsets_to_time_origin(stim_onsets, time, warnings)
 
     n_requested = len(stim_onsets)
-    stim_onsets = stim_onsets[stim_onsets < float(time[-1])]
+    t_min, t_max = float(time[0]), float(time[-1])
+    stim_onsets = stim_onsets[(stim_onsets >= t_min) & (stim_onsets < t_max)]
     if len(stim_onsets) < 2:
         return "Need at least 2 onsets within recording"
     if len(stim_onsets) < n_requested and warnings is not None:
         warnings.append(
-            f"{n_requested - len(stim_onsets)} stimulus onset(s) fall beyond the end of "
-            f"the recording ({float(time[-1]):.4g} s) and were dropped."
+            f"{n_requested - len(stim_onsets)} stimulus onset(s) fall outside the recording window "
+            f"[{t_min:.4g}, {t_max:.4g}) s and were dropped."
         )
     return stim_onsets
 
@@ -2374,8 +2391,12 @@ def _populate_ppr_per_pulse_metrics(
     """Populate ``_p1 .. _pN`` scalar metrics for N-pulse PPR, handling excluded/empty pulses cleanly."""
     nan = float("nan")
     ref_amp = nan
-    if use_scan_mapping and c_arr.get("event_local_amplitudes"):
-        ref_amp = float(c_arr["event_local_amplitudes"][0])
+    ev_p1 = pos_to_event.get(0)
+    local_amps = c_arr.get("event_local_amplitudes")
+    if use_scan_mapping and ev_p1 is not None and local_amps is not None and ev_p1 < len(local_amps):
+        ref_amp = float(local_amps[ev_p1])
+    rest_bl = float(metrics.get("resting_baseline", 0.0) or 0.0)
+    ev_peaks = c_arr.get("event_peaks")
     for i in range(n_actual):
         suffix = f"_p{i + 1}"
         ev_k = pos_to_event.get(i)
@@ -2388,10 +2409,14 @@ def _populate_ppr_per_pulse_metrics(
                 metrics[f"decay_tau_ms{suffix}"] = nan
                 continue
             amp_c = float(c_arr["event_local_amplitudes"][ev_k])
-            metrics[f"amplitude_raw{suffix}"] = amp_c
+            if ev_peaks is not None and ev_k < len(ev_peaks) and np.isfinite(ev_peaks[ev_k]) and np.isfinite(rest_bl):
+                amp_raw = abs(float(ev_peaks[ev_k]) - rest_bl)
+            else:
+                amp_raw = amp_c
+            metrics[f"amplitude_raw{suffix}"] = amp_raw
             metrics[f"amplitude_corrected{suffix}"] = amp_c
             metrics[f"ratio{suffix}"] = (amp_c / ref_amp) if (np.isfinite(ref_amp) and ref_amp > 0) else nan
-            metrics[f"residual{suffix}"] = float(c_arr["event_baselines"][ev_k] - metrics.get("resting_baseline", 0.0))
+            metrics[f"residual{suffix}"] = float(c_arr["event_baselines"][ev_k] - rest_bl)
             metrics[f"decay_tau_ms{suffix}"] = c_arr["event_tau_decay_ms"][ev_k]
         else:
             metrics[f"amplitude_raw{suffix}"] = result["amplitudes_raw"][i]
@@ -2845,7 +2870,7 @@ def calculate_stimulus_train_stp(
     ]
     valid_amps = [a for a in amplitudes if np.isfinite(a)]
     pulse_numbers = list(range(1, n + 1))
-    r1 = valid_amps[0] if valid_amps else nan
+    r1 = amplitudes[0] if (len(amplitudes) > 0 and np.isfinite(amplitudes[0])) else nan
     amplitudes_norm = [
         (a / r1 if (np.isfinite(a) and np.isfinite(r1) and abs(r1) > 1e-12) else nan) for a in amplitudes
     ]
@@ -3109,7 +3134,9 @@ def run_stimulus_train_stp_wrapper(
                 "metrics": {"stp_error": "Stimulus frequency must be > 0 Hz"},
             }
         isi = 1.0 / stim_frequency_hz
-        stim_onsets = np.array([stim_start_s + i * isi for i in range(n_pulses)])
+        stim_onsets = _align_manual_onsets_to_time_origin(
+            np.array([stim_start_s + i * isi for i in range(n_pulses)], dtype=float), time, warnings
+        )
         warnings.append(
             f"Stimulus onsets generated from manual parameters ({stim_start_s:g} s, "
             f"{stim_frequency_hz:g} Hz, {n_pulses} pulses); not verified against a "
@@ -3117,7 +3144,8 @@ def run_stimulus_train_stp_wrapper(
         )
 
     n_requested = len(stim_onsets)
-    stim_onsets = stim_onsets[stim_onsets < float(time[-1])]
+    t_min, t_max = float(time[0]), float(time[-1])
+    stim_onsets = stim_onsets[(stim_onsets >= t_min) & (stim_onsets < t_max)]
     if len(stim_onsets) == 0:
         return {
             "module_used": "evoked_responses",
@@ -3125,8 +3153,8 @@ def run_stimulus_train_stp_wrapper(
         }
     if len(stim_onsets) < n_requested:
         warnings.append(
-            f"{n_requested - len(stim_onsets)} stimulus onset(s) fall beyond the end of "
-            f"the recording ({float(time[-1]):.4g} s) and were dropped."
+            f"{n_requested - len(stim_onsets)} stimulus onset(s) fall outside the recording window "
+            f"[{t_min:.4g}, {t_max:.4g}) s and were dropped."
         )
 
     work_data, eff_blank_ms, sp_mask_cand, _artifact_mask, art_diag = _apply_evoked_artifact_conditioning(

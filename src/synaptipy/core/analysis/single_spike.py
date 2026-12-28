@@ -1301,7 +1301,7 @@ def _extract_ahp_window_kwargs(kwargs: Dict[str, Any]) -> Dict[str, Any]:
         {"type": "markers", "x": "_ahp_times", "y": "_plot_ahp_voltages", "color": "#1f78b4", "symbol": "d"},
     ],
 )
-def run_spike_detection_wrapper(
+def run_spike_detection_wrapper(  # noqa: C901
     data: np.ndarray,
     time: np.ndarray,
     sampling_rate: float,
@@ -1320,8 +1320,9 @@ def run_spike_detection_wrapper(
         raw_data = data
         ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
         ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
-        ljp_plot_offset = ljp_offset_in_units(ljp_mv, units=ch_units)
-        data = apply_ljp_correction(data, ljp_mv, units=ch_units)
+        already_ljp = bool(kwargs.get("_ljp_already_applied", False))
+        ljp_plot_offset = 0.0 if already_ljp else ljp_offset_in_units(ljp_mv, units=ch_units)
+        data = apply_ljp_correction(data, ljp_mv, units=ch_units, already_corrected=already_ljp)
         if "refractory_ms" in kwargs and float(kwargs["refractory_ms"]) >= 0:
             refractory_period = float(kwargs["refractory_ms"]) / 1000.0
         refractory_samples = int(refractory_period * sampling_rate)
@@ -1496,6 +1497,10 @@ def run_spike_detection_wrapper(
             )
             spk_arrays = dict(spk_char["arrays"])
             spk_arrays.pop("event_times", None)
+            if abs(ljp_plot_offset) > 1e-12:
+                for v_key in ("event_peaks", "event_baselines", "event_raw_summated_peaks", "event_peeled_rest_peaks"):
+                    if v_key in spk_arrays and spk_arrays[v_key] is not None:
+                        spk_arrays[v_key] = np.asarray(spk_arrays[v_key], dtype=float) - ljp_plot_offset
             spk_amps = (
                 [float(getattr(f, "amplitude", np.nan)) for f in features_list]
                 if features_list
@@ -1722,8 +1727,9 @@ def phase_plane_analysis_wrapper(
 
     ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
     ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
-    ljp_plot_offset = ljp_offset_in_units(ljp_mv, units=ch_units)
-    voltage = apply_ljp_correction(voltage, ljp_mv, units=ch_units)
+    already_ljp = bool(kwargs.get("_ljp_already_applied", False))
+    ljp_plot_offset = 0.0 if already_ljp else ljp_offset_in_units(ljp_mv, units=ch_units)
+    voltage = apply_ljp_correction(voltage, ljp_mv, units=ch_units, already_corrected=already_ljp)
     if time is None or len(time) != len(voltage):
         time = np.arange(len(voltage), dtype=float) / float(sampling_rate)
 

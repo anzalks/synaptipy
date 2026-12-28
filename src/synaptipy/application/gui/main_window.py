@@ -795,8 +795,9 @@ class MainWindow(QtWidgets.QMainWindow):
             and self.session_manager is not None
             and self.session_manager.current_recording is not None
         )
-        self.export_nwb_action.setEnabled(has_data_in_explorer)
-        log.debug(f"Updated menu state: Export enabled = {has_data_in_explorer}")
+        nwb_running = bool(getattr(self, "_nwb_export_worker", None) and self._nwb_export_worker.isRunning())
+        self.export_nwb_action.setEnabled(has_data_in_explorer and not nwb_running)
+        log.debug(f"Updated menu state: Export enabled = {has_data_in_explorer and not nwb_running}")
 
     def _connect_plot_customization_signals(self):
         """Connect to plot customization signals for automatic plot updates."""
@@ -1290,6 +1291,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _export_to_nwb(self):  # noqa: C901
         """Handles exporting the current recording (from Explorer tab) to NWB."""
         log.debug("Export to NWB action triggered.")
+        if getattr(self, "_nwb_export_worker", None) is not None and self._nwb_export_worker.isRunning():
+            log.warning("NWB export already in progress.")
+            return
         if not hasattr(self, "explorer_tab") or not self.explorer_tab:
             log.error("Cannot export: Explorer tab not found.")
             QtWidgets.QMessageBox.critical(self, "Internal Error", "Explorer tab is missing. Cannot export.")
@@ -1304,7 +1308,7 @@ class MainWindow(QtWidgets.QMainWindow):
         log.debug(f"Preparing to export recording from: {current_recording.source_file.name}")
 
         # Suggest Filename & Get Save Location (using QSettings)
-        default_filename = current_recording.source_file.with_suffix(".nwb").name
+        default_filename = current_recording.source_file.with_suffix(".nwb").name.replace("::", "_")
         last_export_dir = self.settings.value(
             "lastExportDirectory", str(current_recording.source_file.parent), type=str
         )
@@ -1342,7 +1346,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.status_bar.showMessage(f"Exporting NWB to '{output_filepath.name}'...")
         self.export_nwb_action.setEnabled(False)
-        saved_results = getattr(self, "saved_analysis_results", None) or None
+        raw_saved = getattr(self, "saved_analysis_results", None)
+        saved_results = None
+        if isinstance(raw_saved, list) and raw_saved:
+            from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+
+            filtered = NWBExporter._filter_analysis_rows_for_recording(current_recording, list(raw_saved))
+            saved_results = [dict(r) for r in filtered if isinstance(r, dict)] or None
         self._nwb_export_worker = NwbExportWorker(
             exporter=self.nwb_exporter,
             recording=current_recording,
@@ -1424,6 +1434,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self._is_closing = True
         if hasattr(self, "_session_restore_timer") and self._session_restore_timer is not None:
             self._session_restore_timer.stop()
+        if hasattr(self, "_autosave_timer") and self._autosave_timer is not None:
+            self._autosave_timer.stop()
+        for worker_attr in ("_nwb_export_worker", "_manual_version_checker"):
+            worker = getattr(self, worker_attr, None)
+            if worker is not None and worker.isRunning():
+                for sig_name in ("export_finished", "export_error", "update_available", "finished"):
+                    sig = getattr(worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except (TypeError, RuntimeError):
+                            pass
+                worker.wait(5000 if worker_attr == "_nwb_export_worker" else 1000)
+        if hasattr(self, "_demo_banner") and hasattr(self._demo_banner, "cleanup"):
+            try:
+                self._demo_banner.cleanup()
+            except Exception as exc:
+                log.warning("Error during DemoDownloadBanner cleanup: %s", exc)
+        if hasattr(self, "exporter_tab") and hasattr(self.exporter_tab, "cleanup"):
+            try:
+                self.exporter_tab.cleanup()
+            except Exception as exc:
+                log.warning("Error during ExporterTab cleanup: %s", exc)
         try:
             import warnings
 
@@ -1586,7 +1619,12 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
     def _setup_autosave_timer(self):
-        """Setup auto-save timer for session state (MEDIUM-12)."""
+        """Setup auto-save timer for session state (idempotent)."""
+        existing = getattr(self, "_autosave_timer", None)
+        if existing is not None:
+            if not existing.isActive():
+                existing.start(5 * 60 * 1000)
+            return
         self._autosave_timer = QtCore.QTimer(self)
         self._autosave_timer.timeout.connect(self._autosave_session)
         # Auto-save every 5 minutes
@@ -1626,6 +1664,27 @@ class MainWindow(QtWidgets.QMainWindow):
         self.status_bar.showMessage(
             f"Result saved ({result_data.get('analysis_type', '?')}). Total: {len(self.saved_analysis_results)}", 3000
         )
+
+    def add_saved_results_bulk(self, results_list: List[Dict[str, Any]]) -> None:
+        """Append multiple analysis result dictionaries and refresh ExporterTab once."""
+        if not results_list:
+            return
+        now_iso = datetime.now(timezone.utc).isoformat()
+        added = 0
+        for item in results_list:
+            if not isinstance(item, dict):
+                continue
+            item.setdefault("timestamp_saved", now_iso)
+            self.saved_analysis_results.append(item)
+            added += 1
+        if added == 0:
+            return
+        if hasattr(self, "exporter_tab") and self.exporter_tab is not None:
+            try:
+                self.exporter_tab.populate_saved_results()
+            except Exception as exc:
+                log.debug(f"Could not auto-refresh ExporterTab results after bulk save: {exc}")
+        self.status_bar.showMessage(f"Saved {added} batch results. Total: {len(self.saved_analysis_results)}", 3000)
         # Example signal (define in class header if needed):
         # self.analysis_results_updated.emit(self.saved_analysis_results)
 

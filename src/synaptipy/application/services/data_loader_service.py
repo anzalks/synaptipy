@@ -190,8 +190,12 @@ class DataLoaderService(QtCore.QObject):
                   ``None`` (no error, no thread spawned).
             token: Optional monotonic request identifier from the caller.
         """
-        self._request_seq += 1
-        req_token = token if token is not None else self._request_seq
+        if token is not None:
+            req_token = int(token)
+            self._request_seq = max(self._request_seq + 1, req_token)
+        else:
+            self._request_seq += 1
+            req_token = self._request_seq
         self._active_token = req_token
 
         if not path:
@@ -223,8 +227,12 @@ class DataLoaderService(QtCore.QObject):
                        (or ``None``) to deliver to connected slots immediately.
             token: Optional monotonic request identifier from the caller.
         """
-        self._request_seq += 1
-        req_token = token if token is not None else self._request_seq
+        if token is not None:
+            req_token = int(token)
+            self._request_seq = max(self._request_seq + 1, req_token)
+        else:
+            self._request_seq += 1
+            req_token = self._request_seq
         self._active_token = req_token
         log.debug("DataLoaderService: emitting in-memory recording directly (token=%d).", req_token)
         self._emit_with_token(req_token, self.recording_loaded.emit, recording)

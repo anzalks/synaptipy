@@ -31,6 +31,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, List, Optional
@@ -39,6 +40,7 @@ from synaptipy.application.headless.settings import read_headless_settings, writ
 from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
 
 log = logging.getLogger(__name__)
+_PLUGIN_LOCK = threading.RLock()
 
 # Default location for 3rd-party user plugins
 PLUGIN_DIR = Path.home() / ".synaptipy" / "plugins"
@@ -218,11 +220,29 @@ class PluginManager:
         log.debug("Core analysis snapshot ensured: %d entries.", len(AnalysisRegistry._core_analyses))
 
     @staticmethod
-    def _purge_plugin_modules() -> None:
-        """Discard dynamically loaded plugin modules before a fresh import."""
-        for module_name in list(sys.modules):
+    def _remove_user_plugin_dir_from_sys_path() -> None:
+        """Remove ``PLUGIN_DIR`` from ``sys.path`` when user plugins are disabled or untrusted."""
+        targets = {str(PLUGIN_DIR), str(PLUGIN_DIR.resolve())}
+        sys.path[:] = [
+            entry for entry in sys.path if entry not in targets and str(Path(entry).resolve()) not in targets
+        ]
+
+    @classmethod
+    def _purge_plugin_modules(cls) -> None:
+        """Discard dynamically loaded plugin modules and helper modules imported from ``PLUGIN_DIR``."""
+        user_dir_resolved = PLUGIN_DIR.resolve()
+        for module_name, mod in list(sys.modules.items()):
             if module_name.startswith("synaptipy_plugin_"):
                 sys.modules.pop(module_name, None)
+                continue
+            mod_file = getattr(mod, "__file__", None)
+            if mod_file and not module_name.startswith("synaptipy."):
+                try:
+                    mod_path = Path(mod_file).resolve()
+                    if mod_path == user_dir_resolved or mod_path.is_relative_to(user_dir_resolved):
+                        sys.modules.pop(module_name, None)
+                except (OSError, ValueError):
+                    continue
         importlib.invalidate_caches()
 
     @classmethod
@@ -235,21 +255,23 @@ class PluginManager:
             log.error(f"Failed to create plugin directory {PLUGIN_DIR}: {e}")
 
     @classmethod
-    def get_plugin_files(cls) -> List[Path]:  # noqa: C901
+    def get_plugin_files(cls, *, include_user_plugins: bool = True) -> List[Path]:  # noqa: C901
         """
         Returns a deduplicated list of plugin ``.py`` files from both
         ``examples/plugins/`` (if found) and ``~/.synaptipy/plugins/``.
 
-        The user directory takes precedence unless a user file is an outdated
-        pre-rename copy (importing ``Synaptipy``) of an updated bundled example.
-        A missing bundled plugin dir is silently ignored.
+        The user directory takes precedence unless *include_user_plugins* is False
+        or a user file is an outdated pre-rename copy (importing ``Synaptipy``) of
+        an updated bundled example. A missing bundled plugin dir is silently ignored.
         """
         bundled_dir = _get_bundled_plugin_dir()
         bundled_map = {}
         if bundled_dir is not None and bundled_dir.exists() and bundled_dir.is_dir():
             bundled_map = {p.stem: p for p in sorted(bundled_dir.glob("*.py")) if p.name != "__init__.py"}
 
-        search_dirs = ([bundled_dir] if bundled_dir is not None else []) + [PLUGIN_DIR]
+        search_dirs = ([bundled_dir] if bundled_dir is not None else []) + (
+            [PLUGIN_DIR] if include_user_plugins else []
+        )
         seen_stems: dict = {}  # stem -> Path that claimed it first (user wins)
         result: List[Path] = []
 
@@ -457,7 +479,7 @@ class PluginManager:
         return msg.exec() == QMessageBox.StandardButton.Ok
 
     @classmethod
-    def _warn_user_plugins(
+    def _warn_user_plugins(  # noqa: C901
         cls,
         user_plugin_files: List[Path],
         *,
@@ -485,6 +507,13 @@ class PluginManager:
         acknowledged_key = "plugin_security_acknowledged"
         last_ack = _read_plugin_setting(acknowledged_key, "", str)
         if last_ack == fingerprint:
+            # Ensure GUI QSettings trust hash is mirrored to headless_settings.json for CLI/MCP/batch workers
+            try:
+                hs_cur = read_headless_settings()
+                if hs_cur.get(acknowledged_key) != fingerprint:
+                    write_headless_settings({acknowledged_key: fingerprint})
+            except Exception as exc:
+                log.debug("Could not sync acknowledged plugin hash to headless settings: %s", exc)
             return True
         if last_ack == f"DECLINED:{fingerprint}":
             log.info("Skipping external user plugins previously declined by user.")
@@ -514,58 +543,87 @@ class PluginManager:
         return True
 
     @classmethod
-    def load_plugins(cls, *, require_explicit_trust: bool = False) -> List[PluginLoadFailure]:
+    def load_plugins(  # noqa: C901
+        cls,
+        *,
+        require_explicit_trust: bool = False,
+        _force_enabled: Optional[bool] = None,
+    ) -> List[PluginLoadFailure]:
         """
         Dynamically imports all plugins discovered by ``get_plugin_files()``.
 
-        Plugins from ``examples/plugins/`` are loaded first, then user plugins.
+        Plugins from ``examples/plugins/`` are loaded first, then approved user plugins.
         A bad plugin (``ImportError``, ``SyntaxError``, or any other exception)
         is skipped gracefully so it does not crash the main application.
 
         Loading is skipped entirely when the ``enable_plugins`` setting
-        is ``False`` (set via Preferences -> Extensions).
+        is ``False`` (set via Preferences -> Extensions), unless ``_force_enabled=True``.
         """
-        cls._ensure_core_registry_snapshot()
+        with _PLUGIN_LOCK:
+            cls._ensure_core_registry_snapshot()
 
-        if not _read_plugin_setting("enable_plugins", True, bool):
-            log.info("Plugin loading is disabled via Preferences (enable_plugins=False). Skipping.")
-            return []
-
-        cls.create_plugin_directory()
-        plugin_files = cls.get_plugin_files()
-
-        if not plugin_files:
-            log.debug("No plugins found.")
-            return []
-
-        log.info("Discovered %d plugin(s). Attempting to load...", len(plugin_files))
-
-        # Separate user plugins (require security confirmation) from bundled examples.
-        user_plugins = [p for p in plugin_files if p.parent.resolve() == PLUGIN_DIR.resolve()]
-        if not cls._warn_user_plugins(user_plugins, require_explicit_trust=require_explicit_trust):
-            # User declined or explicit trust required - load bundled examples only.
-            plugin_files = [p for p in plugin_files if p not in user_plugins]
-            if not plugin_files:
-                log.info("No example plugins to load after skipping external plugins.")
+            is_enabled = (
+                bool(_force_enabled)
+                if _force_enabled is not None
+                else _read_plugin_setting("enable_plugins", True, bool)
+            )
+            if not is_enabled:
+                cls._remove_user_plugin_dir_from_sys_path()
+                log.info("Plugin loading is disabled via Preferences (enable_plugins=False). Skipping.")
                 return []
 
-        # Make both plugin directories importable so plugins can pull in
-        # sibling helper modules if they need to.
-        bundled_dir = _get_bundled_plugin_dir()
-        sys_path_dirs = ([bundled_dir] if bundled_dir is not None else []) + [PLUGIN_DIR]
-        for search_dir in sys_path_dirs:
-            dir_str = str(search_dir)
-            if search_dir.is_dir() and dir_str not in sys.path:
-                sys.path.insert(0, dir_str)
+            cls.create_plugin_directory()
+            all_discovered = cls.get_plugin_files(include_user_plugins=True)
 
-        failures = []
-        for p_file in plugin_files:
-            failure = cls._load_single_plugin(p_file)
-            if failure is not None:
-                failures.append(failure)
+            if not all_discovered:
+                cls._remove_user_plugin_dir_from_sys_path()
+                log.debug("No plugins found.")
+                return []
 
-        log.info("Finished loading plugins (%d failed).", len(failures))
-        return failures
+            log.info("Discovered %d plugin(s). Attempting to load...", len(all_discovered))
+
+            # Separate user plugins (require security confirmation) from bundled examples.
+            user_dir_resolved = PLUGIN_DIR.resolve()
+            user_plugins = [
+                p for p in (sorted(PLUGIN_DIR.glob("*.py")) if PLUGIN_DIR.is_dir() else []) if p.name != "__init__.py"
+            ]
+            user_plugins_approved = bool(user_plugins) and cls._warn_user_plugins(
+                user_plugins, require_explicit_trust=require_explicit_trust
+            )
+            if not user_plugins_approved:
+                # Never expose ~/.synaptipy/plugins on sys.path or allow untrusted user plugins to shadow bundled ones
+                cls._remove_user_plugin_dir_from_sys_path()
+                plugin_files = [
+                    p
+                    for p in cls.get_plugin_files(include_user_plugins=False)
+                    if p.parent.resolve() != user_dir_resolved
+                ]
+                if not plugin_files:
+                    log.info("No example plugins to load after skipping external plugins.")
+                    return []
+            else:
+                plugin_files = all_discovered
+
+            # Only add approved plugin directories to sys.path.
+            bundled_dir = _get_bundled_plugin_dir()
+            sys_path_dirs: List[Path] = []
+            if bundled_dir is not None:
+                sys_path_dirs.append(bundled_dir)
+            if user_plugins_approved:
+                sys_path_dirs.append(PLUGIN_DIR)
+            for search_dir in sys_path_dirs:
+                dir_str = str(search_dir)
+                if search_dir.is_dir() and dir_str not in sys.path:
+                    sys.path.insert(0, dir_str)
+
+            failures = []
+            for p_file in plugin_files:
+                failure = cls._load_single_plugin(p_file)
+                if failure is not None:
+                    failures.append(failure)
+
+            log.info("Finished loading plugins (%d failed).", len(failures))
+            return failures
 
     @classmethod
     def reload_plugins(
@@ -578,48 +636,52 @@ class PluginManager:
         Hot-reload plugins without restarting the application.
 
         Purges all plugin-contributed analyses from ``AnalysisRegistry``,
-        then re-loads plugins if the ``enable_plugins`` setting is ``True``.
-        Call this after the user toggles the "Enable Custom Plugins" preference,
-        then rebuild the Analyser UI to reflect the change. Returns ``None``
-        when the user cancels the security confirmation, signalling callers to
-        preserve the current UI.
+        then re-loads plugins if *enabled* (or the ``enable_plugins`` setting) is ``True``.
+        Returns ``None`` when the user cancels the security confirmation.
         """
         from synaptipy.core.analysis.registry import AnalysisRegistry
 
-        cls._ensure_core_registry_snapshot()
+        with _PLUGIN_LOCK:
+            cls._ensure_core_registry_snapshot()
 
-        if enabled is None:
-            enabled = _read_plugin_setting("enable_plugins", True, bool)
+            eff_enabled = bool(enabled) if enabled is not None else _read_plugin_setting("enable_plugins", True, bool)
 
-        if not enabled:
+            if not eff_enabled:
+                AnalysisRegistry.unregister_plugins()
+                cls._purge_plugin_modules()
+                cls._remove_user_plugin_dir_from_sys_path()
+                log.info("Plugin reload: enable_plugins is False - plugins will not be re-loaded.")
+                return []
+
+            cls.create_plugin_directory()
+            plugin_files = cls.get_plugin_files(include_user_plugins=True)
+
+            if not plugin_files:
+                log.debug("No plugins found during hot-reload.")
+                AnalysisRegistry.unregister_plugins()
+                cls._purge_plugin_modules()
+                cls._remove_user_plugin_dir_from_sys_path()
+                return []
+
+            # Confirm changed user code *before* discarding working registrations.
+            user_plugins = [
+                p for p in (sorted(PLUGIN_DIR.glob("*.py")) if PLUGIN_DIR.is_dir() else []) if p.name != "__init__.py"
+            ]
+            if user_plugins and not cls._warn_user_plugins(user_plugins, require_explicit_trust=require_explicit_trust):
+                if not require_explicit_trust:
+                    log.info("Plugin reload cancelled; keeping the currently loaded plugins.")
+                    return None
+                log.info("Skipping unapproved external user plugins during explicit-trust reload.")
+
             AnalysisRegistry.unregister_plugins()
             cls._purge_plugin_modules()
-            log.info("Plugin reload: enable_plugins is False - plugins will not be re-loaded.")
-            return []
+            log.debug("Plugin analyses unregistered for hot-reload.")
 
-        cls.create_plugin_directory()
-        plugin_files = cls.get_plugin_files()
+            log.info("Hot-reloading %d plugin(s)...", len(plugin_files))
 
-        if not plugin_files:
-            log.debug("No plugins found during hot-reload.")
-            AnalysisRegistry.unregister_plugins()
-            return []
-
-        # Confirm changed user code *before* discarding working registrations.
-        # Cancelling the interactive warning leaves the existing UI untouched.
-        user_plugins = [p for p in plugin_files if p.parent.resolve() == PLUGIN_DIR.resolve()]
-        if not cls._warn_user_plugins(user_plugins, require_explicit_trust=require_explicit_trust):
-            if not require_explicit_trust:
-                log.info("Plugin reload cancelled; keeping the currently loaded plugins.")
-                return None
-            log.info("Skipping unapproved external user plugins during explicit-trust reload.")
-
-        AnalysisRegistry.unregister_plugins()
-        cls._purge_plugin_modules()
-        log.debug("Plugin analyses unregistered for hot-reload.")
-
-        log.info("Hot-reloading %d plugin(s)...", len(plugin_files))
-
-        failures = cls.load_plugins(require_explicit_trust=require_explicit_trust)
-        log.info("Hot-reload complete (%d failed).", len(failures))
-        return failures
+            failures = cls.load_plugins(
+                require_explicit_trust=require_explicit_trust,
+                _force_enabled=eff_enabled,
+            )
+            log.info("Hot-reload complete (%d failed).", len(failures))
+            return failures

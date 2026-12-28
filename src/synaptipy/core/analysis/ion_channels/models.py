@@ -212,6 +212,8 @@ def ghk_driving_term(
     temp_c: float = 34.0,
 ) -> np.ndarray:
     """Dimensionless-scaled GHK constant-field flux factor avoiding 0/0 at V = 0 mV (Goldman, 1943)."""
+    if int(z_ion) == 0:
+        raise ValueError("GHK ion valence z_ion must be non-zero.")
     v_volts = np.asarray(v_mv, dtype=np.float64) * 1e-3
     rt_zf = (GAS_CONSTANT_J_MOL_K * (float(temp_c) + 273.15)) / (float(z_ion) * FARADAY_C_MOL)
     u = v_volts / rt_zf  # dimensionless zFV / RT
@@ -240,6 +242,8 @@ def fit_boltzmann_ghk_current(
     fit_v_max: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Fit Boltzmann open probability multiplied by GHK constant-field current directly to I(V)."""
+    if int(z_ion) == 0:
+        return {"fit_valid": False, "error": "GHK ion valence z_ion must be non-zero."}
     v_arr = np.asarray(v_mv, dtype=np.float64)
     i_arr = np.asarray(i_vals, dtype=np.float64)
     mask = _select_fit_mask(v_arr, i_arr, fit_v_min, fit_v_max)

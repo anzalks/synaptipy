@@ -8,6 +8,7 @@ copy-paste into a paper's Methods section.
 """
 
 import platform
+import re
 from datetime import datetime
 from typing import Any, Dict, List
 
@@ -65,11 +66,18 @@ _ANALYSIS_CITATIONS: List[tuple] = [
 ]
 
 
+def _keyword_matches(norm_name: str, key: str) -> bool:
+    """Match short keywords on token boundaries so e.g. 'rin' never matches inside 'firing' or 'filtering'."""
+    if len(key) <= 4 and key.isalpha():
+        return bool(re.search(rf"(?:^|[^a-z0-9]){re.escape(key)}(?:$|[^a-z0-9])", norm_name))
+    return key in norm_name
+
+
 def _resolve_analysis_citation(name: str) -> str:
     """Return canonical in-text citation string for an analysis name, or empty string."""
     norm = name.strip().lower()
     for keys, citation in _ANALYSIS_CITATIONS:
-        if any(k in norm for k in keys):
+        if any(_keyword_matches(norm, k) for k in keys):
             return citation
     return ""
 
@@ -111,17 +119,34 @@ class MethodsGenerator:
         if file_format:
             parts.append(f"Recordings were acquired in {file_format} format. ")
 
-        if n_cells or n_recordings:
+        if n_recordings > 0 and n_cells > 0:
             parts.append(f"A total of {n_recordings} recordings from {n_cells} cells were analyzed. ")
+        elif n_recordings > 0:
+            parts.append(f"A total of {n_recordings} recordings were analyzed. ")
+        elif n_cells > 0:
+            parts.append(f"A total of {n_cells} cells were analyzed. ")
 
+        seen_specs: set = set()
         for analysis in analyses_performed:
-            name = analysis.get("name", "")
-            params = analysis.get("parameters", {})
-            if name and params:
-                param_str = ", ".join(f"{k}={v}" for k, v in sorted(params.items()))
-                cite = _resolve_analysis_citation(name)
-                cite_suffix = f" ({cite})" if cite else ""
+            if not isinstance(analysis, dict):
+                continue
+            name = str(analysis.get("name") or "").strip()
+            if not name:
+                continue
+            raw_params = analysis.get("parameters")
+            params = raw_params if isinstance(raw_params, dict) else {}
+            param_items = tuple(sorted((str(k), str(v)) for k, v in params.items() if not str(k).startswith("_")))
+            dedup_key = (name, param_items)
+            if dedup_key in seen_specs:
+                continue
+            seen_specs.add(dedup_key)
+            cite = _resolve_analysis_citation(name)
+            cite_suffix = f" ({cite})" if cite else ""
+            if param_items:
+                param_str = ", ".join(f"{k}={v}" for k, v in param_items)
                 parts.append(f"{name} was performed with parameters: {param_str}{cite_suffix}. ")
+            else:
+                parts.append(f"{name} was performed using default settings{cite_suffix}. ")
 
         parts.append(
             f"Analysis was performed on {datetime.now().strftime('%Y-%m-%d')}. "
@@ -156,9 +181,12 @@ class MethodsGenerator:
             "|----------|-----------|",
         ]
         for a in analyses_performed:
-            name = a.get("name", "unknown")
-            params = a.get("parameters", {})
-            param_str = "; ".join(f"{k}={v}" for k, v in params.items())
+            if not isinstance(a, dict):
+                continue
+            name = a.get("name") or "unknown"
+            raw_params = a.get("parameters")
+            params = raw_params if isinstance(raw_params, dict) else {}
+            param_str = "; ".join(f"{k}={v}" for k, v in params.items() if not str(k).startswith("_"))
             lines.append(f"| {name} | {param_str} |")
 
         return "\n".join(lines)

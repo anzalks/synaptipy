@@ -739,3 +739,21 @@ class DemoDownloadBanner(QtWidgets.QFrame):
         self._status_label.setText(f"Plugin download failed: {error_msg}")
         self._plugin_download_btn.setEnabled(True)
         log.error("Plugin download failed: %s", error_msg)
+
+    def cleanup(self) -> None:
+        """Disconnect and join active background download threads before destruction."""
+        for worker in (self._worker, self._plugin_worker):
+            if worker is not None and worker.isRunning():
+                worker.requestInterruption()
+                for sig_name in ("download_progress", "download_finished", "download_failed"):
+                    sig = getattr(worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except (TypeError, RuntimeError):
+                            pass
+                worker.wait(2000)
+
+    def closeEvent(self, event: QtGui.QCloseEvent) -> None:
+        self.cleanup()
+        super().closeEvent(event)

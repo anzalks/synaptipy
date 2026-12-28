@@ -197,16 +197,17 @@ def _validate_workspace_path(
     phys = _strip_protocol_suffix(path).expanduser()
     resolved = phys.resolve(strict=False)
     _assert_not_sensitive_workspace_path(resolved, for_write=for_write)
-    if allowed_roots is not None:
-        if not allowed_roots or not any(_is_within_root(resolved, root) for root in allowed_roots):
-            raise PermissionError(f"Access denied: path '{phys}' resolves outside allowed roots.")
-    elif for_write:
+    if for_write:
         ext = resolved.suffix.lower()
         if resolved.name.startswith(".") or ext not in _SAFE_EXPORT_EXTENSIONS:
             raise PermissionError(
                 f"Export denied: unsupported output filename or extension '{resolved.name}'. "
                 f"Allowed export extensions: {', '.join(sorted(_SAFE_EXPORT_EXTENSIONS))}."
             )
+    if allowed_roots is not None:
+        if not allowed_roots or not any(_is_within_root(resolved, root) for root in allowed_roots):
+            raise PermissionError(f"Access denied: path '{phys}' resolves outside allowed roots.")
+    elif for_write:
         if authorized_write_dirs is not None and not any(
             _is_within_root(resolved, wdir) for wdir in authorized_write_dirs
         ):
@@ -367,6 +368,7 @@ class _CachingPipelineView:
         fs: float,
         time_vector: Optional[np.ndarray] = None,
         trial_index: int = 0,
+        units: Optional[str] = None,
     ) -> np.ndarray:
         """Return cached float64 preprocessed sweep on hit, or compute and store in the workspace LRU cache."""
         return self._workspace._process_sweep_cached(
@@ -378,6 +380,7 @@ class _CachingPipelineView:
             data,
             fs,
             time_vector,
+            units=units,
         )
 
 
@@ -447,17 +450,20 @@ def _compute_trace_stats(data: np.ndarray, time: np.ndarray) -> Dict[str, Any]:
 
 
 def _invoke_plugin_loader(reload_mode: bool, require_explicit_trust: bool) -> List[Any]:
-    """Call PluginManager.load_plugins or reload_plugins with backward-compatible signature checking."""
+    """Call PluginManager.load_plugins or reload_plugins while keeping stdout clean for MCP stdio."""
+    import contextlib as _contextlib
+
     from synaptipy.application.plugin_manager import PluginManager
 
     target_fn = PluginManager.reload_plugins if reload_mode else PluginManager.load_plugins
-    try:
-        sig = inspect.signature(target_fn)
-        if "require_explicit_trust" in sig.parameters:
-            return list(target_fn(require_explicit_trust=require_explicit_trust) or [])
-    except (TypeError, ValueError):
-        pass
-    return list(target_fn() or [])
+    with _contextlib.redirect_stdout(sys.stderr):
+        try:
+            sig = inspect.signature(target_fn)
+            if "require_explicit_trust" in sig.parameters:
+                return list(target_fn(require_explicit_trust=require_explicit_trust) or [])
+        except (TypeError, ValueError):
+            pass
+        return list(target_fn() or [])
 
 
 def _resolve_workspace_budgets(
@@ -525,7 +531,10 @@ def _load_preview_trace_data(
         data = np.array(raw_d, dtype=float, copy=was_unloaded)
         time = np.array(raw_t, dtype=float, copy=was_unloaded)
         if active_pipe is not None:
-            proc = active_pipe.process(data, fs, time_vector=time, trial_index=trial_index)
+            try:
+                proc = active_pipe.process(data, fs, time_vector=time, trial_index=trial_index, units=channel.units)
+            except TypeError:
+                proc = active_pipe.process(data, fs, time_vector=time, trial_index=trial_index)
             if proc is not None:
                 data = np.asarray(proc, dtype=float)
         return data, time, f"trial_{trial_index}"
@@ -757,7 +766,8 @@ class HeadlessWorkspace:
             for_write=for_write,
             authorized_write_dirs=self._current_authorized_write_dirs() if for_write else None,
         )
-        if not for_write:
+        # Only authorize parent directory once the target is confirmed to exist as a real file on disk.
+        if not for_write and resolved.is_file():
             self._authorize_recording_parent(resolved)
         return resolved
 
@@ -798,6 +808,8 @@ class HeadlessWorkspace:
         data: np.ndarray,
         fs: float,
         time_vector: Optional[np.ndarray],
+        *,
+        units: Optional[str] = None,
     ) -> np.ndarray:
         """Execute or reuse a byte-bounded LRU cached float64 preprocessed sweep."""
         key = (recording_id, channel_id, int(trial_index), pipeline_sig, int(len(data)))
@@ -809,7 +821,7 @@ class HeadlessWorkspace:
                 return cached.copy()
 
             self._preprocessed_cache_misses += 1
-            processed = pipeline.process(data, fs, time_vector=time_vector, trial_index=trial_index)
+            processed = pipeline.process(data, fs, time_vector=time_vector, trial_index=trial_index, units=units)
             out = np.asarray(processed if processed is not None else data, dtype=float)
             arr_bytes = int(out.nbytes)
             if 0 < arr_bytes <= self.max_preprocessed_cache_bytes:
@@ -822,20 +834,89 @@ class HeadlessWorkspace:
                     self._preprocessed_cache_bytes = max(0, self._preprocessed_cache_bytes - int(evicted.nbytes))
             return out
 
+    def _materialize_reference_steps_for_channel(  # noqa: C901
+        self,
+        entry: _WorkspaceRecordingEntry,
+        resolved_cid: str,
+        steps: List[Dict[str, Any]],
+    ) -> List[Dict[str, Any]]:
+        """Populate ``_reference_trials`` on any 'reference' step matching *resolved_cid*."""
+        from synaptipy.core.analysis.preprocessing import resolve_reference_file_path
+
+        materialized: List[Dict[str, Any]] = []
+        target_ch = entry.recording.channels.get(resolved_cid)
+        for raw_step in steps:
+            step = copy.deepcopy(raw_step)
+            if (
+                str(step.get("type", "")).strip().lower() == "reference"
+                and not step.get("_reference_trials")
+                and not step.get("reference_trials")
+            ):
+                ref_path = resolve_reference_file_path(
+                    _strip_protocol_suffix(entry.path),
+                    reference_file=step.get("reference_file"),
+                    pair_manifest_csv=step.get("pair_manifest_csv"),
+                    control_token=str(step.get("control_token", "control")),
+                )
+                if ref_path is not None:
+                    self._validate_path(ref_path, must_exist=True)
+                    ref_rec = self._get_neo_adapter().read_recording(ref_path)
+                    try:
+                        ref_ch = ref_rec.channels.get(resolved_cid)
+                        if ref_ch is None and target_ch is not None:
+                            for cand in ref_rec.channels.values():
+                                if cand.name == target_ch.name:
+                                    ref_ch = cand
+                                    break
+                        if ref_ch is None and ref_rec.channels:
+                            ref_ch = next(iter(ref_rec.channels.values()))
+                        if ref_ch is not None:
+                            ref_trials = [
+                                np.array(ref_ch.get_data(i), dtype=float, copy=True)
+                                for i in range(ref_ch.num_trials)
+                                if ref_ch.get_data(i) is not None
+                            ]
+                            if ref_trials:
+                                step["_reference_trials"] = ref_trials
+                    finally:
+                        _dispose_recording(ref_rec)
+            materialized.append(step)
+        return materialized
+
     def _active_pipeline_view(
         self,
         entry: _WorkspaceRecordingEntry,
         resolved_cid: str,
         apply_preprocessing: bool,
+        *,
+        override_steps: Optional[List[Dict[str, Any]]] = None,
     ) -> Optional[Any]:
         """Return a caching pipeline proxy when preprocessing is active on *entry*, else None."""
-        if not apply_preprocessing or entry.pipeline is None:
+        from synaptipy.core.processing_pipeline import SignalProcessingPipeline
+        from synaptipy.shared.data_cache import pipeline_signature as _hash_pipeline_sig
+
+        if not apply_preprocessing:
             return None
-        steps = entry.pipeline.get_steps()
-        if not steps:
+        base_steps = (
+            override_steps
+            if override_steps is not None
+            else (entry.pipeline.get_steps() if entry.pipeline is not None else [])
+        )
+        if not base_steps:
             return None
-        sig = entry.pipeline_signature or json.dumps(_json_safe_local(steps), sort_keys=True, separators=(",", ":"))
-        return _CachingPipelineView(self, entry.recording_id, resolved_cid, entry.pipeline, sig)
+        needs_ref = any(
+            str(s.get("type", "")).strip().lower() == "reference"
+            and not s.get("_reference_trials")
+            and not s.get("reference_trials")
+            for s in base_steps
+        )
+        eff_steps = (
+            self._materialize_reference_steps_for_channel(entry, resolved_cid, base_steps) if needs_ref else base_steps
+        )
+        pipe_obj = SignalProcessingPipeline()
+        pipe_obj.set_steps(eff_steps)
+        sig = _hash_pipeline_sig(eff_steps)
+        return _CachingPipelineView(self, entry.recording_id, resolved_cid, pipe_obj, sig)
 
     def _evict_excess_recordings(self) -> List[str]:
         """Evict least-recently-used recordings above max_cached_recordings and free memory."""
@@ -931,7 +1012,7 @@ class HeadlessWorkspace:
         from synaptipy.application.headless.loader import load_recording_cached, should_lazy_load
 
         raw_path = Path(file_path)
-        resolved_phys = self._validate_path(raw_path, must_exist=False)
+        resolved_phys = self._validate_path(raw_path, must_exist=True)
         target_key_path = _attach_protocol_suffix(resolved_phys, raw_path)
 
         with self._lock:
@@ -1081,6 +1162,9 @@ class HeadlessWorkspace:
             stats = _compute_trace_stats(data, time)
             budget = max(4, min(int(max_points), 10000))
             dec_y, dec_t = downsample_trace_minmax(data, time, max_points=budget)
+            finite_y = dec_y[np.isfinite(dec_y)]
+            max_abs = float(np.max(np.abs(finite_y))) if finite_y.size > 0 else 0.0
+            y_decimals = max(4, min(16, int(math.ceil(-math.log10(max_abs))) + 5)) if (0.0 < max_abs < 1.0) else 4
             return {
                 "recording_id": entry.recording_id,
                 "channel_id": resolved_cid,
@@ -1092,7 +1176,7 @@ class HeadlessWorkspace:
                 "raw_sample_count": int(data.size),
                 "returned_points": int(dec_y.size),
                 "time_s": _json_safe_local(np.round(dec_t, 6)),
-                "data": _json_safe_local(np.round(dec_y, 4)),
+                "data": _json_safe_local(np.round(dec_y, y_decimals)),
                 "stats": stats,
             }
 
@@ -1280,6 +1364,11 @@ class HeadlessWorkspace:
             entry = self._resolve_entry(recording_id)
             self._invalidate_preprocessed_cache(entry.recording_id)
             steps = steps_from_settings(settings)
+            for st in steps:
+                for path_k in ("reference_file", "pair_manifest_csv"):
+                    raw_ref = st.get(path_k)
+                    if raw_ref:
+                        self._validate_path(raw_ref, must_exist=True)
             is_slot_dict = isinstance(settings, dict) and "type" not in settings
             entry.preprocessing_settings = (
                 normalize_preprocessing_slots(settings) if is_slot_dict else copy.deepcopy(settings)
@@ -1288,10 +1377,6 @@ class HeadlessWorkspace:
             entry.pipeline_signature = (
                 json.dumps(_json_safe_local(steps), sort_keys=True, separators=(",", ":")) if steps else ""
             )
-            if steps:
-                entry.recording.add_preprocessing_step(
-                    "configure_headless_pipeline", {"steps": _json_safe_local(steps)}
-                )
             return self.get_preprocessing(entry.recording_id)
 
     def get_preprocessing(self, recording_id: str) -> Dict[str, Any]:
@@ -1382,7 +1467,15 @@ class HeadlessWorkspace:
             self._run_seq += 1
             run_id = f"run_{self._run_seq:04d}"
             file_name = _strip_protocol_suffix(entry.path).name
-            est_bytes = _estimate_payload_nbytes(exec_out["raw_metrics"])
+            raw_m_cached = exec_out["raw_metrics"]
+            est_bytes = _estimate_payload_nbytes(raw_m_cached)
+            if est_bytes > self.max_run_cache_bytes and isinstance(raw_m_cached, dict):
+                for heavy_k in ("_artifact_cleaned_trace", "_cleaned_trace_bundle"):
+                    raw_m_cached.pop(heavy_k, None)
+                est_bytes = _estimate_payload_nbytes(raw_m_cached)
+            eff_tr_idx = int(exec_out.get("effective_trial_index", trial_index))
+            eff_params_stored = copy.deepcopy(exec_out.get("effective_params") or params or {})
+            pipe_steps_snap = copy.deepcopy(active_pipe.get_steps()) if active_pipe is not None else []
             self._runs[run_id] = {
                 "run_id": run_id,
                 "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -1391,13 +1484,16 @@ class HeadlessWorkspace:
                 "file_path": str(entry.path),
                 "analysis_name": exec_out["analysis_name"],
                 "channel_id": exec_out["channel_id"],
+                "channel_name": exec_out.get("channel_name", exec_out["channel_id"]),
                 "channel_units": exec_out["channel_units"],
                 "scope": exec_out["scope"],
-                "trial_index": trial_index,
+                "trial_index": eff_tr_idx,
                 "sampling_rate": exec_out["sampling_rate"],
-                "params": copy.deepcopy(params or {}),
+                "params": eff_params_stored,
+                "apply_preprocessing": active_pipe is not None,
+                "pipeline_steps": pipe_steps_snap,
                 "public_metrics": exec_out["public_metrics"],
-                "raw_metrics": exec_out["raw_metrics"],
+                "raw_metrics": raw_m_cached,
                 "total_events": exec_out["total_events"],
                 "qc_summary": exec_out["qc_summary"],
                 "estimated_bytes": est_bytes,
@@ -1411,14 +1507,15 @@ class HeadlessWorkspace:
                 "file_name": file_name,
                 "analysis_name": exec_out["analysis_name"],
                 "channel_id": exec_out["channel_id"],
+                "channel_name": exec_out.get("channel_name", exec_out["channel_id"]),
                 "channel_units": exec_out["channel_units"],
                 "scope": exec_out["scope"],
-                "trial_index": int(trial_index),
+                "trial_index": eff_tr_idx,
                 "sampling_rate": exec_out["sampling_rate"],
                 "metrics": exec_out["public_metrics"],
                 "total_events": exec_out["total_events"],
                 "qc_summary": _json_safe_local(exec_out["qc_summary"]),
-                "warnings": _json_safe_local(exec_out["raw_metrics"].get("_warnings", [])),
+                "warnings": _json_safe_local(raw_m_cached.get("_warnings", [])),
             }
 
     def get_detected_events(self, run_id: str, *, offset: int = 0, limit: int = 100) -> Dict[str, Any]:
@@ -1472,6 +1569,15 @@ class HeadlessWorkspace:
 
         self._ensure_plugins_loaded()
         validated_files = self._validate_batch_files(files)
+        for task in pipeline:
+            if not isinstance(task, dict):
+                continue
+            p_sub = task.get("params") if isinstance(task.get("params"), dict) else {}
+            for path_k in ("reference_file", "pair_manifest_csv"):
+                for container in (task, p_sub):
+                    raw_ext = container.get(path_k)
+                    if raw_ext:
+                        self._validate_path(raw_ext, must_exist=True)
         out_csv = (
             self._validate_path(output_csv_path, must_exist=False, for_write=True)
             if output_csv_path is not None
@@ -1495,11 +1601,14 @@ class HeadlessWorkspace:
             channel_filter=channel_filter,
             cross_file_average=bool(cross_file_average),
         )
+        raw_batch_records = df.to_dict(orient="records") if not df.empty else []
         private_cols = [col for col in df.columns if str(col).startswith("_")]
         export_df = df.drop(columns=private_cols) if private_cols else df
 
         prov_path: Optional[Path] = None
         if out_csv is not None:
+            from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
             prov_path = _write_batch_csv_and_provenance(
                 export_df,
                 out_csv,
@@ -1512,6 +1621,10 @@ class HeadlessWorkspace:
                 cross_file_average,
                 random_seed,
             )
+            if raw_batch_records:
+                csv_exp = CSVExporter()
+                csv_exp.export_events(raw_batch_records, out_csv)
+                csv_exp.export_curves(raw_batch_records, out_csv)
 
         preview_rows = _json_safe_local(export_df.head(max(0, int(max_preview_rows))).to_dict(orient="records"))
         return {
@@ -1623,6 +1736,9 @@ class HeadlessWorkspace:
             raw_metrics: Optional[Dict[str, Any]] = None
             eff_analysis = analysis_name
             eff_params = params
+            eff_trial = int(trial_index)
+            eff_apply_prep = bool(apply_preprocessing)
+            override_pipe_steps: Optional[List[Dict[str, Any]]] = None
             if run_id is not None:
                 if run_id not in self._runs:
                     raise KeyError(f"Analysis run '{run_id}' not found in workspace cache.")
@@ -1630,11 +1746,28 @@ class HeadlessWorkspace:
                 raw_metrics = run["raw_metrics"]
                 eff_analysis = eff_analysis or run["analysis_name"]
                 eff_params = run.get("params") if eff_params is None else eff_params
-            active_pipe = self._active_pipeline_view(entry, resolved_cid, apply_preprocessing)
+                # Align conditioning state and per-trial metrics with the cached run
+                eff_apply_prep = bool(run.get("apply_preprocessing", False)) and bool(apply_preprocessing)
+                override_pipe_steps = run.get("pipeline_steps") if eff_apply_prep else []
+                per_tr = raw_metrics.get("_per_trial_raw") if isinstance(raw_metrics, dict) else None
+                if isinstance(per_tr, list) and per_tr:
+                    matched_m = next((sw_m for sw_i, sw_m in per_tr if int(sw_i) == eff_trial), None)
+                    if matched_m is not None:
+                        raw_metrics = matched_m
+                    else:
+                        eff_trial, raw_metrics = int(per_tr[0][0]), per_tr[0][1]
+                elif isinstance(run.get("trial_index"), int) and run["trial_index"] >= 0 and trial_index == 0:
+                    eff_trial = int(run["trial_index"])
+            active_pipe = self._active_pipeline_view(
+                entry,
+                resolved_cid,
+                eff_apply_prep,
+                override_steps=override_pipe_steps,
+            )
             return render_trace_figure(
                 entry.recording,
                 resolved_cid,
-                trial_index=trial_index,
+                trial_index=eff_trial,
                 show_average=show_average,
                 excluded_trials=entry.excluded_trials,
                 pipeline=active_pipe,
@@ -1648,28 +1781,69 @@ class HeadlessWorkspace:
                 max_plot_points=max_plot_points,
             )
 
-    def _collect_export_rows(self, run_ids: Optional[Sequence[str]]) -> List[Dict[str, Any]]:
-        """Build CSVExporter-compatible result dicts from selected or all cached runs."""
+    def _collect_export_rows(
+        self,
+        run_ids: Optional[Sequence[str]],
+        *,
+        expected_recording_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Build CSVExporter/NWBExporter-compatible result dicts from selected or all cached runs."""
         target_ids = list(run_ids) if run_ids is not None else list(self._runs.keys())
         rows: List[Dict[str, Any]] = []
         for rid in target_ids:
             if rid not in self._runs:
                 raise KeyError(f"Analysis run '{rid}' not found in workspace cache.")
             run = self._runs[rid]
-            rows.append(
-                {
+            if expected_recording_id is not None and run.get("recording_id") != expected_recording_id:
+                raise ValueError(
+                    f"Run '{rid}' belongs to recording '{run.get('recording_id')}', " f"not '{expected_recording_id}'."
+                )
+            ch_name = str(run.get("channel_name") or run["channel_id"])
+            raw_m = run["raw_metrics"]
+            per_tr = raw_m.get("_per_trial_raw") if isinstance(raw_m, dict) else None
+            if isinstance(per_tr, list) and per_tr:
+                for sw_idx, sw_raw in per_tr:
+                    row_item: Dict[str, Any] = {
+                        "run_id": run["run_id"],
+                        "file_name": run["file_name"],
+                        "source_file_name": run["file_name"],
+                        "file_path": run["file_path"],
+                        "source_file_path": run["file_path"],
+                        "channel_id": run["channel_id"],
+                        "channel_name": ch_name,
+                        "channel": ch_name,
+                        "channel_units": run["channel_units"],
+                        "analysis_name": run["analysis_name"],
+                        "analysis": run["analysis_name"],
+                        "scope": run["scope"],
+                        "trial_index": int(sw_idx),
+                        "sampling_rate": run["sampling_rate"],
+                        "metrics": sw_raw,
+                    }
+                    if isinstance(sw_raw, dict) and isinstance(sw_raw.get("_raw_arrays"), dict):
+                        row_item["_raw_arrays"] = sw_raw["_raw_arrays"]
+                    rows.append(row_item)
+            else:
+                row_item = {
                     "run_id": run["run_id"],
                     "file_name": run["file_name"],
+                    "source_file_name": run["file_name"],
                     "file_path": run["file_path"],
+                    "source_file_path": run["file_path"],
                     "channel_id": run["channel_id"],
+                    "channel_name": ch_name,
+                    "channel": ch_name,
                     "channel_units": run["channel_units"],
                     "analysis_name": run["analysis_name"],
+                    "analysis": run["analysis_name"],
                     "scope": run["scope"],
                     "trial_index": run["trial_index"],
                     "sampling_rate": run["sampling_rate"],
-                    "metrics": run["raw_metrics"],
+                    "metrics": raw_m,
                 }
-            )
+                if isinstance(raw_m, dict) and isinstance(raw_m.get("_raw_arrays"), dict):
+                    row_item["_raw_arrays"] = raw_m["_raw_arrays"]
+                rows.append(row_item)
         return rows
 
     def export_results_csv(
@@ -1714,7 +1888,9 @@ class HeadlessWorkspace:
         with self._lock:
             entry = self._resolve_entry(recording_id)
             meta = _build_nwb_session_metadata(entry.recording, entry.path, session_metadata)
-            nwb_results = self._collect_export_rows(run_ids) if run_ids else None
+            nwb_results = (
+                self._collect_export_rows(run_ids, expected_recording_id=entry.recording_id) if run_ids else None
+            )
             out_path.parent.mkdir(parents=True, exist_ok=True)
             NWBExporter().export(entry.recording, out_path, meta, analysis_results=nwb_results)
             return {
@@ -1736,18 +1912,31 @@ class HeadlessWorkspace:
         with self._lock:
             if analyses_performed is not None:
                 specs = list(analyses_performed)
+                eff_n_rec = int(n_recordings) if n_recordings > 0 else len(self._entries)
+                eff_n_cells = int(n_cells)
             else:
                 ids = list(run_ids) if run_ids is not None else list(self._runs.keys())
-                specs = [
-                    {"name": self._runs[rid]["analysis_name"], "parameters": self._runs[rid]["params"]}
-                    for rid in ids
-                    if rid in self._runs
-                ]
-            eff_n_rec = int(n_recordings) if n_recordings > 0 else len(self._entries)
+                valid_runs = [self._runs[rid] for rid in ids if rid in self._runs]
+                specs = [{"name": r["analysis_name"], "parameters": r["params"]} for r in valid_runs]
+                rec_ids_used = {r["recording_id"] for r in valid_runs if r.get("recording_id")}
+                eff_n_rec = (
+                    int(n_recordings)
+                    if n_recordings > 0
+                    else (len(rec_ids_used) if rec_ids_used else len(self._entries))
+                )
+                if int(n_cells) > 0:
+                    eff_n_cells = int(n_cells)
+                else:
+                    cell_ids = {
+                        str(self._entries[rid].recording.cell_id).strip()
+                        for rid in (rec_ids_used or set(self._entries.keys()))
+                        if rid in self._entries and getattr(self._entries[rid].recording, "cell_id", None)
+                    }
+                    eff_n_cells = len(cell_ids)
         gen = MethodsGenerator()
         return {
             "paragraph": gen.generate_methods_paragraph(
-                specs, file_format=file_format, n_cells=int(n_cells), n_recordings=eff_n_rec
+                specs, file_format=file_format, n_cells=eff_n_cells, n_recordings=eff_n_rec
             ),
             "citation": gen.generate_software_citation(),
             "summary_markdown": gen.generate_analysis_summary(specs),

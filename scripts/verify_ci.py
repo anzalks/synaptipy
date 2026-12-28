@@ -70,7 +70,7 @@ def check_dependencies() -> bool:
 def check_black() -> bool:
     """Run black formatting check (matches GitHub Actions)."""
     success, _ = run_command(
-        [sys.executable, "-m", "black", "--check", "--diff", "src/", "tests/"],
+        [sys.executable, "-m", "black", "--check", "--diff", "src/", "tests/", "scripts/"],
         "Black Formatting Check",
     )
     return success
@@ -79,7 +79,7 @@ def check_black() -> bool:
 def check_isort() -> bool:
     """Run isort import ordering check (matches GitHub Actions)."""
     success, _ = run_command(
-        [sys.executable, "-m", "isort", "--check", "--diff", "src/", "tests/"],
+        [sys.executable, "-m", "isort", "--check", "--diff", "src/", "tests/", "scripts/"],
         "isort Import Order Check",
     )
     return success
@@ -87,15 +87,11 @@ def check_isort() -> bool:
 
 def check_flake8() -> bool:
     """Run flake8 linting with strict settings."""
-    # Matches GitHub Actions: flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
     success_critical, _ = run_command(
         [sys.executable, "-m", "flake8", ".", "--count", "--select=E9,F63,F7,F82", "--show-source", "--statistics"],
         "Critical Syntax Check",
     )
 
-    # Matches GitHub Actions (Strict Mode requested by User):
-    # flake8 . --count --max-complexity=10 --max-line-length=127 --statistics
-    # Removed --exit-zero to enforce strictness
     success_style, _ = run_command(
         [
             sys.executable,
@@ -103,6 +99,7 @@ def check_flake8() -> bool:
             "flake8",
             "src/",
             "tests/",
+            "scripts/",
             "--count",
             "--statistics",
         ],
@@ -110,6 +107,64 @@ def check_flake8() -> bool:
     )
 
     return success_critical and success_style
+
+
+def check_bandit() -> bool:
+    """Run Bandit static security scanner matching GitHub Actions."""
+    if shutil.which("bandit") is None:
+        try:
+            subprocess.run([sys.executable, "-m", "bandit", "--version"], capture_output=True, check=True)
+        except subprocess.CalledProcessError:
+            print("[WARN] bandit is not installed in the active environment; skipping security scan.")
+            return True
+    success, _ = run_command(
+        [sys.executable, "-m", "bandit", "-r", "src/synaptipy/", "-c", "bandit.yaml", "-ll", "-q"],
+        "Bandit Security Check",
+    )
+    return success
+
+
+def check_published_docs() -> bool:
+    """Run published documentation boundary and brand-hygiene check."""
+    success, _ = run_command(
+        [sys.executable, "scripts/check_published_docs.py"],
+        "Published Documentation Check",
+    )
+    return success
+
+
+def check_algorithm_validation() -> bool:
+    """Run ground-truth analytical validation suite."""
+    success, _ = run_command(
+        [sys.executable, "validation/validate_algorithms.py"],
+        "Algorithm Ground-Truth Validation",
+    )
+    return success
+
+
+def check_hidpi_tests() -> bool:
+    """Run HiDPI GUI verification tests matching GitHub CI."""
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    cmd = [sys.executable, "-m", "pytest", "-m", "hidpi", "-q", "--no-cov"]
+    if platform.system() == "Linux":
+        if shutil.which("xvfb-run"):
+            cmd.insert(0, "xvfb-run")
+    success, _ = run_command(cmd, "HiDPI GUI Verification", env=env, timeout=300)
+    return success
+
+
+def check_notebooks() -> bool:
+    """Validate Jupyter notebooks under examples/ with nbval-lax."""
+    env = os.environ.copy()
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    success, _ = run_command(
+        [sys.executable, "-m", "pytest", "--nbval-lax", "examples/", "-q", "--no-cov"],
+        "Example Notebook Validation",
+        env=env,
+        timeout=600,
+    )
+    return success
 
 
 def check_tests() -> bool:
@@ -286,6 +341,11 @@ def main():
         action="store_true",
         help="Also regenerate docs screenshots (headless; adds ~20 s).",
     )
+    parser.add_argument(
+        "--with-notebooks",
+        action="store_true",
+        help="Also validate Jupyter notebooks under examples/ with --nbval-lax.",
+    )
     args, _ = parser.parse_known_args()
 
     print(f"[INFO] Starting Local CI Verification on {platform.system()}...")
@@ -297,9 +357,16 @@ def main():
         check_black(),
         check_isort(),
         check_flake8(),
+        check_bandit(),
+        check_published_docs(),
+        check_algorithm_validation(),
+        check_hidpi_tests(),
         check_tests(),
         check_no_emojis(),
     ]
+
+    if args.with_notebooks:
+        checks.append(check_notebooks())
 
     if args.with_screenshots:
         checks.append(check_screenshots())

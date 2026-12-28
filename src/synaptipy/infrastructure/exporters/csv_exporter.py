@@ -400,7 +400,7 @@ def _build_tidy_row(
             continue
         if metric in ("error", "debug_trace"):
             continue
-        if isinstance(value, (np.integer, np.floating, np.bool_)):
+        if isinstance(value, (float, np.integer, np.floating, np.bool_)):
             sig = _TIME_SIG_FIGS if _is_high_precision_time_key(metric) else _SIG_FIGS
             value = _sanitize_elem(value, sig=sig)
         unit = _resolve_tidy_unit(metric, units_chan)
@@ -542,16 +542,24 @@ class CSVExporter:
         if not output_dir.exists():
             output_dir.mkdir(parents=True, exist_ok=True)
 
+        import re as _re
+
         success_count = 0
         error_count = 0
-        source_stem = recording.source_file.stem.replace("::", "_")
+        raw_src_str = str(recording.source_file)
+        if "::" in raw_src_str:
+            phys_part, proto_part = raw_src_str.split("::", 1)
+            base_stem = f"{Path(phys_part).stem}_{proto_part}"
+        else:
+            base_stem = recording.source_file.stem
+        source_stem = _re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", base_stem).strip(" ._") or "recording"
 
         for chan_id, channel in recording.channels.items():
             n_trials = getattr(channel, "num_trials", len(channel.data_trials or []))
             if n_trials <= 0:
                 continue
 
-            chan_name_safe = str(chan_id).replace(" ", "_").replace("/", "-")
+            chan_name_safe = _re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", str(chan_id)).strip(" ._") or "ch"
 
             for trial_idx in range(n_trials):
                 try:
@@ -568,7 +576,15 @@ class CSVExporter:
                     filepath = output_dir / filename
 
                     header = f"Time (s),Data ({channel.units or 'unknown'})"
-                    np.savetxt(filepath, data_to_save, delimiter=",", header=header, comments="", fmt="%.10g")
+                    np.savetxt(
+                        filepath,
+                        data_to_save,
+                        delimiter=",",
+                        header=header,
+                        comments="",
+                        fmt="%.10g",
+                        encoding="utf-8",
+                    )
 
                     success_count += 1
 
@@ -1165,7 +1181,7 @@ class CSVExporter:
             amps_arr = None
             for ak in ("event_local_amplitudes", "event_amplitudes", "spike_amplitudes"):
                 cand = _coerce_1d_float_array(src.get(ak))
-                if cand is not None and (times_arr is None or len(cand) == len(times_arr) or ak == "event_amplitudes"):
+                if cand is not None and (times_arr is None or len(cand) == len(times_arr)):
                     amps_arr = cand
                     break
 

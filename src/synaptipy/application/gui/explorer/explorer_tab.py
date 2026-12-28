@@ -32,7 +32,7 @@ from synaptipy.core.signal_processor import check_trace_quality
 from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
 from synaptipy.infrastructure.file_readers import NeoAdapter
 from synaptipy.shared.constants import APP_NAME, SETTINGS_SECTION
-from synaptipy.shared.data_cache import ByteBoundedSweepCache, DataCache, pipeline_signature
+from synaptipy.shared.data_cache import ByteBoundedSweepCache, DataCache, get_object_cache_uid, pipeline_signature
 
 from .config_panel import ExplorerConfigPanel
 from .plot_canvas import ExplorerPlotCanvas
@@ -269,10 +269,15 @@ class ExplorerTab(QtWidgets.QWidget):
         self.thread_pool = QtCore.QThreadPool()
 
         # Session Manager
+        self._syncing_session_preprocessing: bool = False
+        self._is_closing: bool = False
+        self._queued_load_args: Optional[tuple] = None
         self.session_manager = SessionManager()
         self.session_manager.current_recording_changed.connect(self._on_recording_changed_from_session)
         self.session_manager.selected_analysis_items_changed.connect(self._on_analysis_items_changed_from_session)
         self.session_manager.file_context_changed.connect(self._on_file_context_changed)
+        if hasattr(self.session_manager, "preprocessing_settings_changed"):
+            self.session_manager.preprocessing_settings_changed.connect(self._on_session_preprocessing_changed)
 
         # Data State
         self.current_recording: Optional[Recording] = None
@@ -351,15 +356,41 @@ class ExplorerTab(QtWidgets.QWidget):
         self._lod_refresh_timer.setInterval(30)
         self._lod_refresh_timer.timeout.connect(self._refresh_multi_sweep_lod)
 
-    def closeEvent(self, event):
-        """Cleanup resources."""
-        # Stop the debounce timer so it cannot fire after the widget dies.
+    def cleanup(self) -> None:
+        """Disconnect singleton signals, stop timers, and wait for background workers."""
+        if getattr(self, "_cleaned_up", False):
+            return
+        self._cleaned_up = True
+        self._is_closing = True
+        self._queued_load_args = None
         if hasattr(self, "_file_nav_timer"):
             self._file_nav_timer.stop()
         if hasattr(self, "_lod_refresh_timer"):
             self._lod_refresh_timer.stop()
         if hasattr(self, "live_controller"):
             self.live_controller.cleanup()
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            for sig_name, slot in (
+                ("current_recording_changed", self._on_recording_changed_from_session),
+                ("selected_analysis_items_changed", self._on_analysis_items_changed_from_session),
+                ("file_context_changed", self._on_file_context_changed),
+                ("preprocessing_settings_changed", self._on_session_preprocessing_changed),
+            ):
+                sig = getattr(self.session_manager, sig_name, None)
+                if sig is not None:
+                    try:
+                        sig.disconnect(slot)
+                    except (TypeError, RuntimeError):
+                        pass
+        if hasattr(self, "thread_pool") and self.thread_pool is not None:
+            self.thread_pool.waitForDone(2000)
+
+    def closeEvent(self, event):
+        """Cleanup resources."""
+        self.cleanup()
         super().closeEvent(event)
 
     def _init_components(self):
@@ -714,6 +745,7 @@ class ExplorerTab(QtWidgets.QWidget):
                 "refractory_period": self.config_panel.refractory_spin.value() / 1000.0,
                 "channel_id": target_cid,
                 "trial_index": self.current_trial_index,
+                "recording_uid": get_object_cache_uid(self.current_recording),
             }
 
             self._live_analysis_enabled = True
@@ -801,6 +833,11 @@ class ExplorerTab(QtWidgets.QWidget):
 
     def _on_live_analysis_finished(self, result: SpikeTrainResult):
         """Handle new analysis result: draw scatter dots on true biological peaks."""
+        if self.current_recording is None:
+            return
+        res_uid = result.parameters.get("recording_uid")
+        if res_uid is not None and res_uid != get_object_cache_uid(self.current_recording):
+            return
         cid = result.parameters.get("channel_id")
         trial_idx = result.parameters.get("trial_index")
 
@@ -873,8 +910,10 @@ class ExplorerTab(QtWidgets.QWidget):
             force_units: If True, forces kHz -> Hz conversion for low sampling rates.
         """
         if self._is_loading:
-            log.warning("Already loading a file.")
+            log.info("File load in progress; queuing follow-up load for '%s'.", Path(filepath).name)
+            self._queued_load_args = (filepath, file_list, selected_index, preserve_state, lazy, force_units)
             return
+        self._queued_load_args = None
         self._is_loading = True
 
         # Add visual loading indicator
@@ -956,7 +995,7 @@ class ExplorerTab(QtWidgets.QWidget):
 
         eff_lazy = should_lazy_load(target, lazy_load=lazy, threshold_bytes=threshold)
         rec = adapter.read_recording(filepath, lazy=eff_lazy, force_kHz_to_Hz=force_units)
-        if isinstance(rec, Recording) and phys.is_file():
+        if not force_units and isinstance(rec, Recording) and phys.is_file():
             cache.put(target, rec)
         return rec
 
@@ -1088,11 +1127,22 @@ class ExplorerTab(QtWidgets.QWidget):
         # previous display pass is recognised as stale and skipped.
         self._display_generation += 1
 
-        # Release the file handle held by the outgoing recording before replacing
-        # the reference.  This is critical for lazy-loaded files: the Neo IO
-        # reader keeps the file descriptor open until explicitly closed.
+        # Release the file handle held by the outgoing recording only if it is NOT
+        # still cached in DataCache or referenced by the active analysis set.
         if self.current_recording is not None and self.current_recording is not recording:
-            self.current_recording.close()
+            prev_rec = self.current_recording
+            cache = DataCache.get_instance()
+            in_cache = any(
+                cached_rec is prev_rec for cached_rec in getattr(cache, "_cache", {}).values()
+            ) or cache.is_pinned(prev_rec)
+            in_analysis_set = any(
+                isinstance(it, dict) and it.get("recording_ref") is prev_rec for it in (self._analysis_items or [])
+            ) or any(
+                isinstance(it, dict) and it.get("recording_ref") is prev_rec
+                for it in (getattr(self.session_manager, "selected_analysis_items", None) or [])
+            )
+            if not in_cache and not in_analysis_set:
+                prev_rec.close()
 
         self.current_recording = recording
         self.max_trials_current_recording = getattr(recording, "max_trials", 0)
@@ -1370,7 +1420,7 @@ class ExplorerTab(QtWidgets.QWidget):
         if cache is None:
             cache = ByteBoundedSweepCache()
             self._sweep_lru_cache = cache
-        cache_key = (id(self.current_recording), str(cid), trial_key, pipeline_signature(steps))
+        cache_key = (get_object_cache_uid(self.current_recording), str(cid), trial_key, pipeline_signature(steps))
         cached = cache.get(cache_key)
         if cached is not None:
             return cached
@@ -1463,7 +1513,13 @@ class ExplorerTab(QtWidgets.QWidget):
 
                         # Push to Cache
                         DataCache.get_instance().set_active_trace(
-                            proc_data, fs, metadata={"channel_id": primary_cid, "trial_index": self.current_trial_index}
+                            proc_data,
+                            fs,
+                            metadata={
+                                "channel_id": primary_cid,
+                                "trial_index": self.current_trial_index,
+                                "recording_uid": get_object_cache_uid(self.current_recording),
+                            },
                         )
                     except Exception as e:
                         log.warning(f"Failed to push active trace to DataCache: {e}")
@@ -2002,6 +2058,10 @@ class ExplorerTab(QtWidgets.QWidget):
         if hasattr(self, "_loading_dialog") and self._loading_dialog:
             self._loading_dialog.close()
             self._loading_dialog = None
+        pending = getattr(self, "_queued_load_args", None)
+        if pending is not None and not getattr(self, "_is_closing", False):
+            self._queued_load_args = None
+            QtCore.QTimer.singleShot(0, lambda args=pending: self.load_recording_data(*args))
 
     def _update_all_ui_state(self):
         # Update Config Panel - show global analysis marks, not display-only selection
@@ -2658,7 +2718,7 @@ class ExplorerTab(QtWidgets.QWidget):
         return zoom_val, scroll_val
 
     # --- Preprocessing Logic ---
-    def _handle_preprocessing_request(self, settings: Dict[str, Any]):
+    def _handle_preprocessing_request(self, settings: Dict[str, Any]):  # noqa: C901
         """
         Handle signal from PreprocessingWidget.
         Updates the SignalProcessingPipeline and triggers re-draw.
@@ -2673,8 +2733,15 @@ class ExplorerTab(QtWidgets.QWidget):
         if self._active_preprocessing_settings is None:
             self._active_preprocessing_settings = {}
 
-        # Store in slot format (baseline slot + filters dict keyed by method)
-        if step_type == "baseline":
+        # Store in slot format (reference, baseline, filters dict keyed by method)
+        if step_type == "reference":
+            ref_method = str(settings.get("method") or settings.get("mode") or "").strip().lower()
+            if ref_method in ("", "none") or not settings.get("reference_file"):
+                self._active_preprocessing_settings.pop("reference", None)
+            else:
+                self._active_preprocessing_settings["reference"] = dict(settings)
+            self._rebuild_pipeline_from_settings()
+        elif step_type == "baseline":
             if settings.get("method") == "none":
                 self._active_preprocessing_settings.pop("baseline", None)
                 self.pipeline.remove_step_by_type("baseline")
@@ -2692,17 +2759,23 @@ class ExplorerTab(QtWidgets.QWidget):
             # Pipeline: rebuild from all filters to ensure correct order
             self._rebuild_pipeline_from_settings()
 
-        if not self._active_preprocessing_settings.get("baseline") and not self._active_preprocessing_settings.get(
-            "filters"
+        if (
+            not self._active_preprocessing_settings.get("reference")
+            and not self._active_preprocessing_settings.get("baseline")
+            and not self._active_preprocessing_settings.get("filters")
         ):
             self._active_preprocessing_settings = None
 
         # Notify SessionManager with full accumulated preprocessing state (not just single step)
         import copy
 
-        self.session_manager.preprocessing_settings = (
-            copy.deepcopy(self._active_preprocessing_settings) if self._active_preprocessing_settings else None
-        )
+        self._syncing_session_preprocessing = True
+        try:
+            self.session_manager.preprocessing_settings = (
+                copy.deepcopy(self._active_preprocessing_settings) if self._active_preprocessing_settings else None
+            )
+        finally:
+            self._syncing_session_preprocessing = False
 
         # Trigger update
         self.preprocessing_widget.set_processing_state(True)
@@ -2739,7 +2812,11 @@ class ExplorerTab(QtWidgets.QWidget):
         self.preprocessing_widget.reset_ui()
 
         # Notify SessionManager
-        self.session_manager.preprocessing_settings = None
+        self._syncing_session_preprocessing = True
+        try:
+            self.session_manager.preprocessing_settings = None
+        finally:
+            self._syncing_session_preprocessing = False
 
         self._update_plot()
 
@@ -2748,6 +2825,31 @@ class ExplorerTab(QtWidgets.QWidget):
         # the _updating_viewranges guard -> re-entrant cascade -> SIGBUS)
         self._calculate_base_ranges()
         self._reset_view()
+
+    @QtCore.Slot(object)
+    def _on_session_preprocessing_changed(self, settings: Optional[Dict[str, Any]]) -> None:
+        """Synchronize ExplorerTab preprocessing state when updated from AnalyserTab or session restore."""
+        if getattr(self, "_syncing_session_preprocessing", False) or getattr(self, "_is_closing", False):
+            return
+        import copy
+
+        self._processed_cache.clear()
+        if hasattr(self, "_sweep_lru_cache"):
+            self._sweep_lru_cache.clear()
+        self._cache_dirty = True
+        self._active_preprocessing_settings = (
+            copy.deepcopy(settings) if isinstance(settings, dict) and settings else None
+        )
+        self._rebuild_pipeline_from_settings()
+        if hasattr(self, "preprocessing_widget") and self.preprocessing_widget is not None:
+            if hasattr(self.preprocessing_widget, "sync_from_settings"):
+                self.preprocessing_widget.sync_from_settings(self._active_preprocessing_settings)
+            elif self._active_preprocessing_settings is None:
+                self.preprocessing_widget.reset_ui()
+        if self.current_recording is not None:
+            self._update_plot()
+            self._recalculate_base_y_ranges_from_view()
+            self._initial_base_y_ranges = dict(self.base_y_ranges)
 
         self.status_bar.showMessage("Preprocessing reset to raw data.", 3000)
 

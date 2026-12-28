@@ -777,16 +777,17 @@ def _extrapolate_rs_at_t0(t_art: np.ndarray, v_art: np.ndarray, artifact_window_
     if len(t_art) < 5:
         return float(np.mean(v_art))
 
-    _v_range_art = float(np.ptp(v_art)) if float(np.ptp(v_art)) > 1e-9 else 1.0
+    _v_scale = max(float(np.max(np.abs(v_art))), float(np.ptp(v_art)), 1.0)
+    _win_s = max(float(artifact_window_ms / 1000.0), 1e-5)
     try:
         _popt_art, _ = curve_fit(
             _rc_charge,
             t_art,
             v_art,
-            p0=[float(v_art[0]), float(artifact_window_ms / 1000.0) / 3.0, 0.0],
+            p0=[float(v_art[0] - v_art[-1]), _win_s, float(v_art[-1])],
             bounds=(
-                [-_v_range_art * 4, 1e-6, -_v_range_art * 2],
-                [_v_range_art * 4, float(artifact_window_ms / 1000.0) * 10, _v_range_art * 2],
+                [-_v_scale * 50.0, 1e-6, -_v_scale * 50.0],
+                [_v_scale * 50.0, max(_win_s * 200.0, 0.5), _v_scale * 50.0],
             ),
             maxfev=3000,
         )
@@ -1472,8 +1473,8 @@ def calculate_sag_ratio(  # noqa: C901
         delta_v_peak = v_peak - v_baseline
         delta_v_ss = v_ss - v_baseline
 
-        # Guard against division by zero with epsilon comparison (float equality is fragile)
-        if abs(delta_v_peak) < 1e-9:
+        # Sag is only physiologically defined for hyperpolarizing deflections (delta_v_peak < 0, delta_v_ss < 0)
+        if delta_v_peak >= -1e-9 or delta_v_ss >= 1e-6:
             return _sag_nan_payload()
 
         sag_ratio = float(delta_v_ss / delta_v_peak)
@@ -1587,12 +1588,15 @@ def _fit_cm_from_transient(
     rs_mohm: float,
     voltage_step_amplitude_mv: float,
     dt_offset_s: float = 0.0,
+    i_ss_oriented_pa: float = 0.0,
 ) -> Tuple[float, float]:
     """Fit unrectified mono-exponential to capacitive transient; fall back to signed AUC.
 
     Back-extrapolates fitted amplitude to step onset ``t_trans[0]`` when filter
-    delay ``dt_offset_s`` lies within ``(0, 2 * tau_c]`` (Marty & Neher, 1995;
-    Taylor, 2012). Returns ``(cm_pf, rs_mohm)``.
+    delay ``dt_offset_s`` lies within ``[0, 2 * tau_c]`` (Marty & Neher, 1995;
+    Taylor, 2012), adding steady-state current ``i_ss_oriented_pa`` so total
+    instantaneous current ``I(0+) = delta_I(0+) + I_ss = delta_V / R_s``.
+    Returns ``(cm_pf, rs_mohm)``.
     """
     from scipy import integrate, optimize
 
@@ -1608,9 +1612,14 @@ def _fit_cm_from_transient(
             popt, _ = optimize.curve_fit(_mono_exp, t_decay, i_decay, p0=p0, bounds=bounds, maxfev=2000)
             a_fit = float(popt[0])
             tau_s = float(popt[1])
-            if a_fit > 1e-3 and 0.0 < dt_offset_s <= 2.0 * tau_s:
-                i0_pa = a_fit * float(np.exp(dt_offset_s / tau_s))
-                rs_mohm = abs_dv_mv / i0_pa * 1000.0
+            if a_fit > 1e-3 and 0.0 <= dt_offset_s <= 2.0 * tau_s:
+                delta_i0_pa = a_fit * float(np.exp(dt_offset_s / tau_s))
+                i_total_0_pa = delta_i0_pa + max(0.0, float(i_ss_oriented_pa))
+                rs_mohm = abs_dv_mv / i_total_0_pa * 1000.0
+                # Exact two-resistor (Rs, Rm) circuit: tau_c = (Rs * Rm / (Rs + Rm)) * Cm,
+                # where Rm / (Rs + Rm) = delta_I(0+) / I_total(0+) (Lindau & Neher, 1988).
+                rm_fraction = max(delta_i0_pa / max(i_total_0_pa, 1e-12), 1e-6)
+                return (tau_s / (rs_mohm * 1e6 * rm_fraction)) * 1e12, rs_mohm
             return tau_s / (rs_mohm * 1e6) * 1e12, rs_mohm
         except (RuntimeError, ValueError):
             pass
@@ -1678,16 +1687,25 @@ def calculate_capacitance_vc(
         if i_peak_abs < 1e-3:  # guard: < 1 fA is non-physical
             return None
         abs_dv_mv = abs(float(voltage_step_amplitude_mv))
-        rs_mohm_init = abs_dv_mv / i_peak_abs * 1000.0
 
         # Polarity-oriented unrectified decay preserves zero-mean tail noise
         sign_pol = -1.0 if float(delta_i[i_peak_idx]) < 0.0 else 1.0
+        i_ss_oriented = max(0.0, float(sign_pol * i_ss))
+        i_total_peak_pa = i_peak_abs + i_ss_oriented
+        rs_mohm_init = abs_dv_mv / i_total_peak_pa * 1000.0
         t_decay = t_trans[i_peak_idx:] - t_trans[i_peak_idx]
         i_decay = sign_pol * delta_i[i_peak_idx:]
         dt_offset_s = float(t_trans[i_peak_idx] - t_trans[0])
 
         cm_pf, rs_mohm = _fit_cm_from_transient(
-            t_decay, i_decay, delta_i, t_trans, rs_mohm_init, voltage_step_amplitude_mv, dt_offset_s=dt_offset_s
+            t_decay,
+            i_decay,
+            delta_i,
+            t_trans,
+            rs_mohm_init,
+            voltage_step_amplitude_mv,
+            dt_offset_s=dt_offset_s,
+            i_ss_oriented_pa=i_ss_oriented,
         )
         charge_coulombs = abs(float(np.trapezoid(delta_i * 1e-12, t_trans))) if len(t_trans) >= 2 else 0.0
         cm_charge_pf = (charge_coulombs / (abs_dv_mv * 1e-3)) * 1e12
@@ -2269,9 +2287,14 @@ def run_rin_analysis_wrapper(  # noqa: C901
 
         if auto_detect_pulse:
             cmd_trace = kwargs.get("command_data")
+            if cmd_trace is None:
+                cmd_trials_kw = kwargs.get("_command_trials")
+                if isinstance(cmd_trials_kw, (list, tuple)) and len(cmd_trials_kw) > 0:
+                    cmd_trace = cmd_trials_kw[0]
+            has_valid_cmd = cmd_trace is not None and len(cmd_trace) == len(data)
             probe_src = (
                 np.asarray(cmd_trace, dtype=float)
-                if cmd_trace is not None and len(cmd_trace) == len(data)
+                if has_valid_cmd
                 else (
                     np.clip(data, -200.0, -15.0)
                     if (not is_voltage_clamp and current_amplitude < 0 and np.max(data) > -10.0)
@@ -2285,7 +2308,10 @@ def run_rin_analysis_wrapper(  # noqa: C901
             smoothed_data = np.convolve(probe_src, kernel, mode="same")
 
             dv = np.diff(smoothed_data)
-            is_negative_step = (current_amplitude < 0) or (current_amplitude == 0 and voltage_step < 0)
+            if has_valid_cmd:
+                is_negative_step = float(np.min(dv)) < -float(np.max(dv))
+            else:
+                is_negative_step = (current_amplitude < 0) or (current_amplitude == 0 and voltage_step < 0)
 
             if is_negative_step:
                 start_idx = int(np.argmin(dv))
@@ -2309,6 +2335,30 @@ def run_rin_analysis_wrapper(  # noqa: C901
                     baseline_end = auto_baseline_end
                     response_start = auto_response_start
                     response_end = auto_response_end
+
+            if has_valid_cmd and not bool(kwargs.get("manual_step_override", False)):
+                bl_m = (time >= baseline_start) & (time < baseline_end)
+                rs_m = (time >= response_start) & (time < response_end)
+                if np.any(bl_m) and np.any(rs_m):
+                    cmd_arr = np.asarray(cmd_trace, dtype=float)
+                    raw_delta = float(np.mean(cmd_arr[rs_m]) - np.mean(cmd_arr[bl_m]))
+                    cmd_u = (
+                        str(kwargs.get("command_units") or kwargs.get("_command_units") or "")
+                        .strip()
+                        .lower()
+                        .replace("\u00b5", "u")
+                        .replace("\u03bc", "u")
+                    )
+                    if is_voltage_clamp and (not has_voltage or abs(voltage_step - (-10.0)) < 1e-9):
+                        v_scales = {"v": 1e3, "volt": 1e3, "volts": 1e3, "uv": 1e-3, "nv": 1e-6}
+                        scaled_dv = raw_delta * v_scales.get(cmd_u, 1.0)
+                        if abs(scaled_dv) > 1e-6:
+                            voltage_step = scaled_dv
+                    elif not is_voltage_clamp and (not has_current or abs(current_amplitude - (-50.0)) < 1e-9):
+                        i_scales = {"na": 1e3, "ua": 1e6, "ma": 1e9, "a": 1e12}
+                        scaled_di = raw_delta * i_scales.get(cmd_u, 1.0)
+                        if abs(scaled_di) > 1e-6:
+                            current_amplitude = scaled_di
 
         params = {
             "current_amplitude": current_amplitude,
@@ -2693,7 +2743,10 @@ def run_iv_curve_wrapper(
 
         num_sweeps = len(data_list)
         explicit_steps = kwargs.get("current_steps")
-        manual_step_override = ("start_current" in kwargs) or ("step_current" in kwargs)
+        manual_step_override = bool(kwargs.get("use_manual_steps", False)) or (
+            ("start_current" in kwargs and not np.isclose(float(start_current), -50.0))
+            or ("step_current" in kwargs and not np.isclose(float(step_current), 10.0))
+        )
         cmd_steps: Optional[List[float]] = None
         if explicit_steps is None and not manual_step_override and "_command_trials" in kwargs:
             cmd_steps, _ = extract_command_step_currents_pa(

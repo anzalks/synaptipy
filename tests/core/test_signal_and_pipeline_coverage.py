@@ -437,10 +437,10 @@ class TestChannelGetAveragedData:
         assert len(result) == 50
 
     def test_trial_indices_empty(self):
-        """Empty trial_indices falls back to all trials."""
+        """Empty trial_indices returns None instead of silently averaging all trials."""
         ch = _channel(n_trials=3, length=50)
         result = ch.get_averaged_data(trial_indices=[])
-        assert result is not None
+        assert result is None
 
     def test_trial_indices_invalid(self):
         """Out-of-range indices → valid_indices empty → None returned."""

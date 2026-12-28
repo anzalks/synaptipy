@@ -269,8 +269,9 @@ class ExporterTab(QtWidgets.QWidget):
 
         # Update NWB Export Button
         nwb_output_path_ok = bool(self.nwb_output_path_edit.text().strip()) if self.nwb_output_path_edit else False
+        nwb_running = bool(getattr(self, "_nwb_worker", None) and self._nwb_worker.isRunning())
         if self.nwb_export_button:
-            self.nwb_export_button.setEnabled(has_data and nwb_output_path_ok)
+            self.nwb_export_button.setEnabled(has_data and nwb_output_path_ok and not nwb_running)
 
         # Update Analysis Results Export Button
         # Enable if we have selected results, even if path is not set yet (we'll prompt)
@@ -305,8 +306,11 @@ class ExporterTab(QtWidgets.QWidget):
             self.update_state()
 
     def _do_export_nwb(self):
-        # --- NWB Export logic remains the same as previous correct version ---
+        # --- NWB Export logic ---
         log.debug("NWB Export button clicked.")
+        if getattr(self, "_nwb_worker", None) is not None and self._nwb_worker.isRunning():
+            log.warning("NWB export already in progress.")
+            return
         current_recording = self._session_manager.current_recording
         output_path_str = self.nwb_output_path_edit.text().strip()
         if not current_recording:
@@ -350,7 +354,13 @@ class ExporterTab(QtWidgets.QWidget):
         self._status_bar.showMessage(f"Exporting NWB to '{output_filepath.name}'...", 0)
 
         main_window = self.window()
-        saved_results = getattr(main_window, "saved_analysis_results", None) or None
+        raw_saved = getattr(main_window, "saved_analysis_results", None)
+        saved_results = None
+        if isinstance(raw_saved, list) and raw_saved:
+            from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
+
+            filtered = NWBExporter._filter_analysis_rows_for_recording(current_recording, list(raw_saved))
+            saved_results = [dict(r) for r in filtered if isinstance(r, dict)] or None
 
         self._nwb_worker = NwbExportWorker(
             self._nwb_exporter,
@@ -391,13 +401,18 @@ class ExporterTab(QtWidgets.QWidget):
         default_path = str(Path(default_dir) / default_filename) if default_dir else default_filename
 
         filepath_str, selected_filter = QtWidgets.QFileDialog.getSaveFileName(
-            self, "Save Analysis Results", dir=default_path, filter="CSV Files (*.csv);;JSON Files (*.json)"
+            self,
+            "Save Analysis Results",
+            dir=default_path,
+            filter="CSV Files (*.csv);;ZIP Archive of Per-Type CSVs (*.zip);;JSON Files (*.json)",
         )
 
         if filepath_str:
             # Ensure the file has correct extension based on filter or user input
             if selected_filter.startswith("JSON") and not filepath_str.lower().endswith(".json"):
                 filepath_str += ".json"
+            elif selected_filter.startswith("ZIP") and not filepath_str.lower().endswith(".zip"):
+                filepath_str += ".zip"
             elif selected_filter.startswith("CSV") and not filepath_str.lower().endswith(".csv"):
                 filepath_str += ".csv"
 
@@ -530,8 +545,9 @@ class ExporterTab(QtWidgets.QWidget):
 
         return _sanitize_csv_value(val)
 
-    def _write_tidy_csvs(self, processed_results: list, output_path: str) -> Path:
-        """Write per-analysis-type CSVs; return the final output path."""
+    def _write_tidy_csvs(self, processed_results: list, output_path: str) -> Path:  # noqa: C901
+        """Write tidy CSV results to a file, directory, or explicit .zip archive; return final output path."""
+        import re
         import shutil
         import tempfile
         import zipfile
@@ -546,20 +562,34 @@ class ExporterTab(QtWidgets.QWidget):
 
         df = df.apply(lambda col: col.map(self._convert_result_val))
         df = df.replace(r"^\s*$", np.nan, regex=True)
-        df = df.replace(["NaN", "Na", "None", "NA", "N/A", "<NA>"], np.nan)
+        # Replace explicit missing-value sentinels only; preserve "Na" (Sodium) and "None" (disabled mode).
+        df = df.replace(["NaN", "N/A", "<NA>"], np.nan)
 
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        csv_exporter = CSVExporter()
         out_p = Path(output_path)
+
+        # Direct single-file CSV output when a .csv file path (not a directory or .zip) was requested.
+        if not out_p.is_dir() and out_p.suffix.lower() == ".csv":
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            cleaned_df = df.dropna(axis=1, how="all")
+            cleaned_df.to_csv(out_p, index=False, na_rep="")
+            raw_dicts = [r for r in processed_results if isinstance(r, dict)]
+            if raw_dicts:
+                csv_exporter.export_events(raw_dicts, out_p)
+                csv_exporter.export_curves(raw_dicts, out_p)
+            return out_p
+
         grouped = df.groupby("analysis_type") if "analysis_type" in df.columns else [("Results", df)]
         if out_p.is_dir():
             output_dir = out_p
             zip_path = None
         else:
+            out_p.parent.mkdir(parents=True, exist_ok=True)
             output_dir = Path(tempfile.mkdtemp())
-            zip_path = out_p.with_suffix(".zip") if out_p.suffix.lower() == ".csv" else out_p
+            zip_path = out_p if out_p.suffix.lower() == ".zip" else out_p.with_suffix(".zip")
 
-        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
-
-        csv_exporter = CSVExporter()
         raw_by_type: dict = {}
         for r_item in processed_results:
             if isinstance(r_item, dict):
@@ -567,9 +597,16 @@ class ExporterTab(QtWidgets.QWidget):
                 raw_by_type.setdefault(a_key, []).append(r_item)
 
         csv_files = []
+        used_names: set = set()
         for analysis_type, group_df in grouped:
             cleaned_df = group_df.dropna(axis=1, how="all")
-            safe_name = str(analysis_type).replace(" ", "_").replace("/", "_")
+            safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", str(analysis_type)).strip(" ._") or "Results"
+            base_name = safe_name
+            suffix_idx = 2
+            while safe_name.lower() in used_names:
+                safe_name = f"{base_name}_{suffix_idx}"
+                suffix_idx += 1
+            used_names.add(safe_name.lower())
             csv_filepath = output_dir / f"{safe_name}.csv"
             cleaned_df.to_csv(csv_filepath, index=False, na_rep="")
             csv_files.append(csv_filepath)
@@ -578,6 +615,10 @@ class ExporterTab(QtWidgets.QWidget):
                 events_csv = csv_filepath.with_name(csv_filepath.stem + "_events.csv")
                 if events_csv.is_file():
                     csv_files.append(events_csv)
+            if type_rows and csv_exporter.export_curves(type_rows, csv_filepath):
+                curves_csv = csv_filepath.with_name(csv_filepath.stem + "_curves.csv")
+                if curves_csv.is_file():
+                    csv_files.append(curves_csv)
 
         if zip_path is not None:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
@@ -586,6 +627,20 @@ class ExporterTab(QtWidgets.QWidget):
             shutil.rmtree(output_dir, ignore_errors=True)
             return zip_path
         return output_dir
+
+    def cleanup(self) -> None:
+        """Disconnect and join any active NWB export worker thread before window destruction."""
+        worker = getattr(self, "_nwb_worker", None)
+        if worker is not None and worker.isRunning():
+            try:
+                worker.export_finished.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            try:
+                worker.export_error.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            worker.wait(5000)
 
     def _do_export_analysis_results(self):
         """Exports the selected analysis results to a CSV or JSON file."""

@@ -65,7 +65,9 @@ class AnalysisWorker(QtCore.QRunnable):
         self.fn = fn
         self.args = args
         self.kwargs = kwargs
-        self.signals = WorkerSignals()
+        app = QtCore.QCoreApplication.instance()
+        sig_parent = app if (app is not None and QtCore.QThread.currentThread() == app.thread()) else None
+        self.signals = WorkerSignals(parent=sig_parent)
 
     @QtCore.Slot()
     def run(self):
@@ -82,6 +84,8 @@ class AnalysisWorker(QtCore.QRunnable):
             self.signals.result.emit(result)  # Return the result of the processing
         finally:
             self.signals.finished.emit()  # Done
+            if self.signals.parent() is not None:
+                self.signals.deleteLater()
 
 
 # ---------------------------------------------------------------------------

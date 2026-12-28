@@ -66,12 +66,20 @@ class ProtocolMapDialog(QtWidgets.QDialog):
         self.detected_evidence.currentIndexChanged.connect(self._select_detected_evidence)
         self._selected_evidence_id = None
         self.label = QtWidgets.QLineEdit()
+        self._auto_toggling_full_trial = False
+        self._explicit_segment_mode = False
+        self.full_trial_cb = QtWidgets.QCheckBox("Full trial (no segment bounds)")
+        self.full_trial_cb.setChecked(True)
         self.start = QtWidgets.QDoubleSpinBox()
         self.end = QtWidgets.QDoubleSpinBox()
         for widget in (self.start, self.end):
-            widget.setRange(0.0, 1e9)
+            widget.setRange(-1e6, 1e9)
             widget.setDecimals(5)
-            widget.setSpecialValueText("full trial")
+            widget.setValue(0.0)
+            widget.setEnabled(False)
+        self.full_trial_cb.toggled.connect(self._on_full_trial_toggled)
+        self.start.valueChanged.connect(self._on_segment_spin_changed)
+        self.end.valueChanged.connect(self._on_segment_spin_changed)
         self.source = QtWidgets.QComboBox()
         # ``recorded`` is reserved for importer-created assignments backed by
         # an actual command/TTL trace; a manual UI choice must not claim that
@@ -95,6 +103,7 @@ class ProtocolMapDialog(QtWidgets.QDialog):
         form.addRow("Protocol family:", self.family)
         form.addRow("Detected evidence:", self.detected_evidence)
         form.addRow("Label:", self.label)
+        form.addRow("", self.full_trial_cb)
         form.addRow("Start / end:", self._pair(self.start, self.end))
         form.addRow("Source:", self.source)
         form.addRow("", self.verified)
@@ -146,16 +155,43 @@ class ProtocolMapDialog(QtWidgets.QDialog):
             raise ValueError(f"Trials must be between 1 and {count}.")
         return tuple(index - 1 for index in sorted(one_based))
 
+    def _on_full_trial_toggled(self, checked: bool) -> None:
+        if not self._auto_toggling_full_trial:
+            self._explicit_segment_mode = not checked
+        self.start.setEnabled(not checked)
+        self.end.setEnabled(not checked)
+
+    def _on_segment_spin_changed(self, _val: float) -> None:
+        has_nonzero = self.start.value() != 0.0 or self.end.value() != 0.0
+        if has_nonzero and self.full_trial_cb.isChecked():
+            self._auto_toggling_full_trial = True
+            try:
+                self.full_trial_cb.setChecked(False)
+            finally:
+                self._auto_toggling_full_trial = False
+        elif not has_nonzero and not self.full_trial_cb.isChecked() and not self._explicit_segment_mode:
+            self._auto_toggling_full_trial = True
+            try:
+                self.full_trial_cb.setChecked(True)
+            finally:
+                self._auto_toggling_full_trial = False
+
     def _add(self) -> None:
         try:
             indices = self._trial_indices()
             if not indices:
                 raise ValueError("Choose at least one trial.")
-            start = self.start.value() if self.start.value() > 0 else None
-            end = self.end.value() if self.end.value() > 0 else None
-            if (start is None) != (end is None):
-                raise ValueError("Enter both start and end, or leave both at full trial.")
+            if self.full_trial_cb.isChecked():
+                start = None
+                end = None
+            else:
+                start = float(self.start.value())
+                end = float(self.end.value())
+                if end <= start:
+                    raise ValueError("Segment end time must be strictly greater than start time.")
             evidence = self._selected_evidence()
+            if evidence is None and self.source.currentText() == ProtocolSource.RECORDED.value:
+                raise ValueError("Recorded source requires selecting an auto-detected evidence entry.")
             parameters = dict(evidence.parameters) if evidence is not None else {}
             selected_family = self.family.currentText()
             manual_step_dict = {}
@@ -208,6 +244,8 @@ class ProtocolMapDialog(QtWidgets.QDialog):
         self._selected_evidence_id = assignment_id or None
         evidence = self._selected_evidence()
         if evidence is None:
+            if self.source.currentText() == ProtocolSource.RECORDED.value:
+                self.source.setCurrentText(ProtocolSource.MANUAL.value)
             return
         self.trials.setText(", ".join(str(trial_index + 1) for trial_index in evidence.trial_indices))
         self.label.setText(evidence.label)
@@ -248,12 +286,12 @@ class ProtocolMapDialog(QtWidgets.QDialog):
             window = (
                 "full trial"
                 if assignment.start_time is None
-                else f"{assignment.start_time:g} – {assignment.end_time:g}"
+                else f"{assignment.start_time:g} - {assignment.end_time:g}"
             )
             values = (
                 trial_label,
                 assignment.protocol_family,
-                assignment.label or "—",
+                assignment.label or "-",
                 window,
                 assignment.source.value,
                 "yes" if assignment.verified else "needs review",

@@ -40,10 +40,16 @@ so that normal shutdown (``sys.exit()``) and Ctrl-C still work as expected.
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import sys
 import traceback
-from typing import Optional
+
+from synaptipy.shared.error_handling import (
+    get_pyside6_version,
+    has_running_qapplication,
+    show_emergency_crash_dialog,
+)
 
 log = logging.getLogger(__name__)
 
@@ -79,17 +85,11 @@ def build_crash_markdown(traceback_text: str) -> str:
         synaptipy_version = "unknown"
 
     os_info = platform.platform(aliased=True, terse=False)
-    python_info = f"{sys.version} " f"[{platform.python_implementation()} {platform.python_version()}]"
-
-    try:
-        import PySide6
-
-        pyside_version = PySide6.__version__
-    except Exception:
-        pyside_version = "unknown"
+    python_info = f"{sys.version} [{platform.python_implementation()} {platform.python_version()}]"
+    pyside_version = get_pyside6_version()
 
     lines = [
-        "# \U0001f41b Synaptipy Crash Report",
+        "# Synaptipy Crash Report",
         "",
         "## Environment",
         "",
@@ -114,74 +114,13 @@ def build_crash_markdown(traceback_text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Emergency QDialog (safe, minimal Qt widgets only)
+# Emergency QDialog delegation (keeps core/ free of PySide6 imports)
 # ---------------------------------------------------------------------------
 
 
 def _show_crash_dialog(markdown_report: str) -> None:
-    """Display *markdown_report* in an emergency PySide6 QDialog.
-
-    The dialog is intentionally minimal — it avoids any Synaptipy-specific
-    styling or widgets that might themselves crash.
-
-    Parameters
-    ----------
-    markdown_report : str
-        The pre-built Markdown crash report string.
-    """
-    try:
-        from PySide6 import QtGui, QtWidgets
-
-        # Ensure a QApplication exists (required for any widget)
-        app: Optional[QtWidgets.QApplication] = QtWidgets.QApplication.instance()  # type: ignore[assignment]
-        if app is None:
-            app = QtWidgets.QApplication(sys.argv)
-
-        dialog = QtWidgets.QDialog()
-        dialog.setWindowTitle("Synaptipy \u2014 Unexpected Error")
-        dialog.setMinimumSize(720, 460)
-
-        layout = QtWidgets.QVBoxLayout(dialog)
-
-        # Header
-        header = QtWidgets.QLabel(
-            "<b>An unexpected error occurred.</b><br>"
-            "The crash report below is formatted for GitHub Issues. "
-            "Click <i>Copy to Clipboard</i> and paste it into a "
-            f'<a href="{GITHUB_ISSUES_URL}">GitHub Issue</a> so we can fix this.'
-        )
-        header.setWordWrap(True)
-        header.setOpenExternalLinks(True)
-        layout.addWidget(header)
-
-        # Crash report text area
-        text_area = QtWidgets.QPlainTextEdit()
-        text_area.setReadOnly(True)
-        text_area.setPlainText(markdown_report)
-        font = QtGui.QFont("Courier New", 9)
-        font.setStyleHint(QtGui.QFont.StyleHint.Monospace)
-        text_area.setFont(font)
-        layout.addWidget(text_area)
-
-        # Buttons
-        btn_box = QtWidgets.QDialogButtonBox()
-        copy_btn = btn_box.addButton(
-            "Copy to Clipboard",
-            QtWidgets.QDialogButtonBox.ButtonRole.ActionRole,
-        )
-        exit_btn = btn_box.addButton(
-            "Exit",
-            QtWidgets.QDialogButtonBox.ButtonRole.RejectRole,
-        )
-        copy_btn.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(markdown_report))
-        exit_btn.clicked.connect(dialog.reject)
-        layout.addWidget(btn_box)
-
-        dialog.exec()
-    except Exception as dlg_err:
-        # If even the emergency dialog fails, write to stderr and give up.
-        print(f"[Synaptipy] Emergency dialog failed: {dlg_err}", file=sys.stderr)
-        print(markdown_report, file=sys.stderr)
+    """Display *markdown_report* via the shared GUI emergency dialog helper."""
+    show_emergency_crash_dialog(markdown_report, GITHUB_ISSUES_URL)
 
 
 # ---------------------------------------------------------------------------
@@ -189,24 +128,8 @@ def _show_crash_dialog(markdown_report: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def install_excepthook() -> None:
-    """Install the Synaptipy crash reporter as ``sys.excepthook``.
-
-    Call this **once** at application startup, before ``QApplication`` is
-    instantiated.  Subsequent calls are idempotent (the hook checks whether
-    it has already been installed).
-
-    The installed hook:
-
-    1. Passes ``SystemExit`` and ``KeyboardInterrupt`` through unchanged so
-       normal shutdown and Ctrl-C are unaffected.
-    2. Formats the traceback with ``traceback.format_exception``.
-    3. Logs the traceback at CRITICAL level.
-    4. Builds a GitHub-ready Markdown report via :func:`build_crash_markdown`.
-    5. Shows the emergency :func:`_show_crash_dialog` when a ``QApplication``
-       is available; otherwise writes to ``sys.__excepthook__``.
-    """
-    # Guard against double-installation
+def install_excepthook(headless: bool = False) -> None:
+    """Install the Synaptipy crash reporter as ``sys.excepthook``."""
     if getattr(sys.excepthook, "_synaptipy_crash_reporter", False):
         log.debug("error_handler: excepthook already installed, skipping.")
         return
@@ -220,20 +143,19 @@ def install_excepthook() -> None:
         log.critical("Unhandled exception:\n%s", tb_str)
 
         markdown = build_crash_markdown(tb_str)
+        force_headless = headless or os.environ.get("SYNAPTIPY_HEADLESS_CRASH_EXIT") == "1"
 
-        try:
-            from PySide6.QtWidgets import QApplication
+        if not force_headless:
+            try:
+                if has_running_qapplication():
+                    _show_crash_dialog(markdown)
+                    return
+            except Exception as exc:
+                log.debug("error_handler: GUI dialog fallback triggered: %s", exc)
 
-            if QApplication.instance() is not None:
-                _show_crash_dialog(markdown)
-                return
-        except Exception:
-            pass
-
-        # Fallback: no Qt available
         sys.__excepthook__(exc_type, exc_value, exc_tb)
-        print("\n--- Synaptipy Crash Report (Markdown) ---", file=sys.stderr)
-        print(markdown, file=sys.stderr)
+        sys.stderr.write("\n--- Synaptipy Crash Report (Markdown) ---\n")
+        sys.stderr.write(f"{markdown}\n")
 
     _excepthook._synaptipy_crash_reporter = True  # type: ignore[attr-defined]
     sys.excepthook = _excepthook

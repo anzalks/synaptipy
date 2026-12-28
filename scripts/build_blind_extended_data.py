@@ -79,7 +79,8 @@ REDACTION_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"0009-0006-9932-7944"), "0000-0000-0000-0000"),
     (
         re.compile(
-            r"Institute(?:\s+of)?\s+(?:Neurosciences\s+Cellulaires\s+Et\s+Int[ée]gratives|Cellular\s+and\s+Integrative\s+Neurosciences)[^\n\"]*",
+            r"Institute(?:\s+of)?\s+(?:Neurosciences\s+Cellulaires\s+Et\s+Int[ée]gratives"
+            r"|Cellular\s+and\s+Integrative\s+Neurosciences)[^\n\"]*",
             re.IGNORECASE,
         ),
         "[Affiliation redacted for double-blind review]",

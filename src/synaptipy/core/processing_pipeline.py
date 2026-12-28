@@ -223,12 +223,14 @@ class SignalProcessingPipeline:
         fs: float,
         time_vector: Optional[np.ndarray],
         trial_index: int,
+        units: Optional[str] = None,
     ) -> np.ndarray:
         """Dispatch one pipeline step and return a newly allocated output array (or *result* if no-op)."""
         op_type = step.get("type")
         if op_type == "ljp":
             ljp_val = float(step.get("ljp_mv", step.get("ljp_correction_mv", step.get("offset_mv", 0.0))) or 0.0)
-            return _apply_ljp_offset(result.copy(), ljp_val, str(step.get("units", "mV"))) if ljp_val != 0.0 else result
+            eff_units = str(step.get("units") or units or "mV")
+            return _apply_ljp_offset(result.copy(), ljp_val, eff_units) if abs(ljp_val) > 1e-12 else result
         if op_type == "reference":
             return self._apply_reference_step(result, step, trial_index)
         if op_type == "baseline":
@@ -245,6 +247,7 @@ class SignalProcessingPipeline:
         fs: float,
         time_vector: Optional[np.ndarray] = None,
         trial_index: int = 0,
+        units: Optional[str] = None,
     ) -> np.ndarray:
         """
         Apply all steps in order to the data without redundant per-step rollback copies.
@@ -254,6 +257,7 @@ class SignalProcessingPipeline:
             fs: Sampling rate in Hz
             time_vector: Optional time vector (required for region-based baseline)
             trial_index: Optional 0-based sweep index for paired reference subtraction
+            units: Optional physical channel units (e.g. ``"mV"``, ``"pA"``) for unit-gated steps
 
         Returns:
             Processed data array (always a distinct array from *data*)
@@ -269,7 +273,7 @@ class SignalProcessingPipeline:
         for step in self._steps:
             pre_step = result
             try:
-                candidate = self._execute_single_step(result, step, fs, time_vector, trial_index)
+                candidate = self._execute_single_step(result, step, fs, time_vector, trial_index, units=units)
                 if candidate is not None and not np.all(np.isfinite(candidate)):
                     msg = f"Preprocessing step '{step.get('type')}/{step.get('method')}' produced NaN/Inf - reverted"
                     log.warning(msg)
@@ -292,35 +296,19 @@ class SignalProcessingPipeline:
 
 
 def _apply_ljp_offset(result: np.ndarray, ljp_mv: float, units: str) -> np.ndarray:
-    """Step A: unit-aware liquid junction potential subtraction (voltage channels only)."""
-    u_norm = str(units or "mV").strip().lower().replace("\u00b5", "u").replace("\u03bc", "u")
-    if u_norm in (
-        "pa",
-        "picoampere",
-        "picoamperes",
-        "na",
-        "nanoampere",
-        "nanoamperes",
-        "ua",
-        "microampere",
-        "microamperes",
-        "ma",
-        "milliampere",
-        "milliamperes",
-        "a",
-        "amp",
-        "amps",
-        "ampere",
-        "amperes",
-    ):
-        log.warning("apply_trace_corrections: skipping LJP subtraction on current trace (%s).", units)
-        return result
+    """Step A: unit-aware liquid junction potential subtraction (strictly voltage channels only)."""
+    u_norm = str(units or "mV").strip().lower().replace(" ", "").replace("\u00b5", "u").replace("\u03bc", "u")
+    if u_norm in ("mv", "millivolt", "millivolts"):
+        log.debug("apply_trace_corrections: Step A - LJP %.4f mV subtracted.", ljp_mv)
+        return result - float(ljp_mv)
     if u_norm in ("v", "volt", "volts"):
         return result - float(ljp_mv) * 1e-3
     if u_norm in ("uv", "microvolt", "microvolts"):
         return result - float(ljp_mv) * 1000.0
-    log.debug("apply_trace_corrections: Step A - LJP %.4f mV subtracted.", ljp_mv)
-    return result - float(ljp_mv)
+    if u_norm in ("nv", "nanovolt", "nanovolts"):
+        return result - float(ljp_mv) * 1e6
+    log.warning("apply_trace_corrections: skipping LJP subtraction on non-voltage trace (%s).", units)
+    return result
 
 
 def _apply_pn_subtraction(

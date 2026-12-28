@@ -403,6 +403,13 @@ jobs:
           "pynwb==3.1.0" \
           "h5py==3.14.0" \
           "hdmf==4.1.0" \
+          "quantities==0.16.1" \
+          "jsonschema==4.25.0" \
+          "ruamel.yaml==0.18.6" \
+          "packaging==25.0" \
+          "platformdirs==4.3.0" \
+          "tzlocal==5.3" \
+          "dask[array]==2024.8.0" \
           "pyqtgraph==0.14.0" \
           "pyside6==6.11.3" \
           "pandas==2.3.0" \
