@@ -125,7 +125,9 @@ def generate_methods_text_impl(
 
 def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None:
     """Register render_plot, export_results_csv, export_nwb, and generate_methods_text tools."""
-    from mcp.server.fastmcp import Image
+    from ._sdk_compat import add_mcp_tool, resolve_mcp_image_class
+
+    Image = resolve_mcp_image_class()
 
     def render_plot(
         recording_id: str,
@@ -214,6 +216,6 @@ def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None
             n_recordings=n_recordings,
         )
 
-    server.add_tool(render_plot, structured_output=False)
+    add_mcp_tool(server, render_plot, structured_output=False)
     for tool in (export_results_csv, export_nwb, generate_methods_text):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)

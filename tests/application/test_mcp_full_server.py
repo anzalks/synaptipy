@@ -189,8 +189,9 @@ class _StubFastMCP:
 def _install_stub_fastmcp_if_missing(monkeypatch: pytest.MonkeyPatch) -> bool:
     """Install a synthetic mcp.server.fastmcp module when mcp is not installed in the environment."""
     try:
-        import mcp.server.fastmcp  # noqa: F401
+        from synaptipy.application.mcp._sdk_compat import resolve_mcp_server_class
 
+        resolve_mcp_server_class()
         return False
     except ModuleNotFoundError:
         mcp_pkg = types.ModuleType("mcp")
@@ -789,7 +790,13 @@ def test_connected_client_session_end_to_end_over_memory_transport(isolated_mcp_
     import base64
 
     import anyio
-    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from synaptipy.application.mcp._sdk_compat import (
+        content_mime_type,
+        open_in_memory_mcp_session,
+        result_is_error,
+        result_structured_content,
+    )
 
     full_srv = create_mcp_server(
         mode="full",
@@ -799,11 +806,10 @@ def test_connected_client_session_end_to_end_over_memory_transport(isolated_mcp_
     )
     provider = getattr(full_srv, "_synaptipy_workspace_provider")
     assert provider.is_initialized is False
-    low_level = getattr(full_srv, "_mcp_server", full_srv)
 
     async def _exercise_session() -> None:
         with anyio.fail_after(45):
-            async with create_connected_server_and_client_session(low_level) as session:
+            async with open_in_memory_mcp_session(full_srv) as session:
                 tools = await session.list_tools()
                 assert {t.name for t in tools.tools} == EXPECTED_FULL_TOOLS
                 assert provider.is_initialized is False
@@ -823,22 +829,22 @@ def test_connected_client_session_end_to_end_over_memory_transport(isolated_mcp_
                     "open_recording",
                     {"file_path": str(isolated_mcp_env["outside_csv"])},
                 )
-                assert denied.isError is True
+                assert result_is_error(denied) is True
 
                 opened = await session.call_tool(
                     "open_recording",
                     {"file_path": str(isolated_mcp_env["csv_file"])},
                 )
-                assert opened.isError is False
+                assert result_is_error(opened) is False
                 assert provider.is_initialized is True
-                rec_id = opened.structuredContent["recording_id"]
+                rec_id = result_structured_content(opened)["recording_id"]
 
                 # Unit rejection over JSON-RPC (ion_unitary_pharmacology requires current units, channel '0' is mV)
                 bad_unit = await session.call_tool(
                     "run_analysis",
                     {"recording_id": rec_id, "analysis_name": "ion_unitary_pharmacology", "channel_id": "0"},
                 )
-                assert bad_unit.isError is True
+                assert result_is_error(bad_unit) is True
 
                 # Event detection + paginated events + PNG plot over JSON-RPC
                 ev = await session.call_tool(
@@ -850,24 +856,25 @@ def test_connected_client_session_end_to_end_over_memory_transport(isolated_mcp_
                         "params": {"threshold": 15.0, "direction": "negative", "refractory_period": 0.02},
                     },
                 )
-                assert ev.isError is False
-                run_id = ev.structuredContent["run_id"]
-                assert ev.structuredContent["total_events"] == 10
+                assert result_is_error(ev) is False
+                ev_data = result_structured_content(ev)
+                run_id = ev_data["run_id"]
+                assert ev_data["total_events"] == 10
 
                 page = await session.call_tool(
                     "get_detected_events",
                     {"run_id": run_id, "offset": 0, "limit": 3},
                 )
-                assert page.isError is False
-                assert len(page.structuredContent["rows"]) == 3
+                assert result_is_error(page) is False
+                assert len(result_structured_content(page)["rows"]) == 3
 
                 plot_res = await session.call_tool(
                     "render_plot",
                     {"recording_id": rec_id, "channel_id": "1", "run_id": run_id, "dpi": 96},
                 )
-                assert plot_res.isError is False
+                assert result_is_error(plot_res) is False
                 img_block = plot_res.content[0]
-                assert getattr(img_block, "mimeType", None) == "image/png"
+                assert content_mime_type(img_block) == "image/png"
                 raw_png = base64.b64decode(img_block.data)
                 assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
 
@@ -877,10 +884,84 @@ def test_connected_client_session_end_to_end_over_memory_transport(isolated_mcp_
                     assert isinstance(parsed, dict)
 
                 closed = await session.call_tool("close_recording", {"recording_id": rec_id})
-                assert closed.isError is False
+                assert result_is_error(closed) is False
 
     try:
         anyio.run(_exercise_session)
     finally:
         if provider.is_initialized:
             provider().close_all()
+
+
+def test_mcp_sdk_v2_mcpserver_and_client_compat(isolated_mcp_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch):
+    """Verify _sdk_compat resolves MCP SDK v2 MCPServer, Client, and snake_case result fields."""
+    import anyio
+
+    from synaptipy.application.mcp._sdk_compat import (
+        content_mime_type,
+        open_in_memory_mcp_session,
+        result_is_error,
+        result_structured_content,
+    )
+
+    class _V2Result:
+        def __init__(self, payload: dict[str, Any], is_error: bool = False) -> None:
+            self.structured_content = payload
+            self.is_error = is_error
+
+    class _V2Block:
+        mime_type = "image/png"
+
+    class _V2Client:
+        def __init__(self, server: Any) -> None:
+            self.server = server
+
+        async def __aenter__(self) -> "_V2Client":
+            return self
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+        async def call_tool(self, name: str, args: dict[str, Any]) -> _V2Result:
+            fn, _ = self.server.tools[name]
+            return _V2Result(fn(**args))
+
+    class _V2MCPServer(_StubFastMCP):
+        def add_tool(self, fn: Callable[..., Any], name: str | None = None) -> None:  # type: ignore[override]
+            tool_name = name or fn.__name__
+            self.tools[tool_name] = (fn, True)
+
+    mcp_pkg = types.ModuleType("mcp")
+    mcp_server_pkg = types.ModuleType("mcp.server")
+    mcpserver_mod = types.ModuleType("mcp.server.mcpserver")
+    shared_pkg = types.ModuleType("mcp.shared")
+    memory_mod = types.ModuleType("mcp.shared.memory")
+    setattr(mcpserver_mod, "MCPServer", _V2MCPServer)
+    setattr(mcpserver_mod, "Image", _StubImage)
+    setattr(mcpserver_mod, "Context", Any)
+    setattr(mcp_server_pkg, "MCPServer", _V2MCPServer)
+    setattr(mcp_server_pkg, "mcpserver", mcpserver_mod)
+    setattr(mcp_pkg, "Client", _V2Client)
+    setattr(mcp_pkg, "server", mcp_server_pkg)
+    setattr(mcp_pkg, "shared", shared_pkg)
+    setattr(shared_pkg, "memory", memory_mod)
+
+    monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server", mcp_server_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", None)
+    monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mcpserver_mod)
+    monkeypatch.setitem(sys.modules, "mcp.shared", shared_pkg)
+    monkeypatch.setitem(sys.modules, "mcp.shared.memory", memory_mod)
+
+    srv = create_mcp_server(mode="drafts")
+    assert isinstance(srv, _V2MCPServer)
+    assert set(srv.tools.keys()) == EXPECTED_DRAFT_TOOLS
+
+    async def _run_v2_check() -> None:
+        async with open_in_memory_mcp_session(srv) as client:
+            res = await client.call_tool("get_plugin_context", {"measurement": "two-window voltage"})
+            assert result_is_error(res) is False
+            assert "baseline_start" in result_structured_content(res)["example"]["source"]
+
+    anyio.run(_run_v2_check)
+    assert content_mime_type(_V2Block()) == "image/png"

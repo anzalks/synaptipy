@@ -69,7 +69,7 @@ Changelog = "https://github.com/anzalks/synaptipy/blob/main/CHANGELOG.md"
 Source = "https://github.com/anzalks/synaptipy"
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.12,<2"]
+mcp = ["mcp>=1.12,<3"]
 formats = [
     "pyabf>=2.3.8",
 ]
@@ -84,7 +84,7 @@ dev = [
     "nbval",
     "flake8",
     "black~=26.1",
-    "isort~=8.0",
+    "isort>=8,<10",
     "pyinstaller>=6.16.0",
     "pillow>=10.2.0",
     "icnsutil>=1.1.0",

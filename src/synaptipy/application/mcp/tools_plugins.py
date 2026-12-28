@@ -122,8 +122,10 @@ def register_draft_only_tools(server: Any) -> None:
         validate_plugin_draft,
     )
 
+    from ._sdk_compat import add_mcp_tool
+
     for tool in (get_plugin_context, save_plugin_draft, validate_plugin_draft):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def register_full_plugin_tools(server: Any, get_workspace: Callable[[], Any]) -> None:
@@ -142,5 +144,7 @@ def register_full_plugin_tools(server: Any, get_workspace: Callable[[], Any]) ->
         """Reload bundled and explicitly GUI-approved user plugins (require_explicit_plugin_trust=True)."""
         return reload_approved_plugins_impl(get_workspace())
 
+    from ._sdk_compat import add_mcp_tool
+
     for tool in (list_plugin_drafts, list_loaded_plugins, reload_approved_plugins):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)

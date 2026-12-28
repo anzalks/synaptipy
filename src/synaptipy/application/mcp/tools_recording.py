@@ -137,8 +137,10 @@ def _register_system_and_open_tools(server: Any, get_workspace: Callable[[], Any
         """List all recordings currently open in the workspace LRU cache."""
         return list_open_recordings_impl(get_workspace())
 
+    from ._sdk_compat import add_mcp_tool
+
     for tool in (get_system_status, list_supported_formats, open_recording, list_open_recordings):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def _register_inspect_and_preview_tools(server: Any, get_workspace: Callable[[], Any]) -> None:
@@ -192,8 +194,10 @@ def _register_inspect_and_preview_tools(server: Any, get_workspace: Callable[[],
         """Close an open recording, release file handles, and run garbage collection."""
         return close_recording_impl(get_workspace(), recording_id)
 
+    from ._sdk_compat import add_mcp_tool
+
     for tool in (inspect_recording, update_recording_metadata, get_trace_preview, close_recording):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def register_recording_tools(server: Any, get_workspace: Callable[[], Any]) -> None:

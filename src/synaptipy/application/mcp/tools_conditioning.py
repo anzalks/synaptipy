@@ -132,6 +132,8 @@ def _register_qc_and_protocol_tools(server: Any, get_workspace: Callable[[], Any
         """Remove one protocol assignment by assignment_id or reset the entire ProtocolMap."""
         return clear_protocol_map_impl(get_workspace(), recording_id, assignment_id=assignment_id)
 
+    from ._sdk_compat import add_mcp_tool
+
     for tool in (
         assess_recording_qc,
         set_excluded_trials,
@@ -139,7 +141,7 @@ def _register_qc_and_protocol_tools(server: Any, get_workspace: Callable[[], Any
         assign_protocol,
         clear_protocol_map,
     ):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def _register_signal_conditioning_tools(server: Any, get_workspace: Callable[[], Any]) -> None:
@@ -164,8 +166,10 @@ def _register_signal_conditioning_tools(server: Any, get_workspace: Callable[[],
         """Clear all active preprocessing steps on a recording."""
         return clear_preprocessing_impl(get_workspace(), recording_id)
 
+    from ._sdk_compat import add_mcp_tool
+
     for tool in (list_preprocessors, configure_preprocessing, get_preprocessing, clear_preprocessing):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def register_conditioning_tools(server: Any, get_workspace: Callable[[], Any]) -> None:

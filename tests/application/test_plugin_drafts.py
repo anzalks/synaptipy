@@ -130,12 +130,15 @@ def test_validator_accepts_manual_timing_and_checks_missing_stimulus(draft_envir
 def test_stdio_mcp_exposes_context_and_draft_tools(draft_environment):
     pytest.importorskip("mcp")
     import anyio
-    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from synaptipy.application.mcp._sdk_compat import (
+        open_in_memory_mcp_session,
+        result_is_error,
+        result_structured_content,
+    )
 
     mcp_server = create_mcp_server()
-    low_level_server = getattr(mcp_server, "_mcp_server", mcp_server)
     drafts_server = create_mcp_server(mode="drafts")
-    drafts_low_level = getattr(drafts_server, "_mcp_server", drafts_server)
     expected_draft_tools = {
         "get_plugin_context",
         "save_plugin_draft",
@@ -144,11 +147,11 @@ def test_stdio_mcp_exposes_context_and_draft_tools(draft_environment):
 
     async def check():
         with anyio.fail_after(15):
-            async with create_connected_server_and_client_session(drafts_low_level) as drafts_session:
+            async with open_in_memory_mcp_session(drafts_server) as drafts_session:
                 drafts_tools = await drafts_session.list_tools()
                 assert {tool.name for tool in drafts_tools.tools} == expected_draft_tools
 
-            async with create_connected_server_and_client_session(low_level_server) as session:
+            async with open_in_memory_mcp_session(mcp_server) as session:
                 tools = await session.list_tools()
                 assert expected_draft_tools.issubset({tool.name for tool in tools.tools})
                 result = await session.call_tool("get_plugin_context", {"measurement": "spike events"})
@@ -161,15 +164,16 @@ def test_stdio_mcp_exposes_context_and_draft_tools(draft_environment):
                         "test_cases": [SYNTHETIC_TEST],
                     },
                 )
-                assert not saved.isError, saved
-                draft = saved.structuredContent
+                assert not result_is_error(saved), saved
+                draft = result_structured_content(saved)
                 assert (store.DRAFT_DIR / draft["draft_id"] / "draft.json").is_file()
                 validated = await session.call_tool("validate_plugin_draft", draft)
-                assert not validated.isError, validated
-                assert validated.structuredContent["passed"], validated.structuredContent
-                assert validated.structuredContent["revision"] == draft["revision"]
-        assert not result.isError
-        context = result.structuredContent
+                assert not result_is_error(validated), validated
+                val_data = result_structured_content(validated)
+                assert val_data["passed"], val_data
+                assert val_data["revision"] == draft["revision"]
+        assert not result_is_error(result)
+        context = result_structured_content(result)
         assert context["example"]["filename"] == "threshold_events.py"
         assert "event_times" in context["declarations"]["per_event"]["columns"]["Peak Time (s)"]
 

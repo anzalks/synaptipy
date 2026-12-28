@@ -86,6 +86,7 @@ for _pkg in (
     "referencing",
     "pyabf",
     "mcp",
+    "mcp_types",
 ):
     hiddenimports += _safe_collect_submodules(_pkg)
 # Ensure every runtime synaptipy module is available for dynamically imported
@@ -138,7 +139,7 @@ for _root, _dirs, _files in os.walk(_PKG_SRC_ROOT):
             _rel_dir = os.path.relpath(_root, _PKG_SRC_ROOT)
             _dest = "synaptipy" if _rel_dir == "." else os.path.join("synaptipy", _rel_dir)
             datas.append((_source, _dest))
-for _meta_pkg in ("synaptipy", "mcp"):
+for _meta_pkg in ("synaptipy", "mcp", "mcp-types"):
     try:
         datas += copy_metadata(_meta_pkg)
     except Exception:

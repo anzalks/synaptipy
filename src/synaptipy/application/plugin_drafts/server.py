@@ -200,7 +200,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         mcp_server = create_mcp_server(**server_kwargs) if server_kwargs else create_mcp_server()
     except ModuleNotFoundError as exc:
-        if exc.name != "mcp":
+        if not (exc.name or "").startswith("mcp"):
             raise
         parser.exit(1, 'Install the Synaptipy MCP extra with: python -m pip install "synaptipy[mcp]"\n')
 

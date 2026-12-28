@@ -118,12 +118,14 @@ def create_mcp_server(
     if normalized_mode not in ("full", "drafts"):
         raise ValueError(f"Invalid MCP mode '{mode}'. Expected 'full' or 'drafts'.")
 
-    from mcp.server.fastmcp import FastMCP
+    from ._sdk_compat import resolve_mcp_server_class
+
+    ServerClass = resolve_mcp_server_class()
 
     if normalized_mode == "drafts":
         from synaptipy.application.plugin_drafts.server import INSTRUCTIONS
 
-        draft_server = FastMCP("Synaptipy", instructions=INSTRUCTIONS)
+        draft_server = ServerClass("Synaptipy", instructions=INSTRUCTIONS)
         register_draft_only_tools(draft_server)
         return draft_server
 
@@ -138,7 +140,7 @@ def create_mcp_server(
         max_ram_gb=max_ram_gb,
         workspace=workspace,
     )
-    server = FastMCP("Synaptipy", instructions=FULL_INSTRUCTIONS)
+    server = ServerClass("Synaptipy", instructions=FULL_INSTRUCTIONS)
     setattr(server, "_synaptipy_workspace_provider", provider)
 
     register_recording_tools(server, provider)

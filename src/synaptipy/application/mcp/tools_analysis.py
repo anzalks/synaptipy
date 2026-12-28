@@ -9,6 +9,8 @@ import asyncio
 import inspect
 from typing import Any, Callable, Optional
 
+from ._sdk_compat import add_mcp_tool, resolve_mcp_context_class
+
 
 def list_analyses_impl(ws: Any, include_plugins: bool = True, compact: bool = True) -> dict[str, Any]:
     """Return executable core and approved plugin analyses (compact by default)."""
@@ -232,14 +234,12 @@ def _register_single_analysis_tools(server: Any, get_workspace: Callable[[], Any
         return get_detected_events_impl(get_workspace(), run_id, offset=offset, limit=limit)
 
     for tool in (list_analyses, get_analysis_schema, run_analysis, get_detected_events):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def _register_batch_and_template_tools(server: Any, get_workspace: Callable[[], Any]) -> None:
-    """Register run_batch_pipeline (with FastMCP Context progress) and parameter template tools."""
-    from mcp.server import fastmcp as _fastmcp_mod
-
-    ContextType: Any = getattr(_fastmcp_mod, "Context", Any)
+    """Register run_batch_pipeline (with MCP Context progress) and parameter template tools."""
+    ContextType: Any = resolve_mcp_context_class()
 
     def run_batch_pipeline(
         files: list[str],
@@ -252,7 +252,7 @@ def _register_batch_and_template_tools(server: Any, get_workspace: Callable[[], 
         cross_file_average: bool = False,
         random_seed: Optional[int] = None,
         max_preview_rows: int = 10,
-        ctx: Optional[ContextType] = None,
+        ctx: ContextType = None,
     ) -> dict[str, Any]:
         """Run a multi-file BatchAnalysisEngine pipeline with column summaries and provenance sidecar."""
         return run_batch_pipeline_impl(
@@ -303,7 +303,7 @@ def _register_batch_and_template_tools(server: Any, get_workspace: Callable[[], 
         save_parameter_template,
         load_parameter_template,
     ):
-        server.add_tool(tool, structured_output=True)
+        add_mcp_tool(server, tool, structured_output=True)
 
 
 def register_analysis_tools(server: Any, get_workspace: Callable[[], Any]) -> None:

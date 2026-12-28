@@ -27,12 +27,12 @@ jobs:
       run_code: ${{ steps.scope.outputs.run_code }}
       run_latest_deps: ${{ steps.scope.outputs.run_latest_deps }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.13"
 
@@ -129,7 +129,7 @@ jobs:
       - name: Install lint and security tools
         run: |
           PY_EXE="$(python -c 'import sys; print(sys.executable)')"
-          uv pip install --system --python "$PY_EXE" flake8 'black~=26.1' 'isort~=8.0' bandit
+          uv pip install --system --python "$PY_EXE" flake8 'black~=26.1' 'isort>=8,<10' bandit
 
       - name: Check formatting with black and isort
         run: |
@@ -173,10 +173,10 @@ jobs:
             python-version: "3.12"
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: ${{ matrix.python-version }}
 
@@ -284,8 +284,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-    - uses: actions/checkout@v5
-    - uses: actions/setup-python@v6
+    - uses: actions/checkout@v7
+    - uses: actions/setup-python@v7
       with:
         python-version: "3.13"
     - name: Set up uv
@@ -315,24 +315,29 @@ jobs:
         /tmp/synaptipy-wheel-test/bin/synaptipy-mcp --version
         /tmp/synaptipy-wheel-test/bin/python -I - <<'PYTHON'
         import anyio
-        from mcp.shared.memory import create_connected_server_and_client_session
         from synaptipy import __version__
+        from synaptipy.application.mcp._sdk_compat import (
+            open_in_memory_mcp_session,
+            result_is_error,
+            result_structured_content,
+        )
         from synaptipy.application.plugin_drafts.server import create_mcp_server
 
         async def check():
             draft_srv = create_mcp_server(mode="drafts")
-            async with create_connected_server_and_client_session(getattr(draft_srv, "_mcp_server", draft_srv)) as session:
+            async with open_in_memory_mcp_session(draft_srv) as session:
                 tools = await session.list_tools()
                 assert {tool.name for tool in tools.tools} == {
                     "get_plugin_context", "save_plugin_draft", "validate_plugin_draft",
                 }
                 result = await session.call_tool("get_plugin_context", {"measurement": "two-window voltage"})
-                assert not result.isError, result
-                assert result.structuredContent["synaptipy_version"] == __version__
-                assert "baseline_start" in result.structuredContent["example"]["source"]
+                assert not result_is_error(result), result
+                payload = result_structured_content(result)
+                assert payload["synaptipy_version"] == __version__
+                assert "baseline_start" in payload["example"]["source"]
 
             full_srv = create_mcp_server()
-            async with create_connected_server_and_client_session(getattr(full_srv, "_mcp_server", full_srv)) as session:
+            async with open_in_memory_mcp_session(full_srv) as session:
                 full_tools = await session.list_tools()
                 names = {tool.name for tool in full_tools.tools}
                 assert len(names) >= 35, f"Expected >= 35 full MCP tools, got {len(names)}"
@@ -346,7 +351,7 @@ jobs:
                     "validate_plugin_draft",
                 }.issubset(names)
                 status_res = await session.call_tool("get_system_status", {})
-                assert not status_res.isError, status_res
+                assert not result_is_error(status_res), status_res
 
         anyio.run(check)
         PYTHON
@@ -366,10 +371,10 @@ jobs:
       run:
         shell: bash
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Set up Python 3.11
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: "3.11"
 
@@ -449,10 +454,10 @@ jobs:
       run:
         shell: bash
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Set up Python 3.13
-      uses: actions/setup-python@v6
+      uses: actions/setup-python@v7
       with:
         python-version: "3.13"
 
@@ -536,7 +541,7 @@ jobs:
       contents: write
       actions: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0   # full history required to check existing remote tags
 
