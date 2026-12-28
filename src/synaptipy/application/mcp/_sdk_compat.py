@@ -16,14 +16,14 @@ def resolve_mcp_server_class() -> Any:
         from mcp.server.fastmcp import FastMCP
 
         return FastMCP
-    except ModuleNotFoundError as exc:
-        if exc.name == "mcp":
+    except ImportError as exc:
+        if isinstance(exc, ModuleNotFoundError) and exc.name == "mcp":
             raise
     try:
         from mcp.server.mcpserver import MCPServer
 
         return MCPServer
-    except ModuleNotFoundError:
+    except ImportError:
         from mcp.server import MCPServer as TopMCPServer
 
         return TopMCPServer
@@ -35,7 +35,7 @@ def resolve_mcp_image_class() -> Any:
         from mcp.server.fastmcp import Image
 
         return Image
-    except ModuleNotFoundError:
+    except ImportError:
         from mcp.server.mcpserver import Image as V2Image
 
         return V2Image
@@ -44,10 +44,10 @@ def resolve_mcp_image_class() -> Any:
 def resolve_mcp_context_class() -> Any:
     """Return the ``Context`` class across MCP SDK v1 and v2 (falling back to ``Any`` for stubs)."""
     try:
-        from mcp.server import fastmcp as _fastmcp_mod
+        from mcp.server.fastmcp import Context
 
-        return getattr(_fastmcp_mod, "Context", Any)
-    except ModuleNotFoundError:
+        return Context
+    except ImportError:
         pass
     try:
         from mcp.server.mcpserver import Context as V2Context

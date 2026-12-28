@@ -948,7 +948,7 @@ def test_mcp_sdk_v2_mcpserver_and_client_compat(isolated_mcp_env: dict[str, Any]
 
     monkeypatch.setitem(sys.modules, "mcp", mcp_pkg)
     monkeypatch.setitem(sys.modules, "mcp.server", mcp_server_pkg)
-    monkeypatch.setitem(sys.modules, "mcp.server.fastmcp", None)
+    monkeypatch.delitem(sys.modules, "mcp.server.fastmcp", raising=False)
     monkeypatch.setitem(sys.modules, "mcp.server.mcpserver", mcpserver_mod)
     monkeypatch.setitem(sys.modules, "mcp.shared", shared_pkg)
     monkeypatch.setitem(sys.modules, "mcp.shared.memory", memory_mod)
@@ -956,6 +956,10 @@ def test_mcp_sdk_v2_mcpserver_and_client_compat(isolated_mcp_env: dict[str, Any]
     srv = create_mcp_server(mode="drafts")
     assert isinstance(srv, _V2MCPServer)
     assert set(srv.tools.keys()) == EXPECTED_DRAFT_TOOLS
+
+    full_v2 = create_mcp_server(mode="full", allowed_roots=[isolated_mcp_env["data_root"]])
+    assert isinstance(full_v2, _V2MCPServer)
+    assert set(full_v2.tools.keys()) == EXPECTED_FULL_TOOLS
 
     async def _run_v2_check() -> None:
         async with open_in_memory_mcp_session(srv) as client:
