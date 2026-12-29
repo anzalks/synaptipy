@@ -15,8 +15,7 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/master' }}
 
 permissions:
-  pull-requests: write
-  contents: write
+  contents: read
 
 jobs:
   lint:
@@ -252,19 +251,6 @@ jobs:
           QT_QPA_PLATFORM=offscreen python -m pytest -p faulthandler --no-cov --timeout=120 --timeout-method=thread -q --tb=short $NON_CORE_TARGETS
         fi
 
-    - name: Coverage Comment
-      if: >-
-        matrix.os == 'ubuntu-latest' &&
-        matrix.python-version == '3.13' &&
-        (
-          github.event_name == 'push' ||
-          github.event_name == 'schedule' ||
-          (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
-        )
-      uses: py-cov-action/python-coverage-comment-action@v3
-      with:
-        GITHUB_TOKEN: ${{ github.token }}
-
     - name: Upload coverage to Codecov
       if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13'
       uses: codecov/codecov-action@v7
@@ -274,7 +260,7 @@ jobs:
         flags: unittests
         name: synaptipy-coverage
         fail_ci_if_error: false   # network blip must not block a green build
-        disable_search: true      # prevent auto-discovery of python-coverage-comment-action.txt
+        disable_search: true      # upload explicit coverage.xml file only
         verbose: true             # surface any path-matching or processing errors
 
   wheel-install:

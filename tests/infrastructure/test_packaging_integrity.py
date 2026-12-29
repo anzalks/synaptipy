@@ -342,7 +342,8 @@ class TestPackagingConfigurations:
         assert "continue-on-error" not in release_yml
         assert "continue-on-error" not in test_yml
         assert "fail_on_unmatched_files: true" in release_yml
-        assert "github.event.pull_request.head.repo.full_name == github.repository" in test_yml
+        assert "py-cov-action/python-coverage-comment-action" not in test_yml
+        assert "permissions:\n  contents: read" in test_yml
 
         # Auto-tag creates annotated tags matching scripts/bump_version.py
         assert 'git tag -a "${TAG}"' in test_yml
