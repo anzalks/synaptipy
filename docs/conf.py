@@ -298,6 +298,8 @@ linkcheck_ignore = [
     r"https://rupress\.org/",  # Rockefeller University Press - blocks crawler checks with 403
     r"https://www\.annualreviews\.org/",  # Annual Reviews - blocks crawler checks with 403
     r"https://digital-library\.theiet\.org/",  # IET Digital Library - blocks crawler checks with 403
+    r"https?://link\.springer\.com/",  # Springer Nature WAF - blocks automated crawlers with 404/403
+    r"https://www\.nature\.com/",  # Springer Nature WAF - blocks automated crawlers with 404/403
     r"https://github\.com/anzalks/synaptipy#dependencies-and-citations",  # anchor check can be flaky in CI
     r"https://codecov\.io/",  # badge endpoint returns 504 under CI load
     r"https://img\.shields\.io/",  # dynamic badge endpoint times out under CI load
@@ -306,6 +308,8 @@ linkcheck_ignore = [
     # DOI links whose publisher blocks automated checks. Include both publisher
     # domains above and doi.org prefixes here so Sphinx 7/8 and Sphinx 9 both
     # ignore crawler-blocked publisher redirects cleanly.
+    r"https://doi\.org/10\.1007/",  # Springer - WAF blocks automated crawlers
+    r"https://doi\.org/10\.1038/",  # Nature - WAF blocks automated crawlers
     r"https://doi\.org/10\.1101/cshperspect\.a005702",  # CSH Perspectives - 403 to crawlers
     r"https://doi\.org/10\.3389/fninf\.2014\.00010",  # Frontiers - read timeout to crawlers
     r"https://doi\.org/10\.1146/annurev\.",  # Annual Reviews - 403 to crawlers
