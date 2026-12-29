@@ -302,6 +302,7 @@ linkcheck_ignore = [
     r"https://codecov\.io/",  # badge endpoint returns 504 under CI load
     r"https://img\.shields\.io/",  # dynamic badge endpoint times out under CI load
     r"https://flat\.badgen\.net/",  # dynamic badge endpoint times out under CI load
+    r"https://docs\.scipy\.org/",  # SciPy docs CDN times out automated CI linkcheck bursts
     # DOI links whose publisher blocks automated checks. Include both publisher
     # domains above and doi.org prefixes here so Sphinx 7/8 and Sphinx 9 both
     # ignore crawler-blocked publisher redirects cleanly.
