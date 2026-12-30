@@ -74,7 +74,7 @@ class TestFix1LowRateOpticalAndTabularIO:
         assert int(res["metrics"]["event_count"]) == 3
         assert len(res["metrics"]["event_aucs"]) == 3
 
-        # Export optical recording to NWB 2.x (must write TimeSeries and pass pynwb.validate)
+        # Export optical recording to NWB 2.x (must write pynwb.ophys DfOverF RoiResponseSeries and pass pynwb.validate)
         nwb_path = tmp_path / "optical_export.nwb"
         NWBExporter().export(
             rec,
@@ -93,9 +93,18 @@ class TestFix1LowRateOpticalAndTabularIO:
             errs = validate(io=io)
             assert not errs
             read_nwb = io.read()
-            assert "ROI_1_trial_000" in read_nwb.acquisition
-            assert read_nwb.acquisition["ROI_1_trial_000"].unit == "ΔF/F"
+            assert "ophys" in read_nwb.processing
+            dff_iface = read_nwb.processing["ophys"].data_interfaces["DfOverF"]
+            assert "ROI_1_trial_000" in dff_iface.roi_response_series
+            assert dff_iface.roi_response_series["ROI_1_trial_000"].unit == "\u0394F/F"
+            assert len(read_nwb.imaging_planes) == 1
             assert len(read_nwb.icephys_electrodes) == 0
+        rec_rt = NeoAdapter().read_recording(nwb_path)
+        assert len(rec_rt.channels) == 2
+        assert rec_rt.channels["0"].name == "ROI_1"
+        assert rec_rt.channels["0"].num_trials == 2
+        assert rec_rt.channels["1"].name == "ROI_2"
+        assert rec_rt.channels["1"].units == "%"
 
     def test_pure_ophys_nwb_roi_response_series_loads_cleanly(self, tmp_path):
         pytest.importorskip("pynwb")

@@ -1409,6 +1409,30 @@ class NWBExporter:
         return unit_entries
 
     @staticmethod
+    def _resolve_unit_obs_interval(
+        ch_obj: Optional[Any],
+        trial_idx: int,
+        sp_t: np.ndarray,
+        timeline_by_chan: Optional[Dict[str, List[float]]],
+    ) -> List[List[float]]:
+        """Compute ``[[t_start, t_stop]]`` ``obs_intervals`` enclosing *sp_t* for NWB ``Units`` compliance."""
+        sp_min, sp_max = float(np.min(sp_t)), float(np.max(sp_t))
+        if ch_obj is not None and trial_idx >= 0:
+            off_s, dur_s = NWBExporter._lookup_trial_offset_for_channel(ch_obj, trial_idx, timeline_by_chan)
+            t0 = min(off_s, sp_min)
+            t1 = max(off_s + (dur_s if dur_s > 0.0 else 1e-3), sp_max + 1e-6)
+            return [[float(t0), float(t1)]]
+        if ch_obj is not None:
+            n_tr = int(getattr(ch_obj, "num_trials", 0) or len(getattr(ch_obj, "data_trials", None) or []))
+            if n_tr > 0:
+                last_off, last_dur = NWBExporter._lookup_trial_offset_for_channel(ch_obj, n_tr - 1, timeline_by_chan)
+                first_off, _ = NWBExporter._lookup_trial_offset_for_channel(ch_obj, 0, timeline_by_chan)
+                t0 = min(first_off, sp_min)
+                t1 = max(last_off + (last_dur if last_dur > 0.0 else 1e-3), sp_max + 1e-6)
+                return [[float(t0), float(t1)]]
+        return [[float(min(0.0, sp_min)), float(max(sp_max + 1e-3, 1e-3))]]
+
+    @staticmethod
     def _populate_units_table(
         nwbfile: Any,
         rows: List[Any],
@@ -1436,8 +1460,11 @@ class NWBExporter:
                     description="Zero-based trial/sweep index (-1 when aggregated across the recording).",
                 )
             for ch_lbl, an_lbl, tr_i, sp_t in unit_entries:
+                ch_obj = NWBExporter._resolve_channel_for_row(recording, ch_lbl) if recording is not None else None
+                obs_iv = NWBExporter._resolve_unit_obs_interval(ch_obj, int(tr_i), sp_t, timeline_by_chan)
                 nwbfile.add_unit(
                     spike_times=sp_t,
+                    obs_intervals=obs_iv,
                     channel_name=ch_lbl,
                     analysis_name=an_lbl,
                     trial_index=int(tr_i),
@@ -1641,7 +1668,12 @@ class NWBExporter:
             return None
 
     @staticmethod
-    def _resolve_trial_protocol_label(recording: Recording, trial_idx: int, fallback_label: str) -> str:
+    def _resolve_trial_protocol_label(
+        recording: Recording,
+        trial_idx: int,
+        fallback_label: str,
+        session_protocol: Optional[str] = None,
+    ) -> str:
         """Resolve the protocol / stimulus_type label for *trial_idx*."""
         proto_map = getattr(recording, "protocol_map", None)
         if proto_map is not None and hasattr(proto_map, "assignments_for_trial"):
@@ -1662,7 +1694,7 @@ class NWBExporter:
             val = trial_protos.get(trial_idx, trial_protos.get(str(trial_idx)))
             if val:
                 return str(val)
-        imp = getattr(recording, "imported_protocol_label", None) or rec_meta.get("protocol")
+        imp = session_protocol or getattr(recording, "imported_protocol_label", None) or rec_meta.get("protocol")
         return str(imp) if imp else fallback_label
 
     @staticmethod
@@ -2001,6 +2033,7 @@ class NWBExporter:
         channel_rate: float,
         t_start: float,
         comments: str,
+        session_protocol: Optional[str],
         icr_rows_by_trial: Dict[int, List[int]],
         trial_proto_by_idx: Dict[int, str],
     ) -> Tuple[bool, str]:
@@ -2011,7 +2044,9 @@ class NWBExporter:
         export_data = trial_arr * scale_si if scale_si != 1.0 else trial_arr
         n_samples = int(export_data.size)
         mode_default = "voltage_clamp" if series_cls is VoltageClampSeries else "current_clamp"
-        proto_lbl = NWBExporter._resolve_trial_protocol_label(recording, trial_idx, mode_default)
+        proto_lbl = NWBExporter._resolve_trial_protocol_label(
+            recording, trial_idx, mode_default, session_protocol=session_protocol
+        )
         trial_proto_by_idx.setdefault(trial_idx, proto_lbl)
 
         stim_series, stim_note = NWBExporter._resolve_stimulus_series(
@@ -2150,6 +2185,7 @@ class NWBExporter:
                         channel_rate,
                         t_start,
                         comments,
+                        session_metadata.get("protocol"),
                         icr_rows_by_trial,
                         trial_proto_by_idx,
                     )

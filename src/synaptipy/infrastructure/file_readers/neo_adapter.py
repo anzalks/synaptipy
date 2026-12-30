@@ -1569,7 +1569,14 @@ class NeoAdapter:
                         "",
                     }
                     if allow_patch:
-                        allowed_types |= {"PatchClampSeries", "CurrentClampSeries", "VoltageClampSeries"}
+                        allowed_types |= {
+                            "PatchClampSeries",
+                            "CurrentClampSeries",
+                            "VoltageClampSeries",
+                            "PatchClampStimulusSeries",
+                            "CurrentClampStimulusSeries",
+                            "VoltageClampStimulusSeries",
+                        }
                     if "data" in h5_group and isinstance(h5_group["data"], h5py.Dataset):
                         ds_shape = h5_group["data"].shape
                         if len(ds_shape) in (1, 2) and nd_type in allowed_types:
@@ -1579,10 +1586,18 @@ class NeoAdapter:
                         if isinstance(sub_obj, h5py.Group):
                             _collect_series(sub_obj, sub_name, allow_patch=allow_patch)
 
+                is_full_rescue = len(loaded_names) == 0
                 if isinstance(acq_grp, h5py.Group):
                     for acq_name, acq_sub in acq_grp.items():
-                        if acq_name not in loaded_names and isinstance(acq_sub, h5py.Group) and "timestamps" in acq_sub:
-                            _collect_series(acq_sub, acq_name, allow_patch=True)
+                        if acq_name not in loaded_names and isinstance(acq_sub, h5py.Group):
+                            if is_full_rescue or "timestamps" in acq_sub:
+                                _collect_series(acq_sub, acq_name, allow_patch=True)
+
+                stim_pres = f.get("stimulus/presentation")
+                if is_full_rescue and isinstance(stim_pres, h5py.Group):
+                    for st_name, st_sub in stim_pres.items():
+                        if st_name not in loaded_names and isinstance(st_sub, h5py.Group):
+                            _collect_series(st_sub, st_name, allow_patch=True)
 
                 proc_grp = f.get("processing")
                 if isinstance(proc_grp, h5py.Group):

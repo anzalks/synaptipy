@@ -948,8 +948,8 @@ def resolve_or_resample_timestamps(
     if max_dev <= max(0.02 * med_dt, 1e-9):
         return fs_val, t0_val, data_2d, None
 
-    n_uniform = max(2, int(round((float(ts_vec[-1]) - t0_val) / med_dt)) + 1)
-    t_uniform = np.minimum(t0_val + np.arange(n_uniform, dtype=np.float64) * med_dt, float(ts_vec[-1]))
+    n_uniform = max(2, int(np.floor((float(ts_vec[-1]) - t0_val) / med_dt + 1e-9)) + 1)
+    t_uniform = t0_val + np.arange(n_uniform, dtype=np.float64) * med_dt
     resampled = np.column_stack([np.interp(t_uniform, ts_vec, data_2d[:, col]) for col in range(data_2d.shape[1])])
     jitter_pct = round(rel_jitter * 100.0, 3)
     log.warning(
