@@ -425,32 +425,30 @@ class ExplorerTab(QtWidgets.QWidget):
         self.add_analysis_btn.clicked.connect(self._add_selection_to_analysis_set)
         abtn_layout.addWidget(self.add_analysis_btn)
 
-        self.clear_analysis_btn = QtWidgets.QPushButton("Clear Analysis Set")
+        self.clear_analysis_btn = QtWidgets.QPushButton("Clear Set")
+        self.clear_analysis_btn.setToolTip("Clear all items from the Analysis Set.")
         self.clear_analysis_btn.clicked.connect(self._clear_analysis_set)
         abtn_layout.addWidget(self.clear_analysis_btn)
         agl.addLayout(abtn_layout)
 
-        # Cross-file average button (second row of buttons)
-        avg_btn_layout = QtWidgets.QHBoxLayout()
-        self.avg_add_analysis_btn = QtWidgets.QPushButton("Avg Selected & Add to Analysis")
+        self.avg_add_analysis_btn = QtWidgets.QPushButton("Avg Selected && Add to Analysis")
         self.avg_add_analysis_btn.setToolTip(
             "Average the selected trial(s) across all files selected in the Project Tree "
             "and add the result to the Analysis Set as a single averaged recording."
         )
         self.avg_add_analysis_btn.setEnabled(False)
         self.avg_add_analysis_btn.clicked.connect(self._add_cross_file_average_to_analysis_set)
-        avg_btn_layout.addWidget(self.avg_add_analysis_btn)
+        agl.addWidget(self.avg_add_analysis_btn)
 
         self.add_marked_trials_btn = QtWidgets.QPushButton("Add Marked Trials to Set")
         self.add_marked_trials_btn.setToolTip(
             "Add each trial marked with 'Mark Current Trial' to the Analysis Set as a "
-            "separate Current Trial item.  When you then pick Cross-File Average in the "
+            "separate Current Trial item. When you then pick Cross-File Average in the "
             "Analyser tab, each file contributes its own specific marked trial."
         )
         self.add_marked_trials_btn.setEnabled(False)
         self.add_marked_trials_btn.clicked.connect(self._add_marked_trials_to_analysis_set)
-        avg_btn_layout.addWidget(self.add_marked_trials_btn)
-        agl.addLayout(avg_btn_layout)
+        agl.addWidget(self.add_marked_trials_btn)
 
         self.protocol_map_btn = QtWidgets.QPushButton("Protocol Map…")
         self.protocol_map_btn.setToolTip("Review trial and time-segment protocol assignments before analysis.")
@@ -499,6 +497,7 @@ class ExplorerTab(QtWidgets.QWidget):
         left_scroll.setWidgetResizable(True)
         left_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        left_scroll.setMinimumWidth(260)
         left_scroll.setWidget(self.config_panel)
         splitter.addWidget(left_scroll)
 
@@ -642,6 +641,7 @@ class ExplorerTab(QtWidgets.QWidget):
         right_scroll.setWidgetResizable(True)
         right_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         right_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        right_scroll.setMinimumWidth(270)
         right_scroll.setWidget(right_widget)
         splitter.addWidget(right_scroll)
         splitter.setSizes([320, 800, 360])

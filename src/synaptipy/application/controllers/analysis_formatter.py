@@ -111,8 +111,35 @@ class AnalysisResultFormatter:
                 value_str = f"{int(bc)} bursts" if bc is not None else "N/A"
 
             elif "paired-pulse" in target_type or "ppr" in target_type:
-                ppr = result.get("ratio_p2", result.get("ppr"))
+                ppr = result.get("ensemble_ppr_ratio_of_means", result.get("ratio_p2", result.get("ppr")))
                 value_str = f"PPR: {AnalysisResultFormatter._to_float(ppr):.3f}" if ppr is not None else "N/A"
+                if result.get("mean_ppr_per_trial") is not None:
+                    details.append(
+                        f"Mean(R2/R1): {AnalysisResultFormatter._to_float(result['mean_ppr_per_trial']):.3f}"
+                    )
+
+            elif "stimulus train" in target_type or "stp" in target_type or "short-term" in target_type:
+                fac = result.get("facilitation_index", result.get("p2_p1_ratio"))
+                value_str = f"Rn/R1: {AnalysisResultFormatter._to_float(fac):.3f}" if fac is not None else "N/A"
+                if result.get("p2_p1_ratio") is not None:
+                    details.append(f"P2/P1: {AnalysisResultFormatter._to_float(result['p2_p1_ratio']):.3f}")
+
+            elif "activation" in target_type or "inactivation" in target_type or "boltzmann" in target_type:
+                vh = result.get("v_half_mv")
+                value_str = f"V1/2: {AnalysisResultFormatter._to_float(vh):.2f} mV" if vh is not None else "N/A"
+                if result.get("slope_k_mv") is not None:
+                    details.append(f"k: {AnalysisResultFormatter._to_float(result['slope_k_mv']):.2f} mV")
+
+            elif "unitary" in target_type or "nsfa" in target_type or "pharmacology" in target_type:
+                if result.get("unitary_current_pa") is not None:
+                    ui = AnalysisResultFormatter._to_float(result["unitary_current_pa"])
+                    value_str = f"i: {ui:.3f} pA"
+                    if result.get("unitary_conductance_ps") is not None:
+                        details.append(
+                            f"gamma: {AnalysisResultFormatter._to_float(result['unitary_conductance_ps']):.2f} pS"
+                        )
+                elif result.get("ec50") is not None:
+                    value_str = f"EC50: {AnalysisResultFormatter._to_float(result['ec50']):.3g}"
 
             elif "evoked sync" in target_type or "optogenetic" in target_type:
                 lat = result.get("optical_latency_ms")
@@ -148,20 +175,41 @@ class AnalysisResultFormatter:
                 skip_meta = {
                     "analysis_type",
                     "analysis_name",
+                    "analysis",
                     "channel_id",
                     "channel_name",
+                    "channel",
+                    "trial_index",
                     "trial_index_used",
+                    "trial_count_analyzed",
                     "schema_version",
+                    "module_used",
+                    "plot_payload",
+                    "warnings",
+                    "provenance",
+                    "parameters",
                     "data_source_used",
                     "source_file_name",
                     "source_file_path",
+                    "file_name",
+                    "file_path",
                     "item_target_type",
                     "timestamp_saved",
+                    "protocol_family",
+                    "protocol_source",
+                    "protocol_status",
+                    "protocol_assignment_id",
+                    "segment_start_s",
+                    "segment_end_s",
+                    "recording_duration_s",
+                    "io_time_s",
+                    "compute_time_s",
                 }
                 numeric_vals = [
-                    f"{k}: {AnalysisResultFormatter._to_float(v):.2f}"
+                    f"{k.replace('_', ' ').title()}: {AnalysisResultFormatter._to_float(v):.3g}"
                     for k, v in result.items()
                     if k not in skip_meta
+                    and not str(k).startswith("_")
                     and isinstance(v, (int, float, np.number))
                     and not isinstance(v, bool)
                     and np.isfinite(float(v))

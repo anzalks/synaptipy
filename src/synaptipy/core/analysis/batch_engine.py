@@ -1240,6 +1240,7 @@ class BatchAnalysisEngine:
         channel_filter: Optional[List[str]],
         worker_count: Optional[int] = None,
         rs_tolerance: float = 0.20,
+        row_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> pd.DataFrame:
         """Distribute file-level processing across :attr:`max_workers` worker processes.
 
@@ -1310,6 +1311,8 @@ class BatchAnalysisEngine:
                         }
                     ]
                 finally:
+                    if row_callback and all_rows[orig_idx]:
+                        row_callback(list(all_rows[orig_idx]))
                     if progress_callback:
                         progress_callback(completed_count, total_files, f"Processed {file_name}")
 
@@ -1333,6 +1336,7 @@ class BatchAnalysisEngine:
                     channel_filter,
                     rs_tolerance=rs_tolerance,
                     base_file_index=orig_idx,
+                    row_callback=row_callback,
                 )
                 all_rows[orig_idx] = df_inline.to_dict("records") if not df_inline.empty else []
             except Exception as exc:  # noqa: BLE001
@@ -1361,6 +1365,7 @@ class BatchAnalysisEngine:
         rs_tolerance: float = 0.20,
         cross_file_average: bool = False,
         parallelize_sweeps: Optional[bool] = None,
+        row_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> pd.DataFrame:
         """
         Run analysis on a list of files/recordings using a flexible pipeline configuration.
@@ -1421,9 +1426,12 @@ class BatchAnalysisEngine:
         # Route to cross-file average mode when requested
         if cross_file_average:
             log.info("BatchAnalysisEngine: cross-file average mode enabled (%d files).", total_files)
-            return _postprocess_batch_dataframe(
+            out_cf = _postprocess_batch_dataframe(
                 self._run_cross_file_average(files, pipeline_config, progress_callback, channel_filter)
             )
+            if row_callback and not out_cf.empty:
+                row_callback(out_cf.to_dict("records"))
+            return out_cf
 
         use_sweep_parallel = self.parallelize_sweeps if parallelize_sweeps is None else bool(parallelize_sweeps)
         all_paths = bool(files) and all(isinstance(item, (str, Path)) for item in files)
@@ -1437,6 +1445,7 @@ class BatchAnalysisEngine:
                     progress_callback,
                     channel_filter,
                     rs_tolerance=rs_tolerance,
+                    row_callback=row_callback,
                 )
             )
 
@@ -1453,11 +1462,19 @@ class BatchAnalysisEngine:
                     channel_filter,
                     worker_count=effective_workers,
                     rs_tolerance=rs_tolerance,
+                    row_callback=row_callback,
                 )
             )
 
         return _postprocess_batch_dataframe(
-            self._run_batch_sequential(files, pipeline_config, progress_callback, channel_filter, rs_tolerance)
+            self._run_batch_sequential(
+                files,
+                pipeline_config,
+                progress_callback,
+                channel_filter,
+                rs_tolerance,
+                row_callback=row_callback,
+            )
         )
 
     def _run_with_sweep_pool(
@@ -1467,6 +1484,7 @@ class BatchAnalysisEngine:
         progress_callback: Optional[Callable[[int, int, str], None]],
         channel_filter: Optional[List[str]],
         rs_tolerance: float = 0.20,
+        row_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> pd.DataFrame:
         """Execute sequential file traversal backed by a reusable sweep-chunk worker pool."""
         ctx = multiprocessing.get_context("spawn")
@@ -1485,6 +1503,7 @@ class BatchAnalysisEngine:
                 progress_callback,
                 channel_filter,
                 rs_tolerance=rs_tolerance,
+                row_callback=row_callback,
             )
         finally:
             self._active_parallelize_sweeps = False
@@ -2175,6 +2194,7 @@ class BatchAnalysisEngine:
         channel_filter: Optional[List[str]],
         rs_tolerance: float = 0.20,
         base_file_index: int = 0,
+        row_callback: Optional[Callable[[List[Dict[str, Any]]], None]] = None,
     ) -> pd.DataFrame:
         """Sequential (single-process) file traversal, optionally fanning sweeps across a pool."""
         results_list = []
@@ -2185,6 +2205,7 @@ class BatchAnalysisEngine:
         read_whitelist = _build_read_whitelist(channel_filter, pipeline_config)
 
         for i, item in enumerate(files):
+            file_row_start = len(results_list)
             orig_file_idx = base_file_index + i
             # Check for cancellation
             if self._cancelled:
@@ -2436,6 +2457,8 @@ class BatchAnalysisEngine:
                 )
                 continue
             finally:
+                if row_callback and len(results_list) > file_row_start:
+                    row_callback(list(results_list[file_row_start:]))
                 if loaded_from_disk and recording is not None and hasattr(recording, "close"):
                     try:
                         recording.close()

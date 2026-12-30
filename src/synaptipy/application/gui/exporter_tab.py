@@ -95,12 +95,15 @@ class ExporterTab(QtWidgets.QWidget):
         nwb_sub_tab_widget = self._create_nwb_sub_tab()
         self.sub_tab_widget.addTab(nwb_sub_tab_widget, "Export to NWB")
 
-        analysis_results_tab_widget = self._create_analysis_results_sub_tab()  # Create Analysis Results export tab
-        self.sub_tab_widget.addTab(analysis_results_tab_widget, "Export Analysis Results")  # Add Analysis Results tab
+        analysis_results_tab_widget = self._create_analysis_results_sub_tab()
+        self.sub_tab_widget.addTab(analysis_results_tab_widget, "Export Analysis Results")
+
+        waveform_traces_tab_widget = self._create_waveform_traces_sub_tab()
+        self.sub_tab_widget.addTab(waveform_traces_tab_widget, "Export Waveform Traces")
 
         main_layout.addStretch()
         self.setLayout(main_layout)
-        log.debug("ExporterTab UI setup complete with NWB, CSV, and Analysis Results sub-tabs.")
+        log.debug("ExporterTab UI setup complete with NWB, Analysis Results, and Waveform Traces sub-tabs.")
 
     def _create_nwb_sub_tab(self) -> QtWidgets.QWidget:
         """Creates the QWidget containing the UI for the NWB export sub-tab."""
@@ -139,18 +142,39 @@ class ExporterTab(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(tab_widget)
         layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
 
-        # Group for output file selection
-        file_group = QtWidgets.QGroupBox("Output File")
-        file_layout = QtWidgets.QHBoxLayout(file_group)
+        # Group for output format and file selection
+        file_group = QtWidgets.QGroupBox("Output Format && File")
+        file_group_layout = QtWidgets.QVBoxLayout(file_group)
 
+        fmt_row = QtWidgets.QHBoxLayout()
+        fmt_row.addWidget(QtWidgets.QLabel("Format / Layout:"))
+        self.results_layout_combo = QtWidgets.QComboBox()
+        self.results_layout_combo.addItem("Wide CSV (RFC 4180)", userData="wide")
+        self.results_layout_combo.addItem("Tidy Long CSV (R / seaborn)", userData="tidy")
+        self.results_layout_combo.addItem("GraphPad Prism (Grouped Columns)", userData="prism")
+        self.results_layout_combo.addItem("Multi-Sheet Excel (.xlsx)", userData="xlsx")
+        self.results_layout_combo.addItem("Clean JSON (.json)", userData="json")
+        self.results_layout_combo.currentIndexChanged.connect(self._on_results_layout_changed)
+        fmt_row.addWidget(self.results_layout_combo, stretch=1)
+
+        self.prism_aggregate_cb = QtWidgets.QCheckBox("Aggregate by recording/cell (prevent pseudoreplication)")
+        self.prism_aggregate_cb.setChecked(True)
+        self.prism_aggregate_cb.setVisible(False)
+        fmt_row.addWidget(self.prism_aggregate_cb)
+        file_group_layout.addLayout(fmt_row)
+
+        file_layout = QtWidgets.QHBoxLayout()
         self.analysis_results_path_edit = QtWidgets.QLineEdit()
-        self.analysis_results_path_edit.setPlaceholderText("Select file path for analysis results (CSV or JSON)...")
+        self.analysis_results_path_edit.setPlaceholderText(
+            "Select destination file path (.csv, .xlsx, .zip, or .json)..."
+        )
         self.analysis_results_path_edit.setClearButtonEnabled(True)
         file_layout.addWidget(self.analysis_results_path_edit, stretch=1)
 
         self.analysis_results_browse_button = QtWidgets.QPushButton("Browse...")
         self.analysis_results_browse_button.setToolTip("Choose where to save the analysis results file")
         file_layout.addWidget(self.analysis_results_browse_button)
+        file_group_layout.addLayout(file_layout)
 
         layout.addWidget(file_group)
 
@@ -217,6 +241,68 @@ class ExporterTab(QtWidgets.QWidget):
 
         return tab_widget
 
+    def _create_waveform_traces_sub_tab(self) -> QtWidgets.QWidget:
+        """Create the Waveform Trace Export sub-tab (`CSV`, `TSV`, `MAT`, `NPZ`; Raw/Preprocessed/Averaged)."""
+        from synaptipy.shared.theme_manager import get_themed_icon
+
+        tab_w = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab_w)
+        layout.setAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
+
+        opts_group = QtWidgets.QGroupBox("Waveform Trace Export Options")
+        form = QtWidgets.QFormLayout(opts_group)
+
+        self.trace_format_combo = QtWidgets.QComboBox()
+        self.trace_format_combo.addItem("CSV - Round-Trippable Tabular (.csv)", userData="csv")
+        self.trace_format_combo.addItem("TSV - Tab-Separated (.tsv)", userData="tsv")
+        self.trace_format_combo.addItem("MATLAB Compressed (.mat)", userData="mat")
+        self.trace_format_combo.addItem("NumPy Compressed Archive (.npz)", userData="npz")
+        form.addRow("File Format:", self.trace_format_combo)
+
+        self.trace_mode_combo = QtWidgets.QComboBox()
+        self.trace_mode_combo.addItem("Raw Waveforms", userData="raw")
+        self.trace_mode_combo.addItem("Preprocessed Waveforms (Active Pipeline)", userData="preprocessed")
+        self.trace_mode_combo.addItem("Trial-Averaged Waveform", userData="averaged")
+        form.addRow("Trace Signal:", self.trace_mode_combo)
+
+        self.trace_include_cmd_cb = QtWidgets.QCheckBox("Include paired stimulus command waveforms")
+        self.trace_include_cmd_cb.setChecked(True)
+        form.addRow("", self.trace_include_cmd_cb)
+
+        self.trace_split_sweeps_cb = QtWidgets.QCheckBox("Split CSV/TSV into one file per sweep")
+        self.trace_split_sweeps_cb.setChecked(False)
+        form.addRow("", self.trace_split_sweeps_cb)
+
+        path_row = QtWidgets.QHBoxLayout()
+        self.trace_output_path_edit = QtWidgets.QLineEdit()
+        self.trace_output_path_edit.setPlaceholderText("Select waveform trace output path...")
+        self.trace_output_path_edit.setClearButtonEnabled(True)
+        path_row.addWidget(self.trace_output_path_edit, stretch=1)
+        self.trace_browse_button = QtWidgets.QPushButton("Browse...")
+        path_row.addWidget(self.trace_browse_button)
+        form.addRow("Output File:", path_row)
+
+        layout.addWidget(opts_group)
+
+        btn_row = QtWidgets.QHBoxLayout()
+        btn_row.addStretch(1)
+        self.trace_export_button = QtWidgets.QPushButton("Export Waveform Traces")
+        self.trace_export_button.setIcon(
+            get_themed_icon("document-save", QtWidgets.QStyle.StandardPixmap.SP_DialogSaveButton)
+        )
+        self.trace_export_button.setEnabled(False)
+        btn_row.addWidget(self.trace_export_button)
+        btn_row.addStretch(1)
+        layout.addLayout(btn_row)
+        layout.addStretch()
+        return tab_w
+
+    def _on_results_layout_changed(self) -> None:
+        """Toggle Prism-specific controls and sync file extension when layout changes."""
+        mode = self.results_layout_combo.currentData() if hasattr(self, "results_layout_combo") else "wide"
+        if hasattr(self, "prism_aggregate_cb") and self.prism_aggregate_cb is not None:
+            self.prism_aggregate_cb.setVisible(mode == "prism")
+
     def _connect_signals(self):  # noqa: C901
         """Connect signals for widgets within the Exporter Tab and its sub-tabs."""
         # NWB signals
@@ -242,6 +328,14 @@ class ExporterTab(QtWidgets.QWidget):
             self.analysis_results_deselect_all_button.clicked.connect(self._deselect_all_results)
         if self.analysis_results_table:
             self.analysis_results_table.itemSelectionChanged.connect(self.update_state)
+        if getattr(self, "trace_browse_button", None):
+            self.trace_browse_button.clicked.connect(self._browse_trace_output_path)
+        if getattr(self, "trace_export_button", None):
+            self.trace_export_button.clicked.connect(self._do_export_traces)
+        if getattr(self, "trace_output_path_edit", None):
+            self.trace_output_path_edit.textChanged.connect(self.update_state)
+        if getattr(self, "trace_format_combo", None):
+            self.trace_format_combo.currentIndexChanged.connect(self._sync_trace_path_extension)
 
     def _on_recording_changed(self, recording: Optional[Recording]):
         """Slot for when the session recording changes."""
@@ -282,6 +376,8 @@ class ExporterTab(QtWidgets.QWidget):
         )
         if self.analysis_results_export_button:
             self.analysis_results_export_button.setEnabled(has_selected_results)
+        if getattr(self, "trace_export_button", None) is not None:
+            self.trace_export_button.setEnabled(has_data)
 
     # --- Handlers ---
 
@@ -393,27 +489,124 @@ class ExporterTab(QtWidgets.QWidget):
 
     # --- NEW CSV Handlers ---
 
+    def _sync_trace_path_extension(self) -> None:
+        """Update ``trace_output_path_edit`` suffix when the trace format combo changes."""
+        if not getattr(self, "trace_output_path_edit", None) or not getattr(self, "trace_format_combo", None):
+            return
+        cur = self.trace_output_path_edit.text().strip()
+        if not cur:
+            return
+        ext = str(self.trace_format_combo.currentData() or "csv")
+        p = Path(cur)
+        if p.suffix:
+            self.trace_output_path_edit.setText(str(p.with_suffix(f".{ext}")))
+
+    def _browse_trace_output_path(self) -> None:
+        """Prompt user for waveform trace export file path."""
+        rec = self._session_manager.current_recording
+        ext = (
+            str(self.trace_format_combo.currentData() or "csv") if getattr(self, "trace_format_combo", None) else "csv"
+        )
+        default_dir = self._settings.value("lastExportDirectory", "", type=str)
+        stem = "exported_traces"
+        if rec is not None and getattr(rec, "source_file", None) is not None:
+            stem = str(rec.source_file.stem).replace("::", "_") + "_traces"
+            if not default_dir:
+                default_dir = str(rec.source_file.parent)
+        default_path = str(Path(default_dir) / f"{stem}.{ext}") if default_dir else f"{stem}.{ext}"
+        filters = "CSV (*.csv);;TSV (*.tsv);;MATLAB (*.mat);;NumPy Archive (*.npz)"
+        chosen, sel_filter = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save Waveform Traces", dir=default_path, filter=filters
+        )
+        if not chosen:
+            return
+        p = Path(chosen)
+        f_low = str(sel_filter or "").lower()
+        for cand_ext in ("csv", "tsv", "mat", "npz"):
+            if f"*.{cand_ext}" in f_low and p.suffix.lower() != f".{cand_ext}":
+                p = p.with_suffix(f".{cand_ext}")
+                break
+        if getattr(self, "trace_format_combo", None) is not None:
+            idx = self.trace_format_combo.findData(p.suffix.lower().lstrip("."))
+            if idx >= 0:
+                self.trace_format_combo.setCurrentIndex(idx)
+        self.trace_output_path_edit.setText(str(p))
+        self._settings.setValue("lastExportDirectory", str(p.parent))
+        self.update_state()
+
+    def _resolve_active_explorer_pipeline(self):
+        """Fetch active Explorer preprocessing pipeline when ``mode == 'preprocessed'``."""
+        mw = self.window()
+        exp = getattr(mw, "explorer_tab", None) if mw is not None else None
+        return getattr(exp, "pipeline", None) if exp is not None else None
+
+    def _do_export_traces(self) -> None:
+        """Export raw, preprocessed, or averaged waveforms via ``TraceExporter``."""
+        from synaptipy.infrastructure.exporters.trace_exporter import TraceExporter
+
+        rec = self._session_manager.current_recording
+        if rec is None:
+            QtWidgets.QMessageBox.warning(self, "Export Error", "No recording loaded in Explorer.")
+            return
+        out_str = self.trace_output_path_edit.text().strip() if getattr(self, "trace_output_path_edit", None) else ""
+        if not out_str:
+            self._browse_trace_output_path()
+            out_str = (
+                self.trace_output_path_edit.text().strip() if getattr(self, "trace_output_path_edit", None) else ""
+            )
+        if not out_str:
+            return
+        fmt = str(self.trace_format_combo.currentData() or "csv")
+        mode = str(self.trace_mode_combo.currentData() or "raw")
+        inc_cmd = bool(self.trace_include_cmd_cb.isChecked())
+        split_sw = bool(self.trace_split_sweeps_cb.isChecked()) and fmt in ("csv", "tsv")
+        pipe = self._resolve_active_explorer_pipeline() if mode in ("preprocessed", "averaged") else None
+        try:
+            res = TraceExporter.export_traces(
+                rec,
+                Path(out_str),
+                fmt=fmt,
+                mode=mode,
+                pipeline=pipe,
+                split_by_sweep=split_sw,
+                include_commands=inc_cmd,
+            )
+            files_list = res.get("files_written", [])
+            msg = f"Exported {res['sweeps_exported']} sweep(s) across {res['channels_exported']} channel(s) to:\n"
+            msg += files_list[0] if len(files_list) == 1 else f"{len(files_list)} files in {Path(out_str).parent}"
+            self._status_bar.showMessage(f"Trace export complete ({fmt.upper()})", 5000)
+            QtWidgets.QMessageBox.information(self, "Export Successful", msg)
+        except Exception as exc:
+            log.error("Waveform trace export failed: %s", exc, exc_info=True)
+            QtWidgets.QMessageBox.critical(self, "Export Error", f"Failed to export waveform traces:\n{exc}")
+
     # Add methods for the analysis results export functionality
     def _browse_analysis_results_output_path(self):
-        """Shows file dialog to select CSV output path for analysis results."""
+        """Show file dialog matching the active Analysis Results format/layout."""
+        mode = self.results_layout_combo.currentData() if hasattr(self, "results_layout_combo") else "wide"
         default_dir = self._settings.value("lastExportDirectory", "", type=str)
-        default_filename = "analysis_results.csv"
+        ext_map = {"wide": "csv", "tidy": "csv", "prism": "xlsx", "xlsx": "xlsx", "json": "json"}
+        ext = ext_map.get(str(mode), "csv")
+        default_filename = f"analysis_results.{ext}"
         default_path = str(Path(default_dir) / default_filename) if default_dir else default_filename
 
+        filters = "CSV Files (*.csv);;" "Excel Workbook (*.xlsx);;" "ZIP Archive (*.zip);;" "JSON Files (*.json)"
         filepath_str, selected_filter = QtWidgets.QFileDialog.getSaveFileName(
             self,
             "Save Analysis Results",
             dir=default_path,
-            filter="CSV Files (*.csv);;ZIP Archive of Per-Type CSVs (*.zip);;JSON Files (*.json)",
+            filter=filters,
         )
 
         if filepath_str:
-            # Ensure the file has correct extension based on filter or user input
-            if selected_filter.startswith("JSON") and not filepath_str.lower().endswith(".json"):
+            sel_low = str(selected_filter or "").lower()
+            if "json" in sel_low and not filepath_str.lower().endswith(".json"):
                 filepath_str += ".json"
-            elif selected_filter.startswith("ZIP") and not filepath_str.lower().endswith(".zip"):
+            elif "excel" in sel_low and not filepath_str.lower().endswith(".xlsx"):
+                filepath_str += ".xlsx"
+            elif "zip" in sel_low and not filepath_str.lower().endswith(".zip"):
                 filepath_str += ".zip"
-            elif selected_filter.startswith("CSV") and not filepath_str.lower().endswith(".csv"):
+            elif "csv" in sel_low and not filepath_str.lower().endswith(".csv"):
                 filepath_str += ".csv"
 
             self.analysis_results_path_edit.setText(filepath_str)
@@ -539,14 +732,14 @@ class ExporterTab(QtWidgets.QWidget):
         return flat_res
 
     @staticmethod
-    def _convert_result_val(val):
-        """Convert a single DataFrame cell value to a CSV-safe scalar."""
+    def _convert_result_val(val, key: Optional[str] = None):
+        """Convert a single DataFrame cell value to a CSV-safe scalar preserving 10-sig-fig timestamps."""
         from synaptipy.infrastructure.exporters.csv_exporter import _sanitize_csv_value
 
-        return _sanitize_csv_value(val)
+        return _sanitize_csv_value(val, key=key)
 
     def _write_tidy_csvs(self, processed_results: list, output_path: str) -> Path:  # noqa: C901
-        """Write tidy CSV results to a file, directory, or explicit .zip archive; return final output path."""
+        """Write wide CSV results to a file, per-analysis directory, or .zip archive with full provenance."""
         import re
         import shutil
         import tempfile
@@ -554,32 +747,32 @@ class ExporterTab(QtWidgets.QWidget):
 
         import numpy as np
 
-        df = pd.json_normalize(processed_results, sep=".")
-
-        # Drop private/internal columns (prefixed with '_') before any further processing.
-        private_cols = [c for c in df.columns if str(c).startswith("_") or str(c).split(".")[0].startswith("_")]
-        df = df.drop(columns=private_cols, errors="ignore")
-
-        df = df.apply(lambda col: col.map(self._convert_result_val))
-        df = df.replace(r"^\s*$", np.nan, regex=True)
-        # Replace explicit missing-value sentinels only; preserve "Na" (Sodium) and "None" (disabled mode).
-        df = df.replace(["NaN", "N/A", "<NA>"], np.nan)
-
-        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter, sanitize_dataframe_for_csv
 
         csv_exporter = CSVExporter()
         out_p = Path(output_path)
+        raw_dicts = [r for r in processed_results if isinstance(r, dict)]
 
-        # Direct single-file CSV output when a .csv file path (not a directory or .zip) was requested.
         if not out_p.is_dir() and out_p.suffix.lower() == ".csv":
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            cleaned_df = df.dropna(axis=1, how="all")
-            cleaned_df.to_csv(out_p, index=False, na_rep="")
-            raw_dicts = [r for r in processed_results if isinstance(r, dict)]
-            if raw_dicts:
-                csv_exporter.export_events(raw_dicts, out_p)
-                csv_exporter.export_curves(raw_dicts, out_p)
+            csv_exporter.export_analysis_results(
+                raw_dicts,
+                out_p,
+                analysis_config={"export_source": "ExporterTab", "layout": "wide"},
+            )
             return out_p
+
+        df = pd.json_normalize(processed_results, sep=".")
+        private_cols = [
+            c
+            for c in df.columns
+            if str(c).startswith("_") or str(c).split(".")[0].startswith("_") or str(c) == "plot_payload"
+        ]
+        df = df.drop(columns=private_cols, errors="ignore")
+        for col_name in list(df.columns):
+            leaf_key = str(col_name).split(".")[-1]
+            df[col_name] = df[col_name].map(lambda v, k=leaf_key: self._convert_result_val(v, key=k))
+        df = df.replace(r"^\s*$", np.nan, regex=True)
+        df = df.replace(["NaN", "N/A", "<NA>"], np.nan)
 
         grouped = df.groupby("analysis_type") if "analysis_type" in df.columns else [("Results", df)]
         if out_p.is_dir():
@@ -591,15 +784,14 @@ class ExporterTab(QtWidgets.QWidget):
             zip_path = out_p if out_p.suffix.lower() == ".zip" else out_p.with_suffix(".zip")
 
         raw_by_type: dict = {}
-        for r_item in processed_results:
-            if isinstance(r_item, dict):
-                a_key = r_item.get("analysis_type", "Results") if "analysis_type" in df.columns else "Results"
-                raw_by_type.setdefault(a_key, []).append(r_item)
+        for r_item in raw_dicts:
+            a_key = r_item.get("analysis_type", "Results") if "analysis_type" in df.columns else "Results"
+            raw_by_type.setdefault(a_key, []).append(r_item)
 
-        csv_files = []
+        bundled_files = []
         used_names: set = set()
         for analysis_type, group_df in grouped:
-            cleaned_df = group_df.dropna(axis=1, how="all")
+            cleaned_df = sanitize_dataframe_for_csv(group_df.dropna(axis=1, how="all"))
             safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f\s]+', "_", str(analysis_type)).strip(" ._") or "Results"
             base_name = safe_name
             suffix_idx = 2
@@ -609,21 +801,30 @@ class ExporterTab(QtWidgets.QWidget):
             used_names.add(safe_name.lower())
             csv_filepath = output_dir / f"{safe_name}.csv"
             cleaned_df.to_csv(csv_filepath, index=False, na_rep="")
-            csv_files.append(csv_filepath)
+            bundled_files.append(csv_filepath)
             type_rows = raw_by_type.get(analysis_type, [])
-            if type_rows and csv_exporter.export_events(type_rows, csv_filepath):
-                events_csv = csv_filepath.with_name(csv_filepath.stem + "_events.csv")
-                if events_csv.is_file():
-                    csv_files.append(events_csv)
-            if type_rows and csv_exporter.export_curves(type_rows, csv_filepath):
-                curves_csv = csv_filepath.with_name(csv_filepath.stem + "_curves.csv")
-                if curves_csv.is_file():
-                    csv_files.append(curves_csv)
+            csv_exporter._write_provenance(
+                csv_path=csv_filepath,
+                results=type_rows,
+                analysis_config={"export_source": "ExporterTab", "analysis_type": str(analysis_type)},
+            )
+            prov_f = csv_filepath.with_name(csv_filepath.stem + "_provenance.json")
+            if prov_f.is_file():
+                bundled_files.append(prov_f)
+            if type_rows:
+                csv_exporter.export_events(type_rows, csv_filepath)
+                csv_exporter.export_curves(type_rows, csv_filepath)
+                csv_exporter.export_all_cleaned_event_traces(type_rows, csv_filepath)
+                for suffix_tag in ("_events.csv", "_spikes.csv", "_curves.csv", "_cleaned_trace.csv"):
+                    comp = csv_filepath.with_name(csv_filepath.stem + suffix_tag)
+                    if comp.is_file():
+                        bundled_files.append(comp)
 
         if zip_path is not None:
             with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-                for f in csv_files:
-                    zf.write(f, f.name)
+                for f in bundled_files:
+                    if f.is_file():
+                        zf.write(f, f.name)
             shutil.rmtree(output_dir, ignore_errors=True)
             return zip_path
         return output_dir
@@ -642,8 +843,37 @@ class ExporterTab(QtWidgets.QWidget):
                 pass
             worker.wait(5000)
 
+    def _dispatch_analysis_results_export(self, results_to_export: list, output_path: str) -> Path:
+        """Flatten selected results and export them using the active tabular/JSON layout."""
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        processed_results = [self._flatten_result(r) for r in results_to_export]
+        layout = (
+            str(self.results_layout_combo.currentData() or "wide") if hasattr(self, "results_layout_combo") else "wide"
+        )
+        out_p = Path(output_path)
+        if out_p.suffix.lower() == ".json":
+            layout = "json"
+        elif out_p.suffix.lower() == ".xlsx" and layout == "wide":
+            layout = "xlsx"
+
+        if layout == "wide" and (out_p.is_dir() or out_p.suffix.lower() != ".csv"):
+            return self._write_tidy_csvs(processed_results, output_path)
+
+        agg = bool(self.prism_aggregate_cb.isChecked()) if getattr(self, "prism_aggregate_cb", None) else True
+        ok = CSVExporter().export_results(
+            processed_results,
+            out_p,
+            layout=layout,
+            analysis_config={"export_source": "ExporterTab", "layout": layout},
+            aggregate_by_file=agg,
+        )
+        if not ok:
+            raise RuntimeError(f"Exporter returned False for layout '{layout}'.")
+        return out_p
+
     def _do_export_analysis_results(self):
-        """Exports the selected analysis results to a CSV or JSON file."""
+        """Exports the selected analysis results to a CSV, XLSX, Prism, ZIP, or JSON file."""
         output_path = self.analysis_results_path_edit.text().strip()
         if not output_path:
             self._browse_analysis_results_output_path()
@@ -668,19 +898,9 @@ class ExporterTab(QtWidgets.QWidget):
             return
 
         try:
-            processed_results = [self._flatten_result(r) for r in results_to_export]
-            df = pd.DataFrame(processed_results)
-
-            if output_path.lower().endswith(".json"):
-                json_cols = [c for c in df.columns if not str(c).startswith("_") and str(c) != "plot_payload"]
-                df[json_cols].to_json(output_path, orient="records", indent=2, default_handler=str)
-                log.debug(f"Exported analysis results to JSON: {output_path}")
-                QtWidgets.QMessageBox.information(self, "Export Successful", f"Results exported to:\n{output_path}")
-            else:
-                final_path = self._write_tidy_csvs(processed_results, output_path)
-                log.debug(f"Exported analysis results to: {final_path}")
-                QtWidgets.QMessageBox.information(self, "Export Successful", f"Results exported to:\n{final_path}")
-
+            final_path = self._dispatch_analysis_results_export(results_to_export, output_path)
+            log.debug(f"Exported analysis results to: {final_path}")
+            QtWidgets.QMessageBox.information(self, "Export Successful", f"Results exported to:\n{final_path}")
         except Exception as exc:
-            log.error("Tidy export failed: %s", exc, exc_info=True)
+            log.error("Analysis results export failed: %s", exc, exc_info=True)
             QtWidgets.QMessageBox.critical(self, "Export Error", f"Failed to export results:\n{exc}")

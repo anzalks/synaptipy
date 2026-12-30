@@ -54,14 +54,48 @@ def export_results_csv_impl(
     run_ids: Optional[list[str]] = None,
     results: Optional[list[dict[str, Any]]] = None,
     analysis_config: Optional[dict[str, Any]] = None,
+    layout: str = "wide",
+    aggregate_by_file: bool = True,
+    group_by_key: str = "Condition",
+    metric: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Export cached analysis runs or explicit result dictionaries to CSV + *_provenance.json."""
+    """Export cached runs or explicit result dicts across `wide`, `tidy`, `prism`, `xlsx`, and `json`."""
     return dict(
         ws.export_results_csv(
             output_path,
             run_ids=run_ids,
             results=results,
             analysis_config=analysis_config,
+            layout=layout,
+            aggregate_by_file=aggregate_by_file,
+            group_by_key=group_by_key,
+            metric=metric,
+        )
+    )
+
+
+def export_traces_impl(
+    ws: Any,
+    recording_id: str,
+    output_path: str,
+    fmt: str = "auto",
+    mode: str = "raw",
+    trial_indices: Optional[list[int]] = None,
+    channel_ids: Optional[list[str]] = None,
+    split_by_sweep: bool = False,
+    include_commands: bool = True,
+) -> dict[str, Any]:
+    """Export raw, preprocessed, or trial-averaged waveforms to CSV, TSV, MAT, or NPZ."""
+    return dict(
+        ws.export_traces(
+            recording_id,
+            output_path,
+            fmt=fmt,
+            mode=mode,
+            trial_indices=trial_indices,
+            channel_ids=channel_ids,
+            split_by_sweep=split_by_sweep,
+            include_commands=include_commands,
         )
     )
 
@@ -176,14 +210,45 @@ def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None
         run_ids: Optional[list[str]] = None,
         results: Optional[list[dict[str, Any]]] = None,
         analysis_config: Optional[dict[str, Any]] = None,
+        layout: str = "wide",
+        aggregate_by_file: bool = True,
+        group_by_key: str = "Condition",
+        metric: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Export cached analysis runs (or explicit result rows) to CSV plus a *_provenance.json sidecar."""
+        """Export cached runs or result rows in `wide`, `tidy`, `prism`, `xlsx` (multi-sheet), or `json` layout."""
         return export_results_csv_impl(
             get_workspace(),
             output_path,
             run_ids=run_ids,
             results=results,
             analysis_config=analysis_config,
+            layout=layout,
+            aggregate_by_file=aggregate_by_file,
+            group_by_key=group_by_key,
+            metric=metric,
+        )
+
+    def export_traces(
+        recording_id: str,
+        output_path: str,
+        fmt: str = "auto",
+        mode: str = "raw",
+        trial_indices: Optional[list[int]] = None,
+        channel_ids: Optional[list[str]] = None,
+        split_by_sweep: bool = False,
+        include_commands: bool = True,
+    ) -> dict[str, Any]:
+        """Export raw, preprocessed, or trial-averaged waveforms to CSV, TSV, MAT, or NPZ."""
+        return export_traces_impl(
+            get_workspace(),
+            recording_id,
+            output_path,
+            fmt=fmt,
+            mode=mode,
+            trial_indices=trial_indices,
+            channel_ids=channel_ids,
+            split_by_sweep=split_by_sweep,
+            include_commands=include_commands,
         )
 
     def export_nwb(
@@ -229,5 +294,5 @@ def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None
         )
 
     add_mcp_tool(server, render_plot, structured_output=False)
-    for tool in (export_results_csv, export_nwb, generate_methods_text):
+    for tool in (export_results_csv, export_traces, export_nwb, generate_methods_text):
         add_mcp_tool(server, tool, structured_output=True)

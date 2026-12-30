@@ -125,12 +125,20 @@ def _run_batch(args: argparse.Namespace) -> int:  # noqa: C901
     export_df = df.drop(columns=private_cols) if private_cols else df
     export_df = sanitize_dataframe_for_csv(export_df)
 
+    layout = str(getattr(args, "format", "wide") or "wide").strip().lower()
+    agg_prism = not bool(getattr(args, "no_aggregate_prism", False))
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    export_df.to_csv(args.output, index=False)
     if raw_records:
         csv_exp = CSVExporter()
-        csv_exp.export_events(raw_records, args.output)
-        csv_exp.export_curves(raw_records, args.output)
+        csv_exp.export_results(
+            raw_records,
+            args.output,
+            layout=layout,
+            aggregate_by_file=agg_prism,
+        )
+    else:
+        export_df.to_csv(args.output, index=False)
     _write_provenance(args.output, args, pipeline, max_ram_gb=resolved_max_ram_gb)
 
     if export_df.empty:
@@ -169,6 +177,33 @@ def _bootstrap_plugins_for_cli(*, trust_user_plugins: bool = False) -> None:
         print(f"Plugin not loaded: {failure.path.name}: {failure.reason}", file=sys.stderr)
 
 
+def _run_export_traces(args: argparse.Namespace) -> int:
+    """Headless CLI handler for exporting raw or trial-averaged waveforms to CSV/TSV/MAT/NPZ."""
+    from synaptipy.infrastructure.exporters.trace_exporter import TraceExporter
+    from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
+
+    src = Path(args.file)
+    if not physical_path(src).exists():
+        print(f"Input file not found: {src}", file=sys.stderr)
+        return 2
+    rec = NeoAdapter().read_recording(src)
+    try:
+        res = TraceExporter.export_traces(
+            rec,
+            args.output,
+            fmt=str(getattr(args, "format", "auto") or "auto"),
+            mode=str(getattr(args, "mode", "raw") or "raw"),
+            channel_ids=getattr(args, "channel", None),
+            split_by_sweep=bool(getattr(args, "split_sweeps", False)),
+            include_commands=not bool(getattr(args, "no_commands", False)),
+        )
+    finally:
+        if hasattr(rec, "close"):
+            rec.close()
+    print(f"Exported {res['sweeps_exported']} sweep(s) ({res['format']}) to {res['files_written'][0]}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Headless Synaptipy batch analysis CLI.")
     parser.add_argument("--version", action="version", version=f"synaptipy {__version__}")
@@ -182,7 +217,18 @@ def build_parser() -> argparse.ArgumentParser:
     run_parser = subparsers.add_parser("run", help="Run a JSON analysis pipeline on one or more recordings.")
     run_parser.add_argument("files", nargs="+", help="Recording files to analyse.")
     run_parser.add_argument("--pipeline", required=True, type=Path, help="JSON file containing a pipeline list.")
-    run_parser.add_argument("--output", required=True, type=Path, help="Destination CSV path.")
+    run_parser.add_argument("--output", required=True, type=Path, help="Destination output path.")
+    run_parser.add_argument(
+        "--format",
+        choices=("wide", "tidy", "prism", "xlsx", "json"),
+        default="wide",
+        help="Tabular export layout: wide (RFC 4180 CSV), tidy, prism, xlsx (multi-sheet), or json.",
+    )
+    run_parser.add_argument(
+        "--no-aggregate-prism",
+        action="store_true",
+        help="Export individual sweep rows in Prism layout instead of averaging per recording/cell.",
+    )
     run_parser.add_argument("--channel", action="append", help="Channel name or ID to include. Repeatable.")
     run_parser.add_argument(
         "--max-workers", type=int, default=1, help="Number of worker processes (-1 for all CPU cores)."
@@ -228,6 +274,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="Include unacknowledged user plugins from ~/.synaptipy/plugins/ without prior GUI approval.",
     )
     list_parser.set_defaults(func=lambda _args: _list_analyses())
+
+    traces_parser = subparsers.add_parser(
+        "export-traces", help="Export raw or trial-averaged waveforms to CSV, TSV, MAT, or NPZ."
+    )
+    traces_parser.add_argument("file", help="Source recording path.")
+    traces_parser.add_argument("--output", required=True, type=Path, help="Destination trace file path.")
+    traces_parser.add_argument(
+        "--format",
+        choices=("auto", "csv", "tsv", "mat", "npz"),
+        default="auto",
+        help="Trace output format (auto-detected from --output suffix by default).",
+    )
+    traces_parser.add_argument(
+        "--mode",
+        choices=("raw", "averaged"),
+        default="raw",
+        help="Export individual sweeps (raw) or trial-averaged waveforms (averaged).",
+    )
+    traces_parser.add_argument("--channel", action="append", help="Channel name or ID to include. Repeatable.")
+    traces_parser.add_argument("--split-sweeps", action="store_true", help="Write one CSV/TSV file per sweep.")
+    traces_parser.add_argument("--no-commands", action="store_true", help="Omit paired stimulus command columns.")
+    traces_parser.set_defaults(func=_run_export_traces)
     return parser
 
 

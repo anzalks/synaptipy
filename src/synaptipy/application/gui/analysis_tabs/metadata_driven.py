@@ -263,6 +263,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         # Results Group
         results_group = QtWidgets.QGroupBox("Results")
+        self._results_group = results_group
+        self._scroll_to_results_on_display: bool = False
         self.results_layout = QtWidgets.QFormLayout(results_group)
         self.results_labels: Dict[str, QtWidgets.QLabel] = {}
 
@@ -310,9 +312,9 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self.event_details_table.setVisible(False)
         self.results_layout.addRow(self.event_details_table)
 
-        self.save_separated_events_btn = QtWidgets.QPushButton("Save Separated Events & Trace...")
+        self.save_separated_events_btn = QtWidgets.QPushButton("Save Separated Events && Trace...")
         self.save_separated_events_btn.setToolTip(
-            "Export separate Synaptic Events (_events.csv), Spikes (_spikes.csv), and cleaned "
+            "Export separate Synaptic Events (_events.csv), Spikes (_spikes.csv), Curves (_curves.csv), and cleaned "
             "spike-tail-subtracted + sharp-vertical-cut traces (_cleaned_trace.csv)."
         )
         self.save_separated_events_btn.clicked.connect(self._on_save_separated_events_clicked)
@@ -413,7 +415,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             # "Run" button (useful for event detection where auto-run may be slow)
             analyze_btn = QtWidgets.QPushButton("Run Analysis")
             analyze_btn.setToolTip("Run the analysis with current parameters")
-            analyze_btn.clicked.connect(self._trigger_analysis)
+            analyze_btn.clicked.connect(self._on_manual_run_clicked)
             style_button(analyze_btn, "primary")
             layout.addRow("", analyze_btn)
 
@@ -424,7 +426,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             # unacceptably slow).
             analyze_btn = QtWidgets.QPushButton("Run Analysis")
             analyze_btn.setToolTip("Run the analysis with current parameters")
-            analyze_btn.clicked.connect(self._trigger_analysis)
+            analyze_btn.clicked.connect(self._on_manual_run_clicked)
             style_button(analyze_btn, "primary")
             layout.addRow("", analyze_btn)
 
@@ -473,6 +475,21 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             layout.setRowVisible(self._region_mode_combo, has_regions)
         except RuntimeError:
             pass
+
+    def _on_manual_run_clicked(self) -> None:
+        """Mark manual Run Analysis click so the left side panel scrolls down to reveal Results."""
+        self._scroll_to_results_on_display = True
+        self._trigger_analysis()
+
+    def _scroll_results_into_view_if_requested(self) -> None:
+        """Smoothly reveal the Results group inside the single scrollable left side panel after manual runs."""
+        if not getattr(self, "_scroll_to_results_on_display", False):
+            return
+        self._scroll_to_results_on_display = False
+        scroll = getattr(self, "_left_scroll_area", None)
+        target = getattr(self, "_results_group", None)
+        if scroll is not None and target is not None:
+            QtCore.QTimer.singleShot(0, lambda: scroll.ensureWidgetVisible(target, 0, 24))
 
     def _on_method_selector_changed(self):  # noqa: C901
         """Handle switching between analysis methods via the method combo box."""
@@ -2601,10 +2618,12 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         return n_events, cols
 
     @staticmethod
-    def _format_event_cell(val: float, is_time: bool = False) -> str:
+    def _format_event_cell(val: float, is_time: bool = False, is_trial: bool = False) -> str:
         """Format a per-event numeric cell value cleanly for the GUI breakdown table."""
         if not np.isfinite(val):
             return "N/A"
+        if is_trial:
+            return f"Trial {int(round(val)) + 1}"
         if is_time:
             return f"{val:.4f}"
         if 0.0 < abs(val) < 0.01 or abs(val) >= 1e5:
@@ -2663,8 +2682,51 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             rows_out.append(cells)
         return rows_out
 
+    def _populate_curve_breakdown_fallback(self, display_source: Dict[str, Any]) -> bool:
+        """Populate ``event_details_table`` with per-step curve rows (`I-V`, `F-I`, `Boltzmann`, `NSFA`, `Dwell`)."""
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        tbl = getattr(self, "event_details_table", None)
+        lbl = getattr(self, "event_details_label", None)
+        btn = getattr(self, "save_separated_events_btn", None)
+        if tbl is None or lbl is None:
+            return False
+        aligned = CSVExporter._extract_aligned_curve_arrays({"metrics": display_source})
+        if not aligned:
+            return False
+        n_pts = len(aligned[0][1])
+        headers = ["#"] + [self._format_metric_label(k) for k, _ in aligned]
+
+        was_sorting = tbl.isSortingEnabled()
+        was_blocked = tbl.blockSignals(True)
+        tbl.setUpdatesEnabled(False)
+        tbl.setSortingEnabled(False)
+        try:
+            tbl.setColumnCount(len(headers))
+            tbl.setHorizontalHeaderLabels(headers)
+            tbl.setRowCount(n_pts)
+            for r_i in range(n_pts):
+                tbl.setItem(r_i, 0, QtWidgets.QTableWidgetItem(str(r_i + 1)))
+                for c_off, (raw_k, arr) in enumerate(aligned, start=1):
+                    is_t = "time" in raw_k.lower() or "dwell" in raw_k.lower()
+                    txt = self._format_event_cell(float(arr[r_i]), is_time=is_t)
+                    tbl.setItem(r_i, c_off, QtWidgets.QTableWidgetItem(txt))
+            if n_pts <= 50:
+                tbl.resizeColumnsToContents()
+        finally:
+            tbl.setSortingEnabled(was_sorting)
+            tbl.blockSignals(was_blocked)
+            tbl.setUpdatesEnabled(True)
+
+        lbl.setText(f"Per-Step / Curve Breakdown ({n_pts} points):")
+        lbl.setVisible(True)
+        tbl.setVisible(True)
+        if btn is not None:
+            btn.setVisible(True)
+        return True
+
     def _populate_per_event_details_table(self, display_source: Any) -> None:
-        """Populate the per-event & separated-spike kinetic breakdown table."""
+        """Populate the per-event, separated-spike, or multi-step curve breakdown table."""
         tbl = getattr(self, "event_details_table", None)
         lbl = getattr(self, "event_details_label", None)
         btn = getattr(self, "save_separated_events_btn", None)
@@ -2673,12 +2735,14 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             return
 
         n_events, cols = self._extract_per_event_columns(display_source)
+        non_trial_cols = [c for c in cols if c[0] != "Trial"]
         col_headers = [h for h, _ in cols]
         if not col_headers and isinstance(display_source.get("separated_spike_times"), (list, tuple, np.ndarray)):
             col_headers = ["Peak Time (s)", "Peak", "Baseline", "Amplitude", "FWHM (ms)"]
         spike_rows = self._extract_separated_spike_rows(display_source, col_headers)
-        if (n_events == 0 or len(cols) < 2) and not spike_rows:
-            self._clear_per_event_details_table()
+        if (n_events == 0 or len(non_trial_cols) < 2) and not spike_rows:
+            if not self._populate_curve_breakdown_fallback(display_source):
+                self._clear_per_event_details_table()
             return
 
         raw_types = display_source.get("event_types")
@@ -2707,7 +2771,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 tbl.setItem(row_idx, 0, QtWidgets.QTableWidgetItem(str(row_idx + 1)))
                 tbl.setItem(row_idx, 1, QtWidgets.QTableWidgetItem(type_txt))
                 for col_offset, (header, arr) in enumerate(cols, start=2):
-                    txt = self._format_event_cell(float(arr[row_idx]), is_time=(header == "Peak Time (s)"))
+                    txt = self._format_event_cell(
+                        float(arr[row_idx]),
+                        is_time=(header == "Peak Time (s)"),
+                        is_trial=(header == "Trial"),
+                    )
                     tbl.setItem(row_idx, col_offset, QtWidgets.QTableWidgetItem(txt))
 
             for sp_offset, sp_cells in enumerate(spike_rows):
@@ -2872,6 +2940,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self._populate_per_event_details_table(results.get("metrics", {}) if isinstance(results, dict) else {})
         _results_flat = results.get("metrics", results) if isinstance(results, dict) else results
         self._sync_auto_detected_params(_results_flat)
+        self._scroll_results_into_view_if_requested()
 
     def _sync_auto_detected_params(self, results_flat: Any) -> None:
         """Sync window spinboxes and interactive plot regions when ``auto_detected`` is active."""

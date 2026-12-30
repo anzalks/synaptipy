@@ -54,10 +54,17 @@ class SessionSummaryDialog(QtWidgets.QDialog):
         methods_layout.addWidget(copy_btn)
         layout.addWidget(methods_group)
 
-        # Close button
+        # Action buttons (Export Session + Close)
+        action_row = QtWidgets.QHBoxLayout()
+        self.export_btn = QtWidgets.QPushButton("Export Session...")
+        self.export_btn.setEnabled(bool(self.results))
+        self.export_btn.clicked.connect(self._on_export_session)
+        action_row.addWidget(self.export_btn)
+
         close_btn = QtWidgets.QPushButton("Close")
         close_btn.clicked.connect(self.accept)
-        layout.addWidget(close_btn)
+        action_row.addWidget(close_btn)
+        layout.addLayout(action_row)
 
     @staticmethod
     def _flatten_entry(entry: Dict[str, Any]) -> Dict[str, Any]:
@@ -137,12 +144,54 @@ class SessionSummaryDialog(QtWidgets.QDialog):
             ]
             if values:
                 mean_val = float(np.nanmean(values))
-                std_val = float(np.nanstd(values))
+                std_val = float(np.nanstd(values, ddof=1)) if len(values) > 1 else 0.0
 
                 label = key.replace("_", " ").title()
                 self.stats_layout.addRow(
                     f"{label} (n={len(values)}):", QtWidgets.QLabel(f"{mean_val:.4g} +/- {std_val:.4g}")
                 )
+
+    def _on_export_session(self) -> None:
+        """Export accumulated session rows to Wide CSV, Tidy CSV, Prism, Multi-Sheet XLSX, or JSON."""
+        from pathlib import Path
+
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        if not self.results:
+            return
+        filters = (
+            "Wide CSV (*.csv);;"
+            "Tidy Long CSV (*.csv);;"
+            "GraphPad Prism Workbook (*.xlsx);;"
+            "Multi-Sheet Excel (*.xlsx);;"
+            "Clean JSON (*.json)"
+        )
+        file_str, sel_filter = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Export Accumulated Session", "session_summary.csv", filters
+        )
+        if not file_str:
+            return
+        f_low = str(sel_filter or "").lower()
+        p_low = file_str.lower()
+        layout = (
+            "prism"
+            if "prism" in f_low
+            else (
+                "tidy"
+                if "tidy" in f_low
+                else ("json" if p_low.endswith(".json") else ("xlsx" if p_low.endswith(".xlsx") else "wide"))
+            )
+        )
+        ok = CSVExporter().export_results(
+            list(self.results),
+            Path(file_str),
+            layout=layout,
+            analysis_config={"export_source": "SessionSummaryDialog", "n_entries": len(self.results)},
+        )
+        if ok:
+            QtWidgets.QMessageBox.information(self, "Export Successful", f"Session exported to:\n{file_str}")
+        else:
+            QtWidgets.QMessageBox.critical(self, "Export Error", "Failed to export session results.")
 
     def _generate_methods_paragraph(self) -> str:
         try:

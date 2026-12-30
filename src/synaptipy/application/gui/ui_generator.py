@@ -272,7 +272,10 @@ class ParameterWidgetGenerator:
             log.warning(f"Unknown parameter type '{param_type}' for {name}")
             return
 
-        self.layout.addRow(label, widget)
+        import re as _re
+
+        safe_label = _re.sub(r"(?<!&)&(?!&)", "&&", label) if isinstance(label, str) else label
+        self.layout.addRow(safe_label, widget)
         self.widgets[name] = widget
         if isinstance(label, str) and isinstance(self.layout, QtWidgets.QFormLayout):
             lbl_w = self.layout.labelForField(widget)

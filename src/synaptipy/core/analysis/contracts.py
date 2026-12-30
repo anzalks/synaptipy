@@ -15,8 +15,11 @@ ANALYSIS_RESULT_SCHEMA_VERSION = 1
 
 # Aligned metric aliases recognized by the Analyser per-event table.
 PER_EVENT_COLUMN_SPECS = (
+    ("Trial", ("event_trial_indices", "spike_trial_indices")),
     ("Peak Time (s)", ("peak_times", "event_times", "spike_times", "_event_times", "_peak_times")),
     ("Peak", ("event_peaks", "spike_voltages", "_event_peaks", "_peak_amps")),
+    ("Threshold (mV)", ("thresholds",)),
+    ("Overshoot (mV)", ("overshoots",)),
     ("Baseline", ("event_baselines", "_local_baselines")),
     (
         "Amplitude",
@@ -35,13 +38,19 @@ PER_EVENT_COLUMN_SPECS = (
     ("Summated Time (s)", ("event_raw_summated_times_s",)),
     ("Stim->Peak (ms)", ("event_stim_to_peak_ms",)),
     ("Onset->Peak (ms)", ("event_onset_to_peak_ms",)),
-    ("Rise 10-90 (ms)", ("event_rise_times_ms",)),
+    ("Rise 10-90 (ms)", ("event_rise_times_ms", "rise_times")),
     ("Tau Rise (ms)", ("event_tau_rise_ms",)),
-    ("Decay 90-10 (ms)", ("event_decay_times_ms",)),
+    ("Decay 90-10 (ms)", ("event_decay_times_ms", "decay_times")),
     ("Tau Decay (ms)", ("event_tau_decay_ms",)),
+    ("Tau Weighted (ms)", ("event_tau_weighted_ms",)),
     ("Tau Fast (ms)", ("event_tau_fast_ms",)),
     ("Tau Slow (ms)", ("event_tau_slow_ms",)),
-    ("FWHM (ms)", ("event_fwhm_ms",)),
+    ("FWHM (ms)", ("event_fwhm_ms", "half_widths")),
+    ("Max dV/dt (V/s)", ("max_dvdt",)),
+    ("Min dV/dt (V/s)", ("min_dvdt",)),
+    ("fAHP (mV)", ("fahp_depths",)),
+    ("mAHP (mV)", ("mahp_depths",)),
+    ("ADP (mV)", ("adp_amplitudes",)),
     ("AUC", ("event_aucs", "event_charges")),
 )
 

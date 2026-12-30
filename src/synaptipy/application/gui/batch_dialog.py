@@ -23,7 +23,6 @@ from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.shared.styling import style_button, style_label
 from synaptipy.shared.theme_manager import style_as_subdued
-from synaptipy.shared.xlsx_exporter import write_dataframe_to_xlsx
 
 log = logging.getLogger(__name__)
 
@@ -37,6 +36,7 @@ class BatchWorkerSignals(QtCore.QObject):
     """Signals for the batch worker thread."""
 
     progress = QtCore.Signal(int, int, str)  # current, total, message
+    rows_ready = QtCore.Signal(object)  # incremental list of result row dicts
     finished = QtCore.Signal(object)  # DataFrame result
     error = QtCore.Signal(str)  # Error message
 
@@ -74,12 +74,17 @@ class BatchWorker(QtCore.QThread):
                 if not self._cancelled:
                     self.signals.progress.emit(current, total, message)
 
+            def row_callback(new_rows):
+                if not self._cancelled and new_rows:
+                    self.signals.rows_ready.emit(list(new_rows))
+
             result_df = self.engine.run_batch(
                 files=self.files,
                 pipeline_config=self.pipeline_config,
                 progress_callback=progress_callback,
                 channel_filter=self.channel_filter,
                 cross_file_average=self.cross_file_average,
+                row_callback=row_callback,
             )
 
             # Always notify the dialog when the engine returns, including a
@@ -990,12 +995,17 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             QtWidgets.QMessageBox.warning(self, "No Files", "No files available for batch analysis.")
             return
 
-        # Disable UI during processing
+        # Disable UI during processing and reset live results table
         self.run_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
         self.cancel_btn.setText("Stop")
         self.progress_bar.setValue(0)
         self.status_label.setText("Starting batch analysis...")
+        self._streamed_rows: List[Dict[str, Any]] = []
+        self.results_table.clear()
+        self.results_table.setRowCount(0)
+        self.results_table.setColumnCount(0)
+        self.results_info_label.setText("Streaming results...")
 
         # Parse channel filter
         channel_filter_text = self.channel_input.text().strip()
@@ -1014,6 +1024,7 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             cross_file_average=cross_file_average,
         )
         self.worker.signals.progress.connect(self._on_progress)
+        self.worker.signals.rows_ready.connect(self._on_rows_ready)
         self.worker.signals.finished.connect(self._on_finished)
         self.worker.signals.error.connect(self._on_error)
         # Connect built-in finished signal for cleanup
@@ -1026,6 +1037,19 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             percent = int((current / total) * 100)
             self.progress_bar.setValue(percent)
         self.status_label.setText(message)
+
+    def _on_rows_ready(self, new_rows: List[Dict[str, Any]]) -> None:
+        """Append streamed batch result rows live into the results panel as files complete."""
+        if not new_rows:
+            return
+        if not hasattr(self, "_streamed_rows") or self._streamed_rows is None:
+            self._streamed_rows = []
+        self._streamed_rows.extend(r for r in new_rows if isinstance(r, dict))
+        if not self._streamed_rows:
+            return
+        live_df = pd.DataFrame(self._streamed_rows)
+        self.result_df = live_df
+        self._display_results(live_df, scroll_to_bottom=True)
 
     def _on_finished(self, result_df: pd.DataFrame):
         """Handle batch analysis completion."""
@@ -1089,52 +1113,85 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
         self.worker = None
         log.debug("Batch worker thread cleaned up.")
 
-    def _display_results(self, df: pd.DataFrame):
-        """Display results in the table widget."""
-        self.results_table.clear()
+    @staticmethod
+    def _select_batch_display_columns(df: pd.DataFrame) -> List[str]:
+        """Select scalar/readable columns ordered with file, channel, analysis, and scientific metrics first."""
+        from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
+
+        hidden_cols = {"plot_payload", "specific_data", "metrics", "parameters", "debug_trace"}
+        candidate_cols: List[str] = []
+        for col in df.columns:
+            c_str = str(col)
+            if c_str.startswith("_") or c_str in hidden_cols:
+                continue
+            non_na = df[col].dropna()
+            if not non_na.empty and all(isinstance(v, (dict, list, np.ndarray)) for v in non_na):
+                continue
+            candidate_cols.append(c_str)
+        return CSVExporter._order_wide_columns(set(candidate_cols))
+
+    @staticmethod
+    def _format_batch_cell_value(value: Any) -> str:
+        """Format one batch table cell cleanly without raw NumPy/dict clutter."""
+        if isinstance(value, (list, np.ndarray, dict)):
+            return ""
+        if value is None:
+            return ""
+        try:
+            if pd.isna(value):
+                return ""
+        except (TypeError, ValueError):
+            pass
+        if isinstance(value, (bool, np.bool_)):
+            return "Yes" if bool(value) else "No"
+        if isinstance(value, (float, np.floating)):
+            fv = float(value)
+            if not np.isfinite(fv):
+                return "N/A"
+            return f"{fv:.4g}"
+        return str(value)
+
+    def _display_results(self, df: pd.DataFrame, scroll_to_bottom: bool = False):
+        """Display results in the table widget with scientific metrics ordered first."""
+        from synaptipy.application.gui.analysis_tabs.metadata_driven import MetadataDrivenAnalysisTab
 
         if df.empty:
+            self.results_table.clear()
+            self.results_table.setRowCount(0)
             self.results_info_label.setText("No results to display")
             return
 
-        # Filter out private/internal columns for display
-        display_cols = [c for c in df.columns if not c.startswith("_")]
+        display_cols = self._select_batch_display_columns(df)
         display_df = df[display_cols]
+        n_rows = len(display_df)
+        n_cols = len(display_cols)
 
-        # Setup table
-        self.results_table.setRowCount(min(100, len(display_df)))
-        self.results_table.setColumnCount(len(display_df.columns))
-        self.results_table.setHorizontalHeaderLabels(display_df.columns.tolist())
+        self.results_table.setUpdatesEnabled(False)
+        try:
+            self.results_table.clear()
+            self.results_table.setRowCount(n_rows)
+            self.results_table.setColumnCount(n_cols)
+            headers = [MetadataDrivenAnalysisTab._format_metric_label(c) for c in display_cols]
+            self.results_table.setHorizontalHeaderLabels(headers)
+            for col_idx, raw_col in enumerate(display_cols):
+                h_item = self.results_table.horizontalHeaderItem(col_idx)
+                if h_item is not None:
+                    h_item.setToolTip(raw_col)
 
-        # Populate table
-        for row_idx in range(min(100, len(display_df))):
-            for col_idx, col_name in enumerate(display_df.columns):
-                value = display_df.iloc[row_idx, col_idx]
-                # Handle arrays/lists safely
-                if isinstance(value, (list, np.ndarray)):
-                    # For arrays, show summary or short representation
-                    if hasattr(value, "shape"):
-                        display_value = f"Array {value.shape}"
-                    else:
-                        display_value = f"List [{len(value)}]"
-                elif pd.isna(value):
-                    display_value = ""
-                elif isinstance(value, float):
-                    display_value = f"{value:.4g}"
-                else:
-                    display_value = str(value)
+            for row_idx in range(n_rows):
+                for col_idx in range(n_cols):
+                    txt = self._format_batch_cell_value(display_df.iloc[row_idx, col_idx])
+                    self.results_table.setItem(row_idx, col_idx, QtWidgets.QTableWidgetItem(txt))
 
-                item = QtWidgets.QTableWidgetItem(display_value)
-                self.results_table.setItem(row_idx, col_idx, item)
+            if n_rows <= 200:
+                self.results_table.resizeColumnsToContents()
+        finally:
+            self.results_table.setUpdatesEnabled(True)
 
-        # Update info label
-        if len(df) > 100:
-            self.results_info_label.setText(f"Showing first 100 of {len(df)} rows")
-        else:
-            self.results_info_label.setText(f"{len(df)} rows")
+        self.results_info_label.setText(f"{n_rows} row(s)")
+        if scroll_to_bottom and n_rows > 0:
+            self.results_table.scrollToBottom()
 
-        # Resize columns to content
-        self.results_table.resizeColumnsToContents()
         if not getattr(self, "_result_click_connected", False):
             self.results_table.cellDoubleClicked.connect(self._on_result_row_clicked)
             self._result_click_connected = True
@@ -1260,79 +1317,71 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             except Exception as e:
                 QtWidgets.QMessageBox.warning(self, "Error", f"Could not clear log:\n\n{e}")
 
+    @staticmethod
+    def _resolve_batch_export_layout(file_path: str, selected_filter: str) -> str:
+        """Determine unified export layout (`wide`, `tidy`, `prism`, `xlsx`, `json`) from path and dialog filter."""
+        filt_low = str(selected_filter or "").lower()
+        path_low = str(file_path or "").lower()
+        if "prism" in filt_low:
+            return "prism"
+        if "tidy" in filt_low:
+            return "tidy"
+        if path_low.endswith(".json") or "json" in filt_low:
+            return "json"
+        if path_low.endswith(".xlsx") or "excel" in filt_low:
+            return "xlsx"
+        return "wide"
+
     def _on_export(self):
-        """Export results to CSV, Excel (.xlsx), or JSON with full metadata."""
+        """Export batch results via unified CSVExporter across Wide, Tidy, Prism, Multi-Sheet XLSX, and JSON."""
         if self.result_df is None or self.result_df.empty:
             QtWidgets.QMessageBox.warning(self, "No Results", "No results available to export.")
             return
 
-        # Generate default filename
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         default_name = f"batch_analysis_{timestamp}.csv"
-
+        filters = (
+            "Wide CSV (*.csv);;"
+            "Tidy Long CSV (*.csv);;"
+            "GraphPad Prism Workbook (*.xlsx);;"
+            "GraphPad Prism CSVs (*.csv);;"
+            "GraphPad Prism ZIP (*.zip);;"
+            "Multi-Sheet Excel (*.xlsx);;"
+            "Clean JSON (*.json)"
+        )
         file_path, selected_filter = QtWidgets.QFileDialog.getSaveFileName(
             self,
-            "Export Results",
+            "Export Batch Results",
             default_name,
-            "CSV Files (*.csv);;Excel Files (*.xlsx);;JSON Files (*.json);;All Files (*)",
+            filters,
         )
+        if not file_path:
+            return
 
-        if file_path:
-            try:
-                # Prepare export DataFrame — strip private/raw columns for tabular formats
-                export_df = self.result_df.copy()
-                private_cols = [c for c in export_df.columns if c.startswith("_")]
-                export_df_clean = export_df.drop(columns=private_cols, errors="ignore")
+        try:
+            from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
 
-                if file_path.lower().endswith(".json"):
-                    # JSON Export — keep arrays as lists for programmatic consumption
-                    # Convert numpy types to native Python for JSON serialisation
-                    json_df = export_df.copy()
-                    for col in json_df.columns:
-                        json_df[col] = json_df[col].apply(lambda v: v.tolist() if isinstance(v, np.ndarray) else v)
-                    json_df.to_json(file_path, orient="records", indent=2, default_handler=str)
-                    log.debug(f"Exported batch results to JSON: {file_path}")
-
-                elif file_path.lower().endswith(".xlsx"):
-                    # The application ships a standards-compliant writer, so
-                    # Excel export does not depend on an optional package.
-                    write_dataframe_to_xlsx(export_df_clean, file_path, sheet_name="Batch Results")
-                    from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
-
-                    CSVExporter().export_events(export_df.to_dict("records"), Path(file_path).with_suffix(".csv"))
-                    log.debug(f"Exported batch results to Excel: {file_path}")
-
-                else:
-                    # CSV Export with metadata header + companion _events.csv for per-event kinetics
-                    self._write_csv_with_header(export_df_clean, file_path)
-                    from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
-
-                    CSVExporter().export_events(export_df.to_dict("records"), Path(file_path))
-
-                QtWidgets.QMessageBox.information(self, "Export Successful", f"Results exported to:\n{file_path}")
-            except Exception as e:
-                log.error(f"Failed to export results: {e}", exc_info=True)
-                QtWidgets.QMessageBox.critical(self, "Export Failed", f"Failed to export results:\n{str(e)}")
-
-    def _write_csv_with_header(self, df: pd.DataFrame, file_path: str):
-        """Write CSV with a comment header block for reproducibility."""
-        # Build metadata header lines
-        header_lines = [
-            "# Synaptipy Batch Analysis Export",
-            f"# Exported: {datetime.now().isoformat()}",
-            f"# Files processed: {len(self.files)}",
-        ]
-        if self.pipeline_steps:
-            analyses = [s.get("analysis", "?") for s in self.pipeline_steps]
-            header_lines.append(f"# Pipeline: {' -> '.join(analyses)}")
-        header_lines.append(f"# Rows: {len(df)}")
-        header_lines.append("#")
-
-        with open(file_path, "w", newline="", encoding="utf-8") as f:
-            for line in header_lines:
-                f.write(line + "\n")
-            df.to_csv(f, index=False)
-        log.debug(f"Exported batch results to CSV: {file_path}")
+            layout = BatchAnalysisDialog._resolve_batch_export_layout(file_path, selected_filter)
+            records = self.result_df.to_dict("records")
+            cfg = {
+                "export_source": "BatchAnalysisDialog",
+                "files_processed": len(getattr(self, "files", []) or []),
+                "pipeline": list(getattr(self, "pipeline_steps", []) or []),
+                "layout": layout,
+            }
+            ok = CSVExporter().export_results(
+                records,
+                Path(file_path),
+                layout=layout,
+                analysis_config=cfg,
+                aggregate_by_file=True,
+            )
+            if not ok:
+                raise RuntimeError(f"Exporter returned False for layout '{layout}'.")
+            QtWidgets.QMessageBox.information(self, "Export Successful", f"Results exported to:\n{file_path}")
+        except Exception as e:
+            log.error(f"Failed to export results: {e}", exc_info=True)
+            QtWidgets.QMessageBox.critical(self, "Export Failed", f"Failed to export results:\n{str(e)}")
 
     def closeEvent(self, event):
         """Handle dialog close."""

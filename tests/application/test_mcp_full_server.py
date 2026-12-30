@@ -68,6 +68,7 @@ EXPECTED_FULL_TOOLS = {
     "load_parameter_template",
     "render_plot",
     "export_results_csv",
+    "export_traces",
     "export_nwb",
     "generate_methods_text",
     "get_plugin_context",
@@ -667,7 +668,7 @@ def test_full_tool_groups_analysis_pagination_batch_export_and_plugins(
         assert plot_file.is_file()
         assert Path(f"{plot_file}.provenance.json").is_file()
 
-        # CSV export, NWB 2.x export, and Methods text generation
+        # CSV export, waveform trace export, NWB 2.x export, and Methods text generation
         exported_csv_path = isolated_mcp_env["data_root"] / "exported_runs.csv"
         csv_exp = call(
             "export_results_csv",
@@ -677,6 +678,17 @@ def test_full_tool_groups_analysis_pagination_batch_export_and_plugins(
         assert csv_exp["exported"] is True
         assert exported_csv_path.is_file()
         assert Path(csv_exp["provenance_path"]).is_file()
+
+        traces_npz_path = isolated_mcp_env["data_root"] / "exported_waveforms.npz"
+        trace_exp = call(
+            "export_traces",
+            recording_id=rec_id,
+            output_path=str(traces_npz_path),
+            fmt="npz",
+            mode="raw",
+        )
+        assert trace_exp["format"] == "npz"
+        assert traces_npz_path.is_file()
 
         nwb_path = isolated_mcp_env["data_root"] / "cell_export.nwb"
         nwb_exp = call(
@@ -766,6 +778,9 @@ def test_allowed_roots_sandboxing_rejects_outside_paths_with_permission_error(
 
         with pytest.raises(PermissionError):
             call("export_results_csv", output_path=outside_out, run_ids=[run_res["run_id"]])
+
+        with pytest.raises(PermissionError):
+            call("export_traces", recording_id=rec_id, output_path=outside_out)
 
         with pytest.raises(PermissionError):
             call("export_nwb", recording_id=rec_id, output_path=outside_nwb, subject_id="M1")

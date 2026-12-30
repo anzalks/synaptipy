@@ -117,9 +117,16 @@ _SAFE_EXPORT_EXTENSIONS: Set[str] = {
     ".json",
     ".nwb",
     ".png",
+    ".jpg",
+    ".jpeg",
+    ".tif",
+    ".tiff",
     ".pdf",
     ".svg",
     ".xlsx",
+    ".mat",
+    ".npz",
+    ".zip",
     ".txt",
     ".md",
 }
@@ -1611,22 +1618,39 @@ class HeadlessWorkspace:
         if out_csv is not None:
             from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
 
-            prov_path = _write_batch_csv_and_provenance(
-                export_df,
-                out_csv,
-                validated_files,
-                pipeline,
-                channel_filter,
-                workers,
-                ram_budget,
-                parallelize_sweeps,
-                cross_file_average,
-                random_seed,
-            )
+            out_ext = out_csv.suffix.lower()
+            eff_fmt = "xlsx" if out_ext == ".xlsx" else ("json" if out_ext == ".json" else "wide")
             if raw_batch_records:
-                csv_exp = CSVExporter()
-                csv_exp.export_events(raw_batch_records, out_csv)
-                csv_exp.export_curves(raw_batch_records, out_csv)
+                CSVExporter().export_results(raw_batch_records, out_csv, layout=eff_fmt)
+            else:
+                _write_batch_csv_and_provenance(
+                    export_df,
+                    out_csv,
+                    validated_files,
+                    pipeline,
+                    channel_filter,
+                    workers,
+                    ram_budget,
+                    parallelize_sweeps,
+                    cross_file_average,
+                    random_seed,
+                )
+            prov_path = out_csv.with_name(out_csv.stem + "_provenance.json")
+            provenance = {
+                "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+                "synaptipy_version": __version__,
+                "runner": "HeadlessWorkspace.run_batch_pipeline",
+                "layout": eff_fmt,
+                "input_files": [str(p) for p in validated_files],
+                "pipeline": _json_safe_local(pipeline),
+                "channel_filter": channel_filter,
+                "max_workers": workers,
+                "max_ram_gb": ram_budget,
+                "parallelize_sweeps": bool(parallelize_sweeps),
+                "cross_file_average": bool(cross_file_average),
+                "random_seed": random_seed,
+            }
+            prov_path.write_text(json.dumps(provenance, indent=2), encoding="utf-8")
 
         preview_rows = _json_safe_local(export_df.head(max(0, int(max_preview_rows))).to_dict(orient="records"))
         return {
@@ -1877,25 +1901,82 @@ class HeadlessWorkspace:
         run_ids: Optional[Sequence[str]] = None,
         results: Optional[List[Dict[str, Any]]] = None,
         analysis_config: Optional[Dict[str, Any]] = None,
+        layout: str = "wide",
+        aggregate_by_file: bool = True,
+        group_by_key: str = "Condition",
+        metric: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Export cached analysis runs or explicit result dictionaries via CSVExporter + provenance JSON."""
+        """Export cached runs or explicit rows via unified CSVExporter (`wide`, `tidy`, `prism`, `xlsx`, `json`)."""
         from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
 
         out_path = self._validate_path(output_path, must_exist=False, for_write=True)
         with self._lock:
             rows = list(results) if results is not None else self._collect_export_rows(run_ids)
         if not rows:
-            raise ExportError("No analysis results available to export to CSV.")
+            raise ExportError("No analysis results available to export.")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        if not CSVExporter().export_analysis_results(rows, out_path, analysis_config=analysis_config):
-            raise ExportError(f"CSVExporter failed to write results to '{out_path}'.")
+        eff_layout = str(layout or "wide").strip().lower()
+        if eff_layout == "wide":
+            if out_path.suffix.lower() == ".xlsx":
+                eff_layout = "xlsx"
+            elif out_path.suffix.lower() == ".json":
+                eff_layout = "json"
+        if not CSVExporter().export_results(
+            rows,
+            out_path,
+            layout=eff_layout,
+            analysis_config=analysis_config,
+            aggregate_by_file=aggregate_by_file,
+            group_by_key=group_by_key,
+            metric=metric,
+        ):
+            raise ExportError(f"CSVExporter failed to write '{eff_layout}' results to '{out_path}'.")
         prov_path = out_path.with_name(out_path.stem + "_provenance.json")
         return {
             "exported": True,
+            "layout": eff_layout,
             "output_path": str(out_path),
-            "provenance_path": str(prov_path),
+            "provenance_path": str(prov_path) if prov_path.is_file() else None,
             "row_count": len(rows),
         }
+
+    def export_traces(
+        self,
+        recording_id: str,
+        output_path: Path | str,
+        *,
+        fmt: str = "auto",
+        mode: str = "raw",
+        trial_indices: Optional[Sequence[int]] = None,
+        channel_ids: Optional[Sequence[str]] = None,
+        split_by_sweep: bool = False,
+        include_commands: bool = True,
+    ) -> Dict[str, Any]:
+        """Export raw, preprocessed, or averaged waveform traces to CSV, TSV, MAT, or NPZ."""
+        from synaptipy.application.headless.execution import _resolve_channel_entry
+        from synaptipy.infrastructure.exporters.trace_exporter import TraceExporter
+
+        out_path = self._validate_path(output_path, must_exist=False, for_write=True)
+        with self._lock:
+            entry = self._resolve_entry(recording_id)
+            pipe = None
+            if str(mode).strip().lower() in ("preprocessed", "averaged"):
+                first_cid = next(iter(entry.recording.channels.keys()), None)
+                if channel_ids:
+                    first_cid, _ = _resolve_channel_entry(entry.recording, str(channel_ids[0]))
+                if first_cid is not None:
+                    pipe = self._active_pipeline_view(entry, str(first_cid), True)
+            return TraceExporter.export_traces(
+                entry.recording,
+                out_path,
+                fmt=fmt,
+                mode=mode,
+                pipeline=pipe,
+                trial_indices=trial_indices,
+                channel_ids=channel_ids,
+                split_by_sweep=split_by_sweep,
+                include_commands=include_commands,
+            )
 
     def export_nwb(
         self,
