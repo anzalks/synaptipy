@@ -584,8 +584,6 @@ class PlotExporter:
 
     def _export_raster_via_image_exporter(self, target_item: Any, filename: str, fmt: str, dpi: int) -> bool:
         """Render *target_item* to QImage and save PNG, quality-95 JPG, or lossless TIFF with DPI metadata."""
-        from PySide6 import QtGui
-
         exporter = pg.exporters.ImageExporter(target_item)
         self._set_exporter_white_background(exporter)
         eff_dpi = max(72, int(dpi or 300))
@@ -604,17 +602,12 @@ class PlotExporter:
         if fmt in ("jpg", "jpeg"):
             ok = bool(qimg.save(str(out_p), "JPG", 95))
         elif fmt in ("tif", "tiff"):
-            writer = QtGui.QImageWriter(str(out_p), b"tiff")
-            writer.setCompression(1)
-            ok = bool(writer.write(qimg)) and out_p.is_file() and out_p.stat().st_size > 0
-            if not ok:
-                rgb_img = qimg.convertToFormat(QtGui.QImage.Format.Format_RGB888)
-                w, h = rgb_img.width(), rgb_img.height()
-                bpl = rgb_img.bytesPerLine()
-                ptr = bytes(rgb_img.constBits())
-                packed = b"".join(ptr[r * bpl : r * bpl + w * 3] for r in range(h))
-                write_rgb_bytes_to_baseline_tiff(packed, w, h, out_p, dpi=eff_dpi)
-                ok = True
+            arr = pg.functions.ndarray_from_qimage(qimg)
+            rgb_slice = (2, 1, 0) if sys.byteorder == "little" else (1, 2, 3)
+            rgb = np.ascontiguousarray(arr[:, :, rgb_slice], dtype=np.uint8)
+            h, w = int(rgb.shape[0]), int(rgb.shape[1])
+            write_rgb_bytes_to_baseline_tiff(rgb.tobytes(), w, h, out_p, dpi=eff_dpi)
+            ok = out_p.is_file() and out_p.stat().st_size > 0
         else:
             ok = bool(qimg.save(str(out_p), fmt.upper()))
         log.info("Exported %s plot to %s (ok=%s)", fmt.upper(), filename, ok)

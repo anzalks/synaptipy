@@ -52,8 +52,48 @@ class _OffscreenSafeMenu(QtWidgets.QMenu):
         return super().addMenu(*args)
 
 
+def _install_offscreen_viewbox_safeguards() -> None:
+    """Default ``ViewBox(enableMenu=False)`` and guard ``ViewBoxMenu`` in offscreen mode."""
+    vb_mod = importlib.import_module("pyqtgraph.graphicsItems.ViewBox.ViewBox")
+    vb_cls = vb_mod.ViewBox
+    if not getattr(vb_cls.__init__, "_synaptipy_offscreen_guarded", False):
+        orig_vb_init = vb_cls.__init__
+
+        def _guarded_vb_init(self, *args, **kwargs):
+            if os.environ.get("QT_QPA_PLATFORM") == "offscreen" and len(args) < 6:
+                kwargs.setdefault("enableMenu", False)
+            return orig_vb_init(self, *args, **kwargs)
+
+        _guarded_vb_init._synaptipy_offscreen_guarded = True  # type: ignore[attr-defined]
+        vb_cls.__init__ = _guarded_vb_init
+
+    vbm_mod = importlib.import_module("pyqtgraph.graphicsItems.ViewBox.ViewBoxMenu")
+    vbm_cls = vbm_mod.ViewBoxMenu
+    if not getattr(vbm_cls.__init__, "_synaptipy_offscreen_guarded", False):
+        orig_vbm_init = vbm_cls.__init__
+        vbm_qtwidgets = vbm_mod.QtWidgets
+
+        def _guarded_vbm_init(self, *args, **kwargs):
+            if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+                return orig_vbm_init(self, *args, **kwargs)
+            saved_qwa = vbm_qtwidgets.QWidgetAction
+            saved_qm = vbm_qtwidgets.QMenu
+            vbm_qtwidgets.QWidgetAction = _OffscreenNoopWidgetAction
+            vbm_qtwidgets.QMenu = _OffscreenSafeMenu
+            try:
+                return orig_vbm_init(self, *args, **kwargs)
+            finally:
+                if saved_qwa is not _OffscreenNoopWidgetAction:
+                    vbm_qtwidgets.QWidgetAction = saved_qwa
+                if saved_qm is not _OffscreenSafeMenu:
+                    vbm_qtwidgets.QMenu = saved_qm
+
+        _guarded_vbm_init._synaptipy_offscreen_guarded = True  # type: ignore[attr-defined]
+        vbm_cls.__init__ = _guarded_vbm_init
+
+
 def install_offscreen_pyqtgraph_safeguards() -> None:
-    """Prevent Qt6 QOffscreenIntegration QWidgetAction/QMenu crashes inside PlotItem.__init__.
+    """Prevent Qt6 QOffscreenIntegration QWidgetAction/QMenu crashes inside PlotItem/ViewBox.
 
     In ``pyqtgraph`` 0.14.x, ``ViewBox.__init__`` skips ``ViewBoxMenu`` when
     ``enableMenu=False``, whereas ``PlotItem.__init__`` unconditionally creates
@@ -71,6 +111,7 @@ def install_offscreen_pyqtgraph_safeguards() -> None:
     if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
         return
 
+    _install_offscreen_viewbox_safeguards()
     plotitem_mod = importlib.import_module("pyqtgraph.graphicsItems.PlotItem.PlotItem")
     plot_cls = plotitem_mod.PlotItem
     if getattr(plot_cls.__init__, "_synaptipy_offscreen_guarded", False):

@@ -19,7 +19,7 @@ import pandas as pd
 import pyqtgraph as pg
 import pytest
 import scipy.io
-from PySide6 import QtWidgets
+from PySide6 import QtCore, QtWidgets
 
 import synaptipy.core.analysis  # noqa: F401
 from synaptipy.application.cli.main import main as cli_main
@@ -41,6 +41,7 @@ from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter
 from synaptipy.infrastructure.exporters.trace_exporter import TraceExporter
 from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter
 from synaptipy.shared.plot_exporter import PlotExporter
+from synaptipy.shared.plot_factory import SynaptipyPlotFactory
 
 
 def _make_multisweep_recording(source_path: Path, n_sweeps: int = 4, fs: float = 10000.0) -> Recording:
@@ -343,10 +344,10 @@ def _parse_tiff_dimensions_and_dpi(tiff_bytes: bytes) -> tuple[int, int, float]:
     return width, height, x_dpi
 
 
-def test_gui_and_headless_figure_exports_tiff_10k_svg_provenance_and_summary_plots(qtbot, tmp_path: Path):
-    """Verify lossless TIFF, 10k-vertex pure-vector SVG, popup provenance, and headless summary plots."""
-    # 1. 50,000-sample sweep with narrow spike peak in PyQtGraph -> pure-vector SVG <= 10,000 vertices + TIFF
-    pw = pg.PlotWidget()
+def test_gui_figure_exports_tiff_10k_svg_and_popup_provenance(qtbot, tmp_path: Path):
+    """Verify GUI lossless TIFF, 10k-vertex pure-vector SVG, and popup provenance/data export."""
+    # 1. 50,000-sample sweep with narrow spike peak -> pure-vector SVG <= 10,000 vertices + lossless TIFF
+    pw = SynaptipyPlotFactory.create_plot_widget(enable_grid=False)
     qtbot.addWidget(pw)
     pw.resize(640, 420)
     n_samples = 50000
@@ -385,15 +386,24 @@ def test_gui_and_headless_figure_exports_tiff_10k_svg_provenance_and_summary_plo
     setattr(owner_tab, "_selected_item_recording", rec)
     mgr = ExportManager(parent=owner_tab)
     assert mgr._resolve_parent_recording() is rec
-    popup_win = QtWidgets.QMainWindow()
+    popup_win, popup_pw = mgr.create_popup_plot("Popup Test", "Time (s)", "Vm (mV)", owner_tab)
     qtbot.addWidget(popup_win)
-    popup_pw = pg.PlotWidget(parent=popup_win)
     popup_pw.plot(np.array([0.0, np.nan, 1.0, 2.0]), np.array([-65.0, np.nan, -60.0, -55.0]), name="Sweep")
     pop_csv = tmp_path / "popup_data.csv"
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(QtWidgets.QFileDialog, "getSaveFileName", lambda *_a, **_kw: (str(pop_csv), "CSV Files (*.csv)"))
-        mp.setattr(QtWidgets.QMessageBox, "information", lambda *_a, **_kw: None)
+    # Materialize and restore Shiboken lazy tp_dict methods explicitly (pytest >= 9.2 safety)
+    orig_save = getattr(QtWidgets.QFileDialog, "getSaveFileName")
+    orig_info = getattr(QtWidgets.QMessageBox, "information")
+    try:
+        setattr(
+            QtWidgets.QFileDialog,
+            "getSaveFileName",
+            staticmethod(lambda *_a, **_kw: (str(pop_csv), "CSV Files (*.csv)")),
+        )
+        setattr(QtWidgets.QMessageBox, "information", staticmethod(lambda *_a, **_kw: None))
         mgr._export_popup_data(popup_pw, "popup", popup_win)
+    finally:
+        setattr(QtWidgets.QFileDialog, "getSaveFileName", orig_save)
+        setattr(QtWidgets.QMessageBox, "information", orig_info)
     pop_df = pd.read_csv(pop_csv)
     assert not pop_df.isna().all(axis=1).any()
     assert len(pop_df) == 3
@@ -407,7 +417,10 @@ def test_gui_and_headless_figure_exports_tiff_10k_svg_provenance_and_summary_plo
         or any("tiff" in dlg.format_combo.itemText(i).lower() for i in range(dlg.format_combo.count()))
     )
 
-    # 3. HeadlessWorkspace & render_analysis_figure: TIFF, editable SVG, and derived summary figures
+
+def test_headless_figure_exports_tiff_svg_and_summary_plots(tmp_path: Path):
+    """Verify Qt-free HeadlessWorkspace TIFF, editable SVG, and derived summary figures."""
+    rec = _make_multisweep_recording(tmp_path / "fig_headless.abf", n_sweeps=4)
     csv_src = tmp_path / "ws_cell.csv"
     TraceExporter.export_traces(rec, csv_src, fmt="csv", mode="raw")
     ws = HeadlessWorkspace(allowed_roots=[tmp_path])
@@ -503,33 +516,38 @@ def test_gui_plot_overlay_fidelity_live_panels_and_cross_surface_exports(qtbot, 
     tab_exc = MetadataDrivenAnalysisTab("excitability_analysis", MagicMock())
     qtbot.addWidget(tab_spk)
     qtbot.addWidget(tab_exc)
+    try:
+        for tab in (tab_spk, tab_exc):
+            tab._selected_item_recording = rec
+            tab._populate_channel_and_source_comboboxes()
+            tab._plot_selected_data()
 
-    for tab in (tab_spk, tab_exc):
-        tab._selected_item_recording = rec
-        tab._populate_channel_and_source_comboboxes()
-        tab._plot_selected_data()
+        # Run spike_detection in default 'average' mode -> individual trials overlaid, NO 'Average' curve plotted
+        tab_spk._trigger_analysis()
+        spk_curve_names = [getattr(item, "name", lambda: None)() for item in tab_spk.plot_widget.listDataItems()]
+        assert "Average" not in spk_curve_names
+        assert not any(name and "average" in str(name).lower() for name in spk_curve_names)
+        # Per-event table shows 1-based Trial column
+        hdrs = [
+            tab_spk.event_details_table.horizontalHeaderItem(i).text()
+            for i in range(tab_spk.event_details_table.columnCount())
+        ]
+        assert "Trial" in hdrs
 
-    # Run spike_detection in default 'average' mode -> individual trials overlaid, NO 'Average' curve plotted
-    tab_spk._trigger_analysis()
-    spk_curve_names = [getattr(item, "name", lambda: None)() for item in tab_spk.plot_widget.listDataItems()]
-    assert "Average" not in spk_curve_names
-    assert not any(name and "average" in str(name).lower() for name in spk_curve_names)
-    # Per-event table shows 1-based Trial column
-    hdrs = [
-        tab_spk.event_details_table.horizontalHeaderItem(i).text()
-        for i in range(tab_spk.event_details_table.columnCount())
-    ]
-    assert "Trial" in hdrs
-
-    # Run excitability_analysis -> no waveform average plotted, F-I spike markers + curve breakdown populated
-    tab_exc._on_manual_run_clicked()
-    exc_curve_names = [getattr(item, "name", lambda: None)() for item in tab_exc.plot_widget.listDataItems()]
-    assert not any(name and "average" in str(name).lower() for name in exc_curve_names)
-    assert any(isinstance(it, pg.ScatterPlotItem) for it in tab_exc.plot_widget.items)
-    assert tab_exc.event_details_table.rowCount() >= 2
-    for pop in list(getattr(tab_exc, "_popup_windows", [])):
-        if pop is not None:
-            pop.close()
+        # Run excitability_analysis -> no waveform average plotted, F-I spike markers + curve breakdown populated
+        tab_exc._on_manual_run_clicked()
+        exc_curve_names = [getattr(item, "name", lambda: None)() for item in tab_exc.plot_widget.listDataItems()]
+        assert not any(name and "average" in str(name).lower() for name in exc_curve_names)
+        assert any(isinstance(it, pg.ScatterPlotItem) for it in tab_exc.plot_widget.items)
+        assert tab_exc.event_details_table.rowCount() >= 2
+        for pop in list(getattr(tab_exc, "_popup_windows", [])):
+            if pop is not None:
+                qtbot.addWidget(pop)
+                pop.hide()
+        tab_exc._popup_windows.clear()
+    finally:
+        tab_spk.cleanup()
+        tab_exc.cleanup()
 
     # AnalysisResultFormatter formats consolidated module results cleanly without plot_payload noise
     val_s, det_s = AnalysisResultFormatter.format_result(
@@ -580,10 +598,9 @@ def test_gui_plot_overlay_fidelity_live_panels_and_cross_surface_exports(qtbot, 
     assert any("70.71" in txt for txt in stat_labels)
 
     exp_tab = ExporterTab(
-        nwb_exporter_ref=None,  # type: ignore[arg-type]
-        settings_ref=QtWidgets.QApplication.instance().property("_test_qsettings")
-        or __import__("PySide6.QtCore").QtCore.QSettings("SynaptipyTest", "UnifiedExportSuite"),
-        status_bar_ref=QtWidgets.QStatusBar(),
+        nwb_exporter_ref=MagicMock(name="nwb_exporter"),
+        settings_ref=MagicMock(spec=QtCore.QSettings),
+        status_bar_ref=MagicMock(spec=QtWidgets.QStatusBar),
     )
     qtbot.addWidget(exp_tab)
     assert exp_tab.sub_tab_widget.count() == 3

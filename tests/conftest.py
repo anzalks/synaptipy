@@ -130,6 +130,29 @@ _SESSION_FIXTURE_KEEPALIVE: list = []
 _OFFSCREEN_TEST_WIDGET_KEEPALIVE: list = []
 
 
+def _quiesce_offscreen_widget(w) -> None:
+    """Stop timers, unlink canvases, retain popups, and hide *w* without destroying PlotItems."""
+    import pyqtgraph as pg
+    from PySide6 import QtCore
+
+    from synaptipy.application.gui.widgets.plot_canvas import SynaptipyPlotCanvas
+
+    for timer in w.findChildren(QtCore.QTimer):
+        timer.stop()
+    for canvas in w.findChildren(SynaptipyPlotCanvas):
+        canvas._unlink_all_plots()
+    for pop in list(getattr(w, "_popup_windows", []) or []):
+        if pop is not None:
+            pop.hide()
+            _OFFSCREEN_TEST_WIDGET_KEEPALIVE.append(pop)
+    # Never invoke pg.PlotWidget.close(): it calls plotItem.close() and drops
+    # self.plotItem = None, destroying PlotItem/QMenu C++ wrappers (PYSIDE-3469).
+    if not isinstance(w, pg.PlotWidget) and not w.findChildren(pg.PlotWidget):
+        w.close()
+    w.hide()
+    _OFFSCREEN_TEST_WIDGET_KEEPALIVE.append(w)
+
+
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_teardown(item):
     """Retain closed qtbot widgets on macOS offscreen so DeferredDelete cannot SIGSEGV Qt6."""
@@ -138,10 +161,6 @@ def pytest_runtest_teardown(item):
     widgets = getattr(item, "qt_widgets", None)
     if not widgets:
         return
-    from PySide6 import QtCore
-
-    from synaptipy.application.gui.widgets.plot_canvas import SynaptipyPlotCanvas
-
     for w_ref, before_close_func in list(widgets):
         w = w_ref()
         if w is None:
@@ -149,13 +168,7 @@ def pytest_runtest_teardown(item):
         try:
             if before_close_func is not None:
                 before_close_func(w)
-            for timer in w.findChildren(QtCore.QTimer):
-                timer.stop()
-            for canvas in w.findChildren(SynaptipyPlotCanvas):
-                canvas._unlink_all_plots()
-            w.close()
-            w.hide()
-            _OFFSCREEN_TEST_WIDGET_KEEPALIVE.append(w)
+            _quiesce_offscreen_widget(w)
         except RuntimeError:
             pass
     widgets.clear()
