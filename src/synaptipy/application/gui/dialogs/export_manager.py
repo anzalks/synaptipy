@@ -11,7 +11,7 @@ Composition-over-Inheritance refactor).
 import csv
 import logging
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import pyqtgraph as pg
 from PySide6 import QtCore, QtWidgets
@@ -91,7 +91,7 @@ class ExportManager(QtCore.QObject):
         btn_layout.addWidget(reset_btn)
 
         save_plot_btn = QtWidgets.QPushButton("Save Plot")
-        save_plot_btn.setToolTip("Save this plot as an image file (PNG, PDF, SVG).")
+        save_plot_btn.setToolTip("Save this plot as an image or vector file (PNG, TIFF, JPG, SVG, PDF).")
         style_button(save_plot_btn)
         save_plot_btn.clicked.connect(lambda: self._save_popup_plot(plot_widget, title, popup))
         btn_layout.addWidget(save_plot_btn)
@@ -163,13 +163,29 @@ class ExportManager(QtCore.QObject):
     # Private helpers
     # ------------------------------------------------------------------
 
+    def _resolve_parent_recording(self) -> Any:
+        """Resolve the active Recording from the parent tab or SessionManager for popup provenance."""
+        parent = self.parent()
+        while parent is not None:
+            for attr in ("_selected_item_recording", "current_recording"):
+                rec = getattr(parent, attr, None)
+                if rec is not None:
+                    return rec
+            parent = parent.parent() if callable(getattr(parent, "parent", None)) else None
+        try:
+            from synaptipy.application.session_manager import SessionManager
+
+            return SessionManager().current_recording
+        except Exception:
+            return None
+
     def _save_popup_plot(
         self,
         plot_widget: pg.PlotWidget,
         title: str,
         popup: QtWidgets.QMainWindow,
     ) -> None:
-        """Save popup plot to file (invoked from popup Save Plot button)."""
+        """Save popup plot to file with full recording provenance."""
         try:
             dialog = PlotExportDialog(popup)
             if not dialog.exec():
@@ -187,21 +203,73 @@ class ExportManager(QtCore.QObject):
                 f"Images (*.{fmt})",
             )
             if filename:
-                exporter = PlotExporter(recording=None, plot_canvas_widget=plot_widget)
+                rec = self._resolve_parent_recording()
+                exporter = PlotExporter(
+                    recording=rec,
+                    plot_canvas_widget=plot_widget,
+                    config={"plot_mode": "Popup", "popup_title": title},
+                )
                 exporter.export(filename, fmt, dpi)
 
         except Exception as exc:
             log.error("[ExportManager] Popup plot save error: %s", exc)
             QtWidgets.QMessageBox.critical(popup, "Save Error", str(exc))
 
-    def _export_popup_data(  # noqa: C901
+    @staticmethod
+    def _split_finite_trace_segments(
+        x_arr: Any,
+        y_arr: Any,
+    ) -> list[tuple[Any, Any]]:
+        """Split a trace at NaN separators into clean contiguous finite segments."""
+        import numpy as np
+
+        xv = np.asarray(x_arr, dtype=float)
+        yv = np.asarray(y_arr, dtype=float)
+        n_m = min(len(xv), len(yv))
+        if n_m == 0:
+            return []
+        xv, yv = xv[:n_m], yv[:n_m]
+        fin = np.isfinite(xv) & np.isfinite(yv)
+        if np.all(fin):
+            return [(xv, yv)]
+        edges = np.flatnonzero(np.diff(np.concatenate(([False], fin, [False])).astype(int)))
+        return [(xv[s:e], yv[s:e]) for s, e in edges.reshape(-1, 2) if e > s]
+
+    @classmethod
+    def _collect_popup_export_series(cls, plot_widget: pg.PlotWidget) -> list[tuple[str, Any, Any]]:
+        """Collect full-resolution, NaN-free series from *plot_widget* items."""
+        from synaptipy.infrastructure.exporters.csv_exporter import neutralize_csv_formula_cell
+        from synaptipy.shared.plot_exporter import _extract_item_export_traces
+
+        series_rows: list[tuple[str, Any, Any]] = []
+        for item in plot_widget.getPlotItem().items:
+            if not hasattr(item, "getData"):
+                continue
+            traces = _extract_item_export_traces(item)
+            if not traces:
+                continue
+            raw_lbl = item.name() if callable(getattr(item, "name", None)) else None
+            if not raw_lbl:
+                raw_lbl = (getattr(item, "opts", {}) or {}).get("name")
+            base_lbl = str(raw_lbl).strip() if raw_lbl else f"series_{len(series_rows) + 1}"
+            sub_segs: list[tuple[Any, Any]] = []
+            for tx, ty in traces:
+                sub_segs.extend(cls._split_finite_trace_segments(tx, ty))
+            for s_idx, (sx, sy) in enumerate(sub_segs):
+                lbl = f"{base_lbl}_trial_{s_idx}" if len(sub_segs) > 1 else base_lbl
+                series_rows.append((str(neutralize_csv_formula_cell(lbl)), sx, sy))
+        return series_rows
+
+    def _export_popup_data(
         self,
         plot_widget: pg.PlotWidget,
         title: str,
         popup: QtWidgets.QMainWindow,
     ) -> None:
-        """Export popup plot data to CSV (invoked from popup Export Data button)."""
+        """Export full-resolution popup plot data to RFC 4180 CSV + provenance sidecar."""
         try:
+            from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter, _round_sig
+
             safe_title = title.lower().replace(" ", "_")
             filename, _ = QtWidgets.QFileDialog.getSaveFileName(
                 popup,
@@ -212,29 +280,32 @@ class ExportManager(QtCore.QObject):
             if not filename:
                 return
 
-            series_rows = []
-            for idx_item, item in enumerate(plot_widget.getPlotItem().items):
-                if hasattr(item, "getData"):
-                    xs, ys = item.getData()
-                    if xs is not None and ys is not None and len(xs) > 0:
-                        raw_lbl = item.name() if callable(getattr(item, "name", None)) else None
-                        if not raw_lbl:
-                            raw_lbl = (getattr(item, "opts", {}) or {}).get("name")
-                        lbl = str(raw_lbl).strip() if raw_lbl else f"series_{len(series_rows) + 1}"
-                        series_rows.append((lbl, xs, ys))
+            series_rows = self._collect_popup_export_series(plot_widget)
+            x_axis_lbl = str(plot_widget.getPlotItem().getAxis("bottom").labelText or "").lower()
+            x_sig = 10 if ("time" in x_axis_lbl or "dwell" in x_axis_lbl) else 6
 
-            with open(filename, "w", newline="", encoding="utf-8") as fh:
+            out_p = Path(filename)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            with open(out_p, "w", newline="", encoding="utf-8") as fh:
                 writer = csv.writer(fh)
                 if len(series_rows) > 1:
                     writer.writerow(["series", "x", "y"])
                     for lbl, xs, ys in series_rows:
                         for x, y in zip(xs, ys):
-                            writer.writerow([lbl, x, y])
+                            writer.writerow([lbl, _round_sig(float(x), x_sig), _round_sig(float(y), 6)])
                 else:
                     writer.writerow(["x", "y"])
                     for _lbl, xs, ys in series_rows:
                         for x, y in zip(xs, ys):
-                            writer.writerow([x, y])
+                            writer.writerow([_round_sig(float(x), x_sig), _round_sig(float(y), 6)])
+
+            rec = self._resolve_parent_recording()
+            src_name = getattr(getattr(rec, "source_file", None), "name", "") if rec is not None else ""
+            CSVExporter()._write_provenance(
+                csv_path=out_p,
+                results=[{"source_file_name": src_name, "analysis_type": title}],
+                analysis_config={"export_source": "popup_plot_data", "popup_title": title},
+            )
 
         except Exception as exc:
             log.error("[ExportManager] Popup data export error: %s", exc)

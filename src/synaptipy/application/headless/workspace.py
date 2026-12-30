@@ -1722,11 +1722,19 @@ class HeadlessWorkspace:
         output_path: Optional[Path | str] = None,
         dpi: Optional[int] = None,
         max_plot_points: int = 4000,
+        figure_type: str = "trace",
     ) -> bytes:
-        """Render a trace figure (with optional cached-run overlays) as PNG bytes without pyplot."""
+        """Render a trace or derived summary figure (`figure_type='trace'|'summary'|'auto'`) as PNG bytes."""
         from synaptipy.application.headless.execution import _resolve_channel_entry
-        from synaptipy.application.headless.plotting import render_trace_figure
+        from synaptipy.application.headless.plotting import (
+            has_summary_figure_data,
+            render_summary_figure,
+            render_trace_figure,
+        )
 
+        fig_mode = str(figure_type or "trace").strip().lower()
+        if fig_mode not in ("trace", "summary", "auto"):
+            raise ValueError(f"Unsupported figure_type '{figure_type}'; expected 'trace', 'summary', or 'auto'.")
         if run_id is not None or analysis_name is not None:
             self._ensure_plugins_loaded()
         out_file = (
@@ -1748,11 +1756,10 @@ class HeadlessWorkspace:
                 raw_metrics = run["raw_metrics"]
                 eff_analysis = eff_analysis or run["analysis_name"]
                 eff_params = run.get("params") if eff_params is None else eff_params
-                # Align conditioning state and per-trial metrics with the cached run
                 eff_apply_prep = bool(run.get("apply_preprocessing", False)) and bool(apply_preprocessing)
                 override_pipe_steps = run.get("pipeline_steps") if eff_apply_prep else []
                 per_tr = raw_metrics.get("_per_trial_raw") if isinstance(raw_metrics, dict) else None
-                if isinstance(per_tr, list) and per_tr:
+                if not show_average and fig_mode == "trace" and isinstance(per_tr, list) and per_tr:
                     matched_m = next((sw_m for sw_i, sw_m in per_tr if int(sw_i) == eff_trial), None)
                     if matched_m is not None:
                         raw_metrics = matched_m
@@ -1760,6 +1767,21 @@ class HeadlessWorkspace:
                         eff_trial, raw_metrics = int(per_tr[0][0]), per_tr[0][1]
                 elif isinstance(run.get("trial_index"), int) and run["trial_index"] >= 0 and trial_index == 0:
                     eff_trial = int(run["trial_index"])
+
+            use_summary = fig_mode == "summary" or (
+                fig_mode == "auto" and has_summary_figure_data(eff_analysis, raw_metrics)
+            )
+            if use_summary:
+                return render_summary_figure(
+                    entry.recording,
+                    resolved_cid,
+                    eff_analysis,
+                    raw_metrics,
+                    params=eff_params,
+                    output_path=out_file,
+                    dpi=dpi,
+                )
+
             active_pipe = self._active_pipeline_view(
                 entry,
                 resolved_cid,

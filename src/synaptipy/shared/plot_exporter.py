@@ -184,14 +184,75 @@ def _slice_export_sweep(
     return (t_view[:0], y_arr[:0]) if i1 <= i0 else (t_view[i0:i1], y_arr[i0:i1])
 
 
+_SVG_MAX_VERTICES_PER_TRACE = 10_000
+
+
+def _peak_decimate_to_budget(
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    max_vertices: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return exact arrays when ``<= max_vertices``, else peak-preserving min-max envelope within budget."""
+    n_pts = min(len(x_arr), len(y_arr))
+    if max_vertices <= 0 or n_pts <= max_vertices:
+        return x_arr[:n_pts], y_arr[:n_pts]
+    n_bins = max(16, max_vertices // 2)
+    edges = np.linspace(0, n_pts, n_bins + 1, dtype=int)
+    picked: List[int] = [0]
+    for b_idx in range(n_bins):
+        i0, i1 = int(edges[b_idx]), int(edges[b_idx + 1])
+        if i1 <= i0:
+            continue
+        seg = y_arr[i0:i1]
+        if np.all(np.isnan(seg)):
+            continue
+        lo = i0 + int(np.nanargmin(seg))
+        hi = i0 + int(np.nanargmax(seg))
+        first_i, second_i = (lo, hi) if lo <= hi else (hi, lo)
+        if first_i != picked[-1]:
+            picked.append(first_i)
+        if second_i != picked[-1]:
+            picked.append(second_i)
+    if picked[-1] != n_pts - 1:
+        picked.append(n_pts - 1)
+    idx_vec = np.asarray(picked, dtype=int)
+    return x_arr[idx_vec], y_arr[idx_vec]
+
+
+def _cap_nan_segmented_xy(
+    x_arr: np.ndarray,
+    y_arr: np.ndarray,
+    max_vertices: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Apply peak-preserving vertex cap to a 1-D trace (preserving any NaN segment breaks)."""
+    n_pts = min(len(x_arr), len(y_arr))
+    if n_pts <= max_vertices:
+        return x_arr[:n_pts], y_arr[:n_pts]
+    xv = np.asarray(x_arr[:n_pts], dtype=float)
+    yv = np.asarray(y_arr[:n_pts], dtype=float)
+    finite = np.isfinite(xv) & np.isfinite(yv)
+    if np.all(finite):
+        return _peak_decimate_to_budget(xv, yv, max_vertices)
+    edges = np.flatnonzero(np.diff(np.concatenate(([False], finite, [False])).astype(int)))
+    bounds = edges.reshape(-1, 2)
+    if len(bounds) == 0:
+        return xv[:0], yv[:0]
+    seg_budget = max(64, max_vertices // len(bounds))
+    capped = [_peak_decimate_to_budget(xv[s:e], yv[s:e], seg_budget) for s, e in bounds]
+    return _concat_export_nan_sweeps(capped, None)
+
+
 def _concat_export_nan_sweeps(
     sweeps: List[Tuple[np.ndarray, np.ndarray]],
     x_range: Optional[Tuple[float, float]],
+    max_vertices_per_sweep: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Concatenate visible full-resolution sweeps with single NaN separators for SVG/PNG export."""
+    """Concatenate visible sweeps with single NaN separators (optionally capped per sweep for SVG)."""
     sliced = [
         (t_s, y_s) for t_s, y_s in (_slice_export_sweep(t_sw, y_sw, x_range) for t_sw, y_sw in sweeps) if len(y_s) > 0
     ]
+    if max_vertices_per_sweep is not None and max_vertices_per_sweep > 0:
+        sliced = [_peak_decimate_to_budget(t_s, y_s, max_vertices_per_sweep) for t_s, y_s in sliced]
     if not sliced:
         return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)
     lengths = [min(len(t_s), len(y_s)) for t_s, y_s in sliced]
@@ -219,13 +280,37 @@ def _resolve_export_plot_items(target_item: Any) -> List[Any]:
     return []
 
 
-def _promote_one_plot_data_item(item: Any, x_range: Optional[Tuple[float, float]]) -> Optional[Callable[[], None]]:
-    """Temporarily replace screen LoD/downsampling on *item* with full-resolution data, returning a restorer."""
+def _restore_promoted_item_opts(
+    item: Any,
+    orig_auto: bool,
+    orig_ds: int,
+    orig_method: str,
+    orig_clip: bool,
+    orig_xy: Optional[Tuple[Any, Any, Any]],
+) -> None:
+    """Restore original downsampling, clip-to-view, and raw vertex arrays on *item*."""
+    if orig_xy is not None:
+        item.setData(x=orig_xy[0], y=orig_xy[1], connect=orig_xy[2])
+    if hasattr(item, "setDownsampling"):
+        if orig_auto:
+            item.setDownsampling(auto=True, method=orig_method)
+        else:
+            item.setDownsampling(ds=orig_ds, auto=False, method=orig_method)
+    if hasattr(item, "setClipToView"):
+        item.setClipToView(orig_clip)
+
+
+def _promote_one_plot_data_item(
+    item: Any,
+    x_range: Optional[Tuple[float, float]],
+    max_vertices_per_trace: Optional[int] = None,
+) -> Optional[Callable[[], None]]:
+    """Temporarily replace screen LoD/downsampling on *item* with export-grade data, returning a restorer."""
     raw_sweeps = getattr(item, "_synaptipy_raw_sweeps", None)
     if isinstance(raw_sweeps, list) and raw_sweeps:
         orig_x, orig_y = item.xData, item.yData
         orig_connect = (getattr(item, "opts", {}) or {}).get("connect", "finite")
-        full_x, full_y = _concat_export_nan_sweeps(raw_sweeps, x_range)
+        full_x, full_y = _concat_export_nan_sweeps(raw_sweeps, x_range, max_vertices_per_trace)
         item.setData(x=full_x, y=full_y, connect="finite")
         return lambda: item.setData(x=orig_x, y=orig_y, connect=orig_connect)
 
@@ -234,27 +319,33 @@ def _promote_one_plot_data_item(item: Any, x_range: Optional[Tuple[float, float]
     orig_ds = int(opts.get("downsample", 1) or 1)
     orig_method = str(opts.get("downsampleMethod", "peak") or "peak")
     orig_clip = bool(opts.get("clipToView", False))
-    if not (orig_auto or orig_ds > 1 or orig_clip):
+    x_cur, y_cur = getattr(item, "xData", None), getattr(item, "yData", None)
+    needs_svg_cap = bool(
+        max_vertices_per_trace
+        and x_cur is not None
+        and y_cur is not None
+        and min(len(x_cur), len(y_cur)) > max_vertices_per_trace
+    )
+    if not (orig_auto or orig_ds > 1 or orig_clip or needs_svg_cap):
         return None
     if hasattr(item, "setClipToView"):
         item.setClipToView(False)
     if hasattr(item, "setDownsampling"):
         item.setDownsampling(ds=1, auto=False, method=orig_method)
-
-    def _restore_opts() -> None:
-        if hasattr(item, "setDownsampling"):
-            if orig_auto:
-                item.setDownsampling(auto=True, method=orig_method)
-            else:
-                item.setDownsampling(ds=orig_ds, auto=False, method=orig_method)
-        if hasattr(item, "setClipToView"):
-            item.setClipToView(orig_clip)
-
-    return _restore_opts
+    orig_xy: Optional[Tuple[Any, Any, Any]] = None
+    if needs_svg_cap:
+        orig_conn = opts.get("connect", "finite")
+        orig_xy = (x_cur, y_cur, orig_conn)
+        cx, cy = _cap_nan_segmented_xy(x_cur, y_cur, int(max_vertices_per_trace))
+        item.setData(x=cx, y=cy, connect=orig_conn)
+    return lambda: _restore_promoted_item_opts(item, orig_auto, orig_ds, orig_method, orig_clip, orig_xy)
 
 
-def _temporarily_promote_full_res_items(target_item: Any) -> List[Callable[[], None]]:
-    """Disable screen decimation across all visible PlotDataItems under *target_item* for export capture."""
+def _temporarily_promote_full_res_items(
+    target_item: Any,
+    max_vertices_per_trace: Optional[int] = None,
+) -> List[Callable[[], None]]:
+    """Disable screen decimation across visible PlotDataItems (with optional SVG vertex budget)."""
     restorers: List[Callable[[], None]] = []
     for plot_item in _resolve_export_plot_items(target_item):
         try:
@@ -270,12 +361,77 @@ def _temporarily_promote_full_res_items(target_item: Any) -> List[Callable[[], N
             if hasattr(d_item, "isVisible") and not d_item.isVisible():
                 continue
             try:
-                restore_fn = _promote_one_plot_data_item(d_item, x_rng)
+                restore_fn = _promote_one_plot_data_item(d_item, x_rng, max_vertices_per_trace)
                 if restore_fn is not None:
                     restorers.append(restore_fn)
             except (AttributeError, RuntimeError, TypeError, ValueError):
                 pass
     return restorers
+
+
+def write_rgb_bytes_to_baseline_tiff(
+    rgb_bytes: bytes,
+    width: int,
+    height: int,
+    output_path: Path,
+    dpi: int = 300,
+) -> None:
+    """Write lossless 24-bit RGB Baseline TIFF 6.0 with embedded DPI tags (zero external dependencies)."""
+    import struct
+
+    n_tags = 11
+    ifd_offset = 8
+    after_ifd = ifd_offset + 2 + n_tags * 12 + 4
+    bps_offset = after_ifd
+    xres_offset = bps_offset + 6
+    yres_offset = xres_offset + 8
+    pixel_offset = yres_offset + 8
+    byte_count = len(rgb_bytes)
+    dpi_num = max(72, int(dpi))
+
+    entries = [
+        struct.pack("<HHII", 256, 4, 1, int(width)),
+        struct.pack("<HHII", 257, 4, 1, int(height)),
+        struct.pack("<HHII", 258, 3, 3, bps_offset),
+        struct.pack("<HHII", 259, 3, 1, 1),
+        struct.pack("<HHII", 262, 3, 1, 2),
+        struct.pack("<HHII", 273, 4, 1, pixel_offset),
+        struct.pack("<HHII", 277, 3, 1, 3),
+        struct.pack("<HHII", 278, 4, 1, int(height)),
+        struct.pack("<HHII", 279, 4, 1, byte_count),
+        struct.pack("<HHII", 282, 5, 1, xres_offset),
+        struct.pack("<HHII", 283, 5, 1, yres_offset),
+    ]
+    # Replace ResolutionUnit inline or add tag 296 (Inch=2) -> 12 tags total
+    n_tags = 12
+    after_ifd = ifd_offset + 2 + n_tags * 12 + 4
+    bps_offset = after_ifd
+    xres_offset = bps_offset + 6
+    yres_offset = xres_offset + 8
+    pixel_offset = yres_offset + 8
+    entries = [
+        struct.pack("<HHII", 256, 4, 1, int(width)),
+        struct.pack("<HHII", 257, 4, 1, int(height)),
+        struct.pack("<HHII", 258, 3, 3, bps_offset),
+        struct.pack("<HHII", 259, 3, 1, 1),
+        struct.pack("<HHII", 262, 3, 1, 2),
+        struct.pack("<HHII", 273, 4, 1, pixel_offset),
+        struct.pack("<HHII", 277, 3, 1, 3),
+        struct.pack("<HHII", 278, 4, 1, int(height)),
+        struct.pack("<HHII", 279, 4, 1, byte_count),
+        struct.pack("<HHII", 282, 5, 1, xres_offset),
+        struct.pack("<HHII", 283, 5, 1, yres_offset),
+        struct.pack("<HHII", 296, 3, 1, 2),
+    ]
+    header = struct.pack("<2sHI", b"II", 42, ifd_offset)
+    ifd = struct.pack("<H", n_tags) + b"".join(entries) + struct.pack("<I", 0)
+    aux = struct.pack("<HHH", 8, 8, 8) + struct.pack("<II", dpi_num, 1) + struct.pack("<II", dpi_num, 1)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "wb") as fh:
+        fh.write(header)
+        fh.write(ifd)
+        fh.write(aux)
+        fh.write(rgb_bytes)
 
 
 def _extract_item_export_traces(item: Any) -> List[Tuple[np.ndarray, np.ndarray]]:
@@ -403,7 +559,8 @@ class PlotExporter:
         except Exception:
             pass  # non-fatal - proceed with whatever background exists
 
-        restorers = _temporarily_promote_full_res_items(target_item)
+        svg_cap = _SVG_MAX_VERTICES_PER_TRACE if fmt == "svg" else None
+        restorers = _temporarily_promote_full_res_items(target_item, max_vertices_per_trace=svg_cap)
         try:
             if fmt == "svg":
                 exporter = pg.exporters.SVGExporter(target_item)
@@ -411,19 +568,7 @@ class PlotExporter:
                 exporter.export(filename)
                 log.info(f"Exported SVG plot to {filename}")
                 return True
-            else:
-                exporter = pg.exporters.ImageExporter(target_item)
-                self._set_exporter_white_background(exporter)
-
-                # Scale for DPI (Screen DPI is usually ~96)
-                scale_factor = max(0.5, float(dpi or 300) / 96.0)
-                raw_w = float(target_item.width()) if hasattr(target_item, "width") else 0.0
-                base_w = raw_w if raw_w > 0 else 800.0
-                exporter.parameters()["width"] = max(64, int(base_w * scale_factor))
-
-                exporter.export(filename)
-                log.info(f"Exported raster plot to {filename}")
-                return True
+            return self._export_raster_via_image_exporter(target_item, filename, fmt, dpi)
         finally:
             for restore_cb in reversed(restorers):
                 try:
@@ -436,6 +581,44 @@ class PlotExporter:
                     self.widget.setBackground(original_bg)
             except Exception:
                 pass
+
+    def _export_raster_via_image_exporter(self, target_item: Any, filename: str, fmt: str, dpi: int) -> bool:
+        """Render *target_item* to QImage and save PNG, quality-95 JPG, or lossless TIFF with DPI metadata."""
+        from PySide6 import QtGui
+
+        exporter = pg.exporters.ImageExporter(target_item)
+        self._set_exporter_white_background(exporter)
+        eff_dpi = max(72, int(dpi or 300))
+        scale_factor = max(0.5, float(eff_dpi) / 96.0)
+        raw_w = float(target_item.width()) if hasattr(target_item, "width") else 0.0
+        base_w = raw_w if raw_w > 0 else 800.0
+        exporter.parameters()["width"] = max(64, int(base_w * scale_factor))
+
+        qimg = exporter.export(toBytes=True)
+        dpm = int(round(eff_dpi * 39.3700787))
+        qimg.setDotsPerMeterX(dpm)
+        qimg.setDotsPerMeterY(dpm)
+
+        out_p = Path(filename)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if fmt in ("jpg", "jpeg"):
+            ok = bool(qimg.save(str(out_p), "JPG", 95))
+        elif fmt in ("tif", "tiff"):
+            writer = QtGui.QImageWriter(str(out_p), b"tiff")
+            writer.setCompression(1)
+            ok = bool(writer.write(qimg)) and out_p.is_file() and out_p.stat().st_size > 0
+            if not ok:
+                rgb_img = qimg.convertToFormat(QtGui.QImage.Format.Format_RGB888)
+                w, h = rgb_img.width(), rgb_img.height()
+                bpl = rgb_img.bytesPerLine()
+                ptr = bytes(rgb_img.constBits())
+                packed = b"".join(ptr[r * bpl : r * bpl + w * 3] for r in range(h))
+                write_rgb_bytes_to_baseline_tiff(packed, w, h, out_p, dpi=eff_dpi)
+                ok = True
+        else:
+            ok = bool(qimg.save(str(out_p), fmt.upper()))
+        log.info("Exported %s plot to %s (ok=%s)", fmt.upper(), filename, ok)
+        return ok
 
     def _save_via_matplotlib(self, filename: str, fmt: str, dpi: int) -> bool:  # noqa: C901
         """

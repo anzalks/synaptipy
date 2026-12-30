@@ -1000,7 +1000,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 break
 
         self._detected_event_coords = None
-        self._refresh_event_markers(manual_curation=True)
+        self._refresh_event_markers()
 
     def _on_plot_ctrl_clicked(self, ev):
         """Add event marker on Ctrl+click."""
@@ -1059,16 +1059,17 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self._current_event_indices.append(idx)
             self._current_event_indices.sort()
             self._detected_event_coords = None
-            self._refresh_event_markers(manual_curation=True)
+            self._refresh_event_markers()
 
     def _resolve_event_marker_xy(
         self,
         time_arr: np.ndarray,
         data_arr: np.ndarray,
+        from_auto_viz: bool,
     ) -> Tuple[np.ndarray, np.ndarray, int]:
-        """Resolve ``(x, y, count)`` for event markers, preferring per-trial peak coordinates when present."""
+        """Resolve ``(x, y, count)`` for event markers, preferring per-trial peak coordinates on auto-viz."""
         det_coords = getattr(self, "_detected_event_coords", None)
-        if det_coords is not None:
+        if from_auto_viz and det_coords is not None:
             tx, ty = det_coords
             fin = np.isfinite(tx) & np.isfinite(ty)
             return tx[fin], ty[fin], int(np.count_nonzero(fin))
@@ -1079,13 +1080,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             return np.empty(0, dtype=float), np.empty(0, dtype=float), 0
         return time_arr[indices], data_arr[indices], len(indices)
 
-    def _refresh_event_markers(self, manual_curation: bool = False):
-        """Redraw markers and count label; update curated summary table only on manual single-trial edits."""
+    def _refresh_event_markers(self, from_auto_viz: bool = False):
+        """Redraw markers and count label; update curated summary table on manual/direct curation."""
         if not self._current_plot_data:
             return
+        if not from_auto_viz:
+            self._detected_event_coords = None
         data_arr = np.asarray(self._current_plot_data["data"], dtype=float)
         time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
-        times, volts, count = self._resolve_event_marker_xy(time_arr, data_arr)
+        times, volts, count = self._resolve_event_marker_xy(time_arr, data_arr, from_auto_viz)
 
         if self._event_markers_item is not None:
             if count > 0:
@@ -1106,7 +1109,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                     self._event_count_text_item.setPos(float(np.nanmax(time_arr)), y_top)
             self._event_count_text_item.setVisible(count > 0)
 
-        if manual_curation:
+        if not from_auto_viz:
             self._update_curated_event_table()
 
     def _get_specific_result_data(self) -> Optional[Dict[str, Any]]:
@@ -3451,7 +3454,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 self.plot_widget.addItem(self._event_count_text_item)
 
             self._current_event_indices = list(idx_arr)
-            self._refresh_event_markers(manual_curation=False)
+            self._refresh_event_markers(from_auto_viz=True)
         else:
             self._current_event_indices = []
             if self._event_markers_item:

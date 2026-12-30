@@ -819,6 +819,41 @@ def _crop_visible_window(
     return data[mask], time[mask], (x0, x1)
 
 
+def _write_agg_canvas_to_tiff(fig: Any, out: Path, export_dpi: int) -> None:
+    """Write a lossless 24-bit RGB Baseline TIFF 6.0 directly from a FigureCanvasAgg buffer (Qt/PIL-free)."""
+    import struct
+
+    fig.canvas.draw()
+    rgba = np.asarray(fig.canvas.buffer_rgba(), dtype=np.uint8)
+    height, width = int(rgba.shape[0]), int(rgba.shape[1])
+    rgb_bytes = np.ascontiguousarray(rgba[:, :, :3]).tobytes()
+    n_tags = 12
+    ifd_offset = 8
+    bps_offset = ifd_offset + 2 + n_tags * 12 + 4
+    xres_offset = bps_offset + 6
+    yres_offset = xres_offset + 8
+    pixel_offset = yres_offset + 8
+    dpi_num = max(72, int(export_dpi))
+    entries = [
+        struct.pack("<HHII", 256, 4, 1, width),
+        struct.pack("<HHII", 257, 4, 1, height),
+        struct.pack("<HHII", 258, 3, 3, bps_offset),
+        struct.pack("<HHII", 259, 3, 1, 1),
+        struct.pack("<HHII", 262, 3, 1, 2),
+        struct.pack("<HHII", 273, 4, 1, pixel_offset),
+        struct.pack("<HHII", 277, 3, 1, 3),
+        struct.pack("<HHII", 278, 4, 1, height),
+        struct.pack("<HHII", 279, 4, 1, len(rgb_bytes)),
+        struct.pack("<HHII", 282, 5, 1, xres_offset),
+        struct.pack("<HHII", 283, 5, 1, yres_offset),
+        struct.pack("<HHII", 296, 3, 1, 2),
+    ]
+    header = struct.pack("<2sHI", b"II", 42, ifd_offset)
+    ifd = struct.pack("<H", n_tags) + b"".join(entries) + struct.pack("<I", 0)
+    aux = struct.pack("<HHH", 8, 8, 8) + struct.pack("<II", dpi_num, 1) + struct.pack("<II", dpi_num, 1)
+    out.write_bytes(header + ifd + aux + rgb_bytes)
+
+
 def _save_figure_and_provenance(
     fig: Any,
     png_bytes: bytes,
@@ -827,12 +862,26 @@ def _save_figure_and_provenance(
     recording: Recording,
     context: Dict[str, Any],
 ) -> None:
-    """Persist figure to disk (.png/.svg/.pdf) and write companion .provenance.json sidecar."""
+    """Persist figure to disk (.png/.svg/.pdf/.tiff/.jpg) and write companion .provenance.json sidecar."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     ext = out.suffix.lower().lstrip(".") or "png"
     if ext == "png":
         out.write_bytes(png_bytes)
+    elif ext in ("tif", "tiff"):
+        _write_agg_canvas_to_tiff(fig, out, export_dpi)
+    elif ext in ("jpg", "jpeg"):
+        try:
+            fig.savefig(
+                out,
+                format="jpeg",
+                dpi=export_dpi,
+                facecolor="white",
+                transparent=False,
+                pil_kwargs={"quality": 95},
+            )
+        except Exception:
+            fig.savefig(out, format=ext, dpi=export_dpi, facecolor="white", transparent=False)
     else:
         fig.savefig(out, format=ext, dpi=export_dpi, facecolor="white", transparent=False)
 
@@ -876,6 +925,7 @@ def render_trace_figure(
 
     matplotlib.rcParams["pdf.fonttype"] = 42
     matplotlib.rcParams["ps.fonttype"] = 42
+    matplotlib.rcParams["svg.fonttype"] = "none"
 
     resolved_cid, channel = _resolve_channel_entry(recording, channel_id)
     sampling_rate = float(channel.sampling_rate or recording.sampling_rate or 1.0)
@@ -956,6 +1006,224 @@ def render_trace_figure(
                 "start_s": start_s,
                 "end_s": end_s,
                 "overlay_count": len(overlays),
+            },
+        )
+
+    fig.clear()
+    return png_bytes
+
+
+_SUMMARY_XY_SPECS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
+    ("iv_currents", "iv_voltages", "I-V Relationship", "Current (pA)", "Voltage (mV)", "scatter_ols"),
+    ("current_steps", "frequencies", "F-I Excitability Curve", "Current (pA)", "Firing Rate (Hz)", "fi_fit"),
+    ("command_voltages_mv", "g_norm", "Boltzmann Activation", "Command Voltage (mV)", "G / G_max", "boltzmann_act"),
+    (
+        "prepulse_voltages_mv",
+        "inactivation_norm",
+        "Steady-State Inactivation",
+        "Prepulse Voltage (mV)",
+        "I / I_max",
+        "boltzmann_inact",
+    ),
+    ("voltage", "dvdt", "Phase-Plane Portrait", "Membrane Potential (mV)", "dV/dt (V/s)", "phase_loop"),
+    ("mean_current_pa", "variance_pa2", "Non-Stationary Noise (NSFA)", "Mean Current (pA)", "Variance (pA^2)", "nsfa"),
+    ("concentrations", "responses_norm", "Dose-Response Curve", "Concentration", "Normalized Response", "hill"),
+    ("concentrations", "responses", "Dose-Response Curve", "Concentration", "Response", "hill"),
+    ("pulse_numbers", "amplitudes_norm", "Short-Term Plasticity Profile", "Pulse Number", "R_n / R_1", "line_markers"),
+    ("isi_numbers", "isi_ms", "Inter-Spike Interval Profile", "Interval Index", "ISI (ms)", "line_markers"),
+    ("sweep_indices", "rmp_per_sweep", "Baseline Stability Across Sweeps", "Sweep Index", "RMP (mV)", "line_markers"),
+    ("diary_times_s", "diary_amplitudes", "Pharmacology Diary", "Time (s)", "Amplitude", "line_markers"),
+    ("_aligned_ap_time_ms", "_aligned_ap_mean_mv", "Peak-Aligned AP Ensemble", "Time (ms)", "Voltage (mV)", "ap_band"),
+)
+
+
+def _lookup_summary_array(raw_metrics: Optional[Dict[str, Any]], key: str) -> Optional[np.ndarray]:
+    """Fetch a 1-D float array *key* (preserving NaNs for phase-plane separators) when >= 2 finite samples exist."""
+    val = _metric_lookup(raw_metrics, key)
+    if not isinstance(val, (list, tuple, np.ndarray)):
+        return None
+    try:
+        arr = np.asarray(val, dtype=float).ravel()
+    except (TypeError, ValueError):
+        return None
+    min_req = 1 if "dwell" in key else 2
+    return arr if int(np.count_nonzero(np.isfinite(arr))) >= min_req else None
+
+
+def _resolve_summary_figure_spec(raw_metrics: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Resolve the best matching derived 2-D curve or dwell-histogram spec from *raw_metrics*."""
+    if not isinstance(raw_metrics, dict):
+        return None
+    for x_k, y_k, title, x_lbl, y_lbl, style in _SUMMARY_XY_SPECS:
+        xa = _lookup_summary_array(raw_metrics, x_k)
+        ya = _lookup_summary_array(raw_metrics, y_k)
+        if xa is not None and ya is not None and len(xa) == len(ya):
+            return {"x": xa, "y": ya, "title": title, "xlabel": x_lbl, "ylabel": y_lbl, "style": style}
+    for dw_k in ("dwell_times_ms", "open_dwell_times_ms", "closed_dwell_times_ms"):
+        da = _lookup_summary_array(raw_metrics, dw_k)
+        if da is not None and int(np.count_nonzero(np.isfinite(da) & (da > 0))) >= 2:
+            return {
+                "x": da[np.isfinite(da) & (da > 0)],
+                "y": None,
+                "title": "Single-Channel Dwell-Time Distribution",
+                "xlabel": "Log10 Dwell Time (ms)",
+                "ylabel": "Count (sqrt-scaled Sigworth-Sine)",
+                "style": "dwell_hist",
+            }
+    return None
+
+
+def has_summary_figure_data(analysis_name: Optional[str], raw_metrics: Optional[Dict[str, Any]]) -> bool:
+    """Return True when *raw_metrics* contains plot-ready derived relationship or dwell-histogram arrays."""
+    _ = analysis_name
+    return _resolve_summary_figure_spec(raw_metrics) is not None
+
+
+def _draw_linear_or_fi_summary_fit(ax: Any, style: str, grid: np.ndarray, raw_m: Dict[str, Any]) -> None:
+    """Draw linear I-V or rheobase-anchored F-I gain regression lines onto *ax*."""
+    if style == "scatter_ols":
+        sl = _metric_lookup(raw_m, "rin_aggregate_mohm")
+        ic = _metric_lookup(raw_m, "iv_intercept")
+        if sl is not None and ic is not None and math.isfinite(float(sl)) and math.isfinite(float(ic)):
+            ax.plot(grid, float(ic) + (float(sl) * 1e-3) * grid, color="#d62728", lw=1.6, label="Linear Fit")
+        return
+    sl = _metric_lookup(raw_m, "fi_slope")
+    ic = _metric_lookup(raw_m, "fi_intercept")
+    rh = _metric_lookup(raw_m, "rheobase_pa")
+    if sl is not None and ic is not None and math.isfinite(float(sl)) and math.isfinite(float(ic)):
+        g_sub = grid[grid >= float(rh)] if (rh is not None and math.isfinite(float(rh))) else grid
+        if g_sub.size >= 2:
+            ax.plot(g_sub, float(ic) + float(sl) * g_sub, color="#d62728", lw=1.6, label="F-I Gain Fit")
+
+
+def _draw_summary_fit_curve(ax: Any, style: str, xa: np.ndarray, ya: np.ndarray, raw_m: Dict[str, Any]) -> None:
+    """Overlay analytical or regression fit curves (I-V, F-I, Boltzmann, NSFA) onto *ax*."""
+    fin = np.isfinite(xa) & np.isfinite(ya)
+    xf = xa[fin]
+    if xf.size < 2:
+        return
+    grid = np.linspace(float(np.min(xf)), float(np.max(xf)), 200)
+    if style in ("scatter_ols", "fi_fit"):
+        _draw_linear_or_fi_summary_fit(ax, style, grid, raw_m)
+    elif style in ("boltzmann_act", "boltzmann_inact"):
+        vh = _metric_lookup(raw_m, "v_half_mv")
+        sk = _metric_lookup(raw_m, "slope_k_mv")
+        if vh is not None and sk is not None and math.isfinite(float(vh)) and abs(float(sk)) > 1e-6:
+            sign = -1.0 if style == "boltzmann_act" else 1.0
+            fit_y = 1.0 / (1.0 + np.exp(sign * (grid - float(vh)) / abs(float(sk))))
+            ax.plot(grid, fit_y, color="#d62728", lw=1.7, label="Boltzmann Fit")
+    elif style == "nsfa":
+        u_i = _metric_lookup(raw_m, "unitary_current_pa")
+        n_ch = _metric_lookup(raw_m, "channel_count_n")
+        bg_v = _metric_lookup(raw_m, "background_variance_pa2") or 0.0
+        if u_i is not None and n_ch is not None and math.isfinite(float(u_i)) and float(n_ch) > 0:
+            fit_y = float(u_i) * grid - (grid * grid) / float(n_ch) + float(bg_v)
+            ax.plot(grid, fit_y, color="#d62728", lw=1.7, label="NSFA Parabola")
+
+
+def _draw_summary_primary_series(ax: Any, spec: Dict[str, Any], raw_metrics: Dict[str, Any]) -> None:
+    """Plot the primary derived data series or histogram onto *ax*."""
+    style = spec["style"]
+    xa = spec["x"]
+    ya = spec["y"]
+    if style == "dwell_hist":
+        log_d = np.log10(np.maximum(xa, 1e-9))
+        n_bins = max(8, min(30, int(np.sqrt(len(log_d)) * 2)))
+        counts, edges = np.histogram(log_d, bins=n_bins)
+        centers = 0.5 * (edges[:-1] + edges[1:])
+        widths = np.diff(edges) * 0.88
+        ax.bar(centers, np.sqrt(counts.astype(float)), width=widths, color="#1f77b4", alpha=0.75, edgecolor="#111827")
+        return
+    if style == "phase_loop":
+        ax.plot(xa, ya, color="#1f77b4", lw=1.2, alpha=0.85, label="dV/dt vs V")
+        th_v = _metric_lookup(raw_metrics, "_plot_threshold_v") or _metric_lookup(raw_metrics, "threshold_v")
+        if th_v is not None and math.isfinite(float(th_v)):
+            ax.axvline(float(th_v), color="#d62728", ls="--", lw=1.1, label="Threshold")
+        return
+    if style == "ap_band":
+        ax.plot(xa, ya, color="#111827", lw=1.6, label="Mean AP")
+        sd_a = _lookup_summary_array(raw_metrics, "_aligned_ap_sd_mv")
+        if sd_a is not None and len(sd_a) == len(ya):
+            ax.fill_between(xa, ya - sd_a, ya + sd_a, color="#1f77b4", alpha=0.25, label="Mean +/- SD")
+        return
+    fin = np.isfinite(xa) & np.isfinite(ya)
+    if style == "line_markers":
+        ax.plot(xa[fin], ya[fin], color="#1f77b4", marker="o", ms=5.0, lw=1.4)
+    else:
+        ax.scatter(xa[fin], ya[fin], color="#1f77b4", edgecolor="#111827", s=34, zorder=6, label="Measured")
+        _draw_summary_fit_curve(ax, style, xa, ya, raw_metrics)
+
+
+def render_summary_figure(
+    recording: Recording,
+    channel_id: str,
+    analysis_name: Optional[str],
+    raw_metrics: Optional[Dict[str, Any]],
+    *,
+    params: Optional[Dict[str, Any]] = None,
+    output_path: Optional[Path] = None,
+    dpi: Optional[int] = None,
+) -> bytes:
+    """Render a derived 2-D relationship or dwell-histogram figure (I-V, F-I, Boltzmann, phase-plane, NSFA, dwell)."""
+    import matplotlib
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    matplotlib.rcParams["pdf.fonttype"] = 42
+    matplotlib.rcParams["ps.fonttype"] = 42
+    matplotlib.rcParams["svg.fonttype"] = "none"
+
+    spec = _resolve_summary_figure_spec(raw_metrics)
+    if spec is None:
+        raise PlottingError(
+            f"Analysis '{analysis_name or 'unknown'}' has no derived summary curve data; "
+            "run a multi-sweep/phase-plane/dwell analysis first or pass figure_type='trace'."
+        )
+
+    resolved_cid, channel = _resolve_channel_entry(recording, channel_id)
+    default_dpi = 150 if output_path is not None else 100
+    export_dpi = max(72, min(int(dpi) if dpi is not None else default_dpi, 600))
+    fig_size = (6.8, 4.4) if output_path is not None else (6.2, 4.0)
+
+    fig = Figure(figsize=fig_size, dpi=export_dpi, facecolor="white")
+    FigureCanvasAgg(fig)
+    ax = fig.add_subplot(111)
+    ax.set_facecolor("white")
+
+    _draw_summary_primary_series(ax, spec, raw_metrics or {})
+    if spec["style"] == "hill" and np.all(spec["x"][np.isfinite(spec["x"])] > 0):
+        ax.set_xscale("log")
+
+    ax.set_xlabel(spec["xlabel"])
+    ax.set_ylabel(spec["ylabel"])
+    src_name = recording.source_file.name if getattr(recording, "source_file", None) else "Recording"
+    chan_label = channel.name or f"Channel {resolved_cid}"
+    ax.set_title(f"{src_name} | {chan_label} | {spec['title']}", fontsize=10)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.grid(True, alpha=0.25)
+    handles, labels = ax.get_legend_handles_labels()
+    if handles and labels:
+        ax.legend(frameon=False, fontsize=8)
+    fig.subplots_adjust(left=0.13, right=0.97, top=0.90, bottom=0.15)
+
+    png_buffer = io.BytesIO()
+    fig.savefig(png_buffer, format="png", dpi=export_dpi, facecolor="white", transparent=False)
+    png_bytes = png_buffer.getvalue()
+
+    if output_path is not None:
+        _save_figure_and_provenance(
+            fig,
+            png_bytes,
+            Path(output_path),
+            export_dpi,
+            recording,
+            {
+                "channel_id": resolved_cid,
+                "figure_type": "summary",
+                "summary_style": spec["style"],
+                "analysis_name": analysis_name,
+                "params": params or {},
             },
         )
 

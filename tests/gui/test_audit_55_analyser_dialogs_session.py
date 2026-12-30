@@ -25,8 +25,8 @@ from synaptipy.application.gui.analyser_tab import AnalyserTab
 from synaptipy.application.gui.analysis_tabs.base import BaseAnalysisTab
 from synaptipy.application.gui.analysis_tabs.metadata_driven import MetadataDrivenAnalysisTab
 from synaptipy.application.gui.batch_dialog import AddStepDialog, BatchAnalysisDialog
+from synaptipy.application.gui.dialogs.plot_export_dialog import PlotExportDialog
 from synaptipy.application.gui.nwb_dialog import NwbMetadataDialog
-from synaptipy.application.gui.plot_save_dialog import PlotSaveDialog
 from synaptipy.application.gui.preferences_dialog import PreferencesDialog
 from synaptipy.application.services.data_loader_service import DataLoaderService
 from synaptipy.application.session_manager import SessionManager
@@ -1000,16 +1000,21 @@ def test_a8_nwb_dialog_none_source_file_and_validation_on_accept(qtbot):
     assert meta["subject_id"] == "mouse-01"
 
 
-def test_a18_plot_save_dialog_updates_extension_label(qtbot):
-    """A18-plotsave: Switching format combo updates extension_label between .png and .pdf."""
-    dlg = PlotSaveDialog(default_filename="trace_export")
+def test_a18_plot_export_dialog_formats_and_presets(qtbot):
+    """A18-plotexport: PlotExportDialog supports PNG, TIFF, JPG, SVG, PDF and updates presets cleanly."""
+    dlg = PlotExportDialog()
     qtbot.addWidget(dlg)
 
-    assert dlg.extension_label.text() == ".png"
-    dlg.format_combo.setCurrentText("PDF")
-    assert dlg.extension_label.text() == ".pdf"
-    assert dlg.preview_label.text().endswith(".pdf")
+    formats = [dlg.format_combo.itemText(i) for i in range(dlg.format_combo.count())]
+    assert formats == ["PNG", "TIFF", "JPG", "SVG", "PDF"]
 
-    dlg.format_combo.setCurrentText("PNG")
-    assert dlg.extension_label.text() == ".png"
-    assert dlg.preview_label.text().endswith(".png")
+    dlg.format_combo.setCurrentText("TIFF")
+    assert dlg.get_settings()["format"] == "tiff"
+    assert "Lossless" in dlg.info_label.text()
+
+    dlg.preset_combo.setCurrentText("Journal Quality (300 DPI, PDF)")
+    assert dlg.get_settings() == {"format": "pdf", "dpi": 300}
+    assert not dlg.format_combo.isEnabled()
+
+    dlg.preset_combo.setCurrentText("Custom")
+    assert dlg.format_combo.isEnabled()
