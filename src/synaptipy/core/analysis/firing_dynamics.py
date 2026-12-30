@@ -33,7 +33,7 @@ References
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.stats import linregress
@@ -64,26 +64,112 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 
+def _extract_single_fi_sweep_metrics(
+    data: np.ndarray,
+    time: np.ndarray,
+    threshold: float,
+    refractory_ms: float,
+    step_duration_s: Optional[float] = None,
+) -> Tuple[int, float, float, float, float]:
+    """Extract ``(count, step_freq_hz, inst_isi_freq_hz, adaptation_ratio, broadening_index)`` for one sweep."""
+    dt = float(time[1] - time[0]) if len(time) > 1 else 1e-4
+    sampling_rate = 1.0 / dt if dt > 0 else 10000.0
+    refractory_samples = int((refractory_ms / 1000.0) * sampling_rate)
+    result = detect_spikes_threshold(data, time, threshold, refractory_samples)
+    count = len(result.spike_indices) if result.spike_indices is not None else 0
+
+    sweep_dur = (
+        float(step_duration_s)
+        if (step_duration_s is not None and float(step_duration_s) > 0.0)
+        else (float(time[-1] - time[0]) if len(time) > 1 else 0.0)
+    )
+    step_freq = (count / sweep_dur) if sweep_dur > 0.0 else 0.0
+    inst_freq = (
+        float(result.mean_frequency)
+        if (count >= 2 and result.mean_frequency is not None and np.isfinite(result.mean_frequency))
+        else 0.0
+    )
+
+    adapt_ratio = float("nan")
+    if count >= 3 and result.spike_times is not None:
+        isis = np.diff(result.spike_times)
+        if isis[0] > 1e-6:
+            adapt_ratio = float(np.clip(isis[-1] / isis[0], 0.0, 1000.0))
+
+    broadening_idx = float("nan")
+    if count >= 2 and result.spike_indices is not None and len(result.spike_indices) >= 2:
+        try:
+            if calculate_spike_features is _ORIG_CALCULATE_SPIKE_FEATURES:
+                broadening_idx = calculate_spike_broadening_ratio(data, time, result.spike_indices)
+            else:
+                features = calculate_spike_features(data, time, result.spike_indices)
+                widths = [_feature_half_width(f) for f in features]
+                valid_widths = [w for w in widths if w is not None and not np.isnan(w) and w > 0]
+                if len(valid_widths) >= 2:
+                    broadening_idx = float(valid_widths[-1] / valid_widths[0])
+        except (ValueError, TypeError, IndexError):
+            pass
+    return count, step_freq, inst_freq, adapt_ratio, broadening_idx
+
+
+def _group_fi_replicate_steps(
+    current_steps: List[float],
+    spike_counts: List[int],
+    frequencies: List[float],
+    inst_frequencies: List[float],
+    adaptation_ratios: List[float],
+    broadening_indices: List[float],
+) -> Tuple[List[float], List[Any], List[float], List[float], List[float], List[float]]:
+    """Group and average replicate F-I sweeps sharing an equivalent current step."""
+    from synaptipy.core.analysis.protocol_averaging import cluster_step_indices
+
+    clusters, _ = cluster_step_indices(current_steps, clamp_mode="current_clamp")
+    if all(len(grp) == 1 for grp in clusters):
+        return (
+            [float(c) for c in current_steps],
+            list(spike_counts),
+            list(frequencies),
+            list(inst_frequencies),
+            list(adaptation_ratios),
+            list(broadening_indices),
+        )
+
+    g_curr: List[float] = []
+    g_cnt: List[Any] = []
+    g_freq: List[float] = []
+    g_inst: List[float] = []
+    g_adapt: List[float] = []
+    g_broad: List[float] = []
+    for grp in clusters:
+        c_vals = [float(current_steps[i]) for i in grp if np.isfinite(float(current_steps[i]))]
+        cnt_vals = [spike_counts[i] for i in grp]
+        mean_cnt = float(np.mean(cnt_vals))
+        g_curr.append(float(np.mean(c_vals)) if c_vals else float("nan"))
+        g_cnt.append(int(round(mean_cnt)) if abs(mean_cnt - round(mean_cnt)) < 1e-9 else mean_cnt)
+        g_freq.append(float(np.mean([frequencies[i] for i in grp])))
+        g_inst.append(float(np.mean([inst_frequencies[i] for i in grp])))
+        ad_v = [adaptation_ratios[i] for i in grp if np.isfinite(adaptation_ratios[i])]
+        br_v = [broadening_indices[i] for i in grp if np.isfinite(broadening_indices[i])]
+        g_adapt.append(float(np.mean(ad_v)) if ad_v else float("nan"))
+        g_broad.append(float(np.mean(br_v)) if br_v else float("nan"))
+    return g_curr, g_cnt, g_freq, g_inst, g_adapt, g_broad
+
+
 def calculate_fi_curve(  # noqa: C901
     sweeps: List[np.ndarray],
     time_vectors: List[np.ndarray],
     current_steps: Optional[List[float]] = None,
     threshold: float = -20.0,
     refractory_ms: float = 2.0,
+    step_duration_s: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
-    Calculate F-I Curve properties from a set of sweeps.
+    Calculate F-I Curve properties from a set of sweeps using uniform stimulus-step rate.
 
-    Args:
-        sweeps: List of voltage traces (1D arrays).
-        time_vectors: List of corresponding time vectors.
-        current_steps: List of current amplitudes for each sweep. If None, inferred.
-        threshold: Spike detection threshold (mV).
-        refractory_ms: Refractory period (ms).
-
-    Returns:
-        Dictionary with rheobase_pa, fi_slope, max_freq, spike_counts, frequencies,
-        adaptation_ratios, current_steps.
+    Primary ``frequencies`` and ``fi_slope`` use uniform stimulus-epoch rate
+    ``count / step_duration_s`` across all steps (0, 1, >=2, and depolarization
+    block), while ``instantaneous_isi_frequencies`` reports ``(count - 1)/(t_last - t_first)``
+    separately without mixing estimators.
     """
     num_sweeps = len(sweeps)
     if num_sweeps == 0:
@@ -100,69 +186,36 @@ def calculate_fi_curve(  # noqa: C901
         time_vectors = time_vectors[:min_len]
         current_steps = current_steps[:min_len]
 
-    spike_counts = []
-    frequencies = []
-    window_frequencies = []
-    adaptation_ratios = []
-    broadening_indices = []  # Width_last / Width_first within each sweep
+    raw_counts: List[int] = []
+    raw_step_freqs: List[float] = []
+    raw_inst_freqs: List[float] = []
+    raw_adapt: List[float] = []
+    raw_broad: List[float] = []
 
-    for i, (data, time) in enumerate(zip(sweeps, time_vectors)):
-        dt = time[1] - time[0] if len(time) > 1 else 1e-4
-        sampling_rate = 1.0 / dt
-        refractory_samples = int((refractory_ms / 1000.0) * sampling_rate)
-        result = detect_spikes_threshold(data, time, threshold, refractory_samples)
-        count = len(result.spike_indices) if result.spike_indices is not None else 0
-        sweep_dur = float(time[-1] - time[0]) if len(time) > 1 else 0.0
-        win_freq = (count / sweep_dur) if sweep_dur > 0 else 0.0
-        freq = result.mean_frequency if result.mean_frequency is not None else 0.0
-        # Guard F-I curves against single-spike censorship and early depolarization block:
-        # if 1 spike occurred, or spikes ceased within the first 25% of the window followed
-        # by >50% terminal silence (Na+ inactivation block), report sustained window rate.
-        if count == 1 and sweep_dur > 0:
-            freq = win_freq
-        elif (
-            count >= 2
-            and sweep_dur > 0
-            and result.spike_times is not None
-            and (result.spike_times[-1] - result.spike_times[0]) < 0.25 * sweep_dur
-            and (float(time[-1]) - float(result.spike_times[-1])) > 0.5 * sweep_dur
-        ):
-            freq = win_freq
-        spike_counts.append(count)
-        frequencies.append(freq)
-        window_frequencies.append(win_freq)
-        if count >= 3 and result.spike_times is not None:
-            isis = np.diff(result.spike_times)
-            # Guard against tiny or zero first ISI (< 1 µs is artifact)
-            if isis[0] > 1e-6:
-                ratio = float(isis[-1] / isis[0])
-                # Clip to reasonable range to prevent huge ratios from artifacts
-                adaptation_ratios.append(float(np.clip(ratio, 0, 1000)))
-            else:
-                adaptation_ratios.append(np.nan)
-        else:
-            adaptation_ratios.append(np.nan)
+    for data, time in zip(sweeps, time_vectors):
+        cnt, step_f, inst_f, ad_r, br_i = _extract_single_fi_sweep_metrics(
+            data, time, threshold, refractory_ms, step_duration_s=step_duration_s
+        )
+        raw_counts.append(cnt)
+        raw_step_freqs.append(step_f)
+        raw_inst_freqs.append(inst_f)
+        raw_adapt.append(ad_r)
+        raw_broad.append(br_i)
 
-        # Spike Broadening Index: half-width of last spike / half-width of first spike
-        broadening_idx = np.nan
-        if count >= 2 and result.spike_indices is not None and len(result.spike_indices) >= 2:
-            try:
-                if calculate_spike_features is _ORIG_CALCULATE_SPIKE_FEATURES:
-                    broadening_idx = calculate_spike_broadening_ratio(data, time, result.spike_indices)
-                else:
-                    features = calculate_spike_features(data, time, result.spike_indices)
-                    widths = [_feature_half_width(f) for f in features]
-                    valid_widths = [w for w in widths if w is not None and not np.isnan(w) and w > 0]
-                    if len(valid_widths) >= 2:
-                        broadening_idx = float(valid_widths[-1] / valid_widths[0])
-            except (ValueError, TypeError, IndexError):
-                pass
-        broadening_indices.append(broadening_idx)
+    (
+        grouped_currents,
+        spike_counts,
+        frequencies,
+        inst_frequencies,
+        adaptation_ratios,
+        broadening_indices,
+    ) = _group_fi_replicate_steps(list(current_steps), raw_counts, raw_step_freqs, raw_inst_freqs, raw_adapt, raw_broad)
+    window_frequencies = list(frequencies)
 
-    sorted_indices = np.argsort(current_steps)
-    sorted_currents = np.array(current_steps)[sorted_indices]
-    sorted_counts = np.array(spike_counts)[sorted_indices]
-    sorted_freqs = np.array(frequencies)[sorted_indices]
+    sorted_indices = np.argsort(grouped_currents)
+    sorted_currents = np.array(grouped_currents, dtype=float)[sorted_indices]
+    sorted_counts = np.array(spike_counts, dtype=float)[sorted_indices]
+    sorted_freqs = np.array(frequencies, dtype=float)[sorted_indices]
 
     rheobase_pa = None
     rheobase_idx = -1
@@ -182,12 +235,10 @@ def calculate_fi_curve(  # noqa: C901
         valid_slice = slice(rheobase_idx, None)
         x = sorted_currents[valid_slice]
         y = sorted_freqs[valid_slice]
-        # Truncate at the maximum firing frequency to exclude the depolarisation
-        # block region where frequency drops back toward 0 Hz.
         peak_idx = int(np.argmax(y)) + 1
         x = x[:peak_idx]
         y = y[:peak_idx]
-        if len(x) >= 2:
+        if len(x) >= 2 and np.ptp(x) > 1e-9:
             try:
                 slope, _intercept, r_value, p_value, std_err = linregress(x, y)
                 fi_slope = float(slope)
@@ -206,12 +257,14 @@ def calculate_fi_curve(  # noqa: C901
         "fi_p_value": fi_p_value,
         "fi_slope_se": fi_slope_se,
         "max_freq": float(np.max(frequencies)) if frequencies else 0.0,
+        "max_instantaneous_freq_hz": float(np.max(inst_frequencies)) if inst_frequencies else 0.0,
         "spike_counts": spike_counts,
         "frequencies": frequencies,
         "window_frequencies": window_frequencies,
+        "instantaneous_isi_frequencies": inst_frequencies,
         "adaptation_ratios": adaptation_ratios,
         "broadening_indices": broadening_indices,
-        "current_steps": current_steps,
+        "current_steps": grouped_currents,
     }
 
 
@@ -394,7 +447,11 @@ def run_excitability_analysis_wrapper(  # noqa: C901
                 "fi_p_value": results.get("fi_p_value"),
                 "fi_slope_se": results.get("fi_slope_se"),
                 "max_freq_hz": results["max_freq"],
+                "max_instantaneous_freq_hz": results.get("max_instantaneous_freq_hz", 0.0),
+                "spike_counts": results["spike_counts"],
                 "frequencies": results["frequencies"],
+                "window_frequencies": results.get("window_frequencies", results["frequencies"]),
+                "instantaneous_isi_frequencies": results.get("instantaneous_isi_frequencies", []),
                 "adaptation_ratios": results["adaptation_ratios"],
                 "broadening_indices": results.get("broadening_indices", []),
                 "current_steps": results["current_steps"],
@@ -511,17 +568,7 @@ def calculate_bursts_logic(
             intra_burst_freqs.append((len(b) - 1) / dur)
     burst_mean_frequency_hz = float(np.mean(intra_burst_freqs)) if intra_burst_freqs else None
 
-    inter_burst_voltage_mv = None
-    if data is not None and time is not None and num_bursts > 1:
-        inter_burst_v_list = []
-        for i in range(num_bursts - 1):
-            end_burst1 = bursts[i][-1]
-            start_burst2 = bursts[i + 1][0]
-            mask = (time > end_burst1) & (time < start_burst2)
-            if np.any(mask):
-                inter_burst_v_list.append(np.mean(data[mask]))
-        if inter_burst_v_list:
-            inter_burst_voltage_mv = float(np.mean(inter_burst_v_list))
+    inter_burst_voltage_mv = _compute_quiescent_inter_burst_voltage(data, time, bursts)
 
     return BurstResult(
         value=num_bursts,
@@ -536,6 +583,38 @@ def calculate_bursts_logic(
         bursts=bursts,
         parameters=parameters or {},
     )
+
+
+def _compute_quiescent_inter_burst_voltage(
+    data: Optional[np.ndarray],
+    time: Optional[np.ndarray],
+    bursts: List[List[float]],
+) -> Optional[float]:
+    """Compute sample-count-weighted resting inter-burst potential excluding post-burst spike/AHP tails."""
+    if data is None or time is None or len(bursts) <= 1 or len(data) != len(time):
+        return None
+    weighted_sum = 0.0
+    total_samples = 0
+    for i in range(len(bursts) - 1):
+        end_burst1 = float(bursts[i][-1])
+        start_burst2 = float(bursts[i + 1][0])
+        gap_s = start_burst2 - end_burst1
+        if gap_s <= 0.0:
+            continue
+        post_ahp_guard = min(0.015, 0.25 * gap_s)
+        pre_onset_guard = min(0.005, 0.15 * gap_s)
+        q_start = end_burst1 + post_ahp_guard
+        q_end = start_burst2 - pre_onset_guard
+        mask = (time >= q_start) & (time <= q_end)
+        if not np.any(mask):
+            mask = (time > end_burst1) & (time < start_burst2)
+        if np.any(mask):
+            seg = data[mask]
+            fin = seg[np.isfinite(seg)]
+            if fin.size > 0:
+                weighted_sum += float(np.sum(fin))
+                total_samples += int(fin.size)
+    return float(weighted_sum / total_samples) if total_samples > 0 else None
 
 
 def analyze_spikes_and_bursts(
@@ -679,6 +758,14 @@ def run_burst_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate
 
     burst_starts = [float(b[0]) for b in (result.bursts or []) if len(b) >= 2]
     burst_ends = [float(b[-1]) for b in (result.bursts or []) if len(b) >= 2]
+    burst_spike_voltages: List[List[float]] = []
+    if len(time) > 0 and len(data) == len(time):
+        for b in result.bursts or []:
+            bs_arr = np.asarray(b, dtype=float)
+            si = np.clip(np.searchsorted(time, bs_arr, side="left"), 0, len(time) - 1)
+            prev = np.clip(si - 1, 0, len(time) - 1)
+            si = np.where(np.abs(time[prev] - bs_arr) < np.abs(time[si] - bs_arr), prev, si)
+            burst_spike_voltages.append([float(v) for v in data[si]])
     return {
         "module_used": "firing_dynamics",
         "metrics": {
@@ -687,6 +774,7 @@ def run_burst_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate
             "burst_duration_avg": result.burst_duration_avg,
             "burst_freq_hz": result.burst_freq_hz,
             "bursts": result.bursts,
+            "_burst_spike_voltages": burst_spike_voltages,
             "_burst_starts_s": burst_starts,
             "_burst_ends_s": burst_ends,
             "_result_obj": result,
@@ -880,6 +968,7 @@ def run_train_dynamics_wrapper(  # noqa: C901
     start_idx = 0
 
     full_time = time
+    full_data = data
     if analysis_end_s > analysis_start_s:
         mask = (time >= analysis_start_s) & (time <= analysis_end_s)
         start_idx = int(np.searchsorted(time, analysis_start_s)) if mask.any() else 0
@@ -964,13 +1053,13 @@ def run_train_dynamics_wrapper(  # noqa: C901
         abs_spk = spike_indices + start_idx
         metrics["spike_indices"] = abs_spk
         if full_time is not None and len(full_time) > 1 and len(abs_spk) > 0:
+            valid_abs = [int(si) for si in abs_spk if 0 <= int(si) < len(full_time)]
+            metrics["spike_times"] = [float(full_time[si]) for si in valid_abs]
+            if full_data is not None and len(full_data) == len(full_time):
+                metrics["_plot_spike_voltages"] = [float(full_data[si]) for si in valid_abs]
             ft0, ft1 = float(full_time[0]), float(full_time[-1])
-            metrics["_train_overlay_starts_s"] = [
-                max(ft0, float(full_time[int(si)]) - 0.002) for si in abs_spk if 0 <= int(si) < len(full_time)
-            ]
-            metrics["_train_overlay_ends_s"] = [
-                min(ft1, float(full_time[int(si)]) + 0.004) for si in abs_spk if 0 <= int(si) < len(full_time)
-            ]
+            metrics["_train_overlay_starts_s"] = [max(ft0, float(full_time[si]) - 0.002) for si in valid_abs]
+            metrics["_train_overlay_ends_s"] = [min(ft1, float(full_time[si]) + 0.004) for si in valid_abs]
 
     return {"module_used": "firing_dynamics", "metrics": metrics}
 

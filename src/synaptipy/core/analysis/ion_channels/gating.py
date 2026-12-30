@@ -12,6 +12,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Sequence, Tuple
 
 import numpy as np
+from scipy.optimize import curve_fit
 
 from synaptipy.core.analysis.ion_channels.conditioning import (
     apply_clamp_corrections,
@@ -23,16 +24,20 @@ from synaptipy.core.analysis.ion_channels.conditioning import (
     extract_window_currents,
     normalize_sweep_lists,
     resolve_command_waveforms,
+    resolve_effective_ljp_mv,
     resolve_step_command_voltages,
     sample_sweeps_at_times,
 )
 from synaptipy.core.analysis.ion_channels.models import (
+    boltzmann_inactivation,
     compute_window_current_metrics,
+    double_boltzmann_inactivation,
     fit_boltzmann_activation,
     fit_boltzmann_ghk_current,
     fit_boltzmann_inactivation,
     fit_step_gating_kinetics,
 )
+from synaptipy.core.analysis.protocol_averaging import group_replicate_step_sweeps
 
 
 def _format_gv_badge(fit_res: Dict[str, Any], g_unit: str, e_rev_mv: float) -> str:
@@ -130,7 +135,14 @@ def _prepare_activation_sweeps(
         return sweeps_pa, times, sec_trials, dac_trials, 0
 
     n_sub = max(1, int(kwargs.get("pn_sub_sweeps", 4)))
-    cleaned, pn_warn = apply_pn_subpulse_sweeps(sweeps_pa, n_sub, float(kwargs.get("pn_scale", 4.0)))
+    base_win = (float(kwargs.get("baseline_start_s", 0.0)), float(kwargs.get("baseline_end_s", 0.02)))
+    cleaned, pn_warn = apply_pn_subpulse_sweeps(
+        sweeps_pa,
+        n_sub,
+        float(kwargs.get("pn_scale", 4.0)),
+        times=times,
+        baseline_window_s=base_win,
+    )
     if pn_warn:
         warnings.append(pn_warn)
         return sweeps_pa, times, sec_trials, dac_trials, 0
@@ -265,6 +277,10 @@ def analyze_step_activation(
         start_v_mv=float(kwargs.get("start_v_mv", -80.0)),
         step_v_mv=float(kwargs.get("step_v_mv", 10.0)),
     )
+    sweeps_pa, times, v_cmd_list, _ = group_replicate_step_sweeps(sweeps_pa, times, v_cmd, clamp_mode="voltage_clamp")
+    v_cmd = np.asarray(v_cmd_list, dtype=np.float64)
+    if len(sweeps_pa) < 4:
+        return {"error": f"Step Activation requires >= 4 distinct voltage steps after grouping (got {len(sweeps_pa)})."}
 
     i_raw_pa, peak_times_s, step_segments = extract_window_currents(
         sweeps_pa, times, base_win, resp_win, artifact_blanking_ms=blank_ms, measure_mode=meas_mode
@@ -284,11 +300,12 @@ def analyze_step_activation(
         if leak_out["warning"]:
             warnings.append(leak_out["warning"])
 
-    ljp_eff = float(kwargs.get("ljp_mv", kwargs.get("_session_ljp_mv", 0.0)) or 0.0)
+    ljp_eff = resolve_effective_ljp_mv(kwargs)
+    ljp_applied = float(ljp_eff if v_src != "recorded_channel" else 0.0)
     corr = apply_clamp_corrections(
         v_cmd,
         i_work_pa,
-        ljp_mv=ljp_eff if v_src != "recorded_channel" else 0.0,
+        ljp_mv=ljp_applied,
         apply_rs_correction=bool(kwargs.get("apply_rs_correction", False)),
         rs_mohm=float(kwargs.get("rs_mohm", 0.0)),
         rs_comp_pct=float(kwargs.get("rs_comp_pct", 0.0)),
@@ -341,6 +358,7 @@ def analyze_step_activation(
         "peak_current": float(i_scaled[pk_curr_idx]) if len(i_scaled) else float("nan"),
         "v_at_peak_current_mv": float(v_true[pk_curr_idx]) if len(v_true) else float("nan"),
         "r_leak_gohm": r_leak_gohm,
+        "ljp_applied_mv": ljp_applied,
         "max_rs_error_mv": corr["max_rs_error_mv"],
         "v_cmd_source_used": v_src,
         "fit_model_used": fit_model,
@@ -381,6 +399,82 @@ def analyze_step_activation(
     return metrics
 
 
+def _normalize_inactivation_availability(
+    v_pre: np.ndarray,
+    mag: np.ndarray,
+    fit_model: str,
+    allow_pedestal: bool,
+    fit_v_min: float,
+    fit_v_max: float,
+) -> Tuple[np.ndarray, float, Dict[str, Any]]:
+    """Normalize test-pulse current against fitted Boltzmann upper asymptote (fallback: hyperpolarized plateau)."""
+    fin_mask = np.isfinite(v_pre) & np.isfinite(mag)
+    order = np.argsort(v_pre[fin_mask])
+    m_sorted = mag[fin_mask][order]
+    n_plat = max(1, min(3, len(m_sorted) // 4))
+    plateau_ref = float(np.mean(m_sorted[:n_plat]))
+    raw_max = float(np.nanmax(mag))
+    denom_ref = plateau_ref if (np.isfinite(plateau_ref) and plateau_ref > 0.5 * raw_max) else raw_max
+
+    h_seed = np.clip(mag / max(denom_ref, 1e-12), -0.1, 1.35)
+    is_dbl = fit_model == "double_boltzmann"
+    fit_seed = fit_boltzmann_inactivation(
+        v_pre, h_seed, allow_pedestal=allow_pedestal, double=is_dbl, fit_v_min=fit_v_min, fit_v_max=fit_v_max
+    )
+    if not fit_seed.get("fit_valid"):
+        return np.clip(mag / max(denom_ref, 1e-12), -0.1, 1.25), denom_ref, fit_seed
+
+    # Refine upper asymptote I_max jointly so single-sweep noise spikes on the peak step do not bias h_inf(V) downward
+    in_range = fin_mask & (v_pre >= fit_v_min) & (v_pre <= fit_v_max)
+    vf, mf = v_pre[in_range], mag[in_range]
+    try:
+        if not is_dbl:
+            c_0 = float(fit_seed["c_pedestal"])
+            vh_0, k_0 = float(fit_seed["v_half_mv"]), float(fit_seed["slope_k_mv"])
+            c_hi = 0.95 if allow_pedestal else 1e-9
+            popt, _ = curve_fit(
+                lambda vv, a_top, vh, kk, cc: a_top * boltzmann_inactivation(vv, vh, kk, cc),
+                vf,
+                mf,
+                p0=[denom_ref, vh_0, k_0, c_0],
+                bounds=(
+                    [0.5 * denom_ref, float(np.min(vf)) - 40.0, 0.2, 0.0],
+                    [2.0 * raw_max + 1e-6, float(np.max(vf)) + 40.0, 60.0, c_hi],
+                ),
+                maxfev=8000,
+            )
+            asymp_mag = float(popt[0])
+        else:
+            popt_d, _ = curve_fit(
+                lambda vv, a_top: a_top
+                * double_boltzmann_inactivation(
+                    vv,
+                    float(fit_seed["fraction_1"]),
+                    float(fit_seed["v_half_1_mv"]),
+                    float(fit_seed["slope_k_1_mv"]),
+                    float(fit_seed["v_half_2_mv"]),
+                    float(fit_seed["slope_k_2_mv"]),
+                    float(fit_seed["c_pedestal"]),
+                ),
+                vf,
+                mf,
+                p0=[denom_ref],
+                bounds=([0.5 * denom_ref], [2.0 * raw_max + 1e-6]),
+                maxfev=4000,
+            )
+            asymp_mag = float(popt_d[0])
+        if np.isfinite(asymp_mag) and asymp_mag > 1e-12:
+            h_final = np.clip(mag / asymp_mag, -0.1, 1.35)
+            fit_final = fit_boltzmann_inactivation(
+                v_pre, h_final, allow_pedestal=allow_pedestal, double=is_dbl, fit_v_min=fit_v_min, fit_v_max=fit_v_max
+            )
+            if fit_final.get("fit_valid"):
+                return h_final, asymp_mag, fit_final
+    except Exception:
+        pass
+    return h_seed, denom_ref, fit_seed
+
+
 def analyze_steady_state_inactivation(
     data_list: Any,
     time_list: Any,
@@ -416,16 +510,23 @@ def analyze_steady_state_inactivation(
         start_v_mv=float(kwargs.get("prepulse_start_v_mv", -120.0)),
         step_v_mv=float(kwargs.get("prepulse_step_v_mv", 10.0)),
     )
+    sweeps_pa, times, v_pre_list, _ = group_replicate_step_sweeps(
+        sweeps_pa, times, v_pre_cmd, clamp_mode="voltage_clamp"
+    )
+    v_pre_cmd = np.asarray(v_pre_list, dtype=np.float64)
+    if len(sweeps_pa) < 4:
+        return {"error": f"Steady-State Inactivation requires >= 4 distinct prepulse steps (got {len(sweeps_pa)})."}
 
     i_test_pa, peak_times_s, _ = extract_window_currents(
         sweeps_pa, times, base_win, test_win, artifact_blanking_ms=blank_ms, measure_mode=meas_mode
     )
 
-    ljp_eff = float(kwargs.get("ljp_mv", kwargs.get("_session_ljp_mv", 0.0)) or 0.0)
+    ljp_eff = resolve_effective_ljp_mv(kwargs)
+    ljp_applied = float(ljp_eff if v_src != "recorded_channel" else 0.0)
     corr = apply_clamp_corrections(
         v_pre_cmd,
         i_test_pa,
-        ljp_mv=ljp_eff if v_src != "recorded_channel" else 0.0,
+        ljp_mv=ljp_applied,
         apply_rs_correction=False,
         rs_mohm=float(kwargs.get("rs_mohm", 0.0)),
         rs_comp_pct=float(kwargs.get("rs_comp_pct", 0.0)),
@@ -436,7 +537,7 @@ def analyze_steady_state_inactivation(
     v_pre = corr["v_true_mv"]
     i_scaled = corr["i_scaled"]
 
-    # Normalize test-pulse current against maximum available response magnitude (I / I_max)
+    # Normalize test-pulse current against Boltzmann upper asymptote (fallback: hyperpolarized plateau mean)
     is_inward = "inward" in meas_mode.lower() or (
         "abs" in meas_mode.lower() and abs(float(np.nanmin(i_scaled))) >= abs(float(np.nanmax(i_scaled)))
     )
@@ -444,17 +545,17 @@ def analyze_steady_state_inactivation(
     max_mag = float(np.nanmax(mag)) if np.any(np.isfinite(mag)) else float("nan")
     if not np.isfinite(max_mag) or max_mag <= 1e-12:
         return {"error": "Test-pulse current amplitude is zero or non-finite across all sweeps."}
-    h_norm = np.clip(mag / max_mag, -0.1, 1.25)
 
     fit_model = str(kwargs.get("fit_model", "single_boltzmann")).strip().lower()
-    fit_res = fit_boltzmann_inactivation(
+    h_norm, asymp_mag, fit_res = _normalize_inactivation_availability(
         v_pre,
-        h_norm,
-        allow_pedestal=bool(kwargs.get("allow_pedestal", True)),
-        double=(fit_model == "double_boltzmann"),
-        fit_v_min=float(kwargs.get("fit_v_min_mv", -140.0)),
-        fit_v_max=float(kwargs.get("fit_v_max_mv", 20.0)),
+        mag,
+        fit_model,
+        bool(kwargs.get("allow_pedestal", True)),
+        float(kwargs.get("fit_v_min_mv", -140.0)),
+        float(kwargs.get("fit_v_max_mv", 20.0)),
     )
+    max_mag = asymp_mag
     if not fit_res.get("fit_valid") and fit_res.get("error"):
         warnings.append(str(fit_res["error"]))
     elif fit_res.get("fit_quality_warning"):
@@ -501,6 +602,7 @@ def analyze_steady_state_inactivation(
         "fit_at_bounds": bool(fit_res.get("fit_at_bounds", False)),
         "i_test_max": float(-max_mag if is_inward else max_mag),
         "i_unit": corr["i_unit"],
+        "ljp_applied_mv": ljp_applied,
         "window_peak_v_mv": win_peak_v,
         "window_peak_prob": win_peak_p,
         "window_area_mv": win_area,
@@ -641,11 +743,12 @@ def analyze_voltage_ramp(
         if leak_out["warning"]:
             warnings.append(leak_out["warning"])
 
-    ljp_eff = float(kwargs.get("ljp_mv", kwargs.get("_session_ljp_mv", 0.0)) or 0.0)
+    ljp_eff = resolve_effective_ljp_mv(kwargs)
+    ljp_applied = float(ljp_eff if v_src != "recorded_channel" else 0.0)
     corr = apply_clamp_corrections(
         v_sorted,
         i_sorted,
-        ljp_mv=ljp_eff if v_src != "recorded_channel" else 0.0,
+        ljp_mv=ljp_applied,
         apply_rs_correction=bool(kwargs.get("apply_rs_correction", False)),
         rs_mohm=float(kwargs.get("rs_mohm", 0.0)),
         rs_comp_pct=float(kwargs.get("rs_comp_pct", 0.0)),
@@ -696,6 +799,7 @@ def analyze_voltage_ramp(
         "min_ramp_current": float(np.nanmin(i_scaled)),
         "max_ramp_current": float(np.nanmax(i_scaled)),
         "r_leak_gohm": r_leak_gohm,
+        "ljp_applied_mv": ljp_applied,
         "v_cmd_source_used": v_src,
         "ramp_voltage_mv": v_true.tolist(),
         "ramp_current": i_scaled.tolist(),

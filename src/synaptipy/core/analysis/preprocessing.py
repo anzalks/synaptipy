@@ -10,7 +10,7 @@ so GUI preprocessing pipelines execute identically in headless batch runs.
 
 import csv
 from pathlib import Path
-from typing import Any, Dict, Optional, Sequence, Set
+from typing import Any, Dict, List, Optional, Sequence, Set
 
 import numpy as np
 
@@ -205,11 +205,55 @@ def run_detrend_processor(data: np.ndarray, time: np.ndarray, sampling_rate: flo
     return signal_processor.subtract_baseline_linear(data)
 
 
+def _validate_uniform_reference_trials(
+    valid_refs: List[np.ndarray],
+    reference_command_trials: Optional[Sequence[np.ndarray]] = None,
+    command_units: Optional[str] = None,
+) -> None:
+    """Refuse ``reference_mean`` across multi-step blocker protocols."""
+    if len(valid_refs) < 2:
+        return
+    from synaptipy.core.analysis.protocol_averaging import (
+        are_command_steps_uniform,
+        extract_sweep_command_levels,
+    )
+
+    if reference_command_trials:
+        levels = extract_sweep_command_levels(reference_command_trials, units=command_units)
+        uniform, span, tol = are_command_steps_uniform(levels)
+        if not uniform:
+            raise ValueError(
+                f"Cannot apply 'reference_mean' subtraction across a stepped protocol "
+                f"(command step span {span:.2f} > tolerance {tol:.2f}); use 'sweep_by_sweep' subtraction."
+            )
+
+    # Signal-domain guard for un-annotated stepped VC/CC leak families:
+    # if initial holding baselines match closely while mid-sweep step plateaus diverge
+    # by > 15x baseline noise across sweeps, the reference recording is stepped.
+    min_len = min(len(tr) for tr in valid_refs)
+    if min_len >= 40:
+        n_hold = max(4, min_len // 10)
+        mat = np.vstack([tr[:min_len] for tr in valid_refs])
+        hold_medians = np.median(mat[:, :n_hold], axis=1)
+        hold_noise = max(float(np.median(np.std(mat[:, :n_hold], axis=1))), 1e-6)
+        step_deltas = np.median(mat[:, min_len // 3 : (2 * min_len) // 3], axis=1) - hold_medians
+        if float(np.ptp(step_deltas)) > max(15.0 * hold_noise, 20.0) and float(np.ptp(hold_medians)) < 0.25 * float(
+            np.ptp(step_deltas)
+        ):
+            raise ValueError(
+                "Cannot apply 'reference_mean' subtraction across a stepped reference family "
+                "(mid-sweep response plateaus vary systematically across sweeps); use 'sweep_by_sweep' subtraction."
+            )
+
+
 def subtract_reference_trace(
     data: np.ndarray,
     reference_trials: Sequence[np.ndarray],
     trial_index: int = 0,
     mode: str = "sweep_by_sweep",
+    *,
+    reference_command_trials: Optional[Sequence[np.ndarray]] = None,
+    command_units: Optional[str] = None,
 ) -> np.ndarray:
     """Subtract a paired reference/blocker recording from *data* (`Control - Reference`)."""
     arr = np.asarray(data, dtype=np.float64)
@@ -222,6 +266,11 @@ def subtract_reference_trace(
 
     norm_mode = str(mode or "sweep_by_sweep").strip().lower()
     if norm_mode in ("reference_mean", "mean", "subtract_reference_mean"):
+        _validate_uniform_reference_trials(
+            valid_refs,
+            reference_command_trials=reference_command_trials,
+            command_units=command_units,
+        )
         min_len = min(len(tr) for tr in valid_refs)
         ref_wave = np.mean(np.vstack([tr[:min_len] for tr in valid_refs]), axis=0)
     else:
@@ -391,4 +440,13 @@ def run_reference_subtraction_processor(
         return data
     mode = str(kwargs.get("method", kwargs.get("mode", "sweep_by_sweep")))
     trial_idx = int(kwargs.get("_trial_index", 0) or 0)
-    return subtract_reference_trace(data, ref_trials, trial_index=trial_idx, mode=mode)
+    ref_cmds = kwargs.get("_reference_command_trials", kwargs.get("_command_trials"))
+    cmd_units = kwargs.get("_reference_command_units", kwargs.get("_command_units"))
+    return subtract_reference_trace(
+        data,
+        ref_trials,
+        trial_index=trial_idx,
+        mode=mode,
+        reference_command_trials=ref_cmds,
+        command_units=cmd_units,
+    )

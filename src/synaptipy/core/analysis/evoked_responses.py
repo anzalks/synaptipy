@@ -41,6 +41,7 @@ import numpy as np
 from scipy import signal
 from scipy.optimize import curve_fit
 
+from synaptipy.core.analysis.protocol_averaging import extract_ttl_epochs
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.analysis.single_spike import detect_spikes_threshold
 from synaptipy.core.analysis.synaptic_events import (
@@ -104,65 +105,8 @@ class OptoSyncResult(AnalysisResult):
 
 
 # ---------------------------------------------------------------------------
-# TTL Extraction
+# TTL Extraction (canonical implementation imported from protocol_averaging)
 # ---------------------------------------------------------------------------
-
-
-def extract_ttl_epochs(
-    ttl_data: np.ndarray,
-    time: np.ndarray,
-    threshold: float = 2.5,
-    auto_threshold: bool = True,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """
-    Extract rising and falling edges of a digital TTL signal.
-
-    Returns:
-        Tuple of (onsets, offsets) arrays in seconds.
-    """
-    if ttl_data.size == 0 or time.size == 0:
-        return np.array([]), np.array([])
-
-    is_high = ttl_data > threshold
-
-    if auto_threshold:
-        n_high = np.count_nonzero(is_high)
-        if n_high == 0 or n_high == len(is_high):
-            data_min = float(np.min(ttl_data))
-            data_max = float(np.max(ttl_data))
-            data_range = data_max - data_min
-            if data_range > 0.3:  # require >300 mV swing (lowered from 1V to support low-voltage TTL)
-                auto_thr = data_min + data_range * 0.5
-                log.info(
-                    "TTL threshold %.3f produced no edges; auto-adjusting to midpoint %.3f "
-                    "(data range %.3f - %.3f).",
-                    threshold,
-                    auto_thr,
-                    data_min,
-                    data_max,
-                )
-                is_high = ttl_data > auto_thr
-
-    is_high_padded = np.insert(is_high, 0, False)
-    diff_signal = np.diff(is_high_padded.astype(int))
-    rising_edges_idx = np.where(diff_signal == 1)[0]
-    falling_edges_idx = np.where(diff_signal == -1)[0]
-
-    if len(rising_edges_idx) > len(falling_edges_idx):
-        falling_edges_idx = np.append(falling_edges_idx, len(ttl_data) - 1)
-
-    if len(ttl_data) == len(time):
-        ttl_time = time
-    elif len(ttl_data) > 1 and len(time) > 1:
-        ttl_time = np.linspace(float(time[0]), float(time[-1]), len(ttl_data))
-    else:
-        ttl_time = np.full(len(ttl_data), float(time[0]))
-
-    rising_edges_idx = rising_edges_idx[(rising_edges_idx >= 0) & (rising_edges_idx < len(ttl_time))]
-    falling_edges_idx = falling_edges_idx[(falling_edges_idx >= 0) & (falling_edges_idx < len(ttl_time))]
-    onsets = ttl_time[rising_edges_idx]
-    offsets = ttl_time[falling_edges_idx]
-    return onsets, offsets
 
 
 def _find_spikes_in_window(spikes: np.ndarray, t_start: float, t_end: float) -> np.ndarray:
@@ -335,6 +279,7 @@ def calculate_paired_pulse_ratio(  # noqa: C901
     fit_decay_window_ms: float = 30.0,
     polarity: str = "negative",
     artifact_blanking_ms: float = 1.0,
+    min_response_amplitude: float = 0.0,
 ) -> Dict[str, Any]:
     """Calculate Paired-Pulse Ratio with residual decay subtraction.
 
@@ -612,6 +557,7 @@ def calculate_n_pulse_ratio(  # noqa: C901
     fit_decay_window_ms: float = 30.0,
     polarity: str = "negative",
     artifact_blanking_ms: float = 1.0,
+    min_response_amplitude: float = 0.0,
 ) -> Dict[str, Any]:
     """N-pulse PPR with iterative cumulative decay subtraction.
 
@@ -677,6 +623,9 @@ def calculate_n_pulse_ratio(  # noqa: C901
         return float(data[_nearest_idx(stim_onset_s)])
 
     bl1 = _local_baseline(stim_onsets[0])
+    fs_n = float(1.0 / (time[1] - time[0])) if len(time) > 1 and float(time[1] - time[0]) > 0 else 10000.0
+    q_rms_n, _ = find_quiescent_baseline_rms(data, fs_n)
+    failure_gate = max(3.5 * float(q_rms_n), max(0.0, float(min_response_amplitude)))
 
     # Fix asymptote to resting baseline bl1 so independent c_k offsets cannot
     # accumulate unboundedly across multi-pulse stimulus trains.
@@ -751,11 +700,16 @@ def calculate_n_pulse_ratio(  # noqa: C901
             amp_raw = peak_raw - bl_local
             amp_corrected = (peak_raw - bl1) - cum_res
 
+        is_failure = bool(failure_gate > 0.0 and amp_corrected < failure_gate)
+        if is_failure:
+            amp_raw = 0.0
+            amp_corrected = 0.0
+
         out["amplitudes_raw"].append(float(amp_raw))
         out["amplitudes_corrected"].append(float(amp_corrected))
         out["residuals"].append(float(cum_res))
 
-        # --- Fit this pulse's isolated decay ---
+        # --- Fit this pulse's isolated decay (skip noise fitting on synaptic failures) ---
         if i < n - 1:
             fit_end_s = float(stim_onsets[i + 1])
         else:
@@ -768,7 +722,7 @@ def calculate_n_pulse_ratio(  # noqa: C901
         i_fit1 = _nearest_idx(fit_end_s)
 
         tau_ms = None
-        if i_fit1 - i_fit0 >= 4:
+        if not is_failure and i_fit1 - i_fit0 >= 4:
             t_fit_abs = time[i_fit0:i_fit1]
             t_fit = (t_fit_abs - t_fit_abs[0]) * 1000.0
 
@@ -879,9 +833,41 @@ def calculate_n_pulse_ratio(  # noqa: C901
     return out
 
 
-# ---------------------------------------------------------------------------
-# Shared Evoked Baseline, Spike-Exclusion & Subthreshold Peak Extractor
-# ---------------------------------------------------------------------------
+def _collect_opto_pulse_amplitudes(
+    scan: Dict[str, Any],
+    potency_amps: List[float],
+    peak_times: List[float],
+    n_stim_eff: int,
+    sp_excl_only: bool,
+    opto_fail_gate: float,
+) -> Tuple[List[float], List[float], List[float]]:
+    """Partition per-pulse evoked amplitudes into total responses (0.0 on failures), potency, and hit peak times."""
+    spiked_pos_set = set(scan.get("spiked_pulse_positions", []))
+    pos_map = scan["pos_to_primary_k"]
+    resp_with_fail: List[float] = []
+    hit_potency: List[float] = []
+    verified_hits: set = set()
+    for p_idx in range(n_stim_eff):
+        if p_idx in pos_map and pos_map[p_idx] < len(potency_amps):
+            val_p = float(potency_amps[pos_map[p_idx]])
+            if opto_fail_gate > 0.0 and abs(val_p) < opto_fail_gate:
+                resp_with_fail.append(0.0)
+            else:
+                resp_with_fail.append(val_p)
+                hit_potency.append(val_p)
+                verified_hits.add(p_idx)
+        elif sp_excl_only and p_idx in spiked_pos_set:
+            continue
+        else:
+            resp_with_fail.append(0.0)
+    resp_out = resp_with_fail if resp_with_fail else potency_amps
+    primary_times = [
+        float(peak_times[k_ev])
+        for pos_p, k_ev in sorted(pos_map.items())
+        if k_ev < len(peak_times) and (opto_fail_gate <= 0.0 or pos_p in verified_hits)
+    ]
+    return resp_out, hit_potency, primary_times
+
 
 _SHARED_EVOKED_BASELINE_SPIKE_UI_PARAMS: List[Dict[str, Any]] = [
     {
@@ -1494,9 +1480,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
 
     clean_slice = data[~spike_mask] if (ignore_spikes and np.any(~spike_mask)) else data
     noise_rms, _ = find_quiescent_baseline_rms(clean_slice, fs)
-    trace_span = float(np.percentile(clean_slice, 98) - np.percentile(clean_slice, 2)) if len(clean_slice) >= 4 else 1.0
-    span_floor = min(2.2, max(0.35, 0.085 * trace_span)) if trace_span > 8.0 else 0.35
-    amp_floor = max(5.0 * noise_rms, span_floor)
+    amp_floor = max(3.5 * noise_rms, 0.35)
     first_st = float(stim_onsets[0]) if len(stim_onsets) > 0 else None
     v_rest = estimate_trial_resting_baseline(
         data,
@@ -1518,6 +1502,8 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
     do_reconstruct = ignore_spikes and ("exclude" not in sp_low and "subthreshold only" not in sp_low)
     peeled_win_aux: Optional[np.ndarray] = None
     if candidate_peak_indices is None and ignore_spikes:
+        fin_sl = clean_slice[np.isfinite(clean_slice)]
+        trace_span = float(np.ptp(fin_sl)) if fin_sl.size > 1 else 0.0
         aux_thr = max(amp_floor * 1.85, 6.0 * noise_rms, min(1.8, 0.16 * trace_span))
         aux_res = detect_events_threshold(
             data,
@@ -1538,7 +1524,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
     cand_onsets: List[float] = []
     cand_sp_eps: List[Optional[Tuple[int, int]]] = []
     claimed_ep_ids = set()
-    n_spiked_pulses = 0
+    spiked_pulse_positions: List[int] = []
 
     for i, onset in enumerate(stim_onsets):
         onset_f = float(onset)
@@ -1599,7 +1585,7 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
                 win_pks = sorted(merged_w)
         win_has_spike = bool(ignore_spikes and np.any(spike_mask[idx_on:idx_end]))
         if was_spiked or win_has_spike:
-            n_spiked_pulses += 1
+            spiked_pulse_positions.append(int(i))
 
         win_entries: List[Tuple[int, Optional[Tuple[int, int]]]] = [(int(p), None) for p in win_pks]
         if do_reconstruct and win_has_spike:
@@ -1691,7 +1677,8 @@ def _scan_evoked_pulse_peaks(  # noqa: C901
         "kept_pk_indices": pk_arr,
         "kept_onsets": on_arr,
         "n_spikes_trace": n_spikes_trace,
-        "n_spiked_pulses": n_spiked_pulses,
+        "n_spiked_pulses": len(spiked_pulse_positions),
+        "spiked_pulse_positions": spiked_pulse_positions,
         "n_reconstructed": len(rec_map),
         "spike_mask": spike_mask,
         "bl_bundle": bl_bundle,
@@ -2220,12 +2207,19 @@ def run_opto_sync_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
     _peak_times = list(_char_arrays.pop("event_times", []))
     _peak_amps = list(_char_arrays.get("event_peaks", []))
     _unsigned_amps = _char_arrays.get("event_local_amplitudes", [])
-    _response_amps = [(-float(a) if eff_pol == "negative" else float(a)) for a in _unsigned_amps]
+    _potency_amps = [(-float(a) if eff_pol == "negative" else float(a)) for a in _unsigned_amps]
+
+    n_stim_eff = len(eff_onsets) if eff_onsets is not None else 0
+    sp_excl_only = bool(
+        ignore_spikes and ("exclude" in spiked_event_mode.lower() or "subthreshold only" in spiked_event_mode.lower())
+    )
+    q_rms_opto, _ = find_quiescent_baseline_rms(work_data, sampling_rate)
+    opto_fail_gate = 3.5 * float(q_rms_opto) if event_detection_type == "Window Peak" else 0.0
+    _response_amps, _hit_potency_amps, primary_times = _collect_opto_pulse_amplitudes(
+        scan, _potency_amps, _peak_times, n_stim_eff, sp_excl_only, opto_fail_gate
+    )
 
     if ignore_spikes or event_detection_type == "Window Peak":
-        primary_times = [
-            float(_peak_times[k_ev]) for _, k_ev in sorted(scan["pos_to_primary_k"].items()) if k_ev < len(_peak_times)
-        ]
         sync_view = calculate_optogenetic_sync(
             ttl_data=None,
             action_potential_times=np.asarray(primary_times, dtype=float),
@@ -2239,6 +2233,17 @@ def run_opto_sync_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
 
     _mean_amp = float(np.mean(_response_amps)) if _response_amps else np.nan
     _sd_amp = (float(np.std(_response_amps, ddof=1)) if len(_response_amps) > 1 else 0.0) if _response_amps else np.nan
+    _mean_pot = float(np.mean(_hit_potency_amps)) if _hit_potency_amps else np.nan
+    _sd_pot = (
+        (float(np.std(_hit_potency_amps, ddof=1)) if len(_hit_potency_amps) > 1 else 0.0)
+        if _hit_potency_amps
+        else np.nan
+    )
+    _fail_rate = (
+        float(result.failure_count / result.stimulus_count)
+        if (result.stimulus_count and result.stimulus_count > 0)
+        else np.nan
+    )
 
     _window_starts_s = list(_ev_char["overlays"]["_event_window_starts_s"])
     _window_ends_s = list(_ev_char["overlays"]["_event_window_ends_s"])
@@ -2254,6 +2259,13 @@ def run_opto_sync_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
         ]
     resp_prob_pct = round(result.response_probability * 100.0, 2) if result.response_probability is not None else np.nan
     _ap_list = ap_times.tolist() if hasattr(ap_times, "tolist") else list(ap_times)
+    _ap_peaks_list: List[float] = []
+    if event_detection_type == "Spikes" and not ignore_spikes and _ap_list and len(time) > 0 and len(data) == len(time):
+        ap_arr_t = np.asarray(_ap_list, dtype=float)
+        idx_ap = np.clip(np.searchsorted(time, ap_arr_t, side="left"), 0, len(time) - 1)
+        prev_ap = np.clip(idx_ap - 1, 0, len(time) - 1)
+        idx_ap = np.where(np.abs(time[prev_ap] - ap_arr_t) < np.abs(time[idx_ap] - ap_arr_t), prev_ap, idx_ap)
+        _ap_peaks_list = [float(data[int(i_p)]) for i_p in idx_ap]
     use_scan_events = bool(ignore_spikes or event_detection_type == "Window Peak")
 
     return {
@@ -2267,6 +2279,9 @@ def run_opto_sync_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
             "spike_jitter_sample_sd_ms": result.spike_jitter_sample_sd_ms,
             "mean_response_amplitude": _mean_amp,
             "response_amplitude_sd": _sd_amp,
+            "mean_potency": _mean_pot,
+            "potency_sd": _sd_pot,
+            "failure_rate": _fail_rate,
             "resting_baseline": _bl_bundle["resting_baseline"],
             "baseline_mode": baseline_mode,
             "spikes_ignored_count": n_ignored_ev,
@@ -2282,6 +2297,7 @@ def run_opto_sync_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
             **_char_arrays,
             **scan["blanked_overlays"],
             "_ap_event_times": (_ap_list if (event_detection_type == "Spikes" and not ignore_spikes) else []),
+            "_ap_event_peaks": _ap_peaks_list,
             "_baseline_curve_x": _bl_bundle["_baseline_curve_x"],
             "_baseline_curve_y": _bl_bundle["_baseline_curve_y"],
             "_baseline_calc_windows": _bl_bundle.get("_baseline_calc_windows"),
@@ -2387,8 +2403,10 @@ def _populate_ppr_per_pulse_metrics(
     result: Dict[str, Any],
     c_arr: Dict[str, Any],
     use_scan_mapping: bool,
+    censored_positions: Optional[set] = None,
 ) -> None:
-    """Populate ``_p1 .. _pN`` scalar metrics for N-pulse PPR, handling excluded/empty pulses cleanly."""
+    """Populate ``_p1 .. _pN`` scalar metrics for N-pulse PPR, distinguishing 0.0 failures from censored pulses."""
+    censored_positions = censored_positions or set()
     nan = float("nan")
     ref_amp = nan
     ev_p1 = pos_to_event.get(0)
@@ -2402,9 +2420,13 @@ def _populate_ppr_per_pulse_metrics(
         ev_k = pos_to_event.get(i)
         if use_scan_mapping:
             if ev_k is None:
-                metrics[f"amplitude_raw{suffix}"] = nan
-                metrics[f"amplitude_corrected{suffix}"] = nan
-                metrics[f"ratio{suffix}"] = nan
+                is_censored = bool(i in censored_positions)
+                amp_zero_or_nan = nan if is_censored else 0.0
+                metrics[f"amplitude_raw{suffix}"] = amp_zero_or_nan
+                metrics[f"amplitude_corrected{suffix}"] = amp_zero_or_nan
+                metrics[f"ratio{suffix}"] = (
+                    (0.0 if not is_censored else nan) if (np.isfinite(ref_amp) and ref_amp > 0) else nan
+                )
                 metrics[f"residual{suffix}"] = nan
                 metrics[f"decay_tau_ms{suffix}"] = nan
                 continue
@@ -2782,7 +2804,33 @@ def run_ppr_wrapper(
         "artifact_mask": _artifact_mask,
         **art_diag,
     }
-    _populate_ppr_per_pulse_metrics(metrics, n_actual, pos_to_ev, result, ppr_char["arrays"], use_scan_branch)
+    sp_excl_ppr = bool(
+        ignore_spikes and ("exclude" in spiked_event_mode.lower() or "subthreshold only" in spiked_event_mode.lower())
+    )
+    censored_ppr = set(scan.get("spiked_pulse_positions", [])) if (use_scan_branch and sp_excl_ppr) else set()
+    _populate_ppr_per_pulse_metrics(
+        metrics, n_actual, pos_to_ev, result, ppr_char["arrays"], use_scan_branch, censored_positions=censored_ppr
+    )
+    p1_c = metrics.get("amplitude_corrected_p1")
+    p2_c = metrics.get("amplitude_corrected_p2")
+    if (
+        isinstance(p1_c, (int, float, np.floating))
+        and isinstance(p2_c, (int, float, np.floating))
+        and np.isfinite(float(p1_c))
+        and float(p1_c) > 0.0
+        and np.isfinite(float(p2_c))
+    ):
+        metrics["paired_pulse_ratio"] = float(p2_c) / float(p1_c)
+        metrics["ensemble_ppr_ratio_of_means"] = float(p2_c) / float(p1_c)
+    p_amps = [
+        float(metrics[f"amplitude_corrected_p{i + 1}"])
+        for i in range(n_actual)
+        if f"amplitude_corrected_p{i + 1}" in metrics and np.isfinite(float(metrics[f"amplitude_corrected_p{i + 1}"]))
+    ]
+    pot_ppr = [a for a in p_amps if a > 0.0]
+    metrics["mean_potency"] = float(np.mean(pot_ppr)) if pot_ppr else float("nan")
+    metrics["failure_count"] = int(sum(1 for a in p_amps if a <= 0.0))
+    metrics["failure_rate"] = float(metrics["failure_count"] / len(p_amps)) if p_amps else float("nan")
 
     all_fit_t = ppr_char["overlays"]["_event_fit_times"] or []
     all_fit_v = ppr_char["overlays"]["_event_fit_values"] or []
@@ -2865,10 +2913,25 @@ def calculate_stimulus_train_stp(
 
     n = len(stim_onsets)
     nan = float("nan")
-    amplitudes: List[float] = [
-        float(ca["event_local_amplitudes"][pos_to_k[i]]) if i in pos_to_k else nan for i in range(n)
-    ]
+    sp_excl_stp = bool(
+        ignore_spikes and ("exclude" in spiked_event_mode.lower() or "subthreshold only" in spiked_event_mode.lower())
+    )
+    censored_stp = set(scan.get("spiked_pulse_positions", [])) if sp_excl_stp else set()
+    q_rms_stp, _ = find_quiescent_baseline_rms(data, fs_est)
+    failure_gate_stp = 3.5 * float(q_rms_stp)
+    amplitudes: List[float] = []
+    for i in range(n):
+        if i in pos_to_k:
+            amp_i = float(ca["event_local_amplitudes"][pos_to_k[i]])
+            amplitudes.append(0.0 if (failure_gate_stp > 0.0 and amp_i < failure_gate_stp) else amp_i)
+        else:
+            amplitudes.append(nan if i in censored_stp else 0.0)
     valid_amps = [a for a in amplitudes if np.isfinite(a)]
+    potency_amps = [a for a in valid_amps if a > 0.0]
+    failure_count = int(sum(1 for a in valid_amps if a <= 0.0))
+    failure_rate = float(failure_count / len(valid_amps)) if valid_amps else nan
+    mean_potency = float(np.mean(potency_amps)) if potency_amps else nan
+    potency_sd = (float(np.std(potency_amps, ddof=1)) if len(potency_amps) > 1 else 0.0) if potency_amps else nan
     pulse_numbers = list(range(1, n + 1))
     r1 = amplitudes[0] if (len(amplitudes) > 0 and np.isfinite(amplitudes[0])) else nan
     amplitudes_norm = [
@@ -2915,7 +2978,12 @@ def calculate_stimulus_train_stp(
 
     return {
         "pulse_count": n,
-        "valid_pulse_count": len(valid_amps),
+        "valid_pulse_count": len(potency_amps),
+        "failure_count": failure_count,
+        "failure_rate": failure_rate,
+        "mean_potency": mean_potency,
+        "potency_sd": potency_sd,
+        "mean_response_amplitude": float(np.mean(valid_amps)) if valid_amps else nan,
         "spikes_ignored_count": max(scan["n_spikes_trace"], scan["n_spiked_pulses"]) if ignore_spikes else 0,
         "resting_baseline": bl_bundle["resting_baseline"],
         "baseline_mode": baseline_mode,

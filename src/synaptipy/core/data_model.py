@@ -378,12 +378,28 @@ class Channel:
             return np.linspace(0, duration, num_samples, endpoint=False)
         return None
 
-    def get_averaged_data(self, trial_indices: Optional[List[int]] = None) -> Optional[np.ndarray]:
+    def get_averaged_data(
+        self,
+        trial_indices: Optional[List[int]] = None,
+        *,
+        extend_ragged_tail: bool = False,
+        manually_excluded: Optional[List[int]] = None,
+    ) -> Optional[np.ndarray]:
         """Return the canonical time-aware average for selected trials."""
-        average = self.get_time_aligned_average(trial_indices)
+        average = self.get_time_aligned_average(
+            trial_indices,
+            extend_ragged_tail=extend_ragged_tail,
+            manually_excluded=manually_excluded,
+        )
         return average.data
 
-    def get_time_aligned_average(self, trial_indices: Optional[List[int]] = None) -> TimeAlignedAverage:
+    def get_time_aligned_average(
+        self,
+        trial_indices: Optional[List[int]] = None,
+        *,
+        extend_ragged_tail: bool = False,
+        manually_excluded: Optional[List[int]] = None,
+    ) -> TimeAlignedAverage:
         """Return an average with QC decisions and per-sample contributor counts."""
         requested = list(trial_indices) if trial_indices is not None else list(range(self.num_trials))
         valid_indices = [index for index in requested if 0 <= index < self.num_trials]
@@ -398,7 +414,13 @@ class Channel:
         try:
             traces = [self.get_data(index) for index in valid_indices]
             times = [self.get_relative_time_vector(index) for index in valid_indices]
-            average = compute_time_aligned_average(traces, times, valid_indices)
+            average = compute_time_aligned_average(
+                traces,
+                times,
+                valid_indices,
+                manually_excluded=manually_excluded,
+                extend_ragged_tail=extend_ragged_tail,
+            )
         finally:
             for index in unloaded_before:
                 self.evict_loaded_trial(index)
@@ -406,14 +428,24 @@ class Channel:
             log.warning("Channel %s: no eligible trials available for averaging", self.id)
         return average
 
-    def get_averaged_time_vector(self, trial_indices: Optional[List[int]] = None) -> Optional[np.ndarray]:
+    def get_averaged_time_vector(
+        self,
+        trial_indices: Optional[List[int]] = None,
+        *,
+        extend_ragged_tail: bool = False,
+    ) -> Optional[np.ndarray]:
         """Return the physical relative grid used by the canonical average."""
-        average = self.get_time_aligned_average(trial_indices)
+        average = self.get_time_aligned_average(trial_indices, extend_ragged_tail=extend_ragged_tail)
         return average.time + self.t_start if average.time is not None else None
 
-    def get_relative_averaged_time_vector(self, trial_indices: Optional[List[int]] = None) -> Optional[np.ndarray]:
+    def get_relative_averaged_time_vector(
+        self,
+        trial_indices: Optional[List[int]] = None,
+        *,
+        extend_ragged_tail: bool = False,
+    ) -> Optional[np.ndarray]:
         """Return the relative grid used by the canonical average."""
-        return self.get_time_aligned_average(trial_indices).time
+        return self.get_time_aligned_average(trial_indices, extend_ragged_tail=extend_ragged_tail).time
 
     def get_current_data(self, trial_index: int) -> Optional[np.ndarray]:
         # Returns the current data for a specific trial, if available.

@@ -45,6 +45,269 @@ from synaptipy.core.results import RinResult, RmpResult
 
 log = logging.getLogger(__name__)
 
+_CC_UNITS: Tuple[str, ...] = (
+    "mV",
+    "V",
+    "uV",
+    "\u00b5V",
+    "\u03bcV",
+    "nV",
+    "millivolt",
+    "millivolts",
+    "volt",
+    "volts",
+    "microvolt",
+    "microvolts",
+    "nanovolt",
+    "nanovolts",
+)
+
+_VC_UNITS: Tuple[str, ...] = (
+    "pA",
+    "nA",
+    "uA",
+    "\u00b5A",
+    "\u03bcA",
+    "mA",
+    "A",
+    "picoampere",
+    "picoamperes",
+    "nanoampere",
+    "nanoamperes",
+    "microampere",
+    "microamperes",
+    "milliampere",
+    "milliamperes",
+    "amp",
+    "amps",
+    "ampere",
+    "amperes",
+)
+
+_CLAMP_UNITS: Tuple[str, ...] = _CC_UNITS + _VC_UNITS
+
+
+def _normalize_unit_token(units: Optional[str]) -> str:
+    """Return lowercase ASCII-normalized unit token (mapping micro symbols to 'u')."""
+    return str(units or "").strip().lower().replace(" ", "").replace("\u00b5", "u").replace("\u03bc", "u")
+
+
+def _is_voltage_unit(units: Optional[str]) -> bool:
+    """Return True if *units* represents an electrical voltage channel."""
+    u_norm = _normalize_unit_token(units)
+    return u_norm in (
+        "mv",
+        "millivolt",
+        "millivolts",
+        "v",
+        "volt",
+        "volts",
+        "uv",
+        "microvolt",
+        "microvolts",
+        "nv",
+        "nanovolt",
+        "nanovolts",
+    )
+
+
+def _is_current_unit(units: Optional[str]) -> bool:
+    """Return True if *units* represents an electrical current channel."""
+    u_norm = _normalize_unit_token(units)
+    return u_norm in (
+        "pa",
+        "picoampere",
+        "picoamperes",
+        "na",
+        "nanoampere",
+        "nanoamperes",
+        "ua",
+        "microampere",
+        "microamperes",
+        "ma",
+        "milliampere",
+        "milliamperes",
+        "a",
+        "amp",
+        "amps",
+        "ampere",
+        "amperes",
+    )
+
+
+def _voltage_scale_to_mv(units: Optional[str]) -> float:
+    """Return multiplicative factor converting *units* into mV (1.0 when unspecified or already mV)."""
+    u_norm = _normalize_unit_token(units)
+    # Explicit physical conversions: 1 V = 1000 mV; 1 uV = 1e-3 mV; 1 nV = 1e-6 mV
+    scales = {
+        "v": 1000.0,
+        "volt": 1000.0,
+        "volts": 1000.0,
+        "uv": 1e-3,
+        "microvolt": 1e-3,
+        "microvolts": 1e-3,
+        "nv": 1e-6,
+        "nanovolt": 1e-6,
+        "nanovolts": 1e-6,
+    }
+    return scales.get(u_norm, 1.0)
+
+
+def _current_scale_to_pa(units: Optional[str]) -> float:
+    """Return multiplicative factor converting *units* into pA (1.0 when unspecified or already pA)."""
+    u_norm = _normalize_unit_token(units)
+    # Explicit physical conversions: 1 nA = 1e3 pA; 1 uA = 1e6 pA; 1 mA = 1e9 pA; 1 A = 1e12 pA
+    scales = {
+        "na": 1e3,
+        "nanoampere": 1e3,
+        "nanoamperes": 1e3,
+        "ua": 1e6,
+        "microampere": 1e6,
+        "microamperes": 1e6,
+        "ma": 1e9,
+        "milliampere": 1e9,
+        "milliamperes": 1e9,
+        "a": 1e12,
+        "amp": 1e12,
+        "amps": 1e12,
+        "ampere": 1e12,
+        "amperes": 1e12,
+    }
+    return scales.get(u_norm, 1.0)
+
+
+def _resolve_effective_ljp_mv(kwargs: Dict[str, Any]) -> Tuple[float, bool]:
+    """Resolve effective LJP (mV) from explicit wrapper parameter or session fallback, plus upstream guard."""
+    raw_ljp = kwargs.get("ljp_correction_mv")
+    if raw_ljp is not None and abs(float(raw_ljp)) > 1e-12:
+        ljp_mv = float(raw_ljp)
+    else:
+        ljp_mv = float(kwargs.get("_session_ljp_mv", 0.0) or 0.0) if "ljp_correction_mv" not in kwargs else 0.0
+    return ljp_mv, bool(kwargs.get("_ljp_already_applied", False))
+
+
+def _extract_pulse_from_command_array(
+    cmd_trace: np.ndarray,
+    time: np.ndarray,
+    cmd_units: Optional[str],
+    is_voltage_clamp: bool,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Detect step (start_s, end_s, scaled_delta) from a 1-D DAC command waveform."""
+    if len(cmd_trace) != len(time) or len(time) < 8:
+        return None, None, None
+    cmd_arr = np.asarray(cmd_trace, dtype=np.float64)
+    head_n = max(2, min(len(cmd_arr) // 10, 200))
+    hold_raw = float(np.median(cmd_arr[:head_n]))
+    dev = cmd_arr - hold_raw
+    peak_abs = float(np.max(np.abs(dev)))
+    if peak_abs <= 1e-9:
+        return None, None, None
+    active_idx = np.flatnonzero(np.abs(dev) >= 0.5 * peak_abs)
+    if active_idx.size < 2:
+        return None, None, None
+    s0 = float(time[int(active_idx[0])])
+    s1 = float(time[int(active_idx[-1])])
+    if s1 <= s0:
+        return None, None, None
+    raw_delta = float(np.median(cmd_arr[active_idx]) - hold_raw)
+    scale = _voltage_scale_to_mv(cmd_units) if is_voltage_clamp else _current_scale_to_pa(cmd_units)
+    return s0, s1, raw_delta * scale
+
+
+def _extract_pulse_from_abf_epochs(
+    time: np.ndarray,
+    kwargs: Dict[str, Any],
+    trial_idx: int = 0,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Fallback step (start_s, end_s, raw_delta) from ABF EpochSections metadata."""
+    epochs = kwargs.get("_abf_epochs")
+    if not isinstance(epochs, (list, tuple)) or not epochs or len(time) < 8:
+        return None, None, None
+    hold = float(kwargs.get("_abf_holding_level", 0.0) or 0.0)
+    cursor = max(0, min(int(kwargs.get("_abf_pre_epoch_samples", 0) or 0), len(time) - 1))
+    best: Tuple[Optional[float], Optional[float], Optional[float]] = (None, None, None)
+    best_abs = 0.0
+    for ep in epochs:
+        if not isinstance(ep, dict) or int(ep.get("nEpochType", 0)) == 0:
+            continue
+        dur = int(ep.get("lEpochInitDuration", 0)) + int(ep.get("lEpochDurationInc", 0)) * trial_idx
+        if dur <= 0:
+            continue
+        level = float(ep.get("fEpochInitLevel", 0.0)) + float(ep.get("fEpochLevelInc", 0.0)) * trial_idx
+        end_i = min(cursor + dur, len(time) - 1)
+        delta = level - hold
+        if int(ep.get("nEpochType", 0)) == 1 and end_i > cursor and abs(delta) > max(best_abs, 1e-9):
+            best_abs = abs(delta)
+            best = (float(time[cursor]), float(time[end_i]), delta)
+        cursor = min(cursor + dur, len(time) - 1)
+        if cursor >= len(time) - 1:
+            break
+    return best
+
+
+def _detect_command_or_epoch_pulse(
+    time: np.ndarray,
+    kwargs: Dict[str, Any],
+    is_voltage_clamp: bool = False,
+) -> Tuple[Optional[float], Optional[float], Optional[float]]:
+    """Resolve hardware step (start_s, end_s, scaled_delta) from DAC command trace or ABF epochs."""
+    cmd_trace = kwargs.get("command_data")
+    if cmd_trace is None:
+        cmd_trials = kwargs.get("_command_trials")
+        if isinstance(cmd_trials, (list, tuple)) and len(cmd_trials) > 0:
+            cmd_trace = cmd_trials[0]
+    cmd_u = kwargs.get("command_units") or kwargs.get("_command_units")
+    if cmd_trace is not None:
+        s0, s1, delta = _extract_pulse_from_command_array(np.asarray(cmd_trace), time, cmd_u, is_voltage_clamp)
+        if s0 is not None and s1 is not None:
+            return s0, s1, delta
+    return _extract_pulse_from_abf_epochs(time, kwargs)
+
+
+def _detect_signal_step_bounds(
+    probe_src: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    is_negative_step: bool,
+) -> Optional[Tuple[float, float]]:
+    """Detect rectangular/RC step (start_s, end_s) using edge-padded boxcar smoothing (zero edge-padding bias)."""
+    if len(probe_src) < 16 or len(probe_src) != len(time) or sampling_rate <= 0:
+        return None
+    window_size = max(3, int(0.005 * sampling_rate))
+    if window_size % 2 == 0:
+        window_size += 1
+    if len(probe_src) <= window_size + 4:
+        return None
+    pad_half = window_size // 2
+    padded = np.pad(np.asarray(probe_src, dtype=np.float64), (pad_half, pad_half), mode="edge")
+    kernel = np.ones(window_size, dtype=np.float64) / float(window_size)
+    smoothed = np.convolve(padded, kernel, mode="valid")
+    dv = np.diff(smoothed)
+    min_step_samples = max(4, int(0.02 * sampling_rate))
+    if len(dv) <= min_step_samples + 2:
+        return None
+
+    if is_negative_step:
+        start_idx = int(np.argmin(dv[:-min_step_samples]))
+        end_idx = start_idx + min_step_samples + int(np.argmax(dv[start_idx + min_step_samples :]))
+    else:
+        start_idx = int(np.argmax(dv[:-min_step_samples]))
+        end_idx = start_idx + min_step_samples + int(np.argmin(dv[start_idx + min_step_samples :]))
+
+    s0, s1 = float(time[start_idx]), float(time[min(end_idx, len(time) - 1)])
+    if (s1 - s0) < 0.02 or start_idx < 2:
+        return None
+    pre_seg = smoothed[: max(2, start_idx - pad_half)]
+    mid_seg = smoothed[start_idx + pad_half : max(start_idx + pad_half + 2, end_idx - pad_half)]
+    if pre_seg.size == 0 or mid_seg.size == 0:
+        return None
+    signed_shift = (float(np.mean(mid_seg)) - float(np.mean(pre_seg))) * (-1.0 if is_negative_step else 1.0)
+    noise_floor = max(1.5 * float(np.std(pre_seg)), 1e-6)
+    if signed_shift <= noise_floor:
+        return None
+    return s0, s1
+
+
 # ---------------------------------------------------------------------------
 # LJP correction helper (shared across analysis wrappers)
 # ---------------------------------------------------------------------------
@@ -92,6 +355,81 @@ def apply_ljp_correction(
     return _apply_ljp_offset(voltage, ljp_mv, units)
 
 
+def _detect_ensemble_command_epoch(
+    scaled_cmds: Sequence[np.ndarray],
+    ref_t: np.ndarray,
+) -> Optional[Tuple[float, float]]:
+    """Detect active pulse epoch ``(start_s, end_s)`` across equal-length DAC command sweeps."""
+    n_ref = len(ref_t)
+    if n_ref < 4 or not all(len(c) == n_ref for c in scaled_cmds):
+        return None
+    head_n = max(2, min(n_ref // 10, 200))
+    cmd_mat = np.vstack(scaled_cmds)
+    holds = np.median(cmd_mat[:, :head_n], axis=1, keepdims=True)
+    max_dev = np.max(np.abs(cmd_mat - holds), axis=0)
+    peak_dev = float(np.max(max_dev))
+    if peak_dev <= 1e-6:
+        return None
+    active_idx = np.flatnonzero(max_dev >= (0.5 * peak_dev))
+    if active_idx.size < 2:
+        return None
+    s0, s1 = float(ref_t[int(active_idx[0])]), float(ref_t[int(active_idx[-1])])
+    return (s0, s1) if s1 > s0 else None
+
+
+def _resolve_command_baseline_mask(
+    t_arr: np.ndarray,
+    baseline_window: Optional[Tuple[float, float]],
+    detected_epoch: Optional[Tuple[float, float]],
+) -> np.ndarray:
+    """Build boolean mask for measuring pre-step holding current on a DAC command sweep."""
+    if baseline_window is not None and baseline_window[1] > baseline_window[0]:
+        b_hi = min(baseline_window[1], detected_epoch[0]) if detected_epoch is not None else baseline_window[1]
+        if b_hi > baseline_window[0]:
+            mask = (t_arr >= baseline_window[0]) & (t_arr < b_hi)
+            if np.any(mask):
+                return mask
+        if detected_epoch is not None and detected_epoch[0] > float(t_arr[0]):
+            mask = t_arr < detected_epoch[0]
+            if np.any(mask):
+                return mask
+        return (t_arr >= baseline_window[0]) & (t_arr < baseline_window[1])
+    if detected_epoch is not None and detected_epoch[0] > float(t_arr[0]):
+        return t_arr < detected_epoch[0]
+    b_mask = np.zeros(len(t_arr), dtype=bool)
+    b_mask[: max(2, len(t_arr) // 10)] = True
+    return b_mask
+
+
+def _resolve_command_step_mask(
+    cmd_pa: np.ndarray,
+    t_arr: np.ndarray,
+    hold_pa: float,
+    response_window: Optional[Tuple[float, float]],
+    detected_epoch: Optional[Tuple[float, float]],
+) -> np.ndarray:
+    """Build boolean mask for measuring active step level on a DAC command sweep."""
+    if response_window is not None and response_window[1] > response_window[0]:
+        if detected_epoch is None:
+            return (t_arr >= response_window[0]) & (t_arr <= response_window[1])
+        ov_lo = max(response_window[0], detected_epoch[0])
+        ov_hi = min(response_window[1], detected_epoch[1])
+        resp_span = response_window[1] - response_window[0]
+        if ov_hi > ov_lo and (ov_hi - ov_lo) >= 0.5 * resp_span:
+            ov_mask = (t_arr >= ov_lo) & (t_arr <= ov_hi)
+            if int(np.count_nonzero(ov_mask)) >= 2:
+                return ov_mask
+        return (t_arr >= detected_epoch[0]) & (t_arr <= detected_epoch[1])
+    if detected_epoch is not None:
+        return (t_arr >= detected_epoch[0]) & (t_arr <= detected_epoch[1])
+    dev_idx = int(np.argmax(np.abs(cmd_pa - hold_pa)))
+    lo_i = max(0, dev_idx - max(1, len(t_arr) // 20))
+    hi_i = min(len(t_arr), dev_idx + max(2, len(t_arr) // 20))
+    r_mask = np.zeros(len(t_arr), dtype=bool)
+    r_mask[lo_i:hi_i] = True
+    return r_mask
+
+
 def extract_command_step_currents_pa(
     command_trials: Optional[Sequence[np.ndarray]],
     time_list: Sequence[np.ndarray],
@@ -103,28 +441,10 @@ def extract_command_step_currents_pa(
     """Extract per-sweep injected current steps (pA) and active pulse epoch (s) from recorded DAC command traces."""
     if not command_trials or len(command_trials) != len(time_list):
         return None, None
-    u_low = str(command_units or "pA").strip().lower()
-    unit_scale_map = {
-        "pa": 1.0,
-        "picoampere": 1.0,
-        "picoamperes": 1.0,
-        "na": 1e3,
-        "nanoampere": 1e3,
-        "nanoamperes": 1e3,
-        "ua": 1e6,
-        "microampere": 1e6,
-        "microamperes": 1e6,
-        "ma": 1e9,
-        "milliampere": 1e9,
-        "milliamperes": 1e9,
-        "a": 1e12,
-        "amp": 1e12,
-        "ampere": 1e12,
-        "amperes": 1e12,
-    }
-    if u_low not in unit_scale_map:
+    eff_units = command_units or "pA"
+    if not _is_current_unit(eff_units):
         return None, None
-    scale = unit_scale_map[u_low]
+    scale = _current_scale_to_pa(eff_units)
 
     scaled_cmds: List[np.ndarray] = []
     for cmd, t_vec in zip(command_trials, time_list):
@@ -132,52 +452,62 @@ def extract_command_step_currents_pa(
             return None, None
         scaled_cmds.append(np.asarray(cmd, dtype=np.float64) * scale)
 
-    # Detect active pulse epoch across ensemble where command deviates from pre-step baseline
     ref_t = np.asarray(time_list[0], dtype=np.float64)
-    n_ref = len(ref_t)
-    head_n = max(2, min(n_ref // 10, 200))
-    detected_epoch: Optional[Tuple[float, float]] = None
-    if all(len(c) == n_ref for c in scaled_cmds):
-        cmd_mat = np.vstack(scaled_cmds)
-        holds = np.median(cmd_mat[:, :head_n], axis=1, keepdims=True)
-        max_dev = np.max(np.abs(cmd_mat - holds), axis=0)
-        peak_dev = float(np.max(max_dev))
-        if peak_dev > 1e-6:
-            active_mask = max_dev >= (0.5 * peak_dev)
-            active_idx = np.flatnonzero(active_mask)
-            if active_idx.size >= 2:
-                s0, s1 = float(ref_t[int(active_idx[0])]), float(ref_t[int(active_idx[-1])])
-                if s1 > s0:
-                    detected_epoch = (s0, s1)
+    detected_epoch = _detect_ensemble_command_epoch(scaled_cmds, ref_t)
 
     steps_pa: List[float] = []
     for cmd_pa, t_vec in zip(scaled_cmds, time_list):
         t_arr = np.asarray(t_vec, dtype=np.float64)
-        if baseline_window is not None and baseline_window[1] > baseline_window[0]:
-            b_mask = (t_arr >= baseline_window[0]) & (t_arr < baseline_window[1])
-        elif detected_epoch is not None and detected_epoch[0] > float(t_arr[0]):
-            b_mask = t_arr < detected_epoch[0]
-        else:
-            b_mask = np.zeros(len(t_arr), dtype=bool)
-            b_mask[: max(2, len(t_arr) // 10)] = True
+        b_mask = _resolve_command_baseline_mask(t_arr, baseline_window, detected_epoch)
         hold_pa = float(np.median(cmd_pa[b_mask])) if np.any(b_mask) else float(cmd_pa[0])
-
-        if response_window is not None and response_window[1] > response_window[0]:
-            r_mask = (t_arr >= response_window[0]) & (t_arr <= response_window[1])
-        elif detected_epoch is not None:
-            r_mask = (t_arr >= detected_epoch[0]) & (t_arr <= detected_epoch[1])
-        else:
-            dev_idx = int(np.argmax(np.abs(cmd_pa - hold_pa)))
-            lo_i = max(0, dev_idx - max(1, len(t_arr) // 20))
-            hi_i = min(len(t_arr), dev_idx + max(2, len(t_arr) // 20))
-            r_mask = np.zeros(len(t_arr), dtype=bool)
-            r_mask[lo_i:hi_i] = True
+        r_mask = _resolve_command_step_mask(cmd_pa, t_arr, hold_pa, response_window, detected_epoch)
         step_val = float(np.median(cmd_pa[r_mask])) if np.any(r_mask) else float(cmd_pa[int(np.argmax(np.abs(cmd_pa)))])
         steps_pa.append(round(step_val - hold_pa, 6))
 
     if max((abs(x) for x in steps_pa), default=0.0) <= 1e-6 and len(set(steps_pa)) <= 1:
         return None, None
     return steps_pa, detected_epoch
+
+
+def _extract_epoch_step_currents_pa(
+    time_list: Sequence[np.ndarray],
+    kwargs: Dict[str, Any],
+) -> Tuple[Optional[List[float]], Optional[Tuple[float, float]]]:
+    """Fallback per-sweep step currents (pA) and pulse epoch (s) from ABF EpochSections metadata."""
+    epochs = kwargs.get("_abf_epochs")
+    if not isinstance(epochs, (list, tuple)) or not epochs or not time_list:
+        return None, None
+    ref_t = np.asarray(time_list[0], dtype=np.float64)
+    if len(ref_t) < 8:
+        return None, None
+    hold = float(kwargs.get("_abf_holding_level", 0.0) or 0.0)
+    cursor = max(0, min(int(kwargs.get("_abf_pre_epoch_samples", 0) or 0), len(ref_t) - 1))
+    num_sweeps = len(time_list)
+    scale = _current_scale_to_pa(kwargs.get("_command_units") or "pA")
+
+    best_steps: Optional[List[float]] = None
+    best_epoch: Optional[Tuple[float, float]] = None
+    best_span = 0.0
+    for ep in epochs:
+        if not isinstance(ep, dict) or int(ep.get("nEpochType", 0)) == 0:
+            continue
+        dur0 = int(ep.get("lEpochInitDuration", 0))
+        if dur0 <= 0:
+            continue
+        end_i = min(cursor + dur0, len(ref_t) - 1)
+        if int(ep.get("nEpochType", 0)) == 1 and end_i > cursor:
+            init_lvl = float(ep.get("fEpochInitLevel", 0.0))
+            inc_lvl = float(ep.get("fEpochLevelInc", 0.0))
+            cand = [round((init_lvl + idx * inc_lvl - hold) * scale, 6) for idx in range(num_sweeps)]
+            max_abs = max((abs(v) for v in cand), default=0.0)
+            if max_abs > max(best_span, 1e-6):
+                best_span = max_abs
+                best_steps = cand
+                best_epoch = (float(ref_t[cursor]), float(ref_t[end_i]))
+        cursor = min(cursor + dur0, len(ref_t) - 1)
+        if cursor >= len(ref_t) - 1:
+            break
+    return best_steps, best_epoch
 
 
 # ---------------------------------------------------------------------------
@@ -845,7 +1175,7 @@ def calculate_cc_series_resistance_fast(
     nan = float(np.nan)
     result: Dict[str, Any] = {"rs_cc_mohm": nan, "cm_derived_pf": nan}
 
-    if current_step_pa == 0.0:
+    if abs(float(current_step_pa)) < 1e-15:
         log.warning("calculate_cc_series_resistance_fast: current_step_pa is zero.")
         return result
 
@@ -858,8 +1188,18 @@ def calculate_cc_series_resistance_fast(
             return result
         v_baseline = float(np.mean(voltage_trace[base_mask]))
 
-        # Fast artifact window
-        art_end = step_onset_time + artifact_window_ms / 1000.0
+        # Fast artifact window (widen default 0.5 ms window at < 10 kHz so >= 5 samples allow t=0 extrapolation)
+        dt_s = float(time_vector[1] - time_vector[0]) if len(time_vector) > 1 else 1e-4
+        eff_win_s = float(artifact_window_ms) / 1000.0
+        if dt_s > 1.05e-4 and np.isclose(float(artifact_window_ms), 0.5):
+            tau_cap_s = (
+                0.5 * (float(tau_ms) / 1000.0)
+                if (tau_ms is not None and np.isfinite(float(tau_ms)) and float(tau_ms) > 0)
+                else 0.005
+            )
+            eff_win_s = max(eff_win_s, min(6.0 * dt_s, max(eff_win_s, tau_cap_s)))
+
+        art_end = step_onset_time + eff_win_s
         art_mask = (time_vector >= step_onset_time) & (time_vector < art_end)
         if not np.any(art_mask):
             log.warning("calculate_cc_series_resistance_fast: no artifact window samples.")
@@ -869,26 +1209,17 @@ def calculate_cc_series_resistance_fast(
         # to the slow membrane-charging curve and extrapolating back to t=0.
         t_art = time_vector[art_mask] - step_onset_time  # relative time (s)
         v_art = voltage_trace[art_mask] - v_baseline  # voltage relative to baseline
-        delta_v_fast: float = _extrapolate_rs_at_t0(t_art, v_art, artifact_window_ms)
+        delta_v_fast: float = _extrapolate_rs_at_t0(t_art, v_art, eff_win_s * 1000.0)
         log.debug(
             "calculate_cc_series_resistance_fast: delta_V=%.4f mV",
             delta_v_fast,
         )
 
-        # Rs (CC) = delta_V_fast / I_step   (mV / pA = MOhm * 1e3 ... )
-        # mV/pA = (1e-3 V) / (1e-12 A) = 1e9 Ohm = 1000 MOhm
-        # For Rs in MOhm: mV/pA * 1e3
-        # Typical Rs: 5-30 MOhm -> delta_V ~ 0.025-0.15 mV per 1 pA ... 5 pA step -> 0.125 mV
-        # Correct: Rs (MOhm) = delta_V (mV) / I (pA) * 1e3 ... wait
-        # delta_V (mV) / I (pA) = 1e-3 V / 1e-12 A = 1e9 Ohm = 1000 MOhm
-        # So Rs_MOhm = delta_V_mV / I_pA * 1e-3 ... No:
-        # Rs (MOhm) = delta_V (mV) / I (pA) * 1000 / 1e6 = delta_V/I * 1e-3
-        # Hmm, let me be careful:
-        # Rs = V/I = (delta_V_mV * 1e-3 V) / (I_pA * 1e-12 A)
-        #          = delta_V_mV / I_pA * 1e-3/1e-12 Ohm
-        #          = delta_V_mV / I_pA * 1e9 Ohm
-        #          = delta_V_mV / I_pA * 1e3 MOhm
-        rs_cc_mohm = float(abs(delta_v_fast) / abs(current_step_pa) * 1e3)
+        # Instantaneous ohmic drop must match step polarity; opposite-polarity residual is noise, not positive Rs.
+        if delta_v_fast * float(current_step_pa) <= 0.0:
+            rs_cc_mohm = 0.0
+        else:
+            rs_cc_mohm = float(abs(delta_v_fast) / abs(float(current_step_pa)) * 1e3)
 
         result["rs_cc_mohm"] = rs_cc_mohm
 
@@ -972,6 +1303,148 @@ def calculate_conductance(
         return RinResult(value=None, unit="MOhm", is_valid=False, error_message=str(e), parameters=parameters or {})
 
 
+def _compute_iv_rectification_index(
+    valid_currents: Sequence[float],
+    valid_delta_vs: Sequence[float],
+) -> Optional[float]:
+    """Compute inward rectification index across >= 2 distinct hyperpolarizing current levels."""
+    neg_by_cmd: Dict[float, List[float]] = {}
+    for c_val, dv_val in zip(valid_currents, valid_delta_vs):
+        if float(c_val) < -1e-6 and np.isfinite(float(dv_val)):
+            neg_by_cmd.setdefault(round(float(c_val), 3), []).append(float(dv_val))
+    if len(neg_by_cmd) < 2:
+        return None
+    sorted_levels = sorted(neg_by_cmd.items(), key=lambda kv: kv[0])
+    extreme_current, extreme_dvs = sorted_levels[0]
+    small_current, small_dvs = sorted_levels[-1]
+    if abs(extreme_current - small_current) <= 1e-3:
+        return None
+    extreme_dv = float(np.mean(extreme_dvs))
+    small_dv = float(np.mean(small_dvs))
+    # Both hyperpolarizing levels must evoke genuine hyperpolarizing voltage deflections (< -0.1 mV)
+    if extreme_dv >= -0.1 or small_dv >= -0.1:
+        return None
+    g_extreme = abs(extreme_current) / abs(extreme_dv)
+    g_small = abs(small_current) / abs(small_dv)
+    return float(g_extreme / g_small) if g_small > 1e-12 else None
+
+
+def _select_subthreshold_iv_indices(
+    sweeps: Sequence[np.ndarray],
+    time_vectors: Sequence[np.ndarray],
+    valid_indices: Sequence[int],
+    baseline_end: float,
+    response_window: Tuple[float, float],
+) -> List[int]:
+    """Return sweep indices without suprathreshold action potentials (>= -15 mV after baseline)."""
+    subthresh: List[int] = []
+    for idx in valid_indices:
+        post_base = sweeps[idx][time_vectors[idx] >= baseline_end]
+        if post_base.size == 0:
+            resp_m = (time_vectors[idx] >= response_window[0]) & (time_vectors[idx] < response_window[1])
+            seg = sweeps[idx][resp_m]
+        else:
+            seg = post_base
+        if seg.size > 0 and np.any(np.isfinite(seg)) and float(np.nanmax(seg)) < -15.0:
+            subthresh.append(idx)
+    return subthresh
+
+
+def _build_iv_spike_ahp_mask(
+    voltage_trace: np.ndarray,
+    time_vector: np.ndarray,
+    spike_cutoff_mv: float = -15.0,
+) -> Tuple[np.ndarray, bool]:
+    """Build boolean mask excising suprathreshold action potentials and fast AHP windows."""
+    n = len(voltage_trace)
+    mask = np.zeros(n, dtype=bool)
+    above = np.isfinite(voltage_trace) & (voltage_trace >= float(spike_cutoff_mv))
+    if not np.any(above):
+        return mask, False
+
+    dt = float(np.median(np.diff(time_vector))) if len(time_vector) > 1 else 1e-4
+    fs = (1.0 / dt) if dt > 0 else 10000.0
+    pre_pad = max(1, int(round(0.0015 * fs)))
+    post_pad = max(2, int(round(0.0120 * fs)))
+
+    padded = np.concatenate(([False], above, [False]))
+    edges = np.diff(padded.astype(np.int8))
+    starts = np.flatnonzero(edges == 1)
+    ends = np.flatnonzero(edges == -1) - 1
+    for s_i, e_i in zip(starts, ends):
+        lo = max(0, int(s_i) - pre_pad)
+        hi = min(n, int(e_i) + post_pad + 1)
+        mask[lo:hi] = True
+    return mask, True
+
+
+def _measure_iv_steady_state_voltage(
+    voltage_trace: np.ndarray,
+    time_vector: np.ndarray,
+    baseline_end: float,
+    response_mask: np.ndarray,
+    spike_cutoff_mv: float = -15.0,
+) -> Tuple[float, bool]:
+    """Measure steady-state step voltage, excising spike + fast AHP excursions on spiking sweeps."""
+    post_mask = time_vector >= float(baseline_end)
+    check_seg = voltage_trace[post_mask] if np.any(post_mask) else voltage_trace[response_mask]
+    has_spike = bool(
+        check_seg.size > 0 and np.any(np.isfinite(check_seg)) and float(np.nanmax(check_seg)) >= spike_cutoff_mv
+    )
+    if not has_spike:
+        return float(np.mean(voltage_trace[response_mask])), False
+
+    spike_mask, _ = _build_iv_spike_ahp_mask(voltage_trace, time_vector, spike_cutoff_mv=spike_cutoff_mv)
+    quiescent_resp = response_mask & (~spike_mask) & np.isfinite(voltage_trace)
+    n_resp = int(np.count_nonzero(response_mask))
+    if int(np.count_nonzero(quiescent_resp)) >= max(4, int(0.10 * n_resp)):
+        return float(np.mean(voltage_trace[quiescent_resp])), True
+
+    resp_vals = voltage_trace[response_mask]
+    fin_vals = resp_vals[np.isfinite(resp_vals)]
+    if fin_vals.size == 0:
+        return float("nan"), True
+    return float(np.median(np.clip(fin_vals, None, spike_cutoff_mv))), True
+
+
+def _group_iv_replicate_steps(
+    current_steps: Sequence[float],
+    baseline_voltages: Sequence[float],
+    steady_state_voltages: Sequence[float],
+    delta_vs: Sequence[float],
+    spiking_flags: Sequence[bool],
+) -> Tuple[List[float], List[float], List[float], List[float], List[bool]]:
+    """Group and average replicate I-V steps within physical command-step tolerance."""
+    from synaptipy.core.analysis.protocol_averaging import cluster_step_indices
+
+    clusters, _ = cluster_step_indices(current_steps, clamp_mode="current_clamp")
+    if all(len(grp) == 1 for grp in clusters):
+        return (
+            [float(c) for c in current_steps],
+            [float(b) for b in baseline_voltages],
+            [float(s) for s in steady_state_voltages],
+            [float(d) for d in delta_vs],
+            [bool(f) for f in spiking_flags],
+        )
+
+    g_curr: List[float] = []
+    g_base: List[float] = []
+    g_ss: List[float] = []
+    g_dv: List[float] = []
+    g_spk: List[bool] = []
+    for grp in clusters:
+        c_vals = [float(current_steps[i]) for i in grp if np.isfinite(float(current_steps[i]))]
+        b_vals = [float(baseline_voltages[i]) for i in grp if np.isfinite(float(baseline_voltages[i]))]
+        s_vals = [float(steady_state_voltages[i]) for i in grp if np.isfinite(float(steady_state_voltages[i]))]
+        d_vals = [float(delta_vs[i]) for i in grp if np.isfinite(float(delta_vs[i]))]
+        g_curr.append(float(np.mean(c_vals)) if c_vals else float("nan"))
+        g_base.append(float(np.mean(b_vals)) if b_vals else float("nan"))
+        g_ss.append(float(np.mean(s_vals)) if s_vals else float("nan"))
+        g_dv.append(float(np.mean(d_vals)) if d_vals else float("nan"))
+        g_spk.append(any(bool(spiking_flags[i]) for i in grp))
+    return g_curr, g_base, g_ss, g_dv, g_spk
+
+
 def calculate_iv_curve(
     sweeps: List[np.ndarray],
     time_vectors: List[np.ndarray],
@@ -979,7 +1452,7 @@ def calculate_iv_curve(
     baseline_window: Tuple[float, float],
     response_window: Tuple[float, float],
 ) -> Dict[str, Any]:
-    """Calculate the I-V relationship across multiple sweeps."""
+    """Calculate the I-V relationship across multiple sweeps with spike excision and replicate grouping."""
     num_sweeps = len(sweeps)
     if num_sweeps == 0:
         return {"error": "No sweeps provided"}
@@ -990,81 +1463,75 @@ def calculate_iv_curve(
         time_vectors = time_vectors[:min_len]
         current_steps = current_steps[:min_len]
 
-    baseline_voltages = []
-    steady_state_voltages = []
-    delta_vs = []
+    raw_baselines: List[float] = []
+    raw_steady: List[float] = []
+    raw_dvs: List[float] = []
+    raw_spiking: List[bool] = []
+    spiking_sweep_indices: List[int] = []
 
-    for voltage_trace, time_vector in zip(sweeps, time_vectors):
+    for sw_idx, (voltage_trace, time_vector) in enumerate(zip(sweeps, time_vectors)):
         baseline_mask = (time_vector >= baseline_window[0]) & (time_vector < baseline_window[1])
         response_mask = (time_vector >= response_window[0]) & (time_vector < response_window[1])
-
         if not np.any(baseline_mask) or not np.any(response_mask):
-            baseline_voltages.append(np.nan)
-            steady_state_voltages.append(np.nan)
-            delta_vs.append(np.nan)
+            raw_baselines.append(np.nan)
+            raw_steady.append(np.nan)
+            raw_dvs.append(np.nan)
+            raw_spiking.append(False)
             continue
+        v_base = float(np.mean(voltage_trace[baseline_mask]))
+        v_resp, had_spikes = _measure_iv_steady_state_voltage(
+            voltage_trace, time_vector, float(baseline_window[1]), response_mask
+        )
+        if had_spikes:
+            spiking_sweep_indices.append(int(sw_idx))
+        raw_baselines.append(v_base)
+        raw_steady.append(v_resp)
+        raw_dvs.append(v_resp - v_base)
+        raw_spiking.append(had_spikes)
 
-        v_base = np.mean(voltage_trace[baseline_mask])
-        v_resp = np.mean(voltage_trace[response_mask])
-        baseline_voltages.append(v_base)
-        steady_state_voltages.append(v_resp)
-        delta_vs.append(v_resp - v_base)
+    (
+        grouped_currents,
+        baseline_voltages,
+        steady_state_voltages,
+        delta_vs,
+        grouped_spiking,
+    ) = _group_iv_replicate_steps(current_steps, raw_baselines, raw_steady, raw_dvs, raw_spiking)
 
-    valid_indices = [i for i, dv in enumerate(delta_vs) if not np.isnan(dv)]
-    valid_currents = [current_steps[i] for i in valid_indices]
+    valid_indices = [i for i, dv in enumerate(delta_vs) if np.isfinite(dv) and np.isfinite(grouped_currents[i])]
+    valid_currents = [grouped_currents[i] for i in valid_indices]
     valid_delta_vs = [delta_vs[i] for i in valid_indices]
 
-    # Subthreshold Ohmic regression: exclude suprathreshold spiking sweeps (>= -15 mV
-    # anywhere after baseline_window[1], including early adapting spikes prior to the
-    # late steady-state response_window) when >= 2 subthreshold sweeps exist.
-    subthresh_indices = []
-    for i in valid_indices:
-        post_base = sweeps[i][time_vectors[i] >= baseline_window[1]]
-        if post_base.size == 0:
-            resp_mask_i = (time_vectors[i] >= response_window[0]) & (time_vectors[i] < response_window[1])
-            seg = sweeps[i][resp_mask_i]
-        else:
-            seg = post_base
-        if seg.size > 0 and np.any(np.isfinite(seg)) and float(np.nanmax(seg)) < -15.0:
-            subthresh_indices.append(i)
+    subthresh_indices = [i for i in valid_indices if not grouped_spiking[i]]
     spiking_fallback = len(subthresh_indices) < 2 and len(subthresh_indices) < len(valid_indices)
     if spiking_fallback:
         log.warning(
-            "calculate_iv_curve: fewer than 2 subthreshold sweeps (< -15 mV) found; "
-            "regression includes suprathreshold sweeps and may reflect active conductances."
+            "calculate_iv_curve: fewer than 2 subthreshold step levels (< -15 mV) found; "
+            "regression includes spike-excised suprathreshold levels and may reflect active conductances."
         )
     reg_indices = subthresh_indices if len(subthresh_indices) >= 2 else valid_indices
-    reg_currents = [current_steps[i] for i in reg_indices]
-    reg_delta_vs = [delta_vs[i] for i in reg_indices]
+    reg_currents = [float(grouped_currents[i]) for i in reg_indices]
+    reg_delta_vs = [float(delta_vs[i]) for i in reg_indices]
 
     rin_mohm = None
     r_squared = None
     iv_intercept = None
+    iv_fit_x: Optional[List[float]] = None
+    iv_fit_y: Optional[List[float]] = None
 
-    if len(reg_currents) >= 2:
+    if len(reg_currents) >= 2 and np.ptp(reg_currents) > 1e-9:
         try:
-            currents_na = np.array(reg_currents) / 1000.0
-            slope, intercept, r_value, p_value, std_err = linregress(currents_na, reg_delta_vs)
-            rin_mohm = slope
-            iv_intercept = intercept
-            r_squared = r_value**2
-        except Exception as e:
+            currents_na = np.array(reg_currents, dtype=np.float64) / 1000.0
+            slope, intercept, r_value, _, _ = linregress(currents_na, reg_delta_vs)
+            rin_mohm = float(slope)
+            iv_intercept = float(intercept)
+            r_squared = float(r_value**2)
+            c_lo, c_hi = float(min(reg_currents)), float(max(reg_currents))
+            iv_fit_x = [c_lo, c_hi]
+            iv_fit_y = [rin_mohm * (c_lo * 1e-3) + iv_intercept, rin_mohm * (c_hi * 1e-3) + iv_intercept]
+        except (ValueError, TypeError, FloatingPointError) as e:
             log.warning(f"Linear regression failed during I-V curve calculation: {e}", exc_info=True)
 
-    # Dynamic Rectification Index: ratio of chord conductance at the most
-    # hyperpolarized step to that at the smallest (least negative) step.
-    # RI > 1 indicates inward rectification (Ih present); RI = 1 is linear.
-    rectification_index = None
-    negative_pairs = [(c, dv) for c, dv in zip(valid_currents, valid_delta_vs) if c < 0 and dv != 0]
-    if len(negative_pairs) >= 2:
-        negative_pairs_sorted = sorted(negative_pairs, key=lambda x: x[0])
-        extreme_current, extreme_dv = negative_pairs_sorted[0]  # most hyperpolarized
-        small_current, small_dv = negative_pairs_sorted[-1]  # smallest negative step
-        # Chord conductance: |delta_I (pA)| / |delta_V (mV)| = nS
-        g_extreme = abs(extreme_current) / abs(extreme_dv)
-        g_small = abs(small_current) / abs(small_dv)
-        if g_small > 0:
-            rectification_index = float(g_extreme / g_small)
+    rectification_index = _compute_iv_rectification_index(valid_currents, valid_delta_vs)
 
     return {
         "rin_aggregate_mohm": rin_mohm,
@@ -1072,10 +1539,13 @@ def calculate_iv_curve(
         "iv_r_squared": r_squared,
         "rectification_index": rectification_index,
         "iv_spiking_contamination_warning": spiking_fallback,
+        "spiking_sweep_indices": spiking_sweep_indices,
         "baseline_voltages": baseline_voltages,
         "steady_state_voltages": steady_state_voltages,
         "delta_vs": delta_vs,
-        "current_steps": current_steps,
+        "current_steps": grouped_currents,
+        "_iv_fit_x": iv_fit_x,
+        "_iv_fit_y": iv_fit_y,
     }
 
 
@@ -1182,30 +1652,41 @@ def calculate_tau(  # noqa: C901
         t_fit = time_vector[fit_mask] - fit_start_time
         V_fit = voltage_trace[fit_mask]
 
-        # Dynamically truncate the fit window at the absolute voltage peak
-        # (the point of maximum hyperpolarisation) so that I_h sag - which
-        # causes voltage to *rebound* after the peak - does not contaminate
-        # the mono-exponential fit.  For depolarising steps the "peak" is
-        # the local maximum; for hyperpolarising steps it is the minimum.
+        # Dynamically truncate the fit window when genuine I_h sag rebound (or
+        # a suprathreshold depolarising spike >= -15 mV) contaminates the tail,
+        # while avoiding premature truncation on random plateau thermal noise.
         if len(V_fit) >= 6:
             _edge_n = min(5, max(1, len(V_fit) // 10))
-            _is_depol = float(np.mean(V_fit[-_edge_n:])) > float(np.mean(V_fit[:_edge_n]))
-            _peak_idx = int(np.argmax(V_fit)) if _is_depol else int(np.argmin(V_fit))
+            _v_head = float(np.mean(V_fit[:_edge_n]))
+            _v_tail = float(np.mean(V_fit[-_edge_n:]))
+            _is_depol = _v_tail > _v_head
             _min_pre_peak = max(4, len(V_fit) // 12)
-            if _peak_idx >= _min_pre_peak and _peak_idx < len(V_fit) - 1:
-                t_fit_truncated = t_fit[: _peak_idx + 1]
-                V_fit_truncated = V_fit[: _peak_idx + 1]
-                # Validate truncation left enough points for exponential fit
+            _trunc_idx: Optional[int] = None
+            if _is_depol and _v_head < -30.0 and float(np.max(V_fit)) >= -15.0:
+                _spk_idxs = np.flatnonzero(V_fit >= -15.0)
+                if _spk_idxs.size > 0 and int(_spk_idxs[0]) >= 3:
+                    _trunc_idx = int(_spk_idxs[0]) - 1
+            if _trunc_idx is None:
+                _peak_idx = int(np.argmax(V_fit)) if _is_depol else int(np.argmin(V_fit))
+                if _min_pre_peak <= _peak_idx < len(V_fit) - 1:
+                    _v_peak = float(V_fit[_peak_idx])
+                    _step_span = abs(_v_peak - _v_head)
+                    _rebound = (_v_peak - _v_tail) if _is_depol else (_v_tail - _v_peak)
+                    _mad_diff = float(np.median(np.abs(np.diff(V_fit)))) if len(V_fit) > 2 else 0.0
+                    _noise_sd = _mad_diff / 0.954 if _mad_diff > 1e-12 else 0.0
+                    if _step_span > 1e-9 and _rebound > max(0.08 * _step_span, 2.5 * _noise_sd):
+                        _trunc_idx = _peak_idx
+            if _trunc_idx is not None:
+                t_fit_truncated = t_fit[: _trunc_idx + 1]
+                V_fit_truncated = V_fit[: _trunc_idx + 1]
                 if len(t_fit_truncated) >= 3:
                     t_fit = t_fit_truncated
                     V_fit = V_fit_truncated
                     log.debug(
-                        "Tau fit: sag detected - window truncated at sample %d (%.1f ms into step)",
-                        _peak_idx,
+                        "Tau fit: sag/spike detected - window truncated at sample %d (%.1f ms into step)",
+                        _trunc_idx,
                         float(t_fit[-1]) * 1000.0,
                     )
-                else:
-                    log.debug("Tau fit: sag truncation would leave < 3 points, keeping full window")
 
         if len(t_fit) < 3:
             log.warning("Not enough data points to fit for Tau.")
@@ -1419,6 +1900,31 @@ def calculate_tau(  # noqa: C901
 # ---------------------------------------------------------------------------
 
 
+def _resolve_sag_rebound_start(
+    voltage_trace: np.ndarray,
+    time_vector: np.ndarray,
+    ss_end: float,
+    v_baseline: float,
+    v_ss: float,
+    stim_end_time: Optional[float] = None,
+) -> float:
+    """Resolve the post-step start timestamp (s) for rebound depolarization measurement."""
+    if stim_end_time is not None and np.isfinite(float(stim_end_time)) and float(stim_end_time) >= ss_end:
+        return float(stim_end_time)
+    post_mask = time_vector >= ss_end
+    if not np.any(post_mask):
+        return ss_end
+    post_v = voltage_trace[post_mask]
+    post_t = time_vector[post_mask]
+    # Midpoint voltage between steady-state hyperpolarization and baseline resting potential
+    v_mid = v_ss + 0.5 * (v_baseline - v_ss)
+    if post_v.size >= 2 and float(post_v[0]) < v_mid:
+        crossings = np.flatnonzero(post_v >= v_mid)
+        if crossings.size > 0:
+            return float(post_t[int(crossings[0])])
+    return ss_end
+
+
 def calculate_sag_ratio(  # noqa: C901
     voltage_trace: np.ndarray,
     time_vector: np.ndarray,
@@ -1427,6 +1933,7 @@ def calculate_sag_ratio(  # noqa: C901
     response_steady_state_window: Tuple[float, float],
     peak_smoothing_ms: float = 5.0,
     rebound_window_ms: float = 100.0,
+    stim_end_time: Optional[float] = None,
 ) -> Optional[Dict[str, float]]:
     """
     Calculate Sag Potential Ratio from a hyperpolarising current step.
@@ -1480,7 +1987,14 @@ def calculate_sag_ratio(  # noqa: C901
         sag_ratio = float(delta_v_ss / delta_v_peak)
         sag_percentage = 0.0 if abs(delta_v_peak) < 1e-9 else float(100.0 * (v_peak - v_ss) / delta_v_peak)
 
-        rebound_start = response_steady_state_window[1]
+        rebound_start = _resolve_sag_rebound_start(
+            voltage_trace,
+            time_vector,
+            float(response_steady_state_window[1]),
+            v_baseline,
+            v_ss,
+            stim_end_time=stim_end_time,
+        )
         rebound_end = rebound_start + (rebound_window_ms / 1000.0)
         rebound_mask = (time_vector >= rebound_start) & (time_vector < rebound_end)
 
@@ -1755,6 +2269,7 @@ def _resolve_sweep_baseline(
     window_duration: float,
     step_duration: float,
     rs_artifact_blanking_ms: float,
+    window_restricted: bool = False,
 ) -> Tuple[float, float]:
     """Return the (effective_start, effective_end) baseline window for one sweep."""
     bl_start, bl_end = baseline_start, baseline_end
@@ -1773,8 +2288,13 @@ def _resolve_sweep_baseline(
             bl_start = float(sweep_time[0]) if len(sweep_time) > 0 else 0.0
             bl_end = float(sweep_time[-1]) if len(sweep_time) > 0 else 0.1
     if len(sweep_time) > 0:
-        bl_end = min(bl_end, float(sweep_time[-1]))
-        bl_start = max(bl_start, float(sweep_time[0]))
+        t_lo, t_hi = float(sweep_time[0]), float(sweep_time[-1])
+        clamped_start = max(bl_start, t_lo)
+        clamped_end = min(bl_end, t_hi)
+        if window_restricted and clamped_start >= clamped_end and t_hi > t_lo:
+            bl_start, bl_end = t_lo, t_hi
+        else:
+            bl_start, bl_end = clamped_start, clamped_end
     blanking_s = rs_artifact_blanking_ms / 1000.0
     blanked_start = bl_start + blanking_s
     return (blanked_start if blanked_start < bl_end else bl_start), bl_end
@@ -1784,6 +2304,7 @@ def _resolve_sweep_baseline(
     "rmp_analysis",
     label="Baseline (RMP)",
     requires_multi_trial=True,
+    supported_channel_units=_CC_UNITS,
     ui_params=[
         {
             "name": "baseline_start",
@@ -1859,6 +2380,7 @@ def _resolve_sweep_baseline(
             "y": "rmp_per_sweep",
             "x_label": "Sweep Index",
             "y_label": "RMP (mV)",
+            "y_label_key": "_rmp_popup_ylabel",
         },
     ],
 )
@@ -1872,13 +2394,27 @@ def run_rmp_analysis_wrapper(  # noqa: C901
     try:
         data_list, time_list = _coerce_trial_lists(data_list, time_list)
 
-        ljp_mv = float(kwargs.get("ljp_correction_mv", 0.0))
-        ljp_already = bool(kwargs.get("_ljp_already_applied", False))
         ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+        if _is_current_unit(ch_units):
+            return {
+                "module_used": "passive_properties",
+                "metrics": {
+                    "rmp_mv": None,
+                    "rmp_std": None,
+                    "rmp_error": f"Baseline (RMP) requires a voltage channel, not {ch_units}.",
+                },
+            }
+
+        ljp_mv, ljp_already = _resolve_effective_ljp_mv(kwargs)
         eff_ljp_mv = 0.0 if ljp_already else ljp_mv
         ljp_plot_offset = ljp_offset_in_units(eff_ljp_mv, units=ch_units)
         # Apply unit-aware LJP: V_true = V_recorded - LJP (per-sweep, before any calculation)
         data_list = [apply_ljp_correction(d, ljp_mv, units=ch_units, already_corrected=ljp_already) for d in data_list]
+
+        # Preserve native channel voltage units for baseline reporting (matching spike/phase-plane LJP contracts)
+        u_norm = _normalize_unit_token(ch_units)
+        metric_scale = 1.0
+        popup_ylabel = "RMP (mV)" if u_norm in ("", "mv", "millivolt", "millivolts") else f"Baseline ({ch_units})"
 
         baseline_start = kwargs.get("baseline_start", 0.0)
         baseline_end = kwargs.get("baseline_end", 0.1)
@@ -1886,8 +2422,11 @@ def run_rmp_analysis_wrapper(  # noqa: C901
         rs_artifact_blanking_ms = float(kwargs.get("rs_artifact_blanking_ms", 0.5))
         window_duration = kwargs.get("window_duration", 0.5)
         step_duration = kwargs.get("step_duration", 0.1)
+        win_restricted = bool(kwargs.get("_window_restricted", False))
 
         rmp_per_sweep: List[float] = []
+        within_stds: List[float] = []
+        within_drifts: List[float] = []
         used_starts: List[float] = []
         used_ends: List[float] = []
         for sweep_data, sweep_time in zip(data_list, time_list):
@@ -1901,12 +2440,17 @@ def run_rmp_analysis_wrapper(  # noqa: C901
                 window_duration,
                 step_duration,
                 rs_artifact_blanking_ms,
+                window_restricted=win_restricted,
             )
             used_starts.append(float(eff_start))
             used_ends.append(float(eff_end))
             sweep_result = calculate_rmp(sweep_data, sweep_time, (eff_start, eff_end))
             if sweep_result.is_valid and sweep_result.value is not None:
-                rmp_per_sweep.append(float(sweep_result.value))
+                rmp_per_sweep.append(float(sweep_result.value) * metric_scale)
+                if sweep_result.std_dev is not None:
+                    within_stds.append(float(sweep_result.std_dev) * metric_scale)
+                if sweep_result.drift is not None and np.isfinite(float(sweep_result.drift)):
+                    within_drifts.append(float(sweep_result.drift) * metric_scale)
             else:
                 rmp_per_sweep.append(float(np.nan))
 
@@ -1930,6 +2474,12 @@ def run_rmp_analysis_wrapper(  # noqa: C901
             except (ValueError, TypeError):
                 pass
 
+        active_pos = int(kwargs.get("_active_trial_pos", 0) or 0)
+        if active_pos < 0 or active_pos >= len(used_starts):
+            active_pos = 0
+        raw_mean = rmp_mean / metric_scale
+        raw_sd = (rmp_std if len(valid_rmps) >= 2 else (within_stds[0] if within_stds else 0.0)) / metric_scale
+
         metrics: Dict[str, Any] = {
             "rmp_mv": rmp_mean,
             "rmp_std": rmp_std,
@@ -1938,12 +2488,17 @@ def run_rmp_analysis_wrapper(  # noqa: C901
             "sweep_indices": sweep_indices,
             "rmp_mv_plus_sd": rmp_mean + rmp_std,
             "rmp_mv_minus_sd": rmp_mean - rmp_std,
-            "_plot_rmp_mv": rmp_mean + ljp_plot_offset,
-            "_plot_rmp_plus_sd": rmp_mean + rmp_std + ljp_plot_offset,
-            "_plot_rmp_minus_sd": rmp_mean - rmp_std + ljp_plot_offset,
-            "_rmp_start_s": used_starts[0] if used_starts else float(baseline_start),
-            "_rmp_end_s": used_ends[0] if used_ends else float(baseline_end),
+            "_rmp_popup_ylabel": popup_ylabel,
+            "_plot_rmp_mv": raw_mean + ljp_plot_offset,
+            "_plot_rmp_plus_sd": raw_mean + raw_sd + ljp_plot_offset,
+            "_plot_rmp_minus_sd": raw_mean - raw_sd + ljp_plot_offset,
+            "_rmp_start_s": used_starts[active_pos] if used_starts else float(baseline_start),
+            "_rmp_end_s": used_ends[active_pos] if used_ends else float(baseline_end),
         }
+        if within_stds:
+            metrics["baseline_noise_sd"] = float(np.mean(within_stds))
+        if within_drifts and len(valid_rmps) == 1:
+            metrics["baseline_drift_per_s"] = float(within_drifts[0])
         return {"module_used": "passive_properties", "metrics": metrics}
 
     except (ValueError, TypeError, KeyError, IndexError) as e:
@@ -1982,6 +2537,7 @@ def _locate_sag_peak_time(
 @AnalysisRegistry.register(
     "sag_ratio_analysis",
     label="Sag Ratio (Ih)",
+    supported_channel_units=_CC_UNITS,
     plots=[
         {"name": "Trace", "type": "trace"},
         {
@@ -1991,6 +2547,7 @@ def _locate_sag_peak_time(
             "end_time": "_sag_baseline_end_s",
         },
         {"type": "trace_overlay", "start_time": "_sag_overlay_starts_s", "end_time": "_sag_overlay_ends_s"},
+        {"type": "trace_overlay", "start_time": "_sag_rebound_start_s", "end_time": "_sag_rebound_end_s"},
         {
             "type": "markers",
             "x": "_sag_peak_time_s",
@@ -2078,6 +2635,22 @@ def _locate_sag_peak_time(
             "decimals": 1,
         },
         {
+            "name": "auto_detect_pulse",
+            "label": "Auto-Detect Step:",
+            "type": "bool",
+            "default": False,
+        },
+        {
+            "name": "ljp_correction_mv",
+            "label": "LJP Correction (mV):",
+            "type": "float",
+            "default": 0.0,
+            "min": -100.0,
+            "max": 100.0,
+            "decimals": 2,
+            "tooltip": "Liquid Junction Potential in mV. V_true = V_recorded - LJP.",
+        },
+        {
             "name": "show_sag",
             "label": "Show Sag Analysis",
             "type": "bool",
@@ -2085,9 +2658,23 @@ def _locate_sag_peak_time(
         },
     ],
 )
-def run_sag_ratio_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs) -> Dict[str, Any]:
+def run_sag_ratio_wrapper(  # noqa: C901
+    data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
+) -> Dict[str, Any]:
     """Wrapper for Sag Ratio analysis. Returns namespaced schema."""
     try:
+        ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+        if _is_current_unit(ch_units):
+            return {
+                "module_used": "passive_properties",
+                "metrics": {"sag_ratio": None, "sag_error": f"Sag Ratio requires a voltage channel, not {ch_units}."},
+            }
+        v_scale = _voltage_scale_to_mv(ch_units)
+        ljp_mv, ljp_already = _resolve_effective_ljp_mv(kwargs)
+        eff_ljp_mv = 0.0 if ljp_already else ljp_mv
+        data_ljp = apply_ljp_correction(data, ljp_mv, units=ch_units, already_corrected=ljp_already)
+        data_mv = np.asarray(data_ljp, dtype=np.float64) * v_scale
+
         b_start = float(kwargs.get("baseline_start", 0.0))
         b_end = float(kwargs.get("baseline_end", 0.1))
         p_start = float(kwargs.get("peak_window_start", 0.1))
@@ -2096,37 +2683,95 @@ def run_sag_ratio_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
         ss_end = float(kwargs.get("ss_window_end", 0.55))
         smooth_ms = float(kwargs.get("peak_smoothing_ms", 5.0))
         rebound_ms = float(kwargs.get("rebound_window_ms", 100.0))
+        auto_detect = bool(kwargs.get("auto_detect_pulse", False))
+
+        s0_hw, s1_hw, _ = _detect_command_or_epoch_pulse(time, kwargs, is_voltage_clamp=False)
+        sag_auto_applied = False
+        if auto_detect:
+            s0_det, s1_det = s0_hw, s1_hw
+            if s0_det is None or s1_det is None:
+                sig_bounds = _detect_signal_step_bounds(data_mv, time, sampling_rate, is_negative_step=True)
+                if sig_bounds is not None:
+                    s0_det, s1_det = sig_bounds
+            if s0_det is not None and s1_det is not None and (s1_det - s0_det) >= 0.04:
+                step_dur = s1_det - s0_det
+                b_end = max(float(time[0]) + 0.002, s0_det - 0.005)
+                b_start = max(float(time[0]), b_end - 0.10)
+                p_start = s0_det
+                p_end = s0_det + min(0.20, 0.6 * step_dur)
+                ss_end = max(p_start + 0.01, s1_det - 0.005)
+                ss_start = max(s0_det, ss_end - min(0.10, 0.25 * step_dur))
+                s1_hw = s1_det
+                sag_auto_applied = True
 
         result = calculate_sag_ratio(
-            voltage_trace=data,
+            voltage_trace=data_mv,
             time_vector=time,
             baseline_window=(b_start, b_end),
             response_peak_window=(p_start, p_end),
             response_steady_state_window=(ss_start, ss_end),
             peak_smoothing_ms=smooth_ms,
             rebound_window_ms=rebound_ms,
+            stim_end_time=s1_hw,
         )
 
         if result is not None:
-            metrics = dict(result)
+            metrics: Dict[str, Any] = dict(result)
             sr = metrics.get("sag_ratio")
             is_valid_sag = sr is not None and not (isinstance(sr, (float, np.floating)) and np.isnan(sr))
             if not is_valid_sag:
                 metrics.setdefault("sag_error", "Invalid windows or insufficient data")
             show_sag = bool(kwargs.get("show_sag", True)) and is_valid_sag
-            t_peak = _locate_sag_peak_time(data, time, (p_start, p_end), smooth_ms) if show_sag else None
+            t_peak = _locate_sag_peak_time(data_mv, time, (p_start, p_end), smooth_ms) if show_sag else None
             dip_half_s = max(0.015, 2.5 * (smooth_ms / 1000.0))
             dip_s0 = max(p_start, t_peak - dip_half_s) if t_peak is not None else p_start
             dip_s1 = min(p_end, t_peak + dip_half_s) if t_peak is not None else p_end
+            ljp_plot_off = ljp_offset_in_units(eff_ljp_mv, units=ch_units)
 
-            metrics["_plot_v_baseline"] = metrics.get("v_baseline") if show_sag else float("nan")
-            metrics["_plot_v_peak"] = metrics.get("v_peak") if show_sag else float("nan")
-            metrics["_plot_v_ss"] = metrics.get("v_ss") if show_sag else float("nan")
+            def _to_plot_v(val_mv: Optional[float]) -> float:
+                if not show_sag or val_mv is None or not np.isfinite(float(val_mv)):
+                    return float("nan")
+                return (float(val_mv) / v_scale) + ljp_plot_off
+
+            metrics["_plot_v_baseline"] = _to_plot_v(metrics.get("v_baseline"))
+            metrics["_plot_v_peak"] = _to_plot_v(metrics.get("v_peak"))
+            metrics["_plot_v_ss"] = _to_plot_v(metrics.get("v_ss"))
             metrics["_sag_peak_time_s"] = float(t_peak) if t_peak is not None else float("nan")
             metrics["_sag_baseline_start_s"] = b_start if show_sag else float("nan")
             metrics["_sag_baseline_end_s"] = b_end if show_sag else float("nan")
-            metrics["_sag_overlay_starts_s"] = [dip_s0, ss_start] if show_sag else []
-            metrics["_sag_overlay_ends_s"] = [dip_s1, ss_end] if show_sag else []
+            ov_starts = [dip_s0, ss_start] if show_sag else []
+            ov_ends = [dip_s1, ss_end] if show_sag else []
+            reb_start_val = float("nan")
+            reb_end_val = float("nan")
+            if show_sag and np.isfinite(float(metrics.get("rebound_depolarization", float("nan")))):
+                reb_s0 = _resolve_sag_rebound_start(
+                    data_mv,
+                    time,
+                    ss_end,
+                    float(metrics["v_baseline"]),
+                    float(metrics["v_ss"]),
+                    stim_end_time=s1_hw,
+                )
+                reb_s1 = min(float(time[-1]), reb_s0 + (rebound_ms / 1000.0))
+                if reb_s1 > reb_s0:
+                    reb_start_val = float(reb_s0)
+                    reb_end_val = float(reb_s1)
+                if (
+                    float(metrics["v_baseline"]) < -30.0
+                    and (float(metrics["v_baseline"]) + float(metrics["rebound_depolarization"])) >= -15.0
+                ):
+                    metrics["rebound_spiking"] = True
+            metrics["_sag_overlay_starts_s"] = ov_starts
+            metrics["_sag_overlay_ends_s"] = ov_ends
+            metrics["_sag_rebound_start_s"] = reb_start_val
+            metrics["_sag_rebound_end_s"] = reb_end_val
+            metrics["auto_detected"] = sag_auto_applied
+            metrics["_used_baseline_start"] = b_start
+            metrics["_used_baseline_end"] = b_end
+            metrics["_used_peak_window_start"] = p_start
+            metrics["_used_peak_window_end"] = p_end
+            metrics["_used_ss_window_start"] = ss_start
+            metrics["_used_ss_window_end"] = ss_end
         else:
             metrics = {"sag_ratio": None, "sag_error": "Sag ratio calculation failed (check windows)"}
 
@@ -2137,35 +2782,10 @@ def run_sag_ratio_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: flo
         return {"module_used": "passive_properties", "metrics": {"sag_ratio": None, "sag_error": str(e)}}
 
 
-def _is_current_unit(units: Optional[str]) -> bool:
-    """Return True if *units* represents an electrical current channel."""
-    if not units:
-        return False
-    u_norm = str(units).strip().lower().replace(" ", "").replace("\u00b5", "u").replace("\u03bc", "u")
-    return u_norm in (
-        "pa",
-        "picoampere",
-        "picoamperes",
-        "na",
-        "nanoampere",
-        "nanoamperes",
-        "ua",
-        "microampere",
-        "microamperes",
-        "ma",
-        "milliampere",
-        "milliamperes",
-        "a",
-        "amp",
-        "amps",
-        "ampere",
-        "amperes",
-    )
-
-
 @AnalysisRegistry.register(
     "rin_analysis",
     label="Input Resistance",
+    supported_channel_units=_CLAMP_UNITS,
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "trace_overlay", "start_time": "_rin_overlay_starts_s", "end_time": "_rin_overlay_ends_s"},
@@ -2243,6 +2863,17 @@ def _is_current_unit(units: Optional[str]) -> bool:
             "decimals": 2,
             "tooltip": "Skip this many ms at the start of the response window to avoid Rs jump contamination.",
         },
+        {
+            "name": "ljp_correction_mv",
+            "label": "LJP Correction (mV):",
+            "type": "float",
+            "default": 0.0,
+            "min": -100.0,
+            "max": 100.0,
+            "decimals": 2,
+            "tooltip": "Liquid Junction Potential in mV (current-clamp only). V_true = V_recorded - LJP.",
+            "visible_when": {"context": "clamp_mode", "value": "current_clamp"},
+        },
     ],
 )
 def run_rin_analysis_wrapper(  # noqa: C901
@@ -2263,17 +2894,17 @@ def run_rin_analysis_wrapper(  # noqa: C901
                 voltage_step = -10.0
             else:
                 current_amplitude = -50.0
-        elif is_current_ch and current_amplitude != 0.0 and voltage_step != 0.0:
+        elif is_current_ch and abs(current_amplitude) > 1e-15 and abs(voltage_step) > 1e-15:
             current_amplitude = 0.0
 
-        auto_detect_pulse = kwargs.get("auto_detect_pulse", True)
-        baseline_start = kwargs.get("baseline_start", 0.0)
-        baseline_end = kwargs.get("baseline_end", 0.1)
-        response_start = kwargs.get("response_start", 0.3)
-        response_end = kwargs.get("response_end", 0.4)
+        auto_detect_pulse = bool(kwargs.get("auto_detect_pulse", True))
+        baseline_start = float(kwargs.get("baseline_start", 0.0))
+        baseline_end = float(kwargs.get("baseline_end", 0.1))
+        response_start = float(kwargs.get("response_start", 0.3))
+        response_end = float(kwargs.get("response_end", 0.4))
         rs_artifact_blanking_ms = float(kwargs.get("rs_artifact_blanking_ms", 0.5))
 
-        if current_amplitude == 0 and voltage_step == 0:
+        if abs(current_amplitude) < 1e-15 and abs(voltage_step) < 1e-15:
             return {
                 "module_used": "passive_properties",
                 "metrics": {
@@ -2283,82 +2914,55 @@ def run_rin_analysis_wrapper(  # noqa: C901
                 },
             }
 
-        is_voltage_clamp = current_amplitude == 0 and voltage_step != 0
+        is_voltage_clamp = abs(current_amplitude) < 1e-15 and abs(voltage_step) >= 1e-15
+        v_scale = _voltage_scale_to_mv(units)
+        i_scale = _current_scale_to_pa(units)
+        ljp_mv, ljp_already = _resolve_effective_ljp_mv(kwargs)
+        eff_ljp_mv = 0.0 if (ljp_already or is_voltage_clamp) else ljp_mv
 
+        if is_voltage_clamp:
+            scaled_trace = np.asarray(data, dtype=np.float64) * i_scale
+        else:
+            data_ljp = apply_ljp_correction(data, ljp_mv, units=units or "mV", already_corrected=ljp_already)
+            scaled_trace = np.asarray(data_ljp, dtype=np.float64) * v_scale
+
+        pulse_detected = False
         if auto_detect_pulse:
-            cmd_trace = kwargs.get("command_data")
-            if cmd_trace is None:
-                cmd_trials_kw = kwargs.get("_command_trials")
-                if isinstance(cmd_trials_kw, (list, tuple)) and len(cmd_trials_kw) > 0:
-                    cmd_trace = cmd_trials_kw[0]
-            has_valid_cmd = cmd_trace is not None and len(cmd_trace) == len(data)
-            probe_src = (
-                np.asarray(cmd_trace, dtype=float)
-                if has_valid_cmd
-                else (
-                    np.clip(data, -200.0, -15.0)
-                    if (not is_voltage_clamp and current_amplitude < 0 and np.max(data) > -10.0)
-                    else data
-                )
-            )
-            window_size = max(3, int(0.005 * sampling_rate))
-            if window_size % 2 == 0:
-                window_size += 1
-            kernel = np.ones(window_size) / window_size
-            smoothed_data = np.convolve(probe_src, kernel, mode="same")
-
-            dv = np.diff(smoothed_data)
-            if has_valid_cmd:
-                is_negative_step = float(np.min(dv)) < -float(np.max(dv))
-            else:
-                is_negative_step = (current_amplitude < 0) or (current_amplitude == 0 and voltage_step < 0)
-
-            if is_negative_step:
-                start_idx = int(np.argmin(dv))
-                end_idx = start_idx + int(np.argmax(dv[start_idx:]))
-            else:
-                start_idx = int(np.argmax(dv))
-                end_idx = start_idx + int(np.argmin(dv[start_idx:]))
-
-            auto_start_time = time[start_idx]
-            auto_end_time = time[end_idx]
-            if (auto_end_time - auto_start_time) >= 0.02:
-                auto_baseline_end = auto_start_time - 0.005
-                auto_baseline_start = max(time[0], auto_baseline_end - 0.1)
-                auto_response_end = auto_end_time - 0.005
-                auto_response_start = max(auto_start_time, auto_response_end - 0.1)
-
-                bl_mask = (time >= auto_baseline_start) & (time < auto_baseline_end)
-                resp_mask = (time >= auto_response_start) & (time < auto_response_end)
-                if np.sum(bl_mask) >= 2 and np.sum(resp_mask) >= 2:
-                    baseline_start = auto_baseline_start
-                    baseline_end = auto_baseline_end
-                    response_start = auto_response_start
-                    response_end = auto_response_end
-
-            if has_valid_cmd and not bool(kwargs.get("manual_step_override", False)):
-                bl_m = (time >= baseline_start) & (time < baseline_end)
-                rs_m = (time >= response_start) & (time < response_end)
-                if np.any(bl_m) and np.any(rs_m):
-                    cmd_arr = np.asarray(cmd_trace, dtype=float)
-                    raw_delta = float(np.mean(cmd_arr[rs_m]) - np.mean(cmd_arr[bl_m]))
-                    cmd_u = (
-                        str(kwargs.get("command_units") or kwargs.get("_command_units") or "")
-                        .strip()
-                        .lower()
-                        .replace("\u00b5", "u")
-                        .replace("\u03bc", "u")
+            s0_hw, s1_hw, delta_hw = _detect_command_or_epoch_pulse(time, kwargs, is_voltage_clamp=is_voltage_clamp)
+            s0_use, s1_use = s0_hw, s1_hw
+            if s0_use is None or s1_use is None:
+                probe_src = (
+                    np.clip(scaled_trace, -200.0, -15.0)
+                    if (
+                        not is_voltage_clamp
+                        and current_amplitude < 0
+                        and float(np.median(scaled_trace)) < -25.0
+                        and float(np.max(scaled_trace)) > -10.0
                     )
-                    if is_voltage_clamp and (not has_voltage or abs(voltage_step - (-10.0)) < 1e-9):
-                        v_scales = {"v": 1e3, "volt": 1e3, "volts": 1e3, "uv": 1e-3, "nv": 1e-6}
-                        scaled_dv = raw_delta * v_scales.get(cmd_u, 1.0)
-                        if abs(scaled_dv) > 1e-6:
-                            voltage_step = scaled_dv
-                    elif not is_voltage_clamp and (not has_current or abs(current_amplitude - (-50.0)) < 1e-9):
-                        i_scales = {"na": 1e3, "ua": 1e6, "ma": 1e9, "a": 1e12}
-                        scaled_di = raw_delta * i_scales.get(cmd_u, 1.0)
-                        if abs(scaled_di) > 1e-6:
-                            current_amplitude = scaled_di
+                    else scaled_trace
+                )
+                is_neg = (current_amplitude < 0) or (is_voltage_clamp and voltage_step < 0)
+                sig_bounds = _detect_signal_step_bounds(probe_src, time, sampling_rate, is_negative_step=is_neg)
+                if sig_bounds is not None:
+                    s0_use, s1_use = sig_bounds
+
+            if s0_use is not None and s1_use is not None and (s1_use - s0_use) >= 0.02:
+                cand_bl_end = s0_use - 0.005
+                cand_bl_start = max(float(time[0]), cand_bl_end - 0.1)
+                cand_rs_end = s1_use - 0.005
+                cand_rs_start = max(s0_use, cand_rs_end - 0.1)
+                bl_mask = (time >= cand_bl_start) & (time < cand_bl_end)
+                resp_mask = (time >= cand_rs_start) & (time < cand_rs_end)
+                if int(np.sum(bl_mask)) >= 2 and int(np.sum(resp_mask)) >= 2:
+                    baseline_start, baseline_end = cand_bl_start, cand_bl_end
+                    response_start, response_end = cand_rs_start, cand_rs_end
+                    pulse_detected = True
+
+            if delta_hw is not None and abs(delta_hw) > 1e-6 and not bool(kwargs.get("manual_step_override", False)):
+                if is_voltage_clamp and (not has_voltage or abs(voltage_step - (-10.0)) < 1e-9):
+                    voltage_step = float(delta_hw)
+                elif not is_voltage_clamp and (not has_current or abs(current_amplitude - (-50.0)) < 1e-9):
+                    current_amplitude = float(delta_hw)
 
         params = {
             "current_amplitude": current_amplitude,
@@ -2371,7 +2975,7 @@ def run_rin_analysis_wrapper(  # noqa: C901
 
         if is_voltage_clamp:
             result = calculate_conductance(
-                data,
+                scaled_trace,
                 time,
                 voltage_step,
                 (baseline_start, baseline_end),
@@ -2380,7 +2984,7 @@ def run_rin_analysis_wrapper(  # noqa: C901
             )
         else:
             result = calculate_rin(
-                data,
+                scaled_trace,
                 time,
                 current_amplitude,
                 (baseline_start, baseline_end),
@@ -2390,18 +2994,26 @@ def run_rin_analysis_wrapper(  # noqa: C901
             )
 
         if result.is_valid and result.value is not None:
-            metrics = {
+            bl_m = (time >= baseline_start) & (time < baseline_end)
+            rs_m = (time >= response_start) & (time < response_end)
+            raw_bl_plot = float(np.mean(data[bl_m])) if np.any(bl_m) else float("nan")
+            raw_ss_plot = (
+                (float(result.steady_state_voltage) / v_scale + ljp_offset_in_units(eff_ljp_mv, units=units or "mV"))
+                if (not is_voltage_clamp and result.steady_state_voltage is not None)
+                else (float(np.mean(data[rs_m])) if np.any(rs_m) else float("nan"))
+            )
+            metrics: Dict[str, Any] = {
                 "rin_mohm": result.value,
                 "rin_peak_mohm": result.rin_peak_mohm,
                 "rin_steady_state_mohm": result.rin_steady_state_mohm,
                 "conductance_us": result.conductance if result.conductance is not None else 0.0,
                 "voltage_deflection_mv": result.voltage_deflection if result.voltage_deflection is not None else 0.0,
                 "current_injection_pa": result.current_injection if result.current_injection is not None else 0.0,
-                "baseline_voltage_mv": result.baseline_voltage if result.baseline_voltage is not None else 0.0,
-                "steady_state_voltage_mv": (
-                    result.steady_state_voltage if result.steady_state_voltage is not None else 0.0
-                ),
-                "auto_detected": auto_detect_pulse,
+                "baseline_voltage_mv": result.baseline_voltage,
+                "steady_state_voltage_mv": result.steady_state_voltage,
+                "auto_detected": pulse_detected,
+                "_plot_baseline_voltage_mv": raw_bl_plot,
+                "_plot_steady_state_voltage_mv": raw_ss_plot,
                 "_used_baseline_start": baseline_start,
                 "_used_baseline_end": baseline_end,
                 "_used_response_start": response_start,
@@ -2409,6 +3021,9 @@ def run_rin_analysis_wrapper(  # noqa: C901
                 "_rin_overlay_starts_s": [float(baseline_start), float(response_start)],
                 "_rin_overlay_ends_s": [float(baseline_end), float(response_end)],
             }
+            if is_voltage_clamp:
+                metrics["baseline_current_pa"] = raw_bl_plot * i_scale if np.isfinite(raw_bl_plot) else None
+                metrics["steady_state_current_pa"] = raw_ss_plot * i_scale if np.isfinite(raw_ss_plot) else None
         else:
             metrics = {
                 "rin_mohm": None,
@@ -2429,6 +3044,7 @@ def run_rin_analysis_wrapper(  # noqa: C901
 @AnalysisRegistry.register(
     "tau_analysis",
     label="Tau (Time Constant)",
+    supported_channel_units=_CC_UNITS,
     plots=[
         {"name": "Trace", "type": "trace"},
         {
@@ -2457,6 +3073,12 @@ def run_rin_analysis_wrapper(  # noqa: C901
         },
     ],
     ui_params=[
+        {
+            "name": "auto_detect_pulse",
+            "label": "Auto-Detect Step:",
+            "type": "bool",
+            "default": True,
+        },
         {
             "name": "stim_start_time",
             "label": "Stim Start (s):",
@@ -2524,19 +3146,54 @@ def run_rin_analysis_wrapper(  # noqa: C901
         },
     ],
 )
-def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs) -> Dict[str, Any]:
+def run_tau_analysis_wrapper(  # noqa: C901
+    data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
+) -> Dict[str, Any]:
     """Wrapper for Tau analysis. Returns namespaced schema."""
     try:
-        stim_start_time = kwargs.get("stim_start_time", 0.1)
-        stim_end_time = kwargs.get("stim_end_time", 0.6)
-        fit_duration = kwargs.get("fit_duration", 0.05)
+        ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+        if _is_current_unit(ch_units):
+            return {
+                "module_used": "passive_properties",
+                "metrics": {"tau_ms": None, "tau_error": f"Tau analysis requires a voltage channel, not {ch_units}."},
+            }
+        v_scale = _voltage_scale_to_mv(ch_units)
+        stim_start_time = float(kwargs.get("stim_start_time", 0.1))
+        stim_end_time = float(kwargs.get("stim_end_time", 0.6))
+        fit_duration = float(kwargs.get("fit_duration", 0.05))
         model = kwargs.get("tau_model", "mono")
         tau_bounds = (kwargs.get("tau_bound_min", 0.0001), kwargs.get("tau_bound_max", 1.0))
         artifact_blanking_ms = kwargs.get("artifact_blanking_ms", 0.5)
         min_r_squared = kwargs.get("min_r_squared", 0.80)
+        auto_detect_pulse = bool(kwargs.get("auto_detect_pulse", True))
 
+        tau_auto_applied = False
+        starts_at_default = np.isclose(stim_start_time, 0.1) and np.isclose(stim_end_time, 0.6)
+        if auto_detect_pulse and starts_at_default:
+            s0_hw, s1_hw, _ = _detect_command_or_epoch_pulse(time, kwargs, is_voltage_clamp=False)
+            if s0_hw is None or s1_hw is None:
+                neg_b = _detect_signal_step_bounds(data * v_scale, time, sampling_rate, is_negative_step=True)
+                pos_b = (
+                    _detect_signal_step_bounds(data * v_scale, time, sampling_rate, is_negative_step=False)
+                    if neg_b is None
+                    else None
+                )
+                chosen = neg_b or pos_b
+                if chosen is not None:
+                    s0_hw, s1_hw = chosen
+            if s0_hw is not None and s1_hw is not None and (s1_hw - s0_hw) >= 0.02:
+                stim_start_time = float(s0_hw)
+                stim_end_time = float(s1_hw)
+                step_span = stim_end_time - stim_start_time
+                if ("fit_duration" not in kwargs or np.isclose(fit_duration, 0.05)) and step_span >= 0.10:
+                    fit_duration = min(0.15, 0.5 * step_span)
+                elif fit_duration > step_span:
+                    fit_duration = max(0.01, 0.5 * step_span)
+                tau_auto_applied = True
+
+        data_mv = np.asarray(data, dtype=np.float64) * v_scale
         result = calculate_tau(
-            data,
+            data_mv,
             time,
             stim_start_time,
             fit_duration,
@@ -2548,7 +3205,7 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
 
         # Post-stimulus decay tau calculation
         decay_result = calculate_tau(
-            data,
+            data_mv,
             time,
             stim_end_time,
             fit_duration,
@@ -2563,13 +3220,19 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
 
         params = {
             "stim_start_time": stim_start_time,
+            "stim_end_time": stim_end_time,
             "fit_duration": fit_duration,
             "model": model,
             "tau_bounds": tau_bounds,
         }
-        # Baseline overlay: region before the stimulus onset (5 ms window)
-        _baseline_start_s = max(0.0, stim_start_time - 0.005)
+        t0_trace = float(time[0]) if len(time) > 0 else 0.0
+        _baseline_start_s = max(t0_trace, stim_start_time - 0.005)
         _baseline_end_s = stim_start_time
+
+        def _scale_fit_to_raw(vals: Any) -> List[float]:
+            if not vals:
+                return []
+            return (np.asarray(vals, dtype=np.float64) / v_scale).tolist()
 
         def _with_tau_fit_error(out: Dict[str, Any]) -> Dict[str, Any]:
             if model == "bi":
@@ -2588,13 +3251,21 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
                     {
                         "tau_fast_ms": result["tau_fast_ms"],
                         "tau_slow_ms": result["tau_slow_ms"],
-                        "amplitude_fast": result["amplitude_fast"],
-                        "amplitude_slow": result["amplitude_slow"],
+                        "amplitude_fast": result.get("amplitude_fast"),
+                        "amplitude_slow": result.get("amplitude_slow"),
+                        "v_ss_mv": result.get("V_ss"),
+                        "r_squared": result.get("r_squared"),
+                        "tau_fast_se_ms": result.get("tau_fast_se_ms"),
+                        "tau_fast_ci_lower": result.get("tau_fast_ci_lower"),
+                        "tau_fast_ci_upper": result.get("tau_fast_ci_upper"),
+                        "tau_slow_se_ms": result.get("tau_slow_se_ms"),
+                        "tau_slow_ci_lower": result.get("tau_slow_ci_lower"),
+                        "tau_slow_ci_upper": result.get("tau_slow_ci_upper"),
                         "tau_model": model,
                         "tau_decay_after_stimulus_ms": tau_decay_ms,
                         "parameters": params,
                         "_fit_time": result.get("_fit_time", []),
-                        "_fit_values": result.get("_fit_values", []),
+                        "_fit_values": _scale_fit_to_raw(result.get("_fit_values", [])),
                     }
                 )
             elif isinstance(result, dict) and "tau_ms" in result:
@@ -2608,7 +3279,7 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
                         "tau_decay_after_stimulus_ms": tau_decay_ms,
                         "parameters": params,
                         "_fit_time": result.get("_fit_time", []),
-                        "_fit_values": result.get("_fit_values", []),
+                        "_fit_values": _scale_fit_to_raw(result.get("_fit_values", [])),
                     }
                 )
             else:
@@ -2620,13 +3291,17 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
         else:
             metrics = {"tau_ms": None, "tau_error": "Tau calculation failed", "parameters": params}
 
+        metrics["auto_detected"] = tau_auto_applied
+        metrics["_used_stim_start_time"] = stim_start_time
+        metrics["_used_stim_end_time"] = stim_end_time
+        metrics["_used_fit_duration"] = fit_duration
         metrics["_baseline_start_s"] = _baseline_start_s
         metrics["_baseline_end_s"] = _baseline_end_s
         tau_starts = [float(_baseline_start_s), float(stim_start_time)]
         tau_ends = [float(_baseline_end_s), float(stim_start_time + fit_duration)]
         if isinstance(decay_result, dict):
             metrics["_post_fit_time"] = decay_result.get("_fit_time", [])
-            metrics["_post_fit_values"] = decay_result.get("_fit_values", [])
+            metrics["_post_fit_values"] = _scale_fit_to_raw(decay_result.get("_fit_values", []))
             if metrics["_post_fit_time"] is not None and len(metrics["_post_fit_time"]) >= 2:
                 tau_starts.append(float(stim_end_time))
                 tau_ends.append(float(stim_end_time + fit_duration))
@@ -2639,11 +3314,66 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
         return {"module_used": "passive_properties", "metrics": {"tau_ms": None, "tau_error": str(e)}}
 
 
+def _resolve_iv_command_and_windows(
+    time_list: Sequence[np.ndarray],
+    baseline_window: Tuple[float, float],
+    response_window: Tuple[float, float],
+    auto_detect_pulse: bool,
+    manual_step_override: bool,
+    kwargs: Dict[str, Any],
+) -> Tuple[Optional[List[float]], Tuple[float, float], Tuple[float, float], bool]:
+    """Extract DAC/epoch current steps and auto-align untouched default windows to the detected step."""
+    cmd_steps: Optional[List[float]] = None
+    detected_epoch: Optional[Tuple[float, float]] = None
+    if "_command_trials" in kwargs:
+        cmd_steps, detected_epoch = extract_command_step_currents_pa(
+            kwargs.get("_command_trials"),
+            time_list,
+            kwargs.get("_command_units"),
+            baseline_window=baseline_window,
+            response_window=response_window,
+        )
+    if cmd_steps is None and "_abf_epochs" in kwargs:
+        cmd_steps, detected_epoch = _extract_epoch_step_currents_pa(time_list, kwargs)
+
+    auto_applied = False
+    windows_at_default = (
+        np.isclose(baseline_window[0], 0.0)
+        and np.isclose(baseline_window[1], 0.1)
+        and np.isclose(response_window[0], 0.3)
+        and np.isclose(response_window[1], 0.4)
+    )
+    if auto_detect_pulse and windows_at_default and detected_epoch is not None and time_list:
+        s0, s1 = detected_epoch
+        if (s1 - s0) >= 0.02 and (baseline_window[1] > s0 or response_window[0] < s0 or response_window[1] > s1):
+            t0 = float(time_list[0][0]) if len(time_list[0]) > 0 else 0.0
+            b_end = max(t0 + 0.002, s0 - 0.002)
+            b_start = max(t0, b_end - 0.10)
+            r_end = max(s0 + 0.005, s1 - 0.002)
+            r_start = max(s0, s0 + 0.5 * (r_end - s0))
+            baseline_window = (b_start, b_end)
+            response_window = (r_start, r_end)
+            auto_applied = True
+            if "_command_trials" in kwargs:
+                refined, _ = extract_command_step_currents_pa(
+                    kwargs.get("_command_trials"),
+                    time_list,
+                    kwargs.get("_command_units"),
+                    baseline_window=baseline_window,
+                    response_window=response_window,
+                )
+                if refined is not None:
+                    cmd_steps = refined
+
+    return (None if manual_step_override else cmd_steps), baseline_window, response_window, auto_applied
+
+
 @AnalysisRegistry.register(
     "iv_curve_analysis",
     label="I-V Curve",
     requires_multi_trial=True,
     expects_list=True,
+    supported_channel_units=_CC_UNITS,
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "trace_overlay", "start_time": "_iv_overlay_starts_s", "end_time": "_iv_overlay_ends_s"},
@@ -2654,6 +3384,8 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
             "y": "delta_vs",
             "x_label": "Current (pA)",
             "y_label": "Voltage Response (mV)",
+            "fit_x": "_iv_fit_x",
+            "fit_y": "_iv_fit_y",
             "slope_key": "rin_aggregate_mohm",
             "intercept_key": "iv_intercept",
             "r2_key": "iv_r_squared",
@@ -2678,6 +3410,12 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
             "min": -1e9,
             "max": 1e9,
             "decimals": 4,
+        },
+        {
+            "name": "auto_detect_pulse",
+            "label": "Auto-Detect Step:",
+            "type": "bool",
+            "default": True,
         },
         {
             "name": "baseline_start",
@@ -2715,6 +3453,16 @@ def run_tau_analysis_wrapper(data: np.ndarray, time: np.ndarray, sampling_rate: 
             "max": 1e9,
             "decimals": 4,
         },
+        {
+            "name": "ljp_correction_mv",
+            "label": "LJP Correction (mV):",
+            "type": "float",
+            "default": 0.0,
+            "min": -100.0,
+            "max": 100.0,
+            "decimals": 2,
+            "tooltip": "Liquid Junction Potential in mV. V_true = V_recorded - LJP.",
+        },
     ],
 )
 def run_iv_curve_wrapper(
@@ -2722,40 +3470,48 @@ def run_iv_curve_wrapper(
 ) -> Dict[str, Any]:
     """Wrapper for multi-trial I-V Curve analysis. Returns namespaced schema."""
     try:
-        start_current = kwargs.get("start_current", -50.0)
-        step_current = kwargs.get("step_current", 10.0)
-        baseline_window = (kwargs.get("baseline_start", 0.0), kwargs.get("baseline_end", 0.1))
-        response_window = (kwargs.get("response_start", 0.3), kwargs.get("response_end", 0.4))
+        ch_units = str(kwargs.get("channel_units") or kwargs.get("units") or "mV")
+        if _is_current_unit(ch_units):
+            return {
+                "module_used": "passive_properties",
+                "metrics": {
+                    "rin_aggregate_mohm": None,
+                    "iv_curve_error": f"I-V Curve requires voltage, not {ch_units}.",
+                },
+            }
 
-        if isinstance(data_list, np.ndarray):
-            if data_list.ndim == 1:
-                data_list = [data_list]
-                time_list = [time_list] if isinstance(time_list, np.ndarray) else time_list
-            elif data_list.ndim == 2:
-                data_list = [data_list[i] for i in range(data_list.shape[0])]
-                if isinstance(time_list, np.ndarray) and time_list.ndim == 1:
-                    time_list = [time_list for _ in range(len(data_list))]
-                elif isinstance(time_list, np.ndarray) and time_list.ndim == 2:
-                    time_list = [time_list[i] for i in range(time_list.shape[0])]
+        start_current = float(kwargs.get("start_current", -50.0))
+        step_current = float(kwargs.get("step_current", 10.0))
+        baseline_window = (float(kwargs.get("baseline_start", 0.0)), float(kwargs.get("baseline_end", 0.1)))
+        response_window = (float(kwargs.get("response_start", 0.3)), float(kwargs.get("response_end", 0.4)))
+        auto_detect_pulse = bool(kwargs.get("auto_detect_pulse", True))
 
-        if isinstance(time_list, np.ndarray):
-            time_list = [time_list]
+        sweeps_raw, times_norm = _coerce_trial_lists(data_list, time_list)
+        v_scale = _voltage_scale_to_mv(ch_units)
+        ljp_mv, ljp_already = _resolve_effective_ljp_mv(kwargs)
+        sweeps_mv = [
+            np.asarray(
+                apply_ljp_correction(sw, ljp_mv, units=ch_units, already_corrected=ljp_already), dtype=np.float64
+            )
+            * v_scale
+            for sw in sweeps_raw
+        ]
 
-        num_sweeps = len(data_list)
+        num_sweeps = len(sweeps_mv)
         explicit_steps = kwargs.get("current_steps")
         manual_step_override = bool(kwargs.get("use_manual_steps", False)) or (
-            ("start_current" in kwargs and not np.isclose(float(start_current), -50.0))
-            or ("step_current" in kwargs and not np.isclose(float(step_current), 10.0))
+            ("start_current" in kwargs and not np.isclose(start_current, -50.0))
+            or ("step_current" in kwargs and not np.isclose(step_current, 10.0))
         )
-        cmd_steps: Optional[List[float]] = None
-        if explicit_steps is None and not manual_step_override and "_command_trials" in kwargs:
-            cmd_steps, _ = extract_command_step_currents_pa(
-                kwargs.get("_command_trials"),
-                time_list,
-                kwargs.get("_command_units"),
-                baseline_window=baseline_window,
-                response_window=response_window,
-            )
+        cmd_steps, baseline_window, response_window, auto_applied = _resolve_iv_command_and_windows(
+            times_norm,
+            baseline_window,
+            response_window,
+            auto_detect_pulse,
+            manual_step_override,
+            kwargs,
+        )
+
         if isinstance(explicit_steps, (list, tuple, np.ndarray)) and len(explicit_steps) == num_sweeps:
             current_steps = [float(c) for c in explicit_steps]
         elif cmd_steps is not None and len(cmd_steps) == num_sweeps:
@@ -2764,8 +3520,8 @@ def run_iv_curve_wrapper(
             current_steps = [start_current + i * step_current for i in range(num_sweeps)]
 
         results = calculate_iv_curve(
-            sweeps=data_list,
-            time_vectors=time_list,
+            sweeps=sweeps_mv,
+            time_vectors=times_norm,
             current_steps=current_steps,
             baseline_window=baseline_window,
             response_window=response_window,
@@ -2774,7 +3530,7 @@ def run_iv_curve_wrapper(
         if "error" in results:
             return {"module_used": "passive_properties", "metrics": {"iv_curve_error": results["error"]}}
 
-        metrics = {
+        metrics: Dict[str, Any] = {
             "rin_aggregate_mohm": results["rin_aggregate_mohm"],
             "iv_intercept": results["iv_intercept"],
             "iv_r_squared": results["iv_r_squared"],
@@ -2783,6 +3539,14 @@ def run_iv_curve_wrapper(
             "steady_state_voltages": results["steady_state_voltages"],
             "delta_vs": results["delta_vs"],
             "current_steps": results["current_steps"],
+            "spiking_sweep_indices": results.get("spiking_sweep_indices", []),
+            "auto_detected": auto_applied,
+            "_used_baseline_start": baseline_window[0],
+            "_used_baseline_end": baseline_window[1],
+            "_used_response_start": response_window[0],
+            "_used_response_end": response_window[1],
+            "_iv_fit_x": results.get("_iv_fit_x"),
+            "_iv_fit_y": results.get("_iv_fit_y"),
             "_iv_overlay_starts_s": [float(baseline_window[0]), float(response_window[0])],
             "_iv_overlay_ends_s": [float(baseline_window[1]), float(response_window[1])],
         }
@@ -2795,13 +3559,249 @@ def run_iv_curve_wrapper(
         return {"module_used": "passive_properties", "metrics": {"iv_curve_error": str(e)}}
 
 
+def _resolve_capacitance_clamp_mode(
+    mode: str, raw_units: Optional[str], kwargs: Dict[str, Any]
+) -> Tuple[str, Optional[str]]:
+    """Resolve effective capacitance mode against physical channel units; return ``(mode, error_msg)``."""
+    if mode not in ("Current-Clamp", "Voltage-Clamp"):
+        return mode, "Unknown mode"
+    if not raw_units:
+        return mode, None
+    if _is_current_unit(raw_units) and mode == "Current-Clamp":
+        return "Voltage-Clamp", None
+    if _is_voltage_unit(raw_units) and mode == "Voltage-Clamp":
+        if "mode" not in kwargs:
+            return "Current-Clamp", None
+        return mode, f"Voltage-Clamp capacitance requires a current channel, not {raw_units}."
+    return mode, None
+
+
+def _auto_align_capacitance_pulse(
+    scaled_trace: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    is_vc: bool,
+    base_window: Tuple[float, float],
+    resp_window: Tuple[float, float],
+    step_amp: float,
+    default_step_amp: float,
+    step_key: str,
+    kwargs: Dict[str, Any],
+) -> Tuple[Tuple[float, float], Tuple[float, float], float, bool]:
+    """Auto-align untouched default capacitance windows and step amplitude from DAC/epoch or signal."""
+    auto_detect = bool(kwargs.get("auto_detect_pulse", True))
+    if not auto_detect or len(time) < 8:
+        return base_window, resp_window, step_amp, False
+
+    s0_hw, s1_hw, delta_hw = _detect_command_or_epoch_pulse(time, kwargs, is_voltage_clamp=is_vc)
+    step_not_overridden = (step_key not in kwargs) or np.isclose(step_amp, default_step_amp)
+    if delta_hw is not None and abs(delta_hw) > 1e-6 and step_not_overridden:
+        step_amp = float(delta_hw)
+
+    windows_at_default = (
+        np.isclose(base_window[0], 0.0)
+        and np.isclose(base_window[1], 0.1)
+        and np.isclose(resp_window[0], 0.1)
+        and np.isclose(resp_window[1], 0.3)
+    )
+    if not windows_at_default:
+        return base_window, resp_window, step_amp, False
+
+    s0_use, s1_use = s0_hw, s1_hw
+    from_hw = s0_use is not None and s1_use is not None
+    if not from_hw:
+        sig_bounds = _detect_signal_step_bounds(scaled_trace, time, sampling_rate, is_negative_step=(step_amp < 0))
+        if sig_bounds is not None and abs(sig_bounds[0] - 0.1) > 0.015:
+            s0_use, s1_use = sig_bounds
+
+    if s0_use is None or s1_use is None or (s1_use - s0_use) < 0.02:
+        return base_window, resp_window, step_amp, False
+
+    t0 = float(time[0])
+    cand_bl_end = max(t0 + 0.002, s0_use - 0.005)
+    cand_bl_start = max(t0, cand_bl_end - 0.10)
+    cand_rs_start = s0_use
+    cand_rs_end = max(s0_use + 0.02, min(float(time[-1]), s1_use - 0.005))
+    bl_ok = int(np.count_nonzero((time >= cand_bl_start) & (time < cand_bl_end))) >= 2
+    rs_ok = int(np.count_nonzero((time >= cand_rs_start) & (time < cand_rs_end))) >= 4
+    if not (bl_ok and rs_ok):
+        return base_window, resp_window, step_amp, False
+    return (cand_bl_start, cand_bl_end), (cand_rs_start, cand_rs_end), step_amp, True
+
+
+def _run_capacitance_cc_mode(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    raw_units: Optional[str],
+    base_window: Tuple[float, float],
+    resp_window: Tuple[float, float],
+    kwargs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Execute Current-Clamp membrane capacitance calculation using steady-state Rin and Rs compensation."""
+    v_scale = _voltage_scale_to_mv(raw_units)
+    data_mv = np.asarray(data, dtype=np.float64) * v_scale
+    current_step = float(kwargs.get("current_amplitude_pa", -100.0))
+    base_window, resp_window, current_step, auto_applied = _auto_align_capacitance_pulse(
+        data_mv,
+        time,
+        sampling_rate,
+        False,
+        base_window,
+        resp_window,
+        current_step,
+        -100.0,
+        "current_amplitude_pa",
+        kwargs,
+    )
+
+    rin_result = calculate_rin(data_mv, time, current_step, base_window, resp_window)
+    if not rin_result.is_valid:
+        return {
+            "module_used": "passive_properties",
+            "metrics": {"error": f"Rin calculation failed: {rin_result.error_message}"},
+        }
+
+    fit_duration = min(0.1, resp_window[1] - resp_window[0])
+    tau_result = calculate_tau(data_mv, time, resp_window[0], fit_duration)
+    if tau_result is None:
+        return {"module_used": "passive_properties", "metrics": {"error": "Tau calculation failed (no fit)."}}
+
+    fit_time: List[float] = []
+    fit_vals_raw: List[float] = []
+    if isinstance(tau_result, dict):
+        tau_ms = tau_result.get("tau_ms", tau_result.get("tau_slow_ms", 0.0))
+        fit_time = list(tau_result.get("_fit_time") or [])
+        raw_fv = tau_result.get("_fit_values")
+        if raw_fv:
+            fit_vals_raw = (np.asarray(raw_fv, dtype=np.float64) / v_scale).tolist()
+    else:
+        tau_ms = tau_result
+
+    if tau_ms is None or not np.isfinite(float(tau_ms)) or float(tau_ms) <= 0.0:
+        return {"module_used": "passive_properties", "metrics": {"error": "Tau calculation failed (poor fit R^2)."}}
+
+    rin_ss = getattr(rin_result, "rin_steady_state_mohm", None)
+    eff_rin_mohm = (
+        float(rin_ss)
+        if (rin_ss is not None and np.isfinite(float(rin_ss)) and float(rin_ss) > 0.0)
+        else float(rin_result.value)
+    )
+
+    rs_result = calculate_cc_series_resistance_fast(
+        data_mv,
+        time,
+        resp_window[0],
+        current_step,
+        tau_ms=float(tau_ms),
+        rin_mohm=eff_rin_mohm,
+    )
+    rs_mohm = rs_result.get("rs_cc_mohm")
+    if isinstance(rs_mohm, (float, np.floating)) and not np.isfinite(float(rs_mohm)):
+        rs_mohm = None
+
+    cm_pf = calculate_capacitance_cc(float(tau_ms), eff_rin_mohm, rs_mohm=rs_mohm)
+    if cm_pf is None:
+        return {"module_used": "passive_properties", "metrics": {"error": "Failed to calculate Cm from Tau/Rin"}}
+
+    metrics: Dict[str, Any] = {
+        "capacitance_pf": cm_pf,
+        "tau_ms": float(tau_ms),
+        "rin_mohm": eff_rin_mohm,
+        "current_injection_pa": current_step,
+        "mode": "Current-Clamp",
+        "auto_detected": auto_applied,
+        "_used_baseline_start_s": base_window[0],
+        "_used_baseline_end_s": base_window[1],
+        "_used_response_start_s": resp_window[0],
+        "_used_response_end_s": resp_window[1],
+        "_cap_fit_time": fit_time,
+        "_cap_fit_values": fit_vals_raw,
+        "_cap_overlay_starts_s": [float(base_window[0]), float(resp_window[0])],
+        "_cap_overlay_ends_s": [float(base_window[1]), float(resp_window[1])],
+    }
+    if rs_mohm is not None:
+        metrics["rs_cc_mohm"] = float(rs_mohm)
+    return {"module_used": "passive_properties", "metrics": metrics}
+
+
+def _run_capacitance_vc_mode(
+    data: np.ndarray,
+    time: np.ndarray,
+    sampling_rate: float,
+    raw_units: Optional[str],
+    base_window: Tuple[float, float],
+    resp_window: Tuple[float, float],
+    kwargs: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Execute Voltage-Clamp transient capacitance and series-resistance estimation."""
+    i_scale = _current_scale_to_pa(raw_units)
+    data_pa = np.asarray(data, dtype=np.float64) * i_scale
+    voltage_step = float(kwargs.get("voltage_step_mv", -5.0))
+    base_window, resp_window, voltage_step, auto_applied = _auto_align_capacitance_pulse(
+        data_pa,
+        time,
+        sampling_rate,
+        True,
+        base_window,
+        resp_window,
+        voltage_step,
+        -5.0,
+        "voltage_step_mv",
+        kwargs,
+    )
+
+    vc_result = calculate_capacitance_vc(data_pa, time, base_window, resp_window, voltage_step)
+    if vc_result is None:
+        return {
+            "module_used": "passive_properties",
+            "metrics": {"error": "Failed to calculate Cm from Voltage-Clamp transient"},
+        }
+    resp_mask = (time >= resp_window[0]) & (time <= resp_window[1])
+    ss_tail_start = resp_window[0] + 0.7 * max(0.0, resp_window[1] - resp_window[0])
+    ss_mask = (time >= ss_tail_start) & (time <= resp_window[1])
+    i_ss_raw = float(np.mean(data[ss_mask])) if np.any(ss_mask) else float(np.median(data))
+    cap_x = time[resp_mask].tolist() if int(np.sum(resp_mask)) >= 2 else None
+    cap_y = data[resp_mask].tolist() if cap_x is not None else None
+    return {
+        "module_used": "passive_properties",
+        "metrics": {
+            "capacitance_pf": vc_result["capacitance_pf"],
+            "capacitance_charge_pf": vc_result.get("capacitance_charge_pf"),
+            "series_resistance_mohm": vc_result["series_resistance_mohm"],
+            "voltage_step_mv": voltage_step,
+            "mode": "Voltage-Clamp",
+            "auto_detected": auto_applied,
+            "_used_baseline_start_s": base_window[0],
+            "_used_baseline_end_s": base_window[1],
+            "_used_response_start_s": resp_window[0],
+            "_used_response_end_s": resp_window[1],
+            "_cap_overlay_starts_s": [float(base_window[0]), float(resp_window[0])],
+            "_cap_overlay_ends_s": [float(base_window[1]), float(resp_window[1])],
+            "_cap_int_x": cap_x,
+            "_cap_int_y": cap_y,
+            "_cap_int_base": i_ss_raw if cap_x is not None else None,
+        },
+    }
+
+
 @AnalysisRegistry.register(
     "capacitance_analysis",
     label="Capacitance",
+    supported_channel_units=_CLAMP_UNITS,
     plots=[
         {"name": "Trace", "type": "trace"},
         {"type": "fill_between", "x": "_cap_int_x", "y1": "_cap_int_y", "y2": "_cap_int_base"},
         {"type": "trace_overlay", "start_time": "_cap_overlay_starts_s", "end_time": "_cap_overlay_ends_s"},
+        {
+            "type": "overlay_fit",
+            "x": "_cap_fit_time",
+            "y": "_cap_fit_values",
+            "tau_key": "tau_ms",
+            "color": "r",
+            "width": 2,
+            "label": "CC Exp Fit",
+        },
     ],
     ui_params=[
         {
@@ -2810,6 +3810,7 @@ def run_iv_curve_wrapper(
             "type": "choice",
             "options": ["Current-Clamp", "Voltage-Clamp"],
             "default": "Current-Clamp",
+            "default_by_clamp_mode": {"current_clamp": "Current-Clamp", "voltage_clamp": "Voltage-Clamp"},
         },
         {
             "name": "current_amplitude_pa",
@@ -2830,6 +3831,12 @@ def run_iv_curve_wrapper(
             "max": 200.0,
             "decimals": 1,
             "visible_when": {"param": "mode", "value": "Voltage-Clamp"},
+        },
+        {
+            "name": "auto_detect_pulse",
+            "label": "Auto-Detect Step:",
+            "type": "bool",
+            "default": True,
         },
         {
             "name": "baseline_start_s",
@@ -2873,90 +3880,16 @@ def run_capacitance_analysis_wrapper(
     data: np.ndarray, time: np.ndarray, sampling_rate: float, **kwargs
 ) -> Dict[str, Any]:
     """Wrapper for Capacitance analysis. Returns namespaced schema."""
-    mode = kwargs.get("mode", "Current-Clamp")
-    base_window = (kwargs.get("baseline_start_s", 0.0), kwargs.get("baseline_end_s", 0.1))
-    resp_window = (kwargs.get("response_start_s", 0.1), kwargs.get("response_end_s", 0.3))
+    raw_units = kwargs.get("channel_units") or kwargs.get("units")
+    mode, mode_err = _resolve_capacitance_clamp_mode(str(kwargs.get("mode", "Current-Clamp")), raw_units, kwargs)
+    if mode_err is not None:
+        return {"module_used": "passive_properties", "metrics": {"error": mode_err}}
 
+    base_window = (float(kwargs.get("baseline_start_s", 0.0)), float(kwargs.get("baseline_end_s", 0.1)))
+    resp_window = (float(kwargs.get("response_start_s", 0.1)), float(kwargs.get("response_end_s", 0.3)))
     if mode == "Current-Clamp":
-        current_step = kwargs.get("current_amplitude_pa", -100.0)
-        rin_result = calculate_rin(data, time, current_step, base_window, resp_window)
-        if not rin_result.is_valid:
-            return {
-                "module_used": "passive_properties",
-                "metrics": {"error": f"Rin calculation failed: {rin_result.error_message}"},
-            }
-
-        fit_duration = min(0.1, resp_window[1] - resp_window[0])
-        tau_result = calculate_tau(data, time, resp_window[0], fit_duration)
-        if tau_result is None:
-            return {"module_used": "passive_properties", "metrics": {"error": "Tau calculation failed (no fit)."}}
-
-        if isinstance(tau_result, dict):
-            tau_ms = tau_result.get("tau_ms", tau_result.get("tau_slow_ms", 0))
-        else:
-            tau_ms = tau_result
-
-        # Attempt to derive Rs (CC) for the corrected Cm formula.
-        step_onset = resp_window[0]
-        current_amplitude = kwargs.get("current_amplitude_pa", -100.0)
-        rs_result = calculate_cc_series_resistance_fast(
-            data,
-            time,
-            step_onset,
-            current_amplitude,
-            tau_ms=tau_ms,
-            rin_mohm=rin_result.value,
-        )
-        rs_mohm = rs_result.get("rs_cc_mohm")
-        if isinstance(rs_mohm, float) and not np.isfinite(rs_mohm):
-            rs_mohm = None
-
-        cm_pf = calculate_capacitance_cc(tau_ms, rin_result.value, rs_mohm=rs_mohm)
-        if cm_pf is None:
-            return {"module_used": "passive_properties", "metrics": {"error": "Failed to calculate Cm from Tau/Rin"}}
-
-        metrics: Dict[str, Any] = {
-            "capacitance_pf": cm_pf,
-            "tau_ms": tau_ms,
-            "rin_mohm": rin_result.value,
-            "mode": mode,
-            "_cap_overlay_starts_s": [float(base_window[0]), float(resp_window[0])],
-            "_cap_overlay_ends_s": [float(base_window[1]), float(resp_window[1])],
-        }
-        if rs_mohm is not None:
-            metrics["rs_cc_mohm"] = rs_mohm
-        return {"module_used": "passive_properties", "metrics": metrics}
-
-    elif mode == "Voltage-Clamp":
-        voltage_step = kwargs.get("voltage_step_mv", -5.0)
-        vc_result = calculate_capacitance_vc(data, time, base_window, resp_window, voltage_step)
-        if vc_result is None:
-            return {
-                "module_used": "passive_properties",
-                "metrics": {"error": "Failed to calculate Cm from Voltage-Clamp transient"},
-            }
-        resp_mask = (time >= resp_window[0]) & (time <= resp_window[1])
-        ss_tail_start = resp_window[0] + 0.7 * max(0.0, resp_window[1] - resp_window[0])
-        ss_mask = (time >= ss_tail_start) & (time <= resp_window[1])
-        i_ss = float(np.mean(data[ss_mask])) if np.any(ss_mask) else float(np.median(data))
-        cap_x = time[resp_mask].tolist() if int(np.sum(resp_mask)) >= 2 else None
-        cap_y = data[resp_mask].tolist() if cap_x is not None else None
-        return {
-            "module_used": "passive_properties",
-            "metrics": {
-                "capacitance_pf": vc_result["capacitance_pf"],
-                "capacitance_charge_pf": vc_result.get("capacitance_charge_pf"),
-                "series_resistance_mohm": vc_result["series_resistance_mohm"],
-                "mode": mode,
-                "_cap_overlay_starts_s": [float(base_window[0]), float(resp_window[0])],
-                "_cap_overlay_ends_s": [float(base_window[1]), float(resp_window[1])],
-                "_cap_int_x": cap_x,
-                "_cap_int_y": cap_y,
-                "_cap_int_base": i_ss if cap_x is not None else None,
-            },
-        }
-    else:
-        return {"module_used": "passive_properties", "metrics": {"error": "Unknown mode"}}
+        return _run_capacitance_cc_mode(data, time, sampling_rate, raw_units, base_window, resp_window, kwargs)
+    return _run_capacitance_vc_mode(data, time, sampling_rate, raw_units, base_window, resp_window, kwargs)
 
 
 # ---------------------------------------------------------------------------

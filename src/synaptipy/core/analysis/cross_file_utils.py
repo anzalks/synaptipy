@@ -170,10 +170,13 @@ def time_bases_compatible(reference_time: np.ndarray, candidate_time: np.ndarray
 
 
 def average_time_aligned_trials(
-    trial_list: List[np.ndarray], time_list: List[np.ndarray]
+    trial_list: List[np.ndarray],
+    time_list: List[np.ndarray],
+    *,
+    extend_ragged_tail: bool = False,
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
     """Interpolate compatible traces to one physical time axis before averaging."""
-    average = compute_time_aligned_average(trial_list, time_list)
+    average = compute_time_aligned_average(trial_list, time_list, extend_ragged_tail=extend_ragged_tail)
     return average.time, average.data
 
 
@@ -186,15 +189,22 @@ def sampling_rate_from_timebase(time_vector: np.ndarray) -> Optional[float]:
     return 1.0 / dt if dt > 0 and np.isfinite(dt) else None
 
 
-def _resolve_effective_trials(item: Dict[str, Any], parsed_trials: List[int]) -> List[int]:
+def _resolve_effective_trials(
+    item: Dict[str, Any],
+    parsed_trials: Optional[List[int]],
+    num_trials: Optional[int] = None,
+) -> List[int]:
     """Return the list of trial indices to use for *item* within *channel*.
 
-    ``"Current Trial"`` items specify their own ``trial_index``.  Every other
-    item honours the user-selected *parsed_trials* list, including full
-    ``"Recording"`` entries selected from the project tree.
+    ``"Current Trial"`` items specify their own ``trial_index``.  When
+    *parsed_trials* is ``None``, all available trials ``0..num_trials-1`` in
+    the file are averaged so every cell contributes its full technical-repeat
+    mean with equal cell weight.
     """
     if item.get("target_type") == "Current Trial" and item.get("trial_index") is not None:
-        return [item["trial_index"]]
+        return [int(item["trial_index"])]
+    if parsed_trials is None:
+        return list(range(int(num_trials or 0)))
     return parsed_trials
 
 
@@ -232,6 +242,11 @@ def extract_per_file_trace(  # noqa: C901 - validates all file/channel/trial fai
         return None
 
     try:
+        from synaptipy.core.data_model import Recording as _RecCls
+
+        ref_rec = item.get("recording_ref")
+        if recording is None and isinstance(ref_rec, _RecCls):
+            recording = ref_rec
         recording = recording if recording is not None else neo_adapter.read_recording(path)
         if recording is None:
             log.debug("Cross-file avg: could not load %s", path)
@@ -250,7 +265,8 @@ def extract_per_file_trace(  # noqa: C901 - validates all file/channel/trial fai
             return None
 
         # Determine which trials to use for this item.
-        effective_trials = _resolve_effective_trials(item, parsed_trials)
+        n_ch_trials = getattr(channel, "num_trials", 0) or len(getattr(channel, "data_trials", []) or [])
+        effective_trials = _resolve_effective_trials(item, parsed_trials, num_trials=n_ch_trials)
 
         file_traces: List[np.ndarray] = []
         file_times: List[np.ndarray] = []
@@ -293,11 +309,17 @@ def compute_cross_file_average(  # noqa: C901 - compatibility report requires ex
     valid_traces: List[np.ndarray] = []
     valid_times: List[np.ndarray] = []
 
+    from synaptipy.core.data_model import Recording as _RecCls
+
     for item in items:
         source = _source_label(item)
         path = item.get("path")
+        ref_rec = item.get("recording_ref")
         try:
-            recording = neo_adapter.read_recording(path) if path else None
+            if isinstance(ref_rec, _RecCls):
+                recording = ref_rec
+            else:
+                recording = neo_adapter.read_recording(path) if path else None
         except Exception as exc:  # noqa: BLE001 - report a third-party reader failure
             report.entries.append(
                 CompatibilityEntry(source, False, f"could not load recording: {exc}", report.channel_id)
@@ -412,40 +434,62 @@ def compute_cross_file_average(  # noqa: C901 - compatibility report requires ex
     )
 
 
-def build_averaged_recording(
+def _aggregate_cross_file_ttl_channel(
+    items: List[Dict[str, Any]],
+    trial_indices: Optional[List[int]],
+    ch_idx: int,
+    ref_ch_id: str,
+    neo_adapter: Any,
+    target_time: Optional[np.ndarray],
+) -> Optional[Tuple[np.ndarray, np.ndarray, int]]:
+    """Aggregate a digital TTL channel across files in the event domain rather than via np.mean."""
+    from synaptipy.core.analysis.protocol_averaging import aggregate_ttl_traces
+    from synaptipy.core.data_model import Recording as _RecCls
+
+    ttl_traces: List[np.ndarray] = []
+    ttl_times: List[np.ndarray] = []
+    n_files = 0
+    for item in items:
+        path = item.get("path")
+        ref_rec = item.get("recording_ref")
+        if not path and not isinstance(ref_rec, _RecCls):
+            continue
+        try:
+            rec = ref_rec if isinstance(ref_rec, _RecCls) else neo_adapter.read_recording(path)
+            ch = _channel_for_item(rec, ch_idx, ref_ch_id) if rec is not None else None
+            if ch is None:
+                continue
+            n_tr = getattr(ch, "num_trials", 0) or len(getattr(ch, "data_trials", []) or [])
+            eff_trials = _resolve_effective_trials(item, trial_indices, num_trials=n_tr)
+            contributed = False
+            for tr_i in eff_trials:
+                d_tr = ch.get_data(tr_i)
+                t_tr = ch.get_relative_time_vector(tr_i)
+                if d_tr is not None and t_tr is not None and len(d_tr) > 0:
+                    ttl_traces.append(np.asarray(d_tr, dtype=float))
+                    ttl_times.append(np.asarray(t_tr, dtype=float))
+                    contributed = True
+            if contributed:
+                n_files += 1
+        except Exception as exc:  # noqa: BLE001
+            log.debug("_aggregate_cross_file_ttl_channel: skipping %s: %s", path, exc)
+    if not ttl_traces:
+        return None
+    t_ref = target_time if (target_time is not None and len(target_time) > 0) else ttl_times[0]
+    synth_ttl, _, _ = aggregate_ttl_traces(ttl_traces, ttl_times, t_ref)
+    return t_ref, synth_ttl, n_files
+
+
+def build_averaged_recording(  # noqa: C901
     items: List[Dict[str, Any]],
     trial_indices: List[int],
     neo_adapter: Any,
     label: str = "multifile_average",
 ) -> Optional[Any]:
-    """Build a synthetic ``Recording`` whose channels each hold one averaged trial.
-
-    For every channel position found in the first loadable file the function
-    calls :func:`compute_cross_file_average` to compute the grand average across
-    all *items*.  The resulting per-channel average is stored as the sole trial
-    of a new :class:`~synaptipy.core.data_model.Recording` whose
-    ``source_file`` is set to ``Path("__mfa__/<label>")``.
-
-    Parameters
-    ----------
-    items : list of dict
-        Analysis-item dicts, each containing at least a ``"path"`` key.
-    trial_indices : list of int
-        0-based trial indices to average within every file.
-    neo_adapter : object
-        Adapter with ``read_recording(path)`` returning a Recording or None.
-    label : str
-        Short human-readable label embedded in the synthetic ``source_file``
-        path and ``Recording.metadata["label"]``.
-
-    Returns
-    -------
-    Recording or None
-        Populated synthetic Recording, or ``None`` if no valid data could be
-        obtained from any file.
-    """
+    """Build a synthetic ``Recording`` whose channels each hold one averaged trial."""
     from pathlib import Path
 
+    from synaptipy.core.analysis.protocol_averaging import is_likely_digital_ttl_channel
     from synaptipy.core.data_model import Channel, Recording
 
     # Discover channel layout from the first loadable file
@@ -469,8 +513,32 @@ def build_averaged_recording(
     n_channels = len(channels_sorted)
 
     averaged_channels: Dict[str, "Channel"] = {}
+    ref_time_grid: Optional[np.ndarray] = None
     for ch_idx in range(n_channels):
         ref_ch_id, ref_ch = channels_sorted[ch_idx]
+        sample_d = ref_ch.get_data(0) if hasattr(ref_ch, "get_data") else None
+        if is_likely_digital_ttl_channel(getattr(ref_ch, "name", None), None, sample_d):
+            ttl_res = _aggregate_cross_file_ttl_channel(
+                items, trial_indices, ch_idx, ref_ch_id, neo_adapter, ref_time_grid
+            )
+            if ttl_res is not None:
+                time_arr, avg_arr, n_files = ttl_res
+                if ref_time_grid is None:
+                    ref_time_grid = time_arr
+                ch = Channel(
+                    id=ref_ch_id,
+                    name=ref_ch.name,
+                    units=ref_ch.units,
+                    sampling_rate=sampling_rate_from_timebase(time_arr) or ref_ch.sampling_rate,
+                    data_trials=[avg_arr],
+                )
+                ch.t_start = float(time_arr[0]) if len(time_arr) > 0 else 0.0
+                ch.metadata["n_files_averaged"] = n_files
+                ch.metadata["trial_indices"] = trial_indices
+                ch.metadata["ttl_aggregation"] = "event_domain_median_onsets"
+                averaged_channels[ref_ch_id] = ch
+                continue
+
         average_result = compute_cross_file_average(items, trial_indices, ch_idx, neo_adapter, channel_id=ref_ch_id)
         time_arr = average_result.time
         avg_arr = average_result.data
@@ -482,6 +550,8 @@ def build_averaged_recording(
                 ch_idx,
             )
             continue
+        if ref_time_grid is None:
+            ref_time_grid = time_arr
 
         ch = Channel(
             id=ref_ch_id,
@@ -559,35 +629,30 @@ def _make_mfa_label(file_paths: List[Any]) -> str:
     return f"multifile_average({inner})"
 
 
-def average_padded_trials(trial_list: List[np.ndarray]) -> Optional[np.ndarray]:
-    """Compute a NaN-padded mean across a flat list of 1-D trial arrays.
+def average_padded_trials(
+    trial_list: List[np.ndarray],
+    *,
+    truncate_to_full_overlap: bool = False,
+) -> Optional[np.ndarray]:
+    """Compute a mean across a flat list of 1-D trial arrays.
 
-    Shorter arrays are right-padded with NaN so that :func:`numpy.nanmean`
-    produces a smoothly decreasing effective N at the tail rather than an
-    artificial variance step at the truncation point.
-
-    Parameters
-    ----------
-    trial_list : list of np.ndarray
-        Flat collection of 1-D trial arrays to average (e.g. all trials from
-        all files pooled together for a cross-file batch average).
-
-    Returns
-    -------
-    np.ndarray or None
-        Grand-average array, or ``None`` when *trial_list* is empty.
+    When ``truncate_to_full_overlap=True``, truncates to the shared sample
+    prefix across all trials so shorter trial dropouts do not create DC step
+    discontinuities.
     """
     if not trial_list:
         return None
 
     lengths = [len(t) for t in trial_list]
+    min_len = min(lengths)
     max_len = max(lengths)
 
     if len(set(lengths)) == 1:
-        # Fast path: all arrays share the same length
         return np.mean(np.array(trial_list), axis=0)
 
-    # NaN-pad shorter arrays so nanmean keeps the full time axis intact
+    if truncate_to_full_overlap:
+        return np.mean(np.vstack([np.asarray(t[:min_len], dtype=float) for t in trial_list]), axis=0)
+
     padded = np.full((len(trial_list), max_len), np.nan)
     for i, trace in enumerate(trial_list):
         padded[i, : len(trace)] = trace

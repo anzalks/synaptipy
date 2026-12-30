@@ -20,6 +20,7 @@ from synaptipy.core.analysis.ion_channels.conditioning import (
     estimate_reversal_potential,
     normalize_sweep_lists,
     resolve_command_waveforms,
+    resolve_effective_ljp_mv,
     resolve_step_command_voltages,
     sample_sweeps_at_times,
 )
@@ -97,6 +98,32 @@ def _fit_single_tail_trace(
         return float(y_seg[0]), float("nan"), float("nan"), None, None
 
 
+def _compute_gated_mean_tau_deact(
+    tau_deact_ms: np.ndarray,
+    i_tail_inst: np.ndarray,
+    tail_r2: np.ndarray,
+    baseline_rms_pa: float,
+    v_true: Optional[np.ndarray] = None,
+    e_rev_mv: Optional[float] = None,
+    deadband_mv: float = 2.0,
+) -> float:
+    """Average deactivation time constants only over active, well-fit tail sweeps outside E_rev deadband."""
+    fin_i = np.abs(i_tail_inst[np.isfinite(i_tail_inst)])
+    max_abs_i = float(np.max(fin_i)) if fin_i.size > 0 else 0.0
+    min_amp_pa = max(3.0 * float(baseline_rms_pa), 0.10 * max_abs_i)
+    gate = (
+        np.isfinite(tau_deact_ms)
+        & np.isfinite(i_tail_inst)
+        & (np.abs(i_tail_inst) >= min_amp_pa)
+        & (np.isnan(tail_r2) | (tail_r2 >= 0.50))
+    )
+    if v_true is not None and e_rev_mv is not None and np.isfinite(float(e_rev_mv)):
+        gate &= np.abs(v_true - float(e_rev_mv)) >= max(float(deadband_mv), 0.5)
+    if np.any(gate):
+        return float(np.mean(tau_deact_ms[gate]))
+    return float(np.nanmean(tau_deact_ms)) if np.any(np.isfinite(tau_deact_ms)) else float("nan")
+
+
 def analyze_tail_currents(  # noqa: C901
     sweeps_pa: Sequence[np.ndarray],
     times: Sequence[np.ndarray],
@@ -140,9 +167,13 @@ def analyze_tail_currents(  # noqa: C901
     best_tail_amp = -1.0
     best_tail_fit_t: List[float] = []
     best_tail_fit_y: List[float] = []
+    bl_rms_list: List[float] = []
 
     for idx, (tr, tv) in enumerate(zip(sweeps_pa, times)):
-        bl = _window_mean_or_default(tr, tv, base_win, 0.0)
+        b0_i, b1_i = _sorted_window_bounds(tv, base_win[0], base_win[1])
+        bl = float(np.mean(tr[b0_i:b1_i])) if b1_i > b0_i else 0.0
+        if (b1_i - b0_i) >= 3:
+            bl_rms_list.append(float(np.std(tr[b0_i:b1_i])))
         i0, t_ms, r2, ft_s, fy_pa = _fit_single_tail_trace(tv, tr, tail_win[0], tail_win[1], blank_ms, baseline_pa=bl)
         i_tail_inst[idx] = i0
         tau_deact_ms[idx] = t_ms
@@ -151,11 +182,12 @@ def analyze_tail_currents(  # noqa: C901
             best_tail_amp = abs(i0)
             best_tail_fit_t = ft_s.tolist()
             best_tail_fit_y = ((fy_pa + bl) * inv_sc_t).tolist()
+    med_bl_rms = float(np.median(bl_rms_list)) if bl_rms_list else 0.0
 
     tail_sample_t = [tail_win[0] + max(0.0, blank_ms) * 1e-3] * n
     tail_mk_t, tail_mk_y = sample_sweeps_at_times(sweeps_pa, times, tail_sample_t, kwargs.get("channel_units", "pA"))
 
-    ljp_eff = float(kwargs.get("ljp_mv", kwargs.get("_session_ljp_mv", 0.0)) or 0.0)
+    ljp_eff = resolve_effective_ljp_mv(kwargs)
     corr = apply_clamp_corrections(
         v_cmd,
         i_tail_inst,
@@ -196,12 +228,13 @@ def analyze_tail_currents(  # noqa: C901
             if fit_res.get("fit_valid")
             else ""
         )
+        gated_mean_tau = _compute_gated_mean_tau_deact(tau_deact_ms, i_tail_inst, tail_r2, med_bl_rms)
         out: Dict[str, Any] = {
             "protocol_mode_used": "tail_constant_gv",
             "v_half_mv": float(fit_res.get("v_half_mv", np.nan)),
             "slope_k_mv": float(fit_res.get("slope_k_mv", np.nan)),
             "boltzmann_r2": float(fit_res.get("r_squared", np.nan)),
-            "mean_tau_deact_ms": float(np.nanmean(tau_deact_ms)) if np.any(np.isfinite(tau_deact_ms)) else float("nan"),
+            "mean_tau_deact_ms": gated_mean_tau,
             "e_rev_tail_mv": float("nan"),
             "primary_x": v_true.tolist(),
             "primary_y": p_norm.tolist(),
@@ -240,10 +273,19 @@ def analyze_tail_currents(  # noqa: C901
     )
     if erev_warn:
         warnings.append(erev_warn)
+    gated_var_tau = _compute_gated_mean_tau_deact(
+        tau_deact_ms,
+        i_tail_inst,
+        tail_r2,
+        med_bl_rms,
+        v_true=v_true,
+        e_rev_mv=float(e_rev_tail),
+        deadband_mv=float(kwargs.get("erev_deadband_mv", 2.0)),
+    )
     out_var: Dict[str, Any] = {
         "protocol_mode_used": "tail_deactivation",
         "e_rev_tail_mv": float(e_rev_tail),
-        "mean_tau_deact_ms": float(np.nanmean(tau_deact_ms)) if np.any(np.isfinite(tau_deact_ms)) else float("nan"),
+        "mean_tau_deact_ms": gated_var_tau,
         "min_tau_deact_ms": float(np.nanmin(tau_deact_ms)) if np.any(np.isfinite(tau_deact_ms)) else float("nan"),
         "max_tau_deact_ms": float(np.nanmax(tau_deact_ms)) if np.any(np.isfinite(tau_deact_ms)) else float("nan"),
         "primary_x": v_true.tolist(),
@@ -256,9 +298,7 @@ def analyze_tail_currents(  # noqa: C901
         "_primary_y_label": "Deactivation Tau (ms)",
         "_secondary_x_label": "Tail Potential (mV)",
         "_secondary_y_label": f"Instantaneous Tail ({corr['i_unit']})",
-        "_primary_badge_text": (
-            f"Mean Tau_deact = {float(np.nanmean(tau_deact_ms)):.2f} ms" if np.any(np.isfinite(tau_deact_ms)) else ""
-        ),
+        "_primary_badge_text": (f"Mean Tau_deact = {gated_var_tau:.2f} ms" if np.isfinite(gated_var_tau) else ""),
         "_secondary_badge_text": f"E_rev,tail = {e_rev_tail:.1f} mV",
         "_overlay_starts_s": [base_win[0], tail_win[0] + blank_ms * 1e-3],
         "_overlay_ends_s": [base_win[1], tail_win[1]],

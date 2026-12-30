@@ -340,21 +340,48 @@ def apply_pn_subpulse_sweeps(
     sweeps_pa: Sequence[np.ndarray],
     pn_sweep_count: int = 4,
     pn_scale_factor: float = 4.0,
+    *,
+    times: Optional[Sequence[np.ndarray]] = None,
+    baseline_window_s: Optional[Tuple[float, float]] = None,
 ) -> Tuple[List[np.ndarray], str]:
     """Subtract the averaged first *pn_sweep_count* sub-pulses scaled by *pn_scale_factor* from remaining sweeps."""
     n_sub = max(1, int(pn_sweep_count))
     if len(sweeps_pa) <= n_sub:
         return list(sweeps_pa), f"P/N subtraction skipped: total sweeps ({len(sweeps_pa)}) <= P/N sub-sweeps ({n_sub})."
     min_len = min(len(s) for s in sweeps_pa)
-    template = np.mean(
-        np.vstack([s[:min_len] - float(np.mean(s[: max(2, min_len // 20)])) for s in sweeps_pa[:n_sub]]), axis=0
+    use_win = (
+        times is not None
+        and len(times) >= n_sub
+        and baseline_window_s is not None
+        and float(baseline_window_s[1]) > float(baseline_window_s[0])
     )
+    sub_rows: List[np.ndarray] = []
+    for idx in range(n_sub):
+        s_trim = sweeps_pa[idx][:min_len]
+        offset = float(np.mean(s_trim[: max(2, min_len // 20)]))
+        if use_win and times is not None and baseline_window_s is not None:
+            tv = times[idx][:min_len]
+            b_mask = (tv >= float(baseline_window_s[0])) & (tv <= float(baseline_window_s[1]))
+            if np.any(b_mask):
+                offset = float(np.mean(s_trim[b_mask]))
+        sub_rows.append(s_trim - offset)
+    template = np.mean(np.vstack(sub_rows), axis=0)
     corrected = []
     for s in sweeps_pa[n_sub:]:
         out = s.copy()
         out[:min_len] = out[:min_len] - template * float(pn_scale_factor)
         corrected.append(out)
     return corrected, ""
+
+
+def resolve_effective_ljp_mv(kwargs: Dict[str, Any]) -> float:
+    """Resolve effective LJP (mV) from ``ljp_mv`` or ``_session_ljp_mv``, respecting ``_ljp_already_applied``."""
+    if bool(kwargs.get("_ljp_already_applied", False)) or not bool(kwargs.get("apply_ljp", True)):
+        return 0.0
+    raw = kwargs.get("ljp_mv")
+    if raw is not None and abs(float(raw or 0.0)) > 1e-12:
+        return float(raw)
+    return float(kwargs.get("_session_ljp_mv", 0.0) or 0.0)
 
 
 def apply_clamp_corrections(

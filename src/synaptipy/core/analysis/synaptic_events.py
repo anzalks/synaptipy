@@ -289,6 +289,7 @@ def fit_biexponential_decay(  # noqa: C901
         "tau_mono_ms": None,
         "tau_fast_ms": None,
         "tau_slow_ms": None,
+        "tau_weighted_ms": None,
         "bi_exp_converged": False,
         "decay_fit_error": None,
     }
@@ -342,8 +343,10 @@ def fit_biexponential_decay(  # noqa: C901
         popt_m, _ = curve_fit(mono_exp, t_fit, y_fit, p0=p0_mono, bounds=bounds_mono, jac=mono_jac, maxfev=2000)
         tau_mono_ms = float(popt_m[1])
         result["tau_mono_ms"] = tau_mono_ms
+        result["tau_weighted_ms"] = tau_mono_ms
         result["_mono_params"] = (float(popt_m[0]), tau_mono_ms)
         y_hat = mono_exp(t_fit, *popt_m)
+        sse_mono = float(np.sum((y_fit - y_hat) ** 2))
         result["_fit_rel_time_s"] = np.arange(len(y_fit)) * dt
         result["_fit_values"] = (local_baseline - y_hat) if polarity == "negative" else (local_baseline + y_hat)
     except (ValueError, TypeError, RuntimeError) as exc_m:
@@ -374,16 +377,24 @@ def fit_biexponential_decay(  # noqa: C901
         a_f, tau_f, a_s, tau_s = popt_b
 
         if a_f > 0 and a_s > 0 and tau_f > 0 and tau_s > 0 and abs(tau_f - tau_s) > 0.01:
-            tau_fast = min(tau_f, tau_s)
-            tau_slow = max(tau_f, tau_s)
-            result["tau_fast_ms"] = float(tau_fast)
-            result["tau_slow_ms"] = float(tau_slow)
-            result["bi_exp_converged"] = True
-            result["_bi_params"] = (float(a_f), float(tau_f), float(a_s), float(tau_s))
             y_hat_bi = bi_exp(t_fit, *popt_b)
-            result["_fit_values"] = (
-                (local_baseline - y_hat_bi) if polarity == "negative" else (local_baseline + y_hat_bi)
-            )
+            sse_bi = float(np.sum((y_fit - y_hat_bi) ** 2))
+            tot_amp_bi = float(a_f + a_s)
+            min_frac = min(float(a_f), float(a_s)) / max(tot_amp_bi, 1e-12)
+            tau_fast = min(float(tau_f), float(tau_s))
+            tau_slow = max(float(tau_f), float(tau_s))
+            well_separated = (tau_slow / max(tau_fast, 1e-6)) >= 1.20 and min_frac >= 0.02
+            improves_fit = sse_bi <= 0.95 * max(sse_mono, 1e-18)
+            if well_separated and improves_fit:
+                tau_w = float((a_f * tau_f + a_s * tau_s) / max(tot_amp_bi, 1e-12))
+                result["tau_fast_ms"] = tau_fast
+                result["tau_slow_ms"] = tau_slow
+                result["tau_weighted_ms"] = tau_w
+                result["bi_exp_converged"] = True
+                result["_bi_params"] = (float(a_f), float(tau_f), float(a_s), float(tau_s))
+                result["_fit_values"] = (
+                    (local_baseline - y_hat_bi) if polarity == "negative" else (local_baseline + y_hat_bi)
+                )
     except (ValueError, TypeError, RuntimeError):
         pass
 
@@ -1792,6 +1803,37 @@ def _resolve_event_stim_onset(
     if np.isfinite(st) and peak_time_s >= st - 1e-9:
         return st, max(0.0, (peak_time_s - st) * 1000.0)
     return nan, nan
+
+
+def _finite_median_iqr(values: Sequence[float]) -> Tuple[float, float]:
+    """Return ``(median, iqr)`` across finite elements of *values*, or ``(nan, nan)`` when empty."""
+    arr = np.asarray(values, dtype=float)
+    fin = arr[np.isfinite(arr)]
+    if fin.size == 0:
+        return float("nan"), float("nan")
+    q25, q50, q75 = np.percentile(fin, [25.0, 50.0, 75.0])
+    return float(q50), float(q75 - q25)
+
+
+def _compute_skewed_event_distribution_stats(
+    amplitudes: Sequence[float],
+    event_times_s: Sequence[float],
+) -> Dict[str, float]:
+    """Compute median and IQR metrics for skewed synaptic event amplitudes and inter-event intervals."""
+    med_amp, iqr_amp = _finite_median_iqr(amplitudes)
+    t_arr = np.asarray(event_times_s, dtype=float)
+    t_fin = np.sort(t_arr[np.isfinite(t_arr)])
+    if t_fin.size >= 2:
+        iei_ms = np.diff(t_fin) * 1000.0
+        med_iei, iqr_iei = _finite_median_iqr(iei_ms)
+    else:
+        med_iei, iqr_iei = float("nan"), float("nan")
+    return {
+        "median_amplitude": med_amp,
+        "amplitude_iqr": iqr_amp,
+        "median_iei_ms": med_iei,
+        "iei_iqr_ms": iqr_iei,
+    }
 
 
 def _finite_mean_sd(values: List[float]) -> Tuple[float, float]:
@@ -3845,7 +3887,7 @@ def characterize_detected_events(  # noqa: C901
 
     max_rise_n = max(2, int(round((max_rise_ms / 1000.0) * fs)))
     max_decay_n = max(4, int(round((max_decay_ms / 1000.0) * fs)))
-    use_nonlinear_fits = bool(fit_biexp) and (n_ev <= 150)
+    use_nonlinear_fits = bool(fit_biexp) and (n_ev <= 500)
     ln9 = float(np.log(9.0))
 
     excl_arr = (
@@ -3871,6 +3913,7 @@ def characterize_detected_events(  # noqa: C901
     ev_tau_rise_ms: List[float] = []
     ev_decay_ms: List[float] = []
     ev_tau_decay_ms: List[float] = []
+    ev_tau_weighted_ms: List[float] = []
     ev_tau_fast_ms: List[float] = []
     ev_tau_slow_ms: List[float] = []
     ev_fwhm_ms: List[float] = []
@@ -3939,6 +3982,7 @@ def characterize_detected_events(  # noqa: C901
             ev_tau_rise_ms.append(float(rec["tau_rise_ms"]))
             ev_decay_ms.append(float(rec["decay_90_10_ms"]))
             ev_tau_decay_ms.append(float(rec["tau_decay_ms"]))
+            ev_tau_weighted_ms.append(float(rec["tau_decay_ms"]))
             ev_tau_fast_ms.append(nan)
             ev_tau_slow_ms.append(nan)
             ev_fwhm_ms.append(float(rec["fwhm_ms"]))
@@ -4036,7 +4080,7 @@ def characterize_detected_events(  # noqa: C901
         else:
             t_d90, t_d50, t_d10 = nan, nan, nan
 
-        tau_mono, tau_fast, tau_slow = nan, nan, nan
+        tau_mono, tau_fast, tau_slow, tau_w_ev = nan, nan, nan, nan
         kin_rel_t: Optional[np.ndarray] = None
         kin_fit_v: Optional[np.ndarray] = None
         mono_p: Optional[Tuple[float, float]] = None
@@ -4057,6 +4101,7 @@ def characterize_detected_events(  # noqa: C901
             kin = fit_biexponential_decay(iso_seg, 0, fs, bl_val, polarity=polarity, fit_window_ms=fit_win_ms)
             if kin["tau_mono_ms"] is not None and np.isfinite(kin["tau_mono_ms"]):
                 tau_mono = float(kin["tau_mono_ms"])
+                tau_w_ev = tau_mono
                 mono_p = kin.get("_mono_params")
                 if "_fit_rel_time_s" in kin and "_fit_values" in kin:
                     kin_rel_t = np.asarray(kin["_fit_rel_time_s"], dtype=float)
@@ -4064,9 +4109,13 @@ def characterize_detected_events(  # noqa: C901
             if kin["bi_exp_converged"]:
                 tau_fast = float(kin["tau_fast_ms"])
                 tau_slow = float(kin["tau_slow_ms"])
+                if kin.get("tau_weighted_ms") is not None and np.isfinite(kin["tau_weighted_ms"]):
+                    tau_w_ev = float(kin["tau_weighted_ms"])
                 bi_p = kin.get("_bi_params")
         if not np.isfinite(tau_mono):
             tau_mono = _fast_weighted_decay_tau_ms(t_dec_ms, y_dec, amp)
+        if not np.isfinite(tau_w_ev):
+            tau_w_ev = tau_mono
         if np.isfinite(tau_mono) and tau_mono > 0.0:
             running_taus.append(float(tau_mono))
 
@@ -4171,6 +4220,7 @@ def characterize_detected_events(  # noqa: C901
         ev_tau_rise_ms.append(tau_r)
         ev_decay_ms.append(d_90_10)
         ev_tau_decay_ms.append(tau_mono)
+        ev_tau_weighted_ms.append(tau_w_ev)
         ev_tau_fast_ms.append(tau_fast)
         ev_tau_slow_ms.append(tau_slow)
         ev_fwhm_ms.append(fwhm)
@@ -4189,6 +4239,7 @@ def characterize_detected_events(  # noqa: C901
     m_trise, sd_trise = _finite_mean_sd(ev_tau_rise_ms)
     m_dec, sd_dec = _finite_mean_sd(ev_decay_ms)
     m_tdec, sd_tdec = _finite_mean_sd(ev_tau_decay_ms)
+    m_tw, sd_tw = _finite_mean_sd(ev_tau_weighted_ms)
     m_tfast, _ = _finite_mean_sd(ev_tau_fast_ms)
     m_tslow, _ = _finite_mean_sd(ev_tau_slow_ms)
     m_fwhm, _ = _finite_mean_sd(ev_fwhm_ms)
@@ -4197,11 +4248,14 @@ def characterize_detected_events(  # noqa: C901
     m_auc, sd_auc = _finite_mean_sd(ev_aucs_ms)
     m_chg, _ = _finite_mean_sd(ev_charges_s)
     m_loc_amp, _ = _finite_mean_sd(ev_amps)
+    med_loc_amp, iqr_loc_amp = _finite_median_iqr(ev_amps)
     m_fit_amp, _ = _finite_mean_sd(ev_fit_amps)
     tot_auc = float(np.nansum(ev_aucs_ms)) if ev_aucs_ms else nan
 
     summary: Dict[str, Any] = {
         "mean_local_amplitude": m_loc_amp,
+        "median_local_amplitude": med_loc_amp,
+        "local_amplitude_iqr": iqr_loc_amp,
         "mean_fitted_amplitude": m_fit_amp,
         "mean_onset_to_peak_ms": m_on2pk,
         "mean_rise_time_ms": m_rise,
@@ -4212,6 +4266,8 @@ def characterize_detected_events(  # noqa: C901
         "decay_time_sd_ms": sd_dec,
         "mean_tau_decay_ms": m_tdec,
         "tau_decay_sd_ms": sd_tdec,
+        "mean_tau_weighted_ms": m_tw,
+        "tau_weighted_sd_ms": sd_tw,
         "tau_mono_ms": m_tdec,
         "tau_fast_ms": m_tfast,
         "tau_slow_ms": m_tslow,
@@ -4261,6 +4317,7 @@ def characterize_detected_events(  # noqa: C901
         "event_tau_rise_ms": ev_tau_rise_ms,
         "event_decay_times_ms": ev_decay_ms,
         "event_tau_decay_ms": ev_tau_decay_ms,
+        "event_tau_weighted_ms": ev_tau_weighted_ms,
         "event_fwhm_ms": ev_fwhm_ms,
         "event_aucs": ev_aucs_ms,
         "event_charges": ev_charges_s,
@@ -6083,15 +6140,19 @@ def run_event_detection_threshold_wrapper(
         direction,
         has_reconstructed_spikes=bool(rec_map),
         explicit_baseline_mode=(
-            "baseline_mode" in kwargs and not str(baseline_mode).strip().lower().startswith("rolling")
+            bool(stim_arr is not None and len(stim_arr) > 0)
+            or not str(baseline_mode).strip().lower().startswith(("rolling", "individual"))
         ),
     )
+
+    skew_stats = _compute_skewed_event_distribution_stats(eff_amps, char["arrays"]["event_times"])
 
     metrics_out: Dict[str, Any] = {
         "event_count": eff_count,
         "frequency_hz": eff_freq,
         "mean_amplitude": eff_mean_amp,
         "amplitude_sd": eff_amp_sd,
+        **skew_stats,
         "resting_baseline": bl_bundle["resting_baseline"],
         "baseline_mode": baseline_mode,
         "spikes_ignored_count": n_spikes_ignored,
@@ -6428,7 +6489,32 @@ def detect_events_template(  # noqa: C901
                 if (n1 - n0 + 1) >= max(8, int(round(0.003 * sampling_rate))):
                     event_indices = event_indices[(event_indices < n0) | (event_indices > n1)]
         event_count = len(event_indices)
-        event_amplitudes = baseline_corrected_data[event_indices] if event_count > 0 else np.array([])
+        if event_count > 0:
+            guard_ms_tpl = max(0.8, min(15.0, float(tau_rise) * 1000.0 * 3.0))
+            pre_win_ms_tpl = guard_ms_tpl + 2.5
+            loc_bl_tpl = compute_local_pre_event_baseline(
+                clean_src,
+                event_indices,
+                sampling_rate,
+                pre_event_window_ms=pre_win_ms_tpl,
+                polarity=polarity,
+                baseline_method="pre_onset_mean",
+                onset_guard_ms=guard_ms_tpl,
+            )
+            loc_ext_tpl = compute_local_pre_event_baseline(
+                clean_src,
+                event_indices,
+                sampling_rate,
+                pre_event_window_ms=pre_win_ms_tpl,
+                polarity=polarity,
+                baseline_method="local_extrema",
+            )
+            raw_pks_tpl = clean_src[event_indices]
+            oriented_try = (loc_bl_tpl - raw_pks_tpl) if is_negative else (raw_pks_tpl - loc_bl_tpl)
+            eff_bl_tpl = np.where(oriented_try > 0.0, loc_bl_tpl, loc_ext_tpl)
+            event_amplitudes = raw_pks_tpl - eff_bl_tpl
+        else:
+            event_amplitudes = np.array([])
 
         if time is not None and len(time) == n_points:
             time_axis = time
@@ -6780,15 +6866,19 @@ def run_event_detection_template_wrapper(
         direction,
         has_reconstructed_spikes=bool(rec_map),
         explicit_baseline_mode=(
-            "baseline_mode" in kwargs and not str(baseline_mode).strip().lower().startswith("rolling")
+            bool(stim_arr is not None and len(stim_arr) > 0)
+            or not str(baseline_mode).strip().lower().startswith(("rolling", "individual"))
         ),
     )
+
+    skew_stats_tpl = _compute_skewed_event_distribution_stats(eff_amps, char["arrays"]["event_times"])
 
     metrics_out: Dict[str, Any] = {
         "event_count": eff_count,
         "frequency_hz": eff_freq,
         "mean_amplitude": eff_mean_amp,
         "amplitude_sd": eff_amp_sd,
+        **skew_stats_tpl,
         "resting_baseline": bl_bundle["resting_baseline"],
         "baseline_mode": baseline_mode,
         "spikes_ignored_count": n_spikes_ignored,

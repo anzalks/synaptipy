@@ -228,6 +228,42 @@ def _bin_variance_against_mean(
     return bin_m, bin_v
 
 
+def _compute_nsfa_mean_and_variance(
+    mat: np.ndarray,
+    nsfa_scaling: str,
+) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+    """Compute pair-weighted or peak-scaled NSFA ensemble mean, pairwise variance, and rundown warnings."""
+    warnings: List[str] = []
+    sweep_peaks = np.max(np.abs(mat), axis=1)
+    q_n = max(1, mat.shape[0] // 4)
+    early_pk = float(np.mean(sweep_peaks[:q_n]))
+    late_pk = float(np.mean(sweep_peaks[-q_n:]))
+    if early_pk > 1e-9:
+        rundown_pct = 100.0 * abs(late_pk - early_pk) / early_pk
+        if rundown_pct > 15.0:
+            warnings.append(
+                f"Peak response amplitude drifted by {rundown_pct:.1f}% across sweeps (> 15.0% threshold); "
+                "consider restricting to stationary sweeps or using nsfa_scaling='peak_scaled'."
+            )
+
+    raw_mean = np.mean(mat, axis=0)
+    if str(nsfa_scaling).strip().lower() == "peak_scaled":
+        denom = float(np.dot(raw_mean, raw_mean))
+        if denom > 1e-12:
+            scales = np.array([max(0.1, float(np.dot(row, raw_mean) / denom)) for row in mat], dtype=np.float64)
+            scaled_rows = mat / scales[:, None]
+            diffs = np.diff(scaled_rows, axis=0)
+            var_wave = np.sum(diffs * diffs, axis=0) / (2.0 * float(mat.shape[0] - 1))
+            return raw_mean, var_wave, warnings
+
+    # Pair-expectation-matched local mean: weights adjacent pairs (I_k + I_{k+1})/2 identically to var_wave
+    pair_means = 0.5 * (mat[:-1] + mat[1:])
+    mean_wave = np.mean(pair_means, axis=0)
+    diffs = np.diff(mat, axis=0)
+    var_wave = np.sum(diffs * diffs, axis=0) / (2.0 * float(mat.shape[0] - 1))
+    return mean_wave, var_wave, warnings
+
+
 def analyze_nonstationary_noise(
     sweeps_pa: Sequence[np.ndarray],
     times: Sequence[np.ndarray],
@@ -260,9 +296,8 @@ def analyze_nonstationary_noise(
         return {"error": "Fewer than 5 equal-length sweeps available for Non-Stationary Noise Analysis."}
 
     mat = np.vstack(aligned)
-    mean_wave = np.mean(mat, axis=0)
-    diffs = np.diff(mat, axis=0)
-    var_wave = np.sum(diffs * diffs, axis=0) / (2.0 * float(mat.shape[0] - 1))
+    nsfa_scaling = str(kwargs.get("nsfa_scaling", "unscaled"))
+    mean_wave, var_wave, nsfa_warnings = _compute_nsfa_mean_and_variance(mat, nsfa_scaling)
 
     abs_mean = np.abs(mean_wave)
     pk_idx = int(np.argmax(abs_mean))
@@ -283,8 +318,9 @@ def analyze_nonstationary_noise(
         + (f" ({gamma_ps:.1f} pS)" if np.isfinite(gamma_ps) else "")
         + f"\nN = {fit_res['channel_count_n']:.1f} | Po,max = {fit_res['po_max']:.3f}\nR^2 = {fit_res['r_squared']:.3f}"
     )
-    return {
+    out_nsfa: Dict[str, Any] = {
         "sub_mode_used": "nonstationary_noise",
+        "nsfa_scaling_used": nsfa_scaling,
         "unitary_current_pa": signed_unitary_pa,
         "unitary_conductance_ps": gamma_ps,
         "channel_count_n": fit_res["channel_count_n"],
@@ -317,6 +353,9 @@ def analyze_nonstationary_noise(
             "bin_variance_pa2": np.asarray(bin_v, dtype=np.float64),
         },
     }
+    if nsfa_warnings:
+        out_nsfa["warnings"] = nsfa_warnings
+    return out_nsfa
 
 
 def _fit_histogram_gaussian_em(
@@ -407,10 +446,15 @@ def _idealize_50pct_with_deadtime(
 
 def _sigworth_sine_dwell_histogram(
     dwell_ms: np.ndarray,
+    dead_time_ms: float = 0.0,
 ) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]:
-    """Build Sigworth-Sine sqrt(count) vs log10(duration_ms) histogram + single-exponential PDF fit."""
+    """Build Sigworth-Sine sqrt(count) vs log10(duration_ms) histogram + dead-time-corrected exponential fit."""
+    t_dead = max(0.0, float(dead_time_ms))
     valid = dwell_ms[np.isfinite(dwell_ms) & (dwell_ms > 0.0)]
     if valid.size < 5:
+        if valid.size > 0:
+            tau_small = max(float(np.mean(valid)) - t_dead, 1e-3)
+            return np.array([]), np.array([]), tau_small, np.array([]), np.array([])
         return np.array([]), np.array([]), float("nan"), np.array([]), np.array([])
     log_t = np.log10(valid)
     lo, hi = float(np.min(log_t)) - 0.1, float(np.max(log_t)) + 0.1
@@ -418,28 +462,37 @@ def _sigworth_sine_dwell_histogram(
     counts, edges = np.histogram(log_t, bins=n_bins, range=(lo, hi))
     centers = 0.5 * (edges[:-1] + edges[1:])
     sqrt_counts = np.sqrt(counts.astype(np.float64))
-    tau_mle_ms = float(np.mean(valid))
+    # Exact left-truncated exponential MLE for events >= t_dead (Colquhoun & Sigworth, 1995)
+    tau_mle_ms = max(float(np.mean(valid)) - t_dead, 1e-3)
     bin_dx = float(edges[1] - edges[0]) * np.log(10.0)  # d(ln t)
 
     def _ss_sqrt_pdf(x_log10: np.ndarray, n_scale: float, tau_ms: float) -> np.ndarray:
         t_val = np.power(10.0, x_log10)
-        z = t_val / max(tau_ms, 1e-4)
-        expected = max(n_scale, 1e-6) * bin_dx * z * np.exp(-np.clip(z, 0.0, 60.0))
+        tau_safe = max(tau_ms, 1e-4)
+        z_shift = np.maximum(t_val - t_dead, 0.0) / tau_safe
+        expected = np.where(
+            t_val >= max(t_dead * 0.999, 0.0),
+            max(n_scale, 1e-6) * bin_dx * (t_val / tau_safe) * np.exp(-np.clip(z_shift, 0.0, 60.0)),
+            0.0,
+        )
         return np.sqrt(np.maximum(expected, 0.0))
 
     x_dense = np.linspace(lo, hi, 150)
     try:
-        popt, _ = curve_fit(
-            _ss_sqrt_pdf,
-            centers,
-            sqrt_counts,
-            p0=[float(valid.size), tau_mle_ms],
-            bounds=([1.0, 1e-3], [float(valid.size) * 10.0 + 100.0, max(float(np.max(valid)) * 5.0, 10.0)]),
-            maxfev=4000,
-        )
-        return centers, sqrt_counts, float(popt[1]), x_dense, _ss_sqrt_pdf(x_dense, *popt)
+        fit_mask = np.power(10.0, centers) >= max(t_dead * 0.999, 0.0)
+        if int(np.count_nonzero(fit_mask)) >= 3:
+            popt, _ = curve_fit(
+                _ss_sqrt_pdf,
+                centers[fit_mask],
+                sqrt_counts[fit_mask],
+                p0=[float(valid.size), tau_mle_ms],
+                bounds=([1.0, 1e-3], [float(valid.size) * 10.0 + 100.0, max(float(np.max(valid)) * 5.0, 10.0)]),
+                maxfev=4000,
+            )
+            return centers, sqrt_counts, float(popt[1]), x_dense, _ss_sqrt_pdf(x_dense, *popt)
     except Exception:
-        return centers, sqrt_counts, tau_mle_ms, x_dense, _ss_sqrt_pdf(x_dense, float(valid.size), tau_mle_ms)
+        pass
+    return centers, sqrt_counts, tau_mle_ms, x_dense, _ss_sqrt_pdf(x_dense, float(valid.size), tau_mle_ms)
 
 
 def analyze_single_channel_patch(  # noqa: C901
@@ -509,6 +562,8 @@ def analyze_single_channel_patch(  # noqa: C901
     all_onsets_s: List[np.ndarray] = []
     all_lens: List[np.ndarray] = []
     all_levels: List[np.ndarray] = []
+    uncensored_lens: List[np.ndarray] = []
+    uncensored_levels: List[np.ndarray] = []
     sample_cursor = 0
     for seg_k, seg_t_k in zip(segments, seg_times_list):
         st_k, rs_k, rl_k, rlv_k = _idealize_50pct_with_deadtime(seg_k, means, min_samples)
@@ -523,6 +578,9 @@ def analyze_single_channel_patch(  # noqa: C901
         all_onsets_s.append(onsets_k)
         all_lens.append(rl_k)
         all_levels.append(rlv_k)
+        if len(rl_k) >= 3:
+            uncensored_lens.append(rl_k[1:-1])
+            uncensored_levels.append(rlv_k[1:-1])
         sample_cursor += len(seg_k)
 
     states = np.concatenate(all_states) if all_states else np.array([], dtype=int)
@@ -536,14 +594,24 @@ def analyze_single_channel_patch(  # noqa: C901
     po_est = float(np.clip(npo / float(obs_max_level), 0.0, 1.0))
 
     dwell_ms = (run_lens.astype(np.float64) / fs) * 1000.0
-    open_dwells = dwell_ms[run_levels >= 1]
-    closed_dwells = dwell_ms[run_levels == 0]
+    if uncensored_lens:
+        unc_dwell_ms = (np.concatenate(uncensored_lens).astype(np.float64) / fs) * 1000.0
+        unc_levels = np.concatenate(uncensored_levels)
+    else:
+        unc_dwell_ms, unc_levels = dwell_ms, run_levels
+    open_dwells = unc_dwell_ms[unc_levels >= 1]
+    if open_dwells.size == 0:
+        open_dwells = dwell_ms[run_levels >= 1]
+    closed_dwells = unc_dwell_ms[unc_levels == 0]
+    if closed_dwells.size == 0:
+        closed_dwells = dwell_ms[run_levels == 0]
     mean_open_ms = float(np.mean(open_dwells)) if open_dwells.size else float("nan")
     mean_closed_ms = float(np.mean(closed_dwells)) if closed_dwells.size else float("nan")
-    opening_freq_hz = float(len(open_dwells)) / max(total_dur_s, 1e-9)
+    opening_freq_hz = float(np.sum(run_levels >= 1)) / max(total_dur_s, 1e-9)
 
-    ss_x, ss_y, tau_open_ms, ss_fit_x, ss_fit_y = _sigworth_sine_dwell_histogram(open_dwells)
-    _, _, tau_closed_ms, _, _ = _sigworth_sine_dwell_histogram(closed_dwells)
+    dead_time_ms = dead_time_s * 1000.0
+    ss_x, ss_y, tau_open_ms, ss_fit_x, ss_fit_y = _sigworth_sine_dwell_histogram(open_dwells, dead_time_ms=dead_time_ms)
+    _, _, tau_closed_ms, _, _ = _sigworth_sine_dwell_histogram(closed_dwells, dead_time_ms=dead_time_ms)
 
     # Idealized step trace for sweep 0 overlaid directly on the main canvas (capped to <= 8000 vertices)
     states_0, _, _, _ = _idealize_50pct_with_deadtime(first_seg, means, min_samples)

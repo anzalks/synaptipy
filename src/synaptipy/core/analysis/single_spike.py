@@ -1049,6 +1049,41 @@ def calculate_dvdt(voltage: np.ndarray, sampling_rate: float, sigma_ms: float = 
     return dvdt
 
 
+def compute_peak_aligned_spike_ensemble(
+    traces: List[np.ndarray],
+    spike_indices_per_trace: List[np.ndarray],
+    sampling_rate: float,
+    pre_ms: float = 2.0,
+    post_ms: float = 5.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Align individual detected spikes around their peak timestamps and compute mean/SD AP waveforms."""
+    fs = float(sampling_rate) if sampling_rate and sampling_rate > 0 else 10000.0
+    n_pre = max(2, int(round((float(pre_ms) / 1000.0) * fs)))
+    n_post = max(4, int(round((float(post_ms) / 1000.0) * fs)))
+    win_len = n_pre + n_post + 1
+    rel_t_ms = (np.arange(-n_pre, n_post + 1, dtype=float) / fs) * 1000.0
+
+    snippets: List[np.ndarray] = []
+    for tr, pks in zip(traces, spike_indices_per_trace):
+        if tr is None or pks is None or len(tr) == 0 or len(pks) == 0:
+            continue
+        arr = np.asarray(tr, dtype=float).ravel()
+        for pk_raw in np.asarray(pks, dtype=int).ravel():
+            pk = int(pk_raw)
+            lo = pk - n_pre
+            hi = pk + n_post + 1
+            if lo >= 0 and hi <= arr.size:
+                seg = arr[lo:hi]
+                if np.all(np.isfinite(seg)):
+                    snippets.append(seg)
+
+    if not snippets:
+        return np.array([], dtype=float), np.array([], dtype=float), np.array([], dtype=float)
+    mat = np.vstack(snippets)
+    assert mat.shape[1] == win_len
+    return rel_t_ms, np.mean(mat, axis=0), np.std(mat, axis=0)
+
+
 def get_phase_plane_trajectory(
     voltage: np.ndarray, sampling_rate: float, sigma_ms: float = 0.1
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -1507,6 +1542,8 @@ def run_spike_detection_wrapper(  # noqa: C901
                 else list(spk_char["arrays"]["event_local_amplitudes"])
             )
 
+            ap_t_ms, ap_mean_mv, ap_sd_mv = compute_peak_aligned_spike_ensemble([data], [spk_idx_arr], sampling_rate)
+
             metrics: Dict[str, Any] = {
                 "spike_count": n_spk,
                 "mean_freq_hz": result.mean_frequency if result.mean_frequency is not None else 0.0,
@@ -1529,6 +1566,9 @@ def run_spike_detection_wrapper(  # noqa: C901
                 "spike_amplitudes": spk_amps,
                 **spk_arrays,
                 "threshold": threshold,
+                "_aligned_ap_time_ms": ap_t_ms.tolist() if ap_t_ms.size > 0 else [],
+                "_aligned_ap_mean_mv": ap_mean_mv.tolist() if ap_mean_mv.size > 0 else [],
+                "_aligned_ap_sd_mv": ap_sd_mv.tolist() if ap_sd_mv.size > 0 else [],
                 "_plot_threshold": threshold + ljp_plot_offset,
                 "_plot_spike_voltages": raw_spike_volts,
                 "_threshold_times": thresh_times,
