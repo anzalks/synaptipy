@@ -67,17 +67,16 @@ src/synaptipy/                           # Main package
 │   ├── gui/                             # Main GUI components
 │   │   ├── main_window.py               # MainWindow (Explorer, Analyser, Exporter tabs)
 │   │   ├── analyser_tab.py              # Dynamic 6-module analysis tab manager
-│   │   ├── exporter_tab.py              # NWB/CSV export tab
+│   │   ├── exporter_tab.py              # NWB, 5-layout tabular, and waveform trace export tab
 │   │   ├── about_dialog.py              # About and citation dialog
 │   │   ├── analysis_config_dialog.py    # Global analysis parameter defaults dialog
 │   │   ├── analysis_worker.py           # Worker thread for asynchronous analysis
-│   │   ├── batch_dialog.py              # Interactive batch analysis dialog
+│   │   ├── batch_dialog.py              # Interactive batch analysis dialog with live row streaming
 │   │   ├── help_window.py               # Offline Qt Help (.qhc) viewer window
 │   │   ├── nwb_dialog.py                # NWB metadata configuration dialog
 │   │   ├── plot_customization_dialog.py # Global plot styling customization dialog
-│   │   ├── plot_save_dialog.py          # Plot image/vector save dialog
 │   │   ├── preferences_dialog.py        # Application preferences dialog
-│   │   ├── session_summary_dialog.py    # Session summary dialog
+│   │   ├── session_summary_dialog.py    # Session summary dialog with 5-layout export
 │   │   ├── ui_generator.py              # Dynamic UI generation from registry metadata
 │   │   ├── welcome_screen.py            # Demo data and plugin download banner
 │   │   ├── analysis_tabs/               # Analysis tab framework
@@ -101,6 +100,22 @@ src/synaptipy/                           # Main package
 │   │       ├── plot_canvas.py           # SynaptipyPlotCanvas wrapper
 │   │       ├── preprocessing.py         # Preprocessing control widget
 │   │       └── preprocessing_comparison.py # Raw vs processed trace preview
+│   ├── headless/                        # Qt-free headless execution, plotting, and LRU workspace
+│   │   ├── execution.py                 # Registry execution, min-max preview, and event pagination
+│   │   ├── loader.py                    # Path sandboxing and lazy-threshold recording loader
+│   │   ├── plotting.py                  # FigureCanvasAgg trace and derived summary plot renderer
+│   │   ├── preprocessing.py             # Headless SignalProcessingPipeline builder
+│   │   ├── settings.py                  # Low-RAM hardware heuristics and headless_settings.json
+│   │   └── workspace.py                 # Thread-safe memory-bounded HeadlessWorkspace
+│   ├── mcp/                             # Full 36-tool FastMCP server built on HeadlessWorkspace
+│   │   ├── server.py                    # Lazy workspace provider and full/drafts server factory
+│   │   ├── hygiene.py                   # STDIO stdout/stderr logging and warning isolation
+│   │   ├── resources_prompts.py         # MCP resources (`synaptipy://...`) and workflow prompts
+│   │   ├── tools_recording.py           # Recording lifecycle, preview, QC, and ProtocolMap tools
+│   │   ├── tools_conditioning.py        # Signal preprocessing pipeline MCP tools
+│   │   ├── tools_analysis.py            # Analysis schema, execution, batch, and template tools
+│   │   ├── tools_export.py              # Plot, 5-layout tabular, waveform trace, NWB, and Methods tools
+│   │   └── tools_plugins.py             # Sandboxed plugin draft and approved-plugin reload tools
 │   ├── services/                        # Application services layer
 │   │   ├── data_loader_service.py       # Service wrapper around data loading
 │   │   ├── methods_generator.py         # Automated Materials & Methods text builder
@@ -128,6 +143,8 @@ src/synaptipy/                           # Main package
 │   └── analysis/                        # Analysis algorithms and registry
 │       ├── registry.py                  # AnalysisRegistry (@register, @register_processor)
 │       ├── contracts.py                 # Canonical AnalysisResult (schema v1) contract
+│       ├── execution_kernel.py          # Shared GUI/Batch/Headless parameter & aggregation kernel
+│       ├── protocol_averaging.py        # Step-uniformity guards, TTL event synthesis, cross-file curves
 │       ├── preprocessing.py             # 8 registered batch/CLI signal preprocessors
 │       ├── batch_engine.py              # Parallel BatchAnalysisEngine
 │       ├── epoch_manager.py             # EpochManager for TTL and manual epochs
@@ -142,11 +159,14 @@ src/synaptipy/                           # Main package
 │   ├── file_readers/                    # Neo and rescue file readers
 │   │   ├── neo_adapter.py               # Header-first NeoAdapter
 │   │   ├── neo_source_handle.py         # Lazy trial loader handle
+│   │   ├── nwb_reader_helpers.py        # Table-driven NWB 2.x sweep coalescing & metadata restore
+│   │   ├── heka_reader.py               # Pure-Python HEKA PatchMaster (.dat/.pul/.pgf) reader
 │   │   ├── abf_reader.py                # ABF helper utilities
 │   │   └── format_support.py            # Explicit validation tier map per extension
 │   ├── exporters/                       # Scientific data exporters
-│   │   ├── csv_exporter.py              # Summary, tidy, events, recording, Prism CSV + JSON provenance
-│   │   └── nwb_exporter.py              # NWB:N 2.0 / DANDI exporter (NWBExporter)
+│   │   ├── csv_exporter.py              # Wide/tidy/Prism/XLSX/JSON results, events, curves + provenance
+│   │   ├── trace_exporter.py            # Raw/preprocessed/averaged waveform exporter (CSV/TSV/MAT/NPZ)
+│   │   └── nwb_exporter.py              # NWB:N 2.x / DANDI exporter (NWBExporter)
 │   └── neo_patches.py                   # Upstream Neo compatibility patches
 ├── shared/                              # Cross-cutting utilities and plot styling
 │   ├── constants.py                     # Application-wide constants (APP_NAME, etc.)
@@ -155,7 +175,7 @@ src/synaptipy/                           # Main package
 │   ├── error_handling.py                # Custom exception hierarchy
 │   ├── logging_config.py                # Logging setup and boot.log stdio guard
 │   ├── plot_customization.py            # PlotCustomizationManager pens and brushes
-│   ├── plot_exporter.py                 # Plot export logic (PNG, PDF, SVG)
+│   ├── plot_exporter.py                 # Plot export logic (PNG, TIFF, JPG, PDF, SVG)
 │   ├── plot_factory.py                  # SynaptipyPlotFactory (mandatory widget factory)
 │   ├── plot_zoom_sync.py                # Cross-tab zoom synchronization
 │   ├── scroll_settings.py               # Scroll direction preferences
@@ -163,7 +183,7 @@ src/synaptipy/                           # Main package
 │   ├── theme_manager.py                 # Light/dark/system theme state management
 │   ├── utils.py                         # General shared utilities
 │   ├── viewbox.py                       # Custom pyqtgraph ViewBox subclass
-│   ├── xlsx_exporter.py                 # Dependency-free XLSX workbook writer
+│   ├── xlsx_exporter.py                 # Dependency-free single- and multi-sheet XLSX workbook writer
 │   └── zoom_theme.py                    # Zoom state theming utilities
 ├── resources/                           # Icons and compiled offline help (.qhc/.qch)
 └── templates/                           # Reference archetypes and starter templates
@@ -190,7 +210,7 @@ scripts/                                 # Developer and CI automation scripts
 └── build_icons.py                       # Cross-platform icon builder (.icns / .ico)
 
 docs/                                    # Sphinx + MyST documentation source
-examples/                                # Example scripts, notebooks, data, and 5 plugins
+examples/                                # Example scripts, notebooks, data, and 4 plugins
 ```
 
 ## 6-Module Analyser Architecture

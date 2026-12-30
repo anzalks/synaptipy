@@ -22,10 +22,12 @@ Workflow guidelines:
    verify explicit ProtocolMap segments via assign_protocol when command or stimulus evidence is
    required, and exclude unstable sweeps with set_excluded_trials.
 3. Keep tool payloads compact: use get_detected_events(run_id, offset, limit) to paginate per-event
-   tables rather than requesting raw sample matrices, and use render_plot for visual diagnostics.
-4. For multi-file cohorts, use run_batch_pipeline with output_csv_path so companion *_provenance.json
-   sidecars are saved automatically within host RAM limits, and generate manuscript text via
-   generate_methods_text.
+   tables rather than requesting raw sample matrices, and use render_plot (with figure_type='auto',
+   'trace', or 'summary') for trace and derived summary visual diagnostics.
+4. For multi-file cohorts and exports, use run_batch_pipeline, export_results_csv (supporting 'wide',
+   'tidy', 'prism', 'xlsx', and 'json' layouts), export_traces (CSV/TSV/MAT/NPZ waveforms), and
+   export_nwb so companion provenance metadata is saved within host RAM limits, and generate
+   manuscript text via generate_methods_text.
 5. For custom measurements, call get_plugin_context, save_plugin_draft, and validate_plugin_draft;
    direct the researcher to Help > Review Plugin Drafts before calling reload_approved_plugins.
 """
