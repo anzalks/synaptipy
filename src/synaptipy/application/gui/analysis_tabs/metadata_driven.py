@@ -3852,6 +3852,55 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 segs.append((t_seg, y_seg))
         return segs
 
+    def _collect_pulse_grouped_trial_overlays(
+        self,
+        channel: Any,
+        per_tr: List[Any],
+        merged_pairs: List[Tuple[float, float]],
+        is_baseline_role: bool,
+    ) -> Optional[List[Tuple[np.ndarray, np.ndarray]]]:
+        """Build one NaN-separated ``(t, y)`` segment per merged pulse window across all individual trials."""
+        from synaptipy.application.controllers.analysis_plot_manager import AnalysisPlotManager
+
+        trial_traces: List[Tuple[np.ndarray, np.ndarray, Any]] = []
+        for tr_idx, sw_m in per_tr:
+            if not isinstance(sw_m, dict):
+                continue
+            raw_d = channel.get_data(int(tr_idx))
+            raw_t = channel.get_relative_time_vector(int(tr_idx))
+            if raw_d is None or raw_t is None:
+                continue
+            proc_d = AnalysisPlotManager._preprocess_sweep_cached(
+                channel,
+                int(tr_idx),
+                raw_d,
+                raw_t,
+                self._active_preprocessing_settings,
+                self._pipeline_process_adapter,
+            )
+            t_arr = np.asarray(raw_t, dtype=float)
+            clean_sw = sw_m.get("_artifact_cleaned_trace")
+            d_arr = (
+                np.asarray(clean_sw, dtype=float)
+                if (clean_sw is not None and len(clean_sw) == len(t_arr))
+                else np.asarray(proc_d, dtype=float)
+            )
+            bl_sp = None if is_baseline_role else sw_m.get("_blanked_spike_spans")
+            trial_traces.append((t_arr, d_arr, bl_sp))
+        if not trial_traces:
+            return None
+
+        grouped: List[Tuple[np.ndarray, np.ndarray]] = []
+        for pair in merged_pairs:
+            sub_segs: List[Tuple[np.ndarray, np.ndarray]] = []
+            for t_arr, d_arr, bl_sp in trial_traces:
+                sub_segs.extend(self._slice_trace_overlay_pairs(t_arr, d_arr, [pair], bl_sp))
+            if len(sub_segs) == 1:
+                grouped.append(sub_segs[0])
+            elif len(sub_segs) > 1:
+                grouped.append(_concat_nan_segments(sub_segs))
+        return grouped if grouped else None
+
     def _collect_pooled_trial_overlay_segments(
         self,
         start_key: Any,
@@ -3866,11 +3915,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             return None
         if not (self._selected_item_recording and self.signal_channel_combobox and isinstance(start_key, str)):
             return None
-        if start_key == "_window_starts_s":
-            return None
         channel = self._selected_item_recording.channels.get(self.signal_channel_combobox.currentData())
         if channel is None:
             return None
+        if start_key == "_window_starts_s":
+            merged_pairs = self._coerce_time_bounds_pairs(
+                self._val_with_metrics(result, start_key),
+                self._val_with_metrics(result, end_key),
+            )
+            return self._collect_pulse_grouped_trial_overlays(channel, per_tr, merged_pairs, is_baseline_role)
         from synaptipy.application.controllers.analysis_plot_manager import AnalysisPlotManager
 
         all_segs: List[Tuple[np.ndarray, np.ndarray]] = []
