@@ -87,6 +87,7 @@ class HekaTraceMeta:
     x_unit: str
     pipette_resistance: float = 0.0
     seal_resistance: float = 0.0
+    c_slow: float = 0.0
     g_series: float = 0.0
     rs_value: float = 0.0
     adc_channel: int = 0
@@ -234,7 +235,7 @@ def _unpack_trace_record(buf: bytes, endian: str) -> HekaTraceMeta:
     y_unit = _cstr(b[96:104]) or "V"
     x_interval, x_start = struct.unpack_from(endian + "2d", b, 104)
     x_unit = _cstr(b[120:128]) or "s"
-    pipette_r, _cell_pot, seal_r, _cslow, g_series, rs_val = struct.unpack_from(endian + "6d", b, 152)
+    pipette_r, _cell_pot, seal_r, cslow_f, g_series, rs_val = struct.unpack_from(endian + "6d", b, 152)
     adc_channel = struct.unpack_from(endian + "h", b, 222)[0]
     interleave_size, interleave_skip = struct.unpack_from(endian + "2i", b, 292)
     return HekaTraceMeta(
@@ -253,6 +254,7 @@ def _unpack_trace_record(buf: bytes, endian: str) -> HekaTraceMeta:
         x_unit=x_unit,
         pipette_resistance=float(pipette_r),
         seal_resistance=float(seal_r),
+        c_slow=float(cslow_f),
         g_series=float(g_series),
         rs_value=float(rs_val),
         adc_channel=int(adc_channel),
@@ -784,8 +786,24 @@ def heka_to_neo_block(  # noqa: C901
                 }
                 if pq_unit == pq.dimensionless and u_str:
                     sig_ann["raw_unit"] = u_str
+                if tr.pipette_resistance > 0 and math.isfinite(tr.pipette_resistance):
+                    sig_ann["pipette_resistance_str"] = f"{tr.pipette_resistance * 1e-6:.2f} MOhm"
+                if tr.seal_resistance > 0 and math.isfinite(tr.seal_resistance):
+                    sig_ann["seal_resistance_str"] = f"{tr.seal_resistance * 1e-9:.2f} GOhm"
+                if tr.c_slow > 0 and math.isfinite(tr.c_slow):
+                    sig_ann["capacitance_slow"] = float(tr.c_slow)
+                    sig_ann["whole_cell_capacitance_comp"] = float(tr.c_slow)
                 if tr.g_series > 0 and math.isfinite(tr.g_series):
-                    sig_ann["r_series_mohm"] = round((1.0 / tr.g_series) * 1e-6, 3)
+                    rs_ohm = 1.0 / tr.g_series
+                    sig_ann["r_series_mohm"] = round(rs_ohm * 1e-6, 3)
+                    sig_ann["whole_cell_series_resistance_comp"] = float(rs_ohm)
+                    sig_ann["initial_access_resistance"] = f"{rs_ohm * 1e-6:.3f} MOhm"
+                elif tr.rs_value > 0 and math.isfinite(tr.rs_value):
+                    sig_ann["r_series_mohm"] = round(tr.rs_value * 1e-6, 3)
+                    sig_ann["whole_cell_series_resistance_comp"] = float(tr.rs_value)
+                    sig_ann["initial_access_resistance"] = f"{tr.rs_value * 1e-6:.3f} MOhm"
+                if math.isfinite(selected.cc_i_hold) and abs(selected.cc_i_hold) > 0:
+                    sig_ann["bias_current"] = float(selected.cc_i_hold)
                 sig.annotate(**sig_ann)
                 seg.analogsignals.append(sig)
 

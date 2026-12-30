@@ -48,6 +48,13 @@ from synaptipy.infrastructure.file_readers.heka_reader import (
 
 # Import from our package structure
 from synaptipy.infrastructure.file_readers.neo_source_handle import NeoSourceHandle
+from synaptipy.infrastructure.file_readers.nwb_reader_helpers import (
+    coalesce_nwb2_channels,
+    list_nwb2_protocols,
+    nwb2_supports_protocol,
+    populate_nwb2_metadata,
+    resolve_or_resample_timestamps,
+)
 from synaptipy.shared.error_handling import (
     FileReadError,
     SynaptipyFileNotFoundError,
@@ -579,6 +586,34 @@ class NeoAdapter:
             log.debug("ABF epoch extraction failed (non-fatal): %s", exc)
 
     @staticmethod
+    def _extract_abf_clamp_telemetry(reader: object, created_channels: List[Channel], recording: Recording) -> None:
+        """Populate hardware filtering, gain, and whole-cell compensation from ABF ``_axon_info`` headers."""
+        axon_info = getattr(reader, "_axon_info", None)
+        if not isinstance(axon_info, dict):
+            return
+        proto = axon_info.get("protocol") or axon_info.get("ProtocolSection") or {}
+        if isinstance(proto, dict):
+            wc_cap_pf = float(proto.get("fWholeCellCompCap", 0.0) or 0.0)
+            wc_rs_mohm = float(proto.get("fWholeCellCompResist", 0.0) or 0.0)
+            if wc_cap_pf > 0 and np.isfinite(wc_cap_pf):
+                recording.metadata.setdefault("whole_cell_capacitance_comp", wc_cap_pf * 1e-12)
+            if wc_rs_mohm > 0 and np.isfinite(wc_rs_mohm):
+                recording.metadata.setdefault("whole_cell_series_resistance_comp", wc_rs_mohm * 1e6)
+        adc_list = axon_info.get("listADCInfo") or (axon_info.get("sections") or {}).get("ADCSection") or []
+        if not isinstance(adc_list, (list, tuple)):
+            return
+        for idx, ch in enumerate(created_channels):
+            if idx >= len(adc_list) or not isinstance(adc_list[idx], dict):
+                continue
+            adc_entry = adc_list[idx]
+            filt_hz = float(adc_entry.get("fTelegraphFilter", 0.0) or adc_entry.get("fSignalLowpassFilter", 0.0) or 0.0)
+            if filt_hz > 0 and np.isfinite(filt_hz) and not ch.electrode_filtering:
+                ch.electrode_filtering = f"{filt_hz:g} Hz lowpass"
+            gain_val = float(adc_entry.get("fTelegraphAdditGain", 0.0) or 0.0)
+            if gain_val > 0 and np.isfinite(gain_val) and ch.electrode_gain is None:
+                ch.electrode_gain = gain_val
+
+    @staticmethod
     def _looks_like_ttl_channel(channel: Channel) -> bool:
         """Return whether a native channel label explicitly identifies timing data.
 
@@ -846,6 +881,7 @@ class NeoAdapter:
                 log.debug("read_raw_protocol() failed (non-fatal): %s", exc)
 
         self._cache_abf_epochs(reader, recording)
+        self._extract_abf_clamp_telemetry(reader, created_channels, recording)
         self._import_recorded_protocol_evidence(
             recording,
             created_channels,
@@ -1039,7 +1075,7 @@ class NeoAdapter:
             if is_heka_patchmaster_file(filepath):
                 return list_heka_protocols(filepath)
 
-            # Check for NWBv1 first as PyNWB crashes on it
+            # Check for NWBv1 epochs or multi-protocol NWB 2.x tables first
             if filepath.suffix.lower() == ".nwb":
                 import h5py
 
@@ -1059,6 +1095,10 @@ class NeoAdapter:
 
                         if protocols:
                             return protocols
+
+                nwb2_protos = list_nwb2_protocols(filepath)
+                if nwb2_protos:
+                    return nwb2_protos
 
             # Generic Neo approach
             io_class = self._get_neo_io_class(filepath)
@@ -1514,36 +1554,42 @@ class NeoAdapter:
                             if norm_u and not self._is_electrical_unit(norm_u):
                                 sig.annotate(raw_unit=norm_u)
 
-                proc_grp = f.get("processing")
-                if proc_grp is None:
-                    return
-
                 candidate_series: List[Tuple[str, object]] = []
 
-                def _collect_series(h5_group: object, prefix: str = "") -> None:
+                def _collect_series(h5_group: object, prefix: str = "", allow_patch: bool = False) -> None:
                     if not isinstance(h5_group, h5py.Group):
                         return
                     nd_type = self._decode_annotation_text(
                         h5_group.attrs.get("neurodata_type", h5_group.attrs.get("NWBDataInterface", ""))
                     )
+                    allowed_types = {
+                        "RoiResponseSeries",
+                        "TimeSeries",
+                        "FiberPhotometryResponseSeries",
+                        "",
+                    }
+                    if allow_patch:
+                        allowed_types |= {"PatchClampSeries", "CurrentClampSeries", "VoltageClampSeries"}
                     if "data" in h5_group and isinstance(h5_group["data"], h5py.Dataset):
                         ds_shape = h5_group["data"].shape
-                        if len(ds_shape) in (1, 2) and nd_type in (
-                            "RoiResponseSeries",
-                            "TimeSeries",
-                            "FiberPhotometryResponseSeries",
-                            "",
-                        ):
+                        if len(ds_shape) in (1, 2) and nd_type in allowed_types:
                             candidate_series.append((prefix or h5_group.name.rsplit("/", 1)[-1], h5_group))
                         return
                     for sub_name, sub_obj in h5_group.items():
                         if isinstance(sub_obj, h5py.Group):
-                            _collect_series(sub_obj, sub_name)
+                            _collect_series(sub_obj, sub_name, allow_patch=allow_patch)
 
-                for mod_name, mod_grp in proc_grp.items():
-                    if mod_name in ("analysis", "preprocessing"):
-                        continue
-                    _collect_series(mod_grp)
+                if isinstance(acq_grp, h5py.Group):
+                    for acq_name, acq_sub in acq_grp.items():
+                        if acq_name not in loaded_names and isinstance(acq_sub, h5py.Group) and "timestamps" in acq_sub:
+                            _collect_series(acq_sub, acq_name, allow_patch=True)
+
+                proc_grp = f.get("processing")
+                if isinstance(proc_grp, h5py.Group):
+                    for mod_name, mod_grp in proc_grp.items():
+                        if mod_name in ("analysis", "preprocessing"):
+                            continue
+                        _collect_series(mod_grp)
 
                 if not candidate_series:
                     return
@@ -1561,22 +1607,6 @@ class NeoAdapter:
                 for series_name, s_grp in candidate_series:
                     if series_name in loaded_names:
                         continue
-                    fs_val: Optional[float] = None
-                    t0_val = 0.0
-                    if "starting_time" in s_grp and "rate" in s_grp["starting_time"].attrs:
-                        fs_val = float(s_grp["starting_time"].attrs["rate"])
-                        t0_val = float(s_grp["starting_time"][()])
-                    elif "timestamps" in s_grp:
-                        ts_arr = np.asarray(s_grp["timestamps"][:], dtype=np.float64).ravel()
-                        if ts_arr.size >= 2:
-                            dts = np.diff(ts_arr)
-                            med_dt = float(np.median(dts))
-                            if med_dt > 0 and float(np.max(np.abs(dts - med_dt))) <= max(0.02 * med_dt, 1e-9):
-                                fs_val = 1.0 / med_dt
-                                t0_val = float(ts_arr[0])
-                    if fs_val is None or fs_val <= 0:
-                        continue
-
                     ds_opt = s_grp["data"]
                     opt_conv = float(ds_opt.attrs.get("conversion", 1.0) or 1.0)
                     opt_off = float(ds_opt.attrs.get("offset", 0.0) or 0.0)
@@ -1585,19 +1615,46 @@ class NeoAdapter:
                         raw_arr = raw_arr[:, None]
                     if raw_arr.ndim != 2 or raw_arr.shape[0] < 2:
                         continue
+
+                    fs_val: Optional[float] = None
+                    t0_val = 0.0
+                    jitter_pct: Optional[float] = None
+                    if "starting_time" in s_grp and "rate" in s_grp["starting_time"].attrs:
+                        fs_val = float(s_grp["starting_time"].attrs["rate"])
+                        t0_val = float(s_grp["starting_time"][()])
+                    elif "timestamps" in s_grp:
+                        fs_val, t0_val, raw_arr, jitter_pct = resolve_or_resample_timestamps(
+                            s_grp["timestamps"][:], raw_arr, series_name
+                        )
+                    if fs_val is None or fs_val <= 0:
+                        continue
+
                     n_rois = int(raw_arr.shape[1])
-                    unit_lbl = self._normalize_signal_unit_label(s_grp["data"].attrs.get("unit"), "dF/F")
+                    raw_unit_attr = s_grp["data"].attrs.get("unit")
+                    unit_lbl = self._normalize_signal_unit_label(raw_unit_attr, "dF/F")
                     ch_names = [series_name] if n_rois == 1 else [f"{series_name}_ROI_{j}" for j in range(n_rois)]
                     ch_ids = [str(next_id + j) for j in range(n_rois)]
                     next_id += n_rois
 
+                    pq_unit = pq.dimensionless
+                    ann_extra: Dict[str, Any] = {"channel_names": ch_names, "channel_ids": ch_ids}
+                    if self._is_electrical_unit(unit_lbl):
+                        pq_nv = getattr(pq, "nV", getattr(pq, "nanovolt", 1e-9 * pq.V))
+                        norm_e = self._normalize_nwb_unit(raw_unit_attr, unit_lbl)
+                        pq_unit = pq_nv if norm_e == "nV" else getattr(pq, norm_e, pq.dimensionless)
+                    if pq_unit == pq.dimensionless:
+                        ann_extra["raw_unit"] = unit_lbl
+                    if jitter_pct is not None:
+                        ann_extra["resampled_irregular_timestamps"] = True
+                        ann_extra["timestamp_max_jitter_pct"] = jitter_pct
+
                     sig = neo.AnalogSignal(
-                        raw_arr * pq.dimensionless,
+                        raw_arr * pq_unit,
                         sampling_rate=fs_val * pq.Hz,
                         t_start=t0_val * pq.s,
                         name=series_name,
                     )
-                    sig.annotate(channel_names=ch_names, channel_ids=ch_ids, raw_unit=unit_lbl)
+                    sig.annotate(**ann_extra)
                     seg0.analogsignals.append(sig)
                     loaded_names.add(series_name)
                     if hdr_list is not None:
@@ -1675,6 +1732,9 @@ class NeoAdapter:
                         except TypeError:
                             blks = reader.read(lazy=use_lazy)
                         found = next((b for b in blks if b.name == protocol), None)
+                        if found is None and filepath.suffix.lower() == ".nwb" and blks:
+                            if nwb2_supports_protocol(filepath, protocol):
+                                found = blks[0]
                         if found is None:
                             raise ValueError(f"Protocol '{protocol}' not found in file {filepath.name}")
                         return found
@@ -1877,7 +1937,7 @@ class NeoAdapter:
         # Stage 3: Create Channel objects
         created_channels = self._build_channels(channel_metadata_map, lazy, recording)
         if filepath.suffix.lower() == ".nwb" and created_channels:
-            created_channels = self._coalesce_nwb_icephys_sweeps(filepath, created_channels, lazy=lazy)
+            created_channels = coalesce_nwb2_channels(filepath, created_channels, lazy=lazy, protocol=protocol)
 
         # Stage 4: Populate command/stimulus waveforms for ABF files (and HEKA .pgf companion channel).
         # read_raw_protocol() is called here (after channel creation) so that
@@ -1932,6 +1992,10 @@ class NeoAdapter:
         # Store block reference on recording (Crucial for keeping lazy file handles alive/accessible)
         # recording.neo_block = block # REMOVED: Replaced by source_handle
         recording.channels = {ch.id: ch for ch in created_channels}
+        if filepath.suffix.lower() == ".nwb":
+            populate_nwb2_metadata(filepath, recording)
+            if protocol is not None:
+                recording.imported_protocol_label = protocol
 
         log.debug(f"Translation complete. Loaded {len(recording.channels)} channel(s). Lazy: {lazy}")
         return recording
@@ -2152,6 +2216,8 @@ class NeoAdapter:
 
                 # Extract Data/Ref
                 ann_sig = getattr(anasig, "annotations", None) or {}
+                if ann_sig and "_sig_annotations" not in channel_metadata_map[map_key]:
+                    channel_metadata_map[map_key]["_sig_annotations"] = dict(ann_sig)
                 raw_custom_unit = self._decode_annotation_text(ann_sig.get("raw_unit")) if "raw_unit" in ann_sig else ""
                 if lazy:
                     if "num_trials" not in channel_metadata_map[map_key]:
@@ -2319,9 +2385,42 @@ class NeoAdapter:
             if lazy and "num_trials" in meta:
                 channel.metadata["num_trials"] = meta["num_trials"]
 
+            sig_ann = meta.get("_sig_annotations") or {}
+            if sig_ann:
+                self._apply_signal_annotations_to_channel(channel, sig_ann, recording)
+
             created_channels.append(channel)
 
         return created_channels
+
+    @staticmethod
+    def _apply_signal_annotations_to_channel(
+        channel: Channel,
+        sig_ann: Dict[str, Any],
+        recording: Recording,
+    ) -> None:
+        """Propagate hardware clamp telemetry and irregular-timestamp resampling provenance onto *channel*."""
+        if sig_ann.get("pipette_resistance_str") and not channel.electrode_resistance:
+            channel.electrode_resistance = str(sig_ann["pipette_resistance_str"])
+        if sig_ann.get("seal_resistance_str") and not channel.electrode_seal:
+            channel.electrode_seal = str(sig_ann["seal_resistance_str"])
+        for t_key in (
+            "r_series_mohm",
+            "initial_access_resistance",
+            "capacitance_slow",
+            "whole_cell_capacitance_comp",
+            "whole_cell_series_resistance_comp",
+            "bias_current",
+        ):
+            if sig_ann.get(t_key) is not None:
+                channel.metadata[t_key] = sig_ann[t_key]
+        if sig_ann.get("resampled_irregular_timestamps"):
+            jitter = float(sig_ann.get("timestamp_max_jitter_pct", 0.0))
+            channel.metadata["resampled_irregular_timestamps"] = True
+            channel.metadata["timestamp_max_jitter_pct"] = jitter
+            res_list = recording.metadata.setdefault("nwb_resampled_series", [])
+            if isinstance(res_list, list):
+                res_list.append({"channel": channel.name, "max_jitter_pct": jitter})
 
     def _load_nwb_icephys_stimuli(
         self,
@@ -2390,68 +2489,7 @@ class NeoAdapter:
         filepath: Path,
         channels: List[Channel],
         lazy: bool = False,
+        protocol: Optional[str] = None,
     ) -> List[Channel]:
-        """Group NWB ``{channel}_trial_NNN`` series exported by ``NWBExporter`` back into multi-sweep channels."""
-        grouped: Dict[Tuple[str, str, float], List[Tuple[int, Channel]]] = {}
-        passthrough: List[Channel] = []
-        for ch in channels:
-            m = re.match(r"^(?P<base>.+)_trial_(?P<idx>\d+)$", ch.name or "")
-            is_single_sweep = (int(ch.num_trials) == 1) if lazy else (len(ch.data_trials) == 1)
-            if m and is_single_sweep:
-                key = (m.group("base"), ch.units, round(float(ch.sampling_rate), 3))
-                grouped.setdefault(key, []).append((int(m.group("idx")), ch))
-            else:
-                passthrough.append(ch)
-
-        if not grouped or (max(len(v) for v in grouped.values()) < 2 and passthrough):
-            return channels
-
-        def _make_coalesced_lazy_loader(per_sweep_channels: List[Channel]):
-            def _load_coalesced(trial_idx: int) -> Optional[np.ndarray]:
-                if 0 <= trial_idx < len(per_sweep_channels):
-                    sub_ch = per_sweep_channels[trial_idx]
-                    arr = sub_ch.get_data(0)
-                    sub_ch.evict_loaded_trial(0)
-                    return arr
-                return None
-
-            return _load_coalesced
-
-        merged: List[Channel] = []
-        for (base_name, units, _), items in grouped.items():
-            items_sorted = sorted(items, key=lambda pair: pair[0])
-            first_ch = items_sorted[0][1]
-            trial_indices = [pair[0] for pair in items_sorted]
-            sub_channels = [pair[1] for pair in items_sorted]
-            if lazy:
-                new_ch = Channel(
-                    id=str(len(merged)),
-                    name=base_name,
-                    units=units,
-                    sampling_rate=first_ch.sampling_rate,
-                    data_trials=[],
-                    loader=_make_coalesced_lazy_loader(sub_channels),
-                )
-                new_ch.metadata["num_trials"] = len(items_sorted)
-            else:
-                new_ch = Channel(
-                    id=str(len(merged)),
-                    name=base_name,
-                    units=units,
-                    sampling_rate=first_ch.sampling_rate,
-                    data_trials=[pair[1].data_trials[0] for pair in items_sorted],
-                )
-            new_ch.t_start = first_ch.t_start
-            new_ch.t_starts = [
-                float(pair[1].t_starts[0]) if pair[1].t_starts else float(pair[1].t_start) for pair in items_sorted
-            ]
-            stim_trials, stim_unit = self._load_nwb_icephys_stimuli(filepath, base_name, trial_indices)
-            if len(stim_trials) == len(items_sorted):
-                new_ch.current_data_trials = stim_trials
-                new_ch.current_units = stim_unit
-            merged.append(new_ch)
-
-        for ch in passthrough:
-            ch.id = str(len(merged))
-            merged.append(ch)
-        return merged
+        """Delegate NWB 2.x sweep coalescing and stimulus pairing to ``coalesce_nwb2_channels``."""
+        return coalesce_nwb2_channels(filepath, channels, lazy=lazy, protocol=protocol)
