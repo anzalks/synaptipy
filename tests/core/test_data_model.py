@@ -93,11 +93,16 @@ def test_channel_get_averaged_data_success(sample_channel):
 
 
 def test_channel_get_averaged_data_unequal_length(sample_channel):
-    # Use original fixture with unequal lengths
+    # Default truncates to full-contributor overlap so shorter trial dropouts cause no DC step jump
     sample_channel.data_trials = [DATA_TRIAL_1, DATA_TRIAL_2]
     avg_data = sample_channel.get_averaged_data()
     assert avg_data is not None
-    assert len(avg_data) == len(DATA_TRIAL_1)
+    assert len(avg_data) == len(DATA_TRIAL_2)
+
+    # Optional extend_ragged_tail=True keeps full longest grid with baseline-matched tail
+    extended_data = sample_channel.get_averaged_data(extend_ragged_tail=True)
+    assert extended_data is not None
+    assert len(extended_data) == len(DATA_TRIAL_1)
 
 
 def test_channel_get_averaged_data_no_trials(sample_channel):
@@ -117,10 +122,13 @@ def test_channel_get_averaged_time_vector(sample_channel):
 
 
 def test_channel_get_averaged_time_vector_fail(sample_channel):
-    sample_channel.data_trials = [DATA_TRIAL_1, DATA_TRIAL_2]  # Unequal lengths
+    sample_channel.data_trials = [DATA_TRIAL_1, DATA_TRIAL_2]  # Unequal lengths: truncate to full-overlap by default
     avg_time = sample_channel.get_averaged_time_vector()
     assert avg_time is not None
-    assert len(avg_time) == len(DATA_TRIAL_1)
+    assert len(avg_time) == len(DATA_TRIAL_2)
+    ext_time = sample_channel.get_averaged_time_vector(extend_ragged_tail=True)
+    assert ext_time is not None
+    assert len(ext_time) == len(DATA_TRIAL_1)
 
 
 # ---------------------------------------------------------------------------

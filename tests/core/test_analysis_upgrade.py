@@ -90,12 +90,11 @@ def test_calculate_fi_curve():
 
     assert result["rheobase_pa"] == 10
     assert result["spike_counts"] == [0, 2, 5]
-    # Mean frequency now uses (N-1)/spike_span formula:
-    # Sweep 2: 2 spikes, freq = 1/(t[600]-t[200]) ~ 2.5 Hz
-    # Sweep 3: 5 spikes, freq = 4/(t[900]-t[100]) ~ 5.0 Hz
-    # fi_slope via linregress on 3 points (0Hz@0pA, ~2.5Hz@10pA, ~5Hz@20pA)
+    # Primary frequencies use uniform stimulus-step rate (count / 1.0 s): [0.0, 2.0, 5.0] Hz
+    # Regression from rheobase (10 pA -> 2.0 Hz, 20 pA -> 5.0 Hz) gives fi_slope = 0.30 Hz/pA
     assert result["fi_slope"] is not None
-    assert np.isclose(result["fi_slope"], 0.25, atol=0.02)
+    assert np.isclose(result["fi_slope"], 0.30, atol=0.02)
+    assert np.allclose(result["instantaneous_isi_frequencies"], [0.0, 2.5, 5.0], atol=0.02)
 
 
 # --- 3. Spike Shape Statistics Tests ---

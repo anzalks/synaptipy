@@ -133,12 +133,21 @@ def test_streaming_time_aligned_average_bit_identical() -> None:
     np.testing.assert_array_equal(avg.data, expected)
     np.testing.assert_array_equal(avg.contributors_per_sample, np.full(10_000, 12, dtype=int))
 
-    # Unequal duration fallback
+    # Unequal duration: default truncates to full-contributor overlap; extend_ragged_tail preserves full span
     t_short = t_uni[:5000]
     avg_mixed = compute_time_aligned_average([traces[0], traces[1][:5000]], [t_uni, t_short])
     assert not avg_mixed.is_empty
+    assert avg_mixed.has_ragged_durations
+    assert len(avg_mixed.data) == 5000
     assert int(avg_mixed.contributors_per_sample[0]) == 2
-    assert int(avg_mixed.contributors_per_sample[-1]) == 1
+    assert int(avg_mixed.contributors_per_sample[-1]) == 2
+
+    avg_extended = compute_time_aligned_average(
+        [traces[0], traces[1][:5000]], [t_uni, t_short], extend_ragged_tail=True
+    )
+    assert len(avg_extended.data) == 10_000
+    assert int(avg_extended.contributors_per_sample[0]) == 2
+    assert int(avg_extended.contributors_per_sample[-1]) == 1
 
 
 def _build_synthetic_spike_train(n_samples: int = 80_000, fs: float = 50_000.0) -> tuple[np.ndarray, np.ndarray]:

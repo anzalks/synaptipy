@@ -331,7 +331,8 @@ class TestGoldenMasterPrimaryPipelinesABF:
 
         assert pytest.approx(rmp["metrics"]["rmp_mv"], rel=1e-3) == -65.21163940429688
         assert pytest.approx(rin["metrics"]["rin_mohm"], rel=1e-3) == 73.80752563476562
-        assert pytest.approx(cm["metrics"]["capacitance_pf"], rel=1e-3) == 896.7971260911667
+        # CC capacitance uses steady-state Rin (118.2636 MOhm) and polarity-validated Rs (0 MOhm at pre-step t=0.2 s)
+        assert pytest.approx(cm["metrics"]["capacitance_pf"], rel=1e-3) == 493.66449165044764
         assert pytest.approx(sag["metrics"]["sag_ratio"], rel=1e-3) == 1.579858105166099
 
     def test_single_spike_wrapper_threshold_max_dvdt_half_width(self, rec_spiking):

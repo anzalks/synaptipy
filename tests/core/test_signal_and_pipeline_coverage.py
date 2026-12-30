@@ -449,7 +449,7 @@ class TestChannelGetAveragedData:
         assert result is None
 
     def test_differing_lengths_padded(self):
-        """Lines 321-323: trials with different lengths padding."""
+        """Trials with different lengths truncate to full overlap by default and extend with extend_ragged_tail."""
         ch = Channel(
             id="ch0",
             name="V",
@@ -459,7 +459,10 @@ class TestChannelGetAveragedData:
         )
         result = ch.get_averaged_data()
         assert result is not None
-        assert len(result) == 100
+        assert len(result) == 50
+        ext_result = ch.get_averaged_data(extend_ragged_tail=True)
+        assert ext_result is not None
+        assert len(ext_result) == 100
 
     def test_no_trials(self):
         ch = Channel(id="ch0", name="V", units="mV", sampling_rate=FS, data_trials=[])
