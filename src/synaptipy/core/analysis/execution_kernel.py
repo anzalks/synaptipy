@@ -57,9 +57,9 @@ BUILTIN_AGGREGATION_POLICIES: Dict[str, str] = {
     "capacitance_analysis": PHASE_LOCKED_WAVEFORM,
     "sag_ratio_analysis": PHASE_LOCKED_WAVEFORM,
     "passive_properties": PHASE_LOCKED_WAVEFORM,
-    "paired_pulse_ratio": PHASE_LOCKED_WAVEFORM,
-    "stimulus_train_stp": PHASE_LOCKED_WAVEFORM,
-    "evoked_responses": PHASE_LOCKED_WAVEFORM,
+    "paired_pulse_ratio": PER_TRIAL_FEATURES,
+    "stimulus_train_stp": PER_TRIAL_FEATURES,
+    "evoked_responses": PER_TRIAL_FEATURES,
     "iv_curve_analysis": MULTI_SWEEP_CURVE,
     "excitability_analysis": MULTI_SWEEP_CURVE,
     "ion_activation": MULTI_SWEEP_CURVE,
@@ -90,6 +90,16 @@ _CONCAT_ARRAY_KEYS: Tuple[str, ...] = (
     "spike_times",
     "spike_voltages",
     "spike_amplitudes",
+    "thresholds",
+    "half_widths",
+    "max_dvdt",
+    "min_dvdt",
+    "rise_times",
+    "decay_times",
+    "fahp_depths",
+    "mahp_depths",
+    "adp_amplitudes",
+    "overshoots",
     "_plot_spike_voltages",
     "_threshold_times",
     "_plot_threshold_voltages",
@@ -141,6 +151,7 @@ _CONCAT_ARRAY_KEYS: Tuple[str, ...] = (
     "separated_spike_aucs",
     "response_amplitudes",
     "stimulus_onsets",
+    "_stim_onsets",
 )
 
 
@@ -1122,18 +1133,68 @@ def _attach_ensemble_ppr(
         )
 
 
+def _collect_stp_amplitude_rows(
+    per_trial: Sequence[Tuple[int, Dict[str, Any], float]],
+) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+    """Extract finite corrected and raw pulse-amplitude vectors across trials for STP pooling."""
+    rows: List[np.ndarray] = []
+    raw_rows: List[np.ndarray] = []
+    for _, sw_m, _ in per_trial:
+        corr = sw_m.get("amplitudes_corrected")
+        if not isinstance(corr, (list, tuple, np.ndarray)) or len(corr) == 0:
+            corr = sw_m.get("amplitudes_raw")
+        if not isinstance(corr, (list, tuple, np.ndarray)) or len(corr) == 0:
+            continue
+        c_arr = np.asarray(corr, dtype=float).ravel()
+        if np.any(np.isfinite(c_arr)):
+            rows.append(c_arr)
+        r_seq = sw_m.get("amplitudes_raw")
+        if isinstance(r_seq, (list, tuple, np.ndarray)) and len(r_seq) == c_arr.size:
+            raw_rows.append(np.asarray(r_seq, dtype=float).ravel())
+    return rows, raw_rows
+
+
+def _attach_ensemble_stp(
+    combined: Dict[str, Any],
+    per_trial: Sequence[Tuple[int, Dict[str, Any], float]],
+) -> None:
+    """Attach Kim & Alger (2001) pulse-wise ratio-of-means amplitudes and ratios for stimulus trains."""
+    rows, raw_rows = _collect_stp_amplitude_rows(per_trial)
+    if not rows:
+        return
+    min_p = min(r.size for r in rows)
+    if min_p < 1:
+        return
+    mat = np.vstack([r[:min_p] for r in rows])
+    mean_corr = np.nanmean(mat, axis=0)
+    combined["pulse_numbers"] = list(range(1, min_p + 1))
+    combined["amplitudes_corrected"] = mean_corr.tolist()
+    if raw_rows and all(r.size >= min_p for r in raw_rows):
+        combined["amplitudes_raw"] = np.nanmean(np.vstack([r[:min_p] for r in raw_rows]), axis=0).tolist()
+    r1 = float(mean_corr[0])
+    if math.isfinite(r1) and abs(r1) > 1e-12:
+        norm = (mean_corr / r1).tolist()
+        combined["amplitudes_norm"] = norm
+        combined["ratios"] = norm
+        combined["facilitation_index"] = float(norm[-1])
+        if min_p >= 2:
+            combined["p2_p1_ratio"] = float(norm[1])
+
+
 def attach_cross_trial_ensemble_metrics(
     analysis_name: str,
     combined: Dict[str, Any],
     per_trial: Sequence[Tuple[int, Dict[str, Any], float]],
 ) -> None:
-    """Populate cross-sweep RMP drift/SD and Kim & Alger (2001) ensemble PPR ratio-of-means."""
+    """Populate cross-sweep RMP drift/SD and Kim & Alger (2001) ensemble PPR/STP ratio-of-means."""
     if len(per_trial) < 2:
         return
     if analysis_name == "rmp_analysis":
         _attach_ensemble_rmp(combined, per_trial)
     elif analysis_name == "paired_pulse_ratio":
         _attach_ensemble_ppr(combined, per_trial)
+    elif analysis_name == "stimulus_train_stp":
+        _attach_ensemble_stp(combined, per_trial)
 
 
 _SEGMENTED_OVERLAY_KEYS: Tuple[str, ...] = (
@@ -1149,6 +1210,8 @@ _SEGMENTED_OVERLAY_KEYS: Tuple[str, ...] = (
     "_burst_ends_s",
     "_event_fit_times",
     "_event_fit_values",
+    "_ppr_fit_times",
+    "_ppr_fit_values",
     "_event_int_x",
     "_event_int_y",
     "_event_int_base",
@@ -1233,16 +1296,44 @@ def _dedupe_sorted_timestamps(chunks: Sequence[Any], is_ndarray: bool) -> Any:
     return s_arr if is_ndarray else s_arr.tolist()
 
 
+def _attach_pooled_trial_index_vectors(
+    combined: Dict[str, Any],
+    per_trial: Sequence[Tuple[int, Dict[str, Any], float]],
+) -> None:
+    """Record 0-based trial index provenance aligned 1-to-1 with pooled event and spike vectors."""
+    ev_trials: List[int] = []
+    sp_trials: List[int] = []
+    sep_trials: List[int] = []
+    for tr_idx, sw_m, _ in per_trial:
+        ev_seq = sw_m.get("event_times")
+        if not isinstance(ev_seq, (list, tuple, np.ndarray)):
+            ev_seq = sw_m.get("peak_times")
+        if isinstance(ev_seq, (list, tuple, np.ndarray)) and len(ev_seq) > 0:
+            ev_trials.extend([int(tr_idx)] * len(ev_seq))
+        sp_seq = sw_m.get("spike_times")
+        if isinstance(sp_seq, (list, tuple, np.ndarray)) and len(sp_seq) > 0:
+            sp_trials.extend([int(tr_idx)] * len(sp_seq))
+        sep_seq = sw_m.get("separated_spike_times")
+        if isinstance(sep_seq, (list, tuple, np.ndarray)) and len(sep_seq) > 0:
+            sep_trials.extend([int(tr_idx)] * len(sep_seq))
+    if ev_trials:
+        combined["event_trial_indices"] = ev_trials
+    if sp_trials:
+        combined["spike_trial_indices"] = sp_trials
+    if sep_trials:
+        combined["separated_spike_trial_indices"] = sep_trials
+
+
 def _concatenate_pooled_arrays(
     combined: Dict[str, Any],
     per_trial: Sequence[Tuple[int, Dict[str, Any], float]],
 ) -> None:
     """Concatenate per-event & marker coordinate vectors across trials so GUI overlays match every sweep."""
     for arr_key in _CONCAT_ARRAY_KEYS:
-        if arr_key not in combined:
+        if arr_key not in combined or not isinstance(combined.get(arr_key), (list, tuple, np.ndarray)):
             continue
         chunks, is_ndarray = _collect_single_array_key_chunks(arr_key, per_trial)
-        if arr_key == "stimulus_onsets" and chunks:
+        if arr_key in ("stimulus_onsets", "_stim_onsets") and chunks:
             combined[arr_key] = _dedupe_sorted_timestamps(chunks, is_ndarray)
         else:
             combined[arr_key] = np.asarray(chunks) if is_ndarray else chunks
@@ -1258,6 +1349,7 @@ def _concatenate_pooled_arrays(
         if present:
             combined[seg_key] = acc_seg if acc_seg else None
 
+    _attach_pooled_trial_index_vectors(combined, per_trial)
     _collect_pooled_baseline_curves(combined, per_trial)
     _merge_stimulus_window_clusters(combined)
 
@@ -1328,6 +1420,7 @@ def aggregate_per_trial_results(
     per_trial_raw = [(int(idx), m) for idx, m, _ in per_trial_entries]
 
     if len(per_trial_entries) == 1:
+        _attach_pooled_trial_index_vectors(combined, per_trial_entries)
         _attach_primary_count_per_trial_stats(analysis_name, combined, per_trial_entries)
         combined["trial_count_analyzed"] = 1
         combined["analyzed_trial_indices"] = [int(first_idx)]

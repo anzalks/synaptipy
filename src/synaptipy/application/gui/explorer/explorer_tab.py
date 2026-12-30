@@ -252,8 +252,9 @@ class ExplorerTab(QtWidgets.QWidget):
 
     # Constants
     class PlotMode:
-        OVERLAY_AVG = 0
-        CYCLE_SINGLE = 1
+        OVERLAY_ALL = 0
+        OVERLAY_AVG = 1
+        CYCLE_SINGLE = 2
 
     def __init__(
         self, neo_adapter: NeoAdapter, nwb_exporter: NWBExporter, status_bar: QtWidgets.QStatusBar, parent=None
@@ -285,7 +286,7 @@ class ExplorerTab(QtWidgets.QWidget):
         self.current_file_index: int = -1
         self.current_trial_index: int = 0
         self.max_trials_current_recording: int = 0
-        self.current_plot_mode: int = self.PlotMode.OVERLAY_AVG
+        self.current_plot_mode: int = self.PlotMode.OVERLAY_ALL
         self.selected_trial_indices: Set[int] = set()
 
         self._analysis_items: List[Dict[str, Any]] = []
@@ -1651,7 +1652,7 @@ class ExplorerTab(QtWidgets.QWidget):
                         except Exception as e:
                             log.error(f"Error plotting trial {self.current_trial_index} for {cid}: {e}")
 
-                else:  # OVERLAY_AVG
+                else:  # OVERLAY_ALL or OVERLAY_AVG
                     # 1. Overlay ALL trials (Background) or SELECTED trials
                     if self.selected_trial_indices:
                         trials_to_plot = sorted(list(self.selected_trial_indices))
@@ -1708,27 +1709,28 @@ class ExplorerTab(QtWidgets.QWidget):
                         for t_sw, d_sw in valid_sweeps:
                             _emit_line(t_sw, d_sw, overlay_trial_pen, solo_trial=False)
 
-                    # 2. Plot Average on Top
-                    try:
-                        sel_indices = list(self.selected_trial_indices) if self.selected_trial_indices else None
-                        avg_key = ("avg", tuple(sorted(sel_indices)) if sel_indices is not None else None)
-                        avg_data = channel.get_averaged_data(trial_indices=sel_indices)
-                        avg_t = channel.get_relative_averaged_time_vector(trial_indices=sel_indices)
-                        if not isinstance(avg_t, np.ndarray) and avg_data is not None:
-                            avg_t = channel.get_relative_time_vector(0)
+                    # 2. Plot Waveform Average on Top only when explicitly in OVERLAY_AVG mode
+                    if self.current_plot_mode == self.PlotMode.OVERLAY_AVG:
+                        try:
+                            sel_indices = list(self.selected_trial_indices) if self.selected_trial_indices else None
+                            avg_key = ("avg", tuple(sorted(sel_indices)) if sel_indices is not None else None)
+                            avg_data = channel.get_averaged_data(trial_indices=sel_indices)
+                            avg_t = channel.get_relative_averaged_time_vector(trial_indices=sel_indices)
+                            if not isinstance(avg_t, np.ndarray) and avg_data is not None:
+                                avg_t = channel.get_relative_time_vector(0)
 
-                        if avg_data is not None:
-                            try:
-                                avg_data = self._process_trace_cached(
-                                    cid, avg_key, avg_data, channel.sampling_rate, avg_t
-                                )
-                            except Exception as e:
-                                log.error(f"Error processing average for {cid}: {e}")
+                            if avg_data is not None:
+                                try:
+                                    avg_data = self._process_trace_cached(
+                                        cid, avg_key, avg_data, channel.sampling_rate, avg_t
+                                    )
+                                except Exception as e:
+                                    log.error(f"Error processing average for {cid}: {e}")
 
-                        if avg_data is not None and avg_t is not None:
-                            _emit_line(avg_t, avg_data, avg_pen, name="Average", z_value=10)
-                    except Exception as e:
-                        log.error(f"Error plotting avg for {cid}: {e}")
+                            if avg_data is not None and avg_t is not None:
+                                _emit_line(avg_t, avg_data, avg_pen, name="Average", z_value=10)
+                        except Exception as e:
+                            log.error(f"Error plotting avg for {cid}: {e}")
 
                 channel_items_used[cid] = item_index
 

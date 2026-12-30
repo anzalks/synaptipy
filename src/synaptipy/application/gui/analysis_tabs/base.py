@@ -500,7 +500,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         self.clear_cursors_button.clicked.connect(self._clear_cursors)
         layout.addWidget(self.clear_cursors_button)
 
-        self.save_cursor_button = QtWidgets.QPushButton("Save Results")
+        self.save_cursor_button = QtWidgets.QPushButton("Save Cursors")
+        self.save_cursor_button.setToolTip("Save placed cursor measurements to Exporter")
         style_button(self.save_cursor_button)
         self.save_cursor_button.clicked.connect(self._save_cursor_value)
         layout.addWidget(self.save_cursor_button)
@@ -2486,8 +2487,9 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         # Force population of ALL options (Average + All Trials) to allow navigation
         # regardless of what was clicked in Explorer.
 
-        # 1. Add Average Trace (pooled per-trial summary for non-phase-locked analyses; waveform mean for phase-locked)
-        self.data_source_combobox.addItem("Average Trace", userData="average")
+        # 1. Add Multi-Trial Summary / Average item labeled by active aggregation policy
+        avg_combo_lbl, _ = self._resolve_average_source_labels()
+        self.data_source_combobox.addItem(avg_combo_lbl, userData="average")
         from synaptipy.core.analysis.execution_kernel import PER_TRIAL_FEATURES, get_aggregation_policy
 
         active_reg = str(getattr(self, "analysis_name", None) or self.get_registry_name())
@@ -2691,6 +2693,47 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         return y_min, y_max
 
     @QtCore.Slot()
+    def _is_replicate_nsfa_submode(self, active_reg: str) -> bool:
+        """Return True when Ion Channels Unitary & Pharmacology is set to replicate-voltage NSFA."""
+        if active_reg != "ion_unitary_pharmacology":
+            return False
+        p_gen = getattr(self, "param_generator", None)
+        widgets = getattr(p_gen, "widgets", {}) if p_gen is not None else {}
+        sub_w = widgets.get("sub_mode")
+        if sub_w is not None and hasattr(sub_w, "currentText"):
+            return str(sub_w.currentText()).strip().lower() == "nonstationary_noise"
+        return True
+
+    def _resolve_average_source_labels(self) -> Tuple[str, str]:
+        """Return ``(combo_label, plot_title_suffix)`` for ``data_source == 'average'``."""
+        from synaptipy.core.analysis.execution_kernel import (
+            MULTI_SWEEP_CURVE,
+            PER_TRIAL_FEATURES,
+            get_aggregation_policy,
+        )
+
+        active_reg = str(getattr(self, "analysis_name", None) or self.get_registry_name())
+        policy = get_aggregation_policy(active_reg, getattr(self, "metadata", None))
+        if policy == PER_TRIAL_FEATURES:
+            return "All Trials (Per-Trial Summary)", "All Trials (Per-Trial Summary)"
+        if policy == MULTI_SWEEP_CURVE and not self._is_replicate_nsfa_submode(active_reg):
+            return "All Sweeps (Step Family)", "All Sweeps (Step Family)"
+        return "Average Trace", "Average (All)"
+
+    def _should_render_waveform_average_curve(self, data_source: Any) -> bool:
+        """Return True only when plotting a bold point-by-point waveform-averaged trace is biophysically valid."""
+        if data_source in ("waveform_average", "cross_file_average"):
+            return True
+        if data_source != "average":
+            return False
+        from synaptipy.core.analysis.execution_kernel import PHASE_LOCKED_WAVEFORM, get_aggregation_policy
+
+        active_reg = str(getattr(self, "analysis_name", None) or self.get_registry_name())
+        if self._is_replicate_nsfa_submode(active_reg):
+            return True
+        policy = get_aggregation_policy(active_reg, getattr(self, "metadata", None))
+        return policy == PHASE_LOCKED_WAVEFORM
+
     def _plot_selected_data(self):  # noqa: C901
         """
         Centralized plotting method that fetches data based on selected channel and source,
@@ -2830,19 +2873,21 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                         else:
                             log.warning(f"[TRIAL-OVERLAY] Channel {chan_id} not found in recording")
 
+                show_wf_avg = self._should_render_waveform_average_curve(plot_package.data_source)
                 if indices_to_plot:
                     channel = self._selected_item_recording.channels.get(chan_id)
                     if channel:
                         bg_sweeps = self._collect_channel_trial_sweeps(
                             channel, chan_id, indices_to_plot, plot_package.sampling_rate
                         )
-                        bg_y_min, bg_y_max = self._render_trial_sweep_items(bg_sweeps, trial_pen, x_range=vis_x_range)
+                        sweep_pen = solo_trial_pen if (not show_wf_avg and len(indices_to_plot) == 1) else trial_pen
+                        bg_y_min, bg_y_max = self._render_trial_sweep_items(bg_sweeps, sweep_pen, x_range=vis_x_range)
 
-                # Plot the average on top
-                avg_curve = self.plot_widget.plot(
-                    plot_package.main_time, plot_package.main_data, pen=avg_pen, name=plot_package.label
-                )
-                _configure_fast_curve(avg_curve, is_batched=False)
+                if show_wf_avg:
+                    avg_curve = self.plot_widget.plot(
+                        plot_package.main_time, plot_package.main_data, pen=avg_pen, name=plot_package.label
+                    )
+                    _configure_fast_curve(avg_curve, is_batched=False)
             else:
                 # Single trial selected - render at 100% opacity when no background context traces are overlaid
                 use_solo = not bool(plot_package.context_traces)
@@ -2859,7 +2904,10 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             self.plot_widget.getAxis("bottom").enableAutoSIPrefix(False)
             self.plot_widget.setLabel("left", plot_package.channel_name, units=plot_package.units)
             self.plot_widget.getAxis("left").enableAutoSIPrefix(False)
-            self.plot_widget.setTitle(f"{plot_package.channel_name} - {plot_package.label}")
+            title_lbl = plot_package.label
+            if plot_package.data_source == "average" and not self._should_render_waveform_average_curve("average"):
+                _, title_lbl = self._resolve_average_source_labels()
+            self.plot_widget.setTitle(f"{plot_package.channel_name} - {title_lbl}")
 
             if len(plot_package.main_time) > 0 and len(plot_package.main_data) > 0:
                 x_range = (float(np.min(plot_package.main_time)), float(np.max(plot_package.main_time)))

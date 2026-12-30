@@ -268,13 +268,37 @@ def calculate_fi_curve(  # noqa: C901
     }
 
 
+def _collect_fi_spike_markers(
+    sweeps: List[np.ndarray],
+    time_vectors: List[np.ndarray],
+    threshold: float,
+    refractory_ms: float,
+) -> tuple:
+    """Collect pooled per-sweep detected spike peak timestamps and voltages for main-plot F-I display."""
+    sp_times: List[float] = []
+    sp_peaks: List[float] = []
+    for d_sw, t_sw in zip(sweeps, time_vectors):
+        if d_sw is None or t_sw is None or len(d_sw) < 2 or len(t_sw) != len(d_sw):
+            continue
+        dt = float(t_sw[1] - t_sw[0])
+        fs = 1.0 / dt if dt > 0 else 10000.0
+        ref_samples = int((float(refractory_ms) / 1000.0) * fs)
+        res = detect_spikes_threshold(d_sw, t_sw, float(threshold), ref_samples)
+        if res.spike_times is not None and res.spike_indices is not None and len(res.spike_indices) > 0:
+            sp_times.extend(np.asarray(res.spike_times, dtype=float).tolist())
+            sp_peaks.extend(np.asarray(d_sw, dtype=float)[np.asarray(res.spike_indices, dtype=int)].tolist())
+    return sp_times, sp_peaks
+
+
 @AnalysisRegistry.register(
     "excitability_analysis",
     label="Excitability",
     requires_multi_trial=True,
     expects_list=True,
     plots=[
-        {"type": "trace_overlay", "start_time": "_fi_overlay_starts_s", "end_time": "_fi_overlay_ends_s"},
+        {"type": "vlines", "data": "_fi_window_bounds_s", "color": "#2ca02c", "alpha": 165, "width": 1.4},
+        {"type": "hlines", "data": ["_fi_threshold_mv"], "color": "#d62728", "styles": ["dash"]},
+        {"type": "markers", "x": "_fi_spike_times", "y": "_fi_spike_peaks", "role": "primary"},
         {
             "type": "popup_xy",
             "title": "F-I Curve",
@@ -436,6 +460,10 @@ def run_excitability_analysis_wrapper(  # noqa: C901
 
         fi_t0 = float(time_list[0][0]) if (time_list and len(time_list[0]) > 0) else 0.0
         fi_t1 = float(time_list[0][-1]) if (time_list and len(time_list[0]) > 0) else 0.0
+        skip_ov = bool(kwargs.get("_skip_plot_overlays", False))
+        sp_times, sp_peaks = (
+            ([], []) if skip_ov else _collect_fi_spike_markers(data_list, time_list, float(threshold), refractory_ms)
+        )
         return {
             "module_used": "firing_dynamics",
             "metrics": {
@@ -457,6 +485,10 @@ def run_excitability_analysis_wrapper(  # noqa: C901
                 "current_steps": results["current_steps"],
                 "_fi_overlay_starts_s": [fi_t0] if fi_t1 > fi_t0 else [],
                 "_fi_overlay_ends_s": [fi_t1] if fi_t1 > fi_t0 else [],
+                "_fi_window_bounds_s": [fi_t0, fi_t1] if fi_t1 > fi_t0 else [],
+                "_fi_threshold_mv": float(threshold),
+                "_fi_spike_times": sp_times,
+                "_fi_spike_peaks": sp_peaks,
             },
         }
 

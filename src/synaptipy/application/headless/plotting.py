@@ -726,6 +726,32 @@ def _draw_single_overlay(ax: Any, spec: Dict[str, Any]) -> None:
         ax.plot(spec["x"], spec["y"], color=color, linewidth=2.2, zorder=14)
 
 
+def _should_suppress_headless_waveform_avg(
+    analysis_name: Optional[str],
+    params: Optional[Dict[str, Any]],
+) -> Tuple[bool, str]:
+    """Return ``(suppress_avg_line, label_prefix)`` based on biophysical aggregation policy."""
+    if not analysis_name:
+        return False, "Average"
+    from synaptipy.core.analysis.execution_kernel import (
+        MULTI_SWEEP_CURVE,
+        PER_TRIAL_FEATURES,
+        get_aggregation_policy,
+    )
+
+    _ensure_core_analyses_imported()
+    if analysis_name == "ion_unitary_pharmacology":
+        sub_m = str((params or {}).get("sub_mode", "nonstationary_noise")).strip().lower()
+        if sub_m == "nonstationary_noise":
+            return False, "Ensemble Mean"
+    policy = get_aggregation_policy(analysis_name, AnalysisRegistry.get_metadata(analysis_name))
+    if policy == PER_TRIAL_FEATURES:
+        return True, "All Trials"
+    if policy == MULTI_SWEEP_CURVE:
+        return True, "Step Family"
+    return False, "Average"
+
+
 def _extract_main_and_context_traces(
     channel: Channel,
     sampling_rate: float,
@@ -734,6 +760,9 @@ def _extract_main_and_context_traces(
     excluded_set: Set[int],
     pipeline: Optional[SignalProcessingPipeline],
     max_plot_points: int,
+    *,
+    suppress_avg_line: bool = False,
+    summary_prefix: str = "Average",
 ) -> Tuple[np.ndarray, np.ndarray, str, List[Tuple[np.ndarray, np.ndarray]]]:
     """Load main trace and optional decimated background sweeps in a single O(1)-RAM pass."""
     n_trials = int(channel.num_trials)
@@ -742,6 +771,8 @@ def _extract_main_and_context_traces(
 
     if show_average:
         ctx_traces: List[Tuple[np.ndarray, np.ndarray]] = []
+        ctx_max = 24 if suppress_avg_line else 10
+        ctx_pts = max(800, max_plot_points // 2) if suppress_avg_line else max(300, max_plot_points // 4)
         avg_d, avg_t, _, included = _stream_average_trace(
             channel,
             list(range(n_trials)),
@@ -749,10 +780,10 @@ def _extract_main_and_context_traces(
             pipeline,
             sampling_rate,
             context_traces_out=ctx_traces,
-            context_max_sweeps=10,
-            context_max_points=max(300, max_plot_points // 4),
+            context_max_sweeps=ctx_max,
+            context_max_points=ctx_pts,
         )
-        return avg_d, avg_t, f"Average (N={len(included)})", ctx_traces
+        return avg_d, avg_t, f"{summary_prefix} (N={len(included)})", ctx_traces
 
     if trial_index < 0 or trial_index >= n_trials:
         raise IndexError(f"Trial index {trial_index} out of range for channel with {n_trials} trials.")
@@ -854,8 +885,19 @@ def render_trace_figure(
     export_dpi = max(72, min(int(dpi) if dpi is not None else default_dpi, 600))
     fig_size = (8.2, 4.2) if output_path is not None else (7.5, 3.8)
 
+    suppress_avg_line, summary_prefix = (
+        _should_suppress_headless_waveform_avg(analysis_name, params) if show_average else (False, "Average")
+    )
     full_data, full_time, trace_label, ctx_traces = _extract_main_and_context_traces(
-        channel, sampling_rate, trial_index, show_average, excluded_set, pipeline, budget
+        channel,
+        sampling_rate,
+        trial_index,
+        show_average,
+        excluded_set,
+        pipeline,
+        budget,
+        suppress_avg_line=suppress_avg_line,
+        summary_prefix=summary_prefix,
     )
     overlays = resolve_plot_overlays(analysis_name, raw_metrics, full_data, full_time, params=params)
     vis_data, vis_time, x_bounds = _crop_visible_window(full_data, full_time, start_s, end_s)
@@ -866,12 +908,16 @@ def render_trace_figure(
     ax = fig.add_subplot(111)
     ax.set_facecolor("white")
 
+    ctx_color = "#1f77b4" if (show_average and suppress_avg_line) else "#9aa5b1"
+    ctx_alpha = 0.72 if (show_average and suppress_avg_line) else 0.35
+    ctx_lw = 1.0 if (show_average and suppress_avg_line) else 0.8
     for ctx_x, ctx_y in ctx_traces:
-        ax.plot(ctx_x, ctx_y, color="#9aa5b1", alpha=0.35, linewidth=0.8, zorder=2)
+        ax.plot(ctx_x, ctx_y, color=ctx_color, alpha=ctx_alpha, linewidth=ctx_lw, zorder=2)
 
-    main_color = "#111827" if show_average else "#1f77b4"
-    main_lw = 1.5 if show_average else 1.1
-    ax.plot(dec_x, dec_y, color=main_color, linewidth=main_lw, zorder=8, label=trace_label)
+    if not (show_average and suppress_avg_line and ctx_traces):
+        main_color = "#111827" if show_average else "#1f77b4"
+        main_lw = 1.5 if show_average else 1.1
+        ax.plot(dec_x, dec_y, color=main_color, linewidth=main_lw, zorder=8, label=trace_label)
 
     for spec in overlays:
         _draw_single_overlay(ax, spec)

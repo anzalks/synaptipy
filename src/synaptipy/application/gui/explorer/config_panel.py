@@ -41,15 +41,16 @@ class ExplorerConfigPanel(QtWidgets.QWidget):
     refractory_changed = QtCore.Signal(float)
 
     class PlotMode:
-        OVERLAY_AVG = 0
-        CYCLE_SINGLE = 1
+        OVERLAY_ALL = 0
+        OVERLAY_AVG = 1
+        CYCLE_SINGLE = 2
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.channel_checkboxes: Dict[str, QtWidgets.QCheckBox] = {}
 
         self._setup_ui()
-        self._update_visibility(self.PlotMode.OVERLAY_AVG)
+        self._update_visibility(self.PlotMode.OVERLAY_ALL)
 
     def _setup_ui(self):
         layout = QtWidgets.QVBoxLayout(self)
@@ -84,7 +85,7 @@ class ExplorerConfigPanel(QtWidgets.QWidget):
         pm_layout = QtWidgets.QHBoxLayout()
         pm_layout.addWidget(QtWidgets.QLabel("Plot Mode:"))
         self.plot_mode_combo = QtWidgets.QComboBox()
-        self.plot_mode_combo.addItems(["Overlay All + Avg", "Cycle Single Trial"])
+        self.plot_mode_combo.addItems(["Overlay All Trials", "Overlay All + Waveform Avg", "Cycle Single Trial"])
         self.plot_mode_combo.currentIndexChanged.connect(self.plot_mode_changed.emit)
         self.plot_mode_combo.currentIndexChanged.connect(self._update_visibility)
         pm_layout.addWidget(self.plot_mode_combo)

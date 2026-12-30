@@ -929,8 +929,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         chan_id = self.signal_channel_combobox.currentData()
         ch = self._selected_item_recording.channels.get(chan_id) if chan_id is not None else None
         n_tr = int(getattr(ch, "num_trials", 0) or len(getattr(ch, "data_trials", []) or [])) if ch else 0
+        avg_idx = combo.findData("average")
+        if avg_idx >= 0:
+            avg_lbl, _ = self._resolve_average_source_labels()
+            combo.setItemText(avg_idx, avg_lbl)
         want_wf = n_tr > 1 and get_aggregation_policy(self.analysis_name, self.metadata) == PER_TRIAL_FEATURES
         wf_idx = combo.findData("waveform_average")
+        replot_needed = combo.currentData() == "average"
         if want_wf and wf_idx < 0:
             avg_idx = combo.findData("average")
             blk = combo.blockSignals(True)
@@ -949,8 +954,9 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 if avg_idx >= 0:
                     combo.setCurrentIndex(avg_idx)
             combo.blockSignals(blk)
-            if was_wf:
-                self._plot_selected_data()
+            replot_needed = replot_needed or was_wf
+        if replot_needed:
+            self._plot_selected_data()
 
     def _is_pooled_multi_trial_curation_blocked(self) -> bool:
         """Block click-to-curate on pooled multi-trial displays and prompt switching to a single trial."""
@@ -993,7 +999,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 self._current_event_indices.pop(i)
                 break
 
-        self._refresh_event_markers()
+        self._detected_event_coords = None
+        self._refresh_event_markers(manual_curation=True)
 
     def _on_plot_ctrl_clicked(self, ev):
         """Add event marker on Ctrl+click."""
@@ -1051,23 +1058,37 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if idx not in self._current_event_indices:
             self._current_event_indices.append(idx)
             self._current_event_indices.sort()
-            self._refresh_event_markers()
+            self._detected_event_coords = None
+            self._refresh_event_markers(manual_curation=True)
 
-    def _refresh_event_markers(self):
-        """Redraw markers and count label based on ``_current_event_indices``."""
+    def _resolve_event_marker_xy(
+        self,
+        time_arr: np.ndarray,
+        data_arr: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray, int]:
+        """Resolve ``(x, y, count)`` for event markers, preferring per-trial peak coordinates when present."""
+        det_coords = getattr(self, "_detected_event_coords", None)
+        if det_coords is not None:
+            tx, ty = det_coords
+            fin = np.isfinite(tx) & np.isfinite(ty)
+            return tx[fin], ty[fin], int(np.count_nonzero(fin))
+        valid_indices = [int(i) for i in self._current_event_indices if 0 <= int(i) < len(data_arr)]
+        self._current_event_indices = valid_indices
+        indices = np.array(valid_indices, dtype=int)
+        if len(indices) == 0:
+            return np.empty(0, dtype=float), np.empty(0, dtype=float), 0
+        return time_arr[indices], data_arr[indices], len(indices)
+
+    def _refresh_event_markers(self, manual_curation: bool = False):
+        """Redraw markers and count label; update curated summary table only on manual single-trial edits."""
         if not self._current_plot_data:
             return
         data_arr = np.asarray(self._current_plot_data["data"], dtype=float)
         time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
-        valid_indices = [int(i) for i in self._current_event_indices if 0 <= int(i) < len(data_arr)]
-        self._current_event_indices = valid_indices
-        indices = np.array(valid_indices, dtype=int)
-        count = len(indices)
+        times, volts, count = self._resolve_event_marker_xy(time_arr, data_arr)
 
         if self._event_markers_item is not None:
             if count > 0:
-                times = time_arr[indices]
-                volts = data_arr[indices]
                 self._event_markers_item.setData(x=times, y=volts)
                 self._event_markers_item.setVisible(True)
             else:
@@ -1077,14 +1098,16 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if self._event_count_text_item is not None:
             self._event_count_text_item.setText(f"Events: {count}")
             if len(time_arr) > 0 and len(data_arr) > 0:
+                y_top = float(np.nanmax(volts)) if count > 0 else float(np.nanmax(data_arr))
+                y_top = max(y_top, float(np.nanmax(data_arr)))
                 if hasattr(self._event_count_text_item, "set_default_pos"):
-                    self._event_count_text_item.set_default_pos(float(np.nanmax(time_arr)), float(np.nanmax(data_arr)))
+                    self._event_count_text_item.set_default_pos(float(np.nanmax(time_arr)), y_top)
                 else:
-                    self._event_count_text_item.setPos(float(np.nanmax(time_arr)), float(np.nanmax(data_arr)))
+                    self._event_count_text_item.setPos(float(np.nanmax(time_arr)), y_top)
             self._event_count_text_item.setVisible(count > 0)
 
-        # Update results table and _last_analysis_result with curated stats
-        self._update_curated_event_table()
+        if manual_curation:
+            self._update_curated_event_table()
 
     def _get_specific_result_data(self) -> Optional[Dict[str, Any]]:
         """Return the last analysis result for saving."""
@@ -1128,6 +1151,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         # Base class handles population of channel/source combos now
         # We just need to ensure plot is cleared if nothing selected
         self._current_event_indices = []
+        self._detected_event_coords = None
         self._detected_event_amplitudes.clear()
         self._detector_uses_signed_amplitudes = False
         if self._event_markers_item:
@@ -3389,10 +3413,23 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         )
 
         self._detected_event_amplitudes.clear()
+        self._detected_event_coords = None
         self._detector_uses_signed_amplitudes = False
 
-        if event_indices is not None:
-            idx_arr = np.asarray(event_indices, dtype=int)
+        ev_t = raw_metrics.get("_event_times", raw_metrics.get("event_times"))
+        ev_p = raw_metrics.get("_event_peaks", raw_metrics.get("event_peaks"))
+        if ev_t is None and is_obj:
+            ev_t = getattr(result, "event_times", None)
+        if ev_p is None and is_obj:
+            ev_p = getattr(result, "event_peaks", None)
+        if isinstance(ev_t, (list, tuple, np.ndarray)) and isinstance(ev_p, (list, tuple, np.ndarray)):
+            if len(ev_t) > 0 and len(ev_t) == len(ev_p):
+                self._detected_event_coords = (np.asarray(ev_t, dtype=float), np.asarray(ev_p, dtype=float))
+
+        has_events = (event_indices is not None and len(event_indices) > 0) or self._detected_event_coords is not None
+        if event_indices is not None or self._detected_event_coords is not None:
+            idx_arr = np.asarray(event_indices if event_indices is not None else [], dtype=int)
+            n_det = len(self._detected_event_coords[0]) if self._detected_event_coords is not None else len(idx_arr)
             if orig_amps is not None and len(orig_amps) == len(idx_arr):
                 amp_arr = np.asarray(orig_amps, dtype=float)
                 for e_idx, e_amp in zip(idx_arr, amp_arr):
@@ -3401,11 +3438,11 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 if any(v < 0 for v in self._detected_event_amplitudes.values()):
                     self._detector_uses_signed_amplitudes = True
 
-            if self._event_count_text_item is None and self.plot_widget is not None:
+            if self._event_count_text_item is None and self.plot_widget is not None and has_events:
                 from synaptipy.shared.draggable_text_item import DraggableTextItem
 
                 self._event_count_text_item = DraggableTextItem(
-                    text=f"Events: {len(idx_arr)}",
+                    text=f"Events: {n_det}",
                     anchor=(1, 1),
                     color=(255, 255, 255),
                     fill=(0, 0, 0, 170),
@@ -3414,7 +3451,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 self.plot_widget.addItem(self._event_count_text_item)
 
             self._current_event_indices = list(idx_arr)
-            self._refresh_event_markers()
+            self._refresh_event_markers(manual_curation=False)
         else:
             self._current_event_indices = []
             if self._event_markers_item:
@@ -3529,8 +3566,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         x_min, x_max = float(np.nanmin(x_arr)), float(np.nanmax(x_arr))
         y_min, y_max = float(np.nanmin(y_arr)), float(np.nanmax(y_arr))
-        default_x = x_min + 0.55 * (x_max - x_min)
-        default_y = y_min + 0.85 * (y_max - y_min)
+        is_rising_recovery = len(valid_idx) >= 2 and float(y_arr[valid_idx[-1]]) > float(y_arr[valid_idx[0]])
+        if cfg.get("role") == "secondary_fit" or is_rising_recovery:
+            default_x = x_min + 0.65 * (x_max - x_min)
+            default_y = y_min + 0.35 * (y_max - y_min)
+        else:
+            default_x = x_min + 0.55 * (x_max - x_min)
+            default_y = y_min + 0.85 * (y_max - y_min)
 
         label_key = f"{self.analysis_name}:{cfg.get('x')}:{cfg.get('y')}:{cfg.get('tau_key') or 'primary'}"
         text_item = DraggableTextItem(
@@ -3589,18 +3631,25 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         tau_key = cfg.get("tau_key")
         tau = self._val_with_metrics(result, tau_key) if tau_key else None
         badge_txt: Optional[str] = None
-        if cfg.get("role") != "secondary_fit" and not cfg.get("suppress_tau_badge", False):
+        if cfg.get("role") == "secondary_fit" or tau_key == "tau_decay_after_stimulus_ms":
+            if tau is not None and np.isfinite(float(tau)):
+                badge_txt = f"tau_off = {float(tau):.2f} ms"
+        elif not cfg.get("suppress_tau_badge", False):
             tf = self._val_with_metrics(result, "tau_fast_ms")
             ts = self._val_with_metrics(result, "tau_slow_ms")
             if tf is not None and ts is not None and np.isfinite(float(tf)) and np.isfinite(float(ts)):
                 tau = float(tf)
                 badge_txt = f"tau_fast = {float(tf):.2f} ms, tau_slow = {float(ts):.2f} ms"
-            elif tau is None:
-                for fallback_key in ("tau_ms", "tau_fast_ms", "tau"):
-                    tau = self._val_with_metrics(result, fallback_key)
-                    if tau is not None:
-                        break
-        if tau is not None and np.isfinite(float(tau)):
+            else:
+                if tau is None:
+                    for fallback_key in ("tau_ms", "tau_fast_ms", "tau"):
+                        tau = self._val_with_metrics(result, fallback_key)
+                        if tau is not None:
+                            break
+                t_off = self._val_with_metrics(result, "tau_decay_after_stimulus_ms")
+                if tau is not None and t_off is not None and np.isfinite(float(t_off)):
+                    badge_txt = f"tau_on = {float(tau):.2f} ms"
+        if tau is not None and np.isfinite(float(tau)) and not cfg.get("suppress_tau_badge", False):
             self._add_fit_tau_badge(cfg, float(tau), x_arr, y_arr, badge_text=badge_txt)
 
     # ------------------------------------------------------------------
@@ -3900,6 +3949,9 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if pooled_segs is not None:
             segments = pooled_segs
         else:
+            cur_ds = self._current_plot_data.get("data_source")
+            if cur_ds == "average" and not self._should_render_waveform_average_curve("average"):
+                return
             blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
             time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
             clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
@@ -3972,7 +4024,9 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self.plot_widget.addItem(reg)
             self._dynamic_plot_items.append(reg)
 
-            if time_arr is not None and data_arr is not None and len(time_arr) == len(data_arr):
+            cur_ds = self._current_plot_data.get("data_source") if self._current_plot_data else None
+            can_draw_bl_trace = cur_ds != "average" or self._should_render_waveform_average_curve("average")
+            if time_arr is not None and data_arr is not None and len(time_arr) == len(data_arr) and can_draw_bl_trace:
                 m_w = (time_arr >= w0) & (time_arr <= w1)
                 if int(np.count_nonzero(m_w)) >= 2:
                     c_bl = pg.PlotCurveItem(x=time_arr[m_w], y=data_arr[m_w], pen=trace_pen, connect="finite")
