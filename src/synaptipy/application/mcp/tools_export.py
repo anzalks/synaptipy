@@ -90,6 +90,8 @@ def export_nwb_impl(
     species: Optional[str] = None,
     session_metadata: Optional[dict[str, Any]] = None,
     run_ids: Optional[list[str]] = None,
+    strict_dandi: bool = False,
+    channel_roles: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Export an open recording (and optional cached run results) to a DANDI/NWB 2.x file."""
     merged_meta = _merge_nwb_session_metadata(session_metadata, subject_id, session_description, species)
@@ -99,6 +101,8 @@ def export_nwb_impl(
             output_path,
             session_metadata=merged_meta,
             run_ids=run_ids,
+            strict_dandi=strict_dandi,
+            channel_roles=channel_roles,
         )
     )
 
@@ -186,6 +190,8 @@ def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None
         species: Optional[str] = None,
         session_metadata: Optional[dict[str, Any]] = None,
         run_ids: Optional[list[str]] = None,
+        strict_dandi: bool = False,
+        channel_roles: Optional[dict[str, str]] = None,
     ) -> dict[str, Any]:
         """Export an open recording (and optional cached analysis run_ids) to an NWB 2.x file."""
         return export_nwb_impl(
@@ -197,6 +203,8 @@ def register_export_tools(server: Any, get_workspace: Callable[[], Any]) -> None
             species=species,
             session_metadata=session_metadata,
             run_ids=run_ids,
+            strict_dandi=strict_dandi,
+            channel_roles=channel_roles,
         )
 
     def generate_methods_text(

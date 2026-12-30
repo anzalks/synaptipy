@@ -566,18 +566,20 @@ def _build_nwb_session_metadata(
     entry_path: Path,
     session_metadata: Optional[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Populate required DANDI/MINDS session metadata defaults on a copy of *session_metadata*."""
+    """Populate required NWB 2.x / DANDI session metadata defaults on a copy of *session_metadata*."""
     meta = copy.deepcopy(session_metadata or {})
+    rec_meta = rec.metadata if isinstance(getattr(rec, "metadata", None), dict) else {}
     meta.setdefault("session_description", f"Synaptipy export of {_strip_protocol_suffix(entry_path).name}")
     meta.setdefault("identifier", uuid.uuid4().hex)
     if not meta.get("session_start_time"):
         meta["session_start_time"] = rec.session_start_time_dt or datetime.now(timezone.utc)
     elif isinstance(meta["session_start_time"], str):
         meta["session_start_time"] = datetime.fromisoformat(meta["session_start_time"])
-    meta.setdefault("subject_id", rec.subject_id or "subject_01")
-    meta.setdefault("species", "unknown species")
-    meta.setdefault("device_name", "Generic Amplifier")
-    meta.setdefault("device_description", "Electrophysiology Recording Amplifier")
+    meta.setdefault("subject_id", rec.subject_id or rec_meta.get("subject_id") or "subject_01")
+    if "species" not in meta and rec_meta.get("species"):
+        meta["species"] = rec_meta["species"]
+    meta.setdefault("device_name", rec_meta.get("device_name") or "Generic Amplifier")
+    meta.setdefault("device_description", rec_meta.get("device_description") or "Electrophysiology Recording Amplifier")
     return meta
 
 
@@ -1880,8 +1882,10 @@ class HeadlessWorkspace:
         session_metadata: Optional[Dict[str, Any]] = None,
         *,
         run_ids: Optional[Sequence[str]] = None,
+        strict_dandi: bool = False,
+        channel_roles: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
-        """Export an open recording (and optional cached run results) to a schema-valid NWB file."""
+        """Export an open recording (and optional cached run results) to a schema-valid NWB 2.x file."""
         from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter
 
         out_path = self._validate_path(output_path, must_exist=False, for_write=True)
@@ -1892,7 +1896,14 @@ class HeadlessWorkspace:
                 self._collect_export_rows(run_ids, expected_recording_id=entry.recording_id) if run_ids else None
             )
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            NWBExporter().export(entry.recording, out_path, meta, analysis_results=nwb_results)
+            NWBExporter().export(
+                entry.recording,
+                out_path,
+                meta,
+                analysis_results=nwb_results,
+                strict_dandi=strict_dandi,
+                channel_roles=channel_roles,
+            )
             return {
                 "exported": True,
                 "recording_id": entry.recording_id,
