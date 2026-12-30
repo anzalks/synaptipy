@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.15] - 2026-12-30
+
+
 ### Added
 
 - Unified five tabular export layouts (`wide`, `tidy`, `prism`, multi-sheet `xlsx`, and clean `json`), added `TraceExporter` (`CSV`, `TSV`, `MAT`, `NPZ`), upgraded GUI and Headless figure exports (`TIFF`, 10,000-vertex vector `SVG`, quality-95 `JPG`, `PDF`, and Headless/MCP derived summary figures), and wired live result streaming across GUI, CLI, Headless, and MCP surfaces:
@@ -1105,7 +1108,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Examples need further development
 - No support for all possible Neo file formats (depends on installed backends)
 
-[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.14...HEAD
+[Unreleased]: https://github.com/anzalks/synaptipy/compare/v0.1.15...HEAD
+[0.1.15]: https://github.com/anzalks/synaptipy/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/anzalks/synaptipy/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/anzalks/synaptipy/compare/v0.1.12...v0.1.13
 [0.1.12]: https://github.com/anzalks/synaptipy/compare/v0.1.11...v0.1.12
