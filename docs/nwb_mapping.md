@@ -6,19 +6,23 @@ exporting via the Exporter tab or the `NWBExporter` API
 (`src/synaptipy/infrastructure/exporters/nwb_exporter.py`).
 
 :::{important}
-The NWB exporter writes pre-scaled SI voltage and current traces (and native
-`TimeSeries` containers for 1-D optical/generic units such as `dF/F`, `ΔF/F`,
-`%`, and `a.u.`), electrode and device metadata, required MINDS/DANDI subject
-and session records, session provenance notes (temperature, liquid junction
-potential, digital filter parameters), stimulus waveforms (multi-step fallback
-covering digitized command channels, ABF `EpochSections` step/ramp
-reconstruction, and `ProtocolMap` step/ramp/pulse synthesis), the full NWB 2.x
-intracellular sweep-grouping hierarchy through `RepetitionsTable` and
-`ExperimentalConditionsTable`, top-level `nwbfile.units` spike tables, and
-embedded analysis and preprocessing `DynamicTable` containers under
-`/processing`. See [Container Mapping](#container-mapping) and
-[Design Scope and Excluded Payloads](#design-scope-and-excluded-payloads) for
-details.
+`NWBExporter` writes pre-scaled SI voltage and current traces (`volts` and
+`amperes` with `conversion=1.0`), routes digital TTL triggers to
+`/stimulus/presentation` `TimeSeries`, exports 1-D optical ROI traces through
+standard `pynwb.ophys` containers (`OpticalChannel` -> `ImagingPlane` ->
+`ImageSegmentation` -> `PlaneSegmentation` -> `DfOverF` or `Fluorescence` ->
+`RoiResponseSeries`), and stores auxiliary or extracellular field traces as
+`/acquisition` `TimeSeries` without fabricating intracellular electrodes. It
+populates typed `NWBFile` provenance attributes (`was_generated_by`,
+`protocol`, `pharmacology`, `slices`, `experiment_description`, `keywords`)
+alongside human-readable `NWBFile.notes`, hardware clamp-compensation telemetry,
+protocol-segmented `SequentialRecordingsTable` rows, monotonic non-overlapping
+sweep `starting_time` offsets, top-level `nwbfile.units` spike tables with
+`obs_intervals`, and `/processing` `DynamicTable` containers. On import,
+`NeoAdapter` parses NWB 2.x `IntracellularRecordingsTable` and
+`SequentialRecordingsTable` links, restores `Subject`, `Device`, electrode, and
+clamp metadata, and linearly resamples `timestamps` series whose frame
+intervals jitter by more than `2%`.
 :::
 
 ---
@@ -27,46 +31,45 @@ details.
 
 | Synaptipy Concept | NWB Container | Notes |
 |-------------------|---------------|-------|
-| Recording session | `NWBFile` | Top-level container with session metadata and provenance `notes` |
-| Amplifier | `Device` | Required `device_description` (`ValueError` if missing); `device_name` defaults to `"Generic Amplifier"` |
-| Per-channel electrode | `IntracellularElectrode` | One per channel (`electrode_<chan_id>`); linked to `Device` |
-| Voltage trace (CC mode) | `CurrentClampSeries` | Selected when channel units are `uV`, `mV`, or `V` |
-| Current trace (VC mode) | `VoltageClampSeries` | Selected when channel units are `pA`, `nA`, `uA`, or `A` |
-| Optical / generic 1-D trace | `TimeSeries` | Selected when channel units are `dF/F`, `ΔF/F`, `%`, `a.u.`, or `dimensionless` (no intracellular electrode created) |
-| Unknown clamp mode | `PatchClampSeries` | Fallback when channel units are unrecognised |
-| Animal metadata | `Subject` | Required `subject_id` (`ValueError` if missing); `species` defaults to `"unknown species"` |
+| Recording session | `NWBFile` | Top-level container with typed provenance (`was_generated_by`, `protocol`, `pharmacology`, `slices`) and summary `notes` |
+| Amplifier / microscope | `Device` | Required `device_description` (`ValueError` if missing); `device_name` defaults to `"Generic Amplifier"` |
+| Intracellular electrode | `IntracellularElectrode` | Created only for intracellular channels (`intracellular_cc`, `intracellular_vc`); includes `resistance`, `seal`, `initial_access_resistance`, `cell_id`, `slice` |
+| Intracellular CC trace | `CurrentClampSeries` | Role `intracellular_cc`; includes `stimulus_description`, `bias_current`, `bridge_balance`, `capacitance_compensation` |
+| Intracellular VC trace | `VoltageClampSeries` | Role `intracellular_vc`; includes `stimulus_description`, `whole_cell_capacitance_comp`, `whole_cell_series_resistance_comp`, `capacitance_fast`, `capacitance_slow`, `resistance_comp_*` |
+| Digital TTL / trigger trace | `TimeSeries` (`/stimulus/presentation`) | Role `ttl_stimulus`; auto-detected from trigger names (`TTL`, `Trigger`, `Laser`, `LED`, `Photodiode`, `Sync`) or 2-level `0-5 V` digital pulses; no `IntracellularElectrode` created |
+| Optical 1-D ROI trace | `RoiResponseSeries` (`/processing/ophys`) | Role `optical_ophys`; creates `OpticalChannel`, `ImagingPlane`, and `PlaneSegmentation` (`1x1` annotated placeholder ROI mask), routing `dF/F` and `%` traces to `DfOverF` and raw `a.u.` / `fluorescence` traces to `Fluorescence` |
+| Auxiliary / extracellular trace | `TimeSeries` (`/acquisition`) | Role `auxiliary` (e.g. `LFP`, `Field`, `Bath_Temp`, or user override); no `IntracellularElectrode` created |
+| Animal metadata | `Subject` | Required `subject_id`; common aliases (`"mouse"` -> `"Mus musculus"`, `"rat"` -> `"Rattus norvegicus"`) auto-mapped; omitted (`None`) when blank rather than writing `"unknown species"`; supports `strain`, `date_of_birth`, and `age__reference` |
 | Command waveform (raw) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 1: digitized command array from `channel.current_data_trials` |
 | Command waveform (ABF epochs) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 2a: step (`nEpochType == 1`) and linear ramp (`nEpochType == 2`) waveforms reconstructed from ABF `EpochSections` metadata |
 | Command waveform (`ProtocolMap`) | `CurrentClampStimulusSeries` / `VoltageClampStimulusSeries` | Attempt 2b: step, linear ramp, paired-pulse, and stimulus-train waveforms synthesized from `recording.protocol_map` assignments |
 | Missing command waveform | *(none)* | Attempt 3: `stimulus=None`; warning appended to response series `description` |
-| Sweep-level linkage | `IntracellularRecordingsTable` | Response + stimulus series linked per trial |
-| Simultaneous recording group | `SimultaneousRecordingsTable` | One row per `(electrode, trial)` pair |
-| Sequential recording group | `SequentialRecordingsTable` | Groups trials by `stimulus_type` (`current_clamp`, `voltage_clamp`, or `unknown`) |
+| Sweep-level linkage | `IntracellularRecordingsTable` | Response + stimulus series linked per intracellular trial |
+| Simultaneous recording group | `SimultaneousRecordingsTable` | One row per trial across simultaneously recorded intracellular electrodes |
+| Sequential recording group | `SequentialRecordingsTable` | Partitioned into separate rows per contiguous protocol segment (`ProtocolMap`, `trial_protocols`, `protocol`, or clamp mode) |
 | Protocol repetition group | `RepetitionsTable` | Links exported sequential recordings via `nwbfile.add_icephys_repetition` |
 | Experimental condition group | `ExperimentalConditionsTable` | Top-level intracellular sweep hierarchy row via `nwbfile.add_icephys_experimental_condition` |
-| Detected spike timestamps | `nwbfile.units` (`Units`) | Top-level NWB `Units` table (`spike_times`, `channel_name`, `analysis_name`, `trial_index`) populated for `spike_detection` and separated spikes |
+| Detected spike timestamps | `nwbfile.units` (`Units`) | Session-global monotonic `spike_times` + enclosing `obs_intervals` + `channel_name`, `analysis_name`, `trial_index` |
 | Embedded scalar metrics | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `scalar_metrics` table with columns `channel`, `analysis`, `metric`, `value` |
-| Discrete event & curve arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (synaptic events with `time_s`, `entity_type`, amplitude, kinetics, AUC; or aligned 1-D gating curves, variance-mean bins, and single-channel dwell-time vectors) and `{channel}_{analysis}_spikes` tables (separated spike timestamps, peaks, takeoffs, shoulder boundaries, durations) from `_raw_arrays` |
+| Discrete event & curve arrays | `/processing/analysis` (`ProcessingModule` -> `DynamicTable`) | `{channel}_{analysis}` tables (events with `trial_index`, sweep `time_s`, `session_time_s`, `entity_type`, amplitude, kinetics including `tau_weighted_ms`, AUC, charge; or aligned 1-D curve/dwell vectors) and `{channel}_{analysis}_spikes` tables |
 | Preprocessing audit trail | `/processing/preprocessing` (`ProcessingModule` -> `DynamicTable`) | `preprocessing_steps` table (`timestamp`, `operation`, `parameters`, including `reference_subtraction` partner provenance) |
 
 ---
 
-## Series Class Selection
+## Channel Role Classification and Routing
 
-The exporter inspects the `units` attribute on each `Channel` (case-insensitive)
-to determine the appropriate NWB series class:
+`NWBExporter.classify_channel_role(channel, chan_id, overrides)` assigns each
+channel one of five roles, with explicit user overrides (`channel_roles` dict
+or the **Channels / Electrodes** table in `NwbMetadataDialog`) taking highest
+priority:
 
-| Channel Units | Interpreted Clamp Mode | NWB Series Class |
-|---------------|----------------------|------------------|
-| `uV`, `microvolt`, `microvolts` | Current-clamp (records voltage) | `CurrentClampSeries` |
-| `mV`, `millivolt`, `millivolts` | Current-clamp (records voltage) | `CurrentClampSeries` |
-| `V`, `volt`, `volts` | Current-clamp | `CurrentClampSeries` |
-| `pA`, `picoampere`, `picoamperes` | Voltage-clamp (records current) | `VoltageClampSeries` |
-| `nA`, `nanoampere`, `nanoamperes` | Voltage-clamp | `VoltageClampSeries` |
-| `uA`, `microampere`, `microamperes` | Voltage-clamp | `VoltageClampSeries` |
-| `A`, `ampere`, `amperes` | Voltage-clamp | `VoltageClampSeries` |
-| `dF/F`, `ΔF/F`, `%`, `a.u.`, `dimensionless` | Optical / generic 1-D time series | `TimeSeries` |
-| Other / unknown | Unknown | `PatchClampSeries` (generic parent) |
+| Role Code | Automatic Detection Rule | Target NWB Container | Creates `IntracellularElectrode`? |
+|-----------|--------------------------|----------------------|-----------------------------------|
+| `intracellular_cc` | Voltage units (`uV`, `nV`, `mV`, `V`) not matching TTL or auxiliary rules | `/acquisition` `CurrentClampSeries` | Yes |
+| `intracellular_vc` | Current units (`pA`, `nA`, `uA`, `mA`, `A`) | `/acquisition` `VoltageClampSeries` | Yes |
+| `ttl_stimulus` | Trigger channel names (`TTL`, `Trig`, `Laser`, `LED`, `Shutter`, `Sync`, `Dig`, `Photodiode`, `Stimulus`) or non-patch `0-5 V` 2-level digital pulses | `/stimulus/presentation` `TimeSeries` | No |
+| `optical_ophys` | Optical units (`dF/F`, `dF/F0`, `ΔF/F`, `%`, `% dF/F` -> `DfOverF`; `a.u.`, `fluorescence`, `dimensionless` -> `Fluorescence`) or optical ROI names (`ROI`, `GCaMP`, `Fluo`, `Photometry`) | `/processing/ophys` `RoiResponseSeries` | No (uses `ImagingPlane` + `PlaneSegmentation`) |
+| `auxiliary` | Extracellular/field/monitor names (`LFP`, `Field`, `fEPSP`, `EEG`, `ECoG`, `EMG`, `Temp`, `Bath`, `Aux`) or unknown units | `/acquisition` `TimeSeries` | No |
 
 ---
 
@@ -108,6 +111,9 @@ defaults in `session_metadata`:
 | `device` | Linked `Device` object | - |
 | `resistance` | `channel.electrode_resistance` | Omitted when `None` |
 | `seal` | `channel.electrode_seal` | Omitted when `None` |
+| `initial_access_resistance` | `channel.metadata["initial_access_resistance"]` or HEKA/ABF $R_s$ | Omitted when `None` |
+| `cell_id` | `channel.metadata["cell_id"]` or `recording.cell_id` | Omitted when `None` |
+| `slice` | `session_metadata["slices"]` or `recording.metadata["slices"]` | Omitted when `None` |
 
 `resistance` and `seal` are written as strings in the units stored by the
 acquisition software (e.g., `"10 MOhm"`, `"5 GOhm"`). These fields are omitted
@@ -147,20 +153,73 @@ acquisition and preprocessing provenance lines:
 
 ---
 
-## Subject Metadata
+## Subject Metadata and Tiered DANDI Validation
 
-Populated from `session_metadata` (and the **Subject** tab in the NWB Export
-Dialog):
+Populated from `session_metadata` (and the **Subject** tab in `NwbMetadataDialog`):
 
 | NWB Field | Metadata Key | Required | Notes |
 |-----------|--------------|----------|-------|
-| `subject_id` | `subject_id` | **Yes** (`ValueError` if missing) | Unique animal/specimen identifier |
-| `species` | `species` | No | Defaults to `"unknown species"` with a warning if omitted; e.g. `"Mus musculus"` |
-| `age` | `age` | No | ISO 8601 duration, e.g. `"P90D"` |
-| `sex` | `sex` | No | `"M"`, `"F"`, or `"U"` (default `"U"`) |
+| `subject_id` | `subject_id` | **Yes** (`ValueError` if missing) | Must match BIDS syntax `^[A-Za-z0-9_-]+$` when `strict_dandi=True` |
+| `species` | `species` | Required when `strict_dandi=True` | Auto-maps common names (`"mouse"` -> `"Mus musculus"`, `"rat"` -> `"Rattus norvegicus"`, etc.); omitted (`None`) when blank in default mode rather than writing invalid `"unknown species"` |
+| `age` | `age` | `age` or `date_of_birth` required when `strict_dandi=True` | ISO 8601 duration, e.g. `"P90D"`, `"P8W"`, or `"P14D/P21D"`, paired with optional `age_reference` (`"birth"` or `"gestational"`) |
+| `date_of_birth` | `date_of_birth` | Alternative to `age` | ISO date (`"YYYY-MM-DD"`) or timezone-aware `datetime` |
+| `sex` | `sex` | No | `"M"`, `"F"`, `"O"`, or `"U"` (default `"U"`) |
+| `strain` | `strain` | No | Optional background strain, e.g. `"C57BL/6J"` |
 | `genotype` | `genotype` | No | Optional |
 | `weight` | `weight` | No | Optional |
 | `description` | `subject_description` | No | Optional |
+
+In default mode (`strict_dandi=False`), `NWBExporter` normalizes common species
+aliases and `"First Last"` experimenter names (`"Jane Doe"` -> `["Doe, Jane"]`)
+and logs non-blocking DANDI readiness warnings when optional DANDI fields are
+omitted or informal. Passing `strict_dandi=True` (or checking **Enforce Strict
+DANDI Archive Validation** in `NwbMetadataDialog`) blocks export unless
+`species` is a Latin binomial or `NCBITaxon` OBO URI, `age` (or `date_of_birth`)
+is ISO-8601 compliant, `subject_id` and `session_id` satisfy BIDS syntax,
+`experimenter` entries use `"Last, First"` format, and post-write
+`pynwb.validate()` returns zero errors.
+
+---
+
+## Monotonic Multi-Sweep Timelines, Sweep Grouping, and Read-Side Interoperability
+
+When multi-sweep channels do not carry strictly increasing non-overlapping
+hardware `t_starts`, `NWBExporter` synthesizes contiguous monotonic
+`starting_time` offsets across sweeps (`0.0, d_0, d_0 + d_1, ...`) and tags
+series `comments` and `NWBFile.notes` with
+`synaptipy_timeline_mode=synthetic_contiguous`. This prevents overlapping
+`PatchClampSeries` at `t = 0.0` and guarantees strictly monotonic session-global
+`spike_times` and `obs_intervals` in `nwbfile.units`. On round-trip import,
+`NeoAdapter` detects the synthetic timeline marker and restores `0`-based sweep
+views (`t_starts = [0.0, ...]`) while preserving genuine hardware inter-sweep
+timestamps on recordings that carried real hardware `t_starts`.
+
+On the read side (`src/synaptipy/infrastructure/file_readers/nwb_reader_helpers.py`),
+`NeoAdapter` supports both Synaptipy exports and third-party DANDI / Allen /
+MIES NWB 2.x datasets:
+
+- **Table-driven sweep coalescing and stimulus pairing**: Resolves
+  `/general/intracellular_ephys/intracellular_recordings`
+  (`IntracellularRecordingsTable`, including sub-indexed shared stimulus
+  datasets) and `(electrode, sweep_number)` attributes in both eager and
+  `lazy=True` modes, rescaling command series to `mV` or `pA` in
+  `channel.current_data_trials`.
+- **Multi-protocol NWB 2.x discovery**: `NeoAdapter.get_file_protocols()`
+  exposes `>= 2` distinct `SequentialRecordingsTable["stimulus_type"]` or
+  `PatchClampSeries.stimulus_description` protocol groups as
+  `<file.nwb>::<protocol>`.
+- **Metadata and provenance round-trip**: Restores `Subject`, `Device`,
+  `NWBFile` provenance (`experimenter`, `lab`, `institution`, `session_id`,
+  `protocol`, `pharmacology`, `slices`, temperature, LJP),
+  `IntracellularElectrode` attributes, clamp-compensation telemetry,
+  `/processing/preprocessing` history, and `/processing/analysis` table
+  summaries, while rescuing files whose third-party `/units` table omits
+  optional `obs_intervals`.
+- **Irregular `timestamps` resampling**: `TimeSeries` and `RoiResponseSeries`
+  with `<= 2%` $\Delta t$ jitter use the median sampling rate directly, whereas
+  series with `> 2%` $\Delta t$ jitter are linearly resampled onto a uniform
+  median-$\Delta t$ grid with `resampled_irregular_timestamps=True` and
+  `timestamp_max_jitter_pct` recorded in channel and recording metadata.
 
 ---
 
@@ -230,7 +289,9 @@ NWBFile
         metric     : string - scalar metric key
         value      : float64 - finite numeric metric value
       {channel}_{analysis}[_{n}] (DynamicTable - when _raw_arrays["event_times"] exists)
-        time_s             : float64 - synaptic event peak timestamp (s)
+        trial_index        : int64   - zero-based sweep index of the event (when available)
+        time_s             : float64 - synaptic event peak timestamp relative to sweep onset (s)
+        session_time_s     : float64 - synaptic event peak timestamp on the NWB session clock (s)
         entity_type        : string  - extraction identity (subthreshold, spike_tail_subtracted, sharp_vertical_cut)
         amplitude          : float64 - baseline-subtracted event amplitude in channel units (optional)
         fitted_amplitude   : float64 - fitted rise-and-decay curve peak amplitude (optional)
@@ -239,7 +300,8 @@ NWBFile
         peeled_peak_rest   : float64 - isolated event amplitude projected onto resting baseline (optional)
         summated_time_s    : float64 - timestamp of un-peeled raw summated peak (s, optional)
         local_baseline, stim_to_peak_ms, onset_to_peak_ms, rise_time_10_90_ms, tau_rise_ms,
-        decay_time_90_10_ms, tau_decay_ms, tau_fast_ms, tau_slow_ms, fwhm_ms, auc, charge : float64
+        decay_time_90_10_ms, tau_decay_ms, tau_fast_ms, tau_slow_ms, tau_weighted_ms,
+        fwhm_ms, auc, charge : float64
       {channel}_{analysis}[_{n}] (DynamicTable - when _raw_arrays holds aligned 1-D curve or dwell-time vectors)
         <vector_name>      : float64 - aligned 1-D summary vectors (e.g. voltage_steps_mv, current_responses,
                              conductance_values, prepulse_voltages_mv, availability_h, primary_x, primary_y,

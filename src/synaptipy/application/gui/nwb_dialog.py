@@ -39,7 +39,7 @@ _CHANNEL_ROLE_CHOICES: Tuple[Tuple[str, str], ...] = (
 class NwbMetadataDialog(QtWidgets.QDialog):
     """
     A tabbed dialog for configuring NWB file metadata.
-    Tabs: Session, Subject, Device, Channels & Electrodes.
+    Tabs: Session, Subject, Device, Channels / Electrodes.
     """
 
     def __init__(self, recording=None, parent: Optional[QtWidgets.QWidget] = None):
@@ -74,7 +74,7 @@ class NwbMetadataDialog(QtWidgets.QDialog):
         self.tab_widget.addTab(self.session_tab, "Session")
         self.tab_widget.addTab(self.subject_tab, "Subject")
         self.tab_widget.addTab(self.device_tab, "Device")
-        self.tab_widget.addTab(self.electrode_tab, "Channels & Electrodes")
+        self.tab_widget.addTab(self.electrode_tab, "Channels / Electrodes")
 
         self.strict_dandi_checkbox = QtWidgets.QCheckBox(
             "Enforce Strict DANDI Archive Validation (binomial/NCBI species, ISO-8601 age/DOB, BIDS IDs)"

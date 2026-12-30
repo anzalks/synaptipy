@@ -1828,11 +1828,11 @@ channels or files:
 
 ![NWB Export Metadata Dialog](screenshots/exporter_nwb_metadata_dialog.png)
 
-Click **"Export to NWB"** to open the NWB Metadata Dialog (four tabs):
-- **Session** - `session_description` (required), `identifier` UUID (required, auto-generated), `session_start_time` (required), experimenter, lab, institution, temperature, LJP.
-- **Subject** - `subject_id` (required), species, age (ISO 8601), sex, genotype, weight.
-- **Device** - `device_name`, `device_description` (required), manufacturer.
-- **Electrodes** - description (defaults to `"Recording Pipette"`), location, filtering.
+Click **"Export to NWB"** to open the NWB Metadata Dialog (four tabs plus optional **Enforce Strict DANDI Archive Validation**):
+- **Session** - `session_description` (required), `identifier` UUID (required, auto-generated), `session_start_time` (required), BIDS `session_id`, experimenter (`"Last, First"`), lab, institution, protocol, pharmacology, slice preparation, temperature, and LJP.
+- **Subject** - `subject_id` (required), species (binomial Latin name or `NCBITaxon` URI; common aliases auto-mapped), ISO 8601 age + age reference or `date_of_birth`, sex, strain, genotype, weight, and description.
+- **Device** - `device_name`, `device_description` (required), and manufacturer.
+- **Channels / Electrodes** - default intracellular electrode description, anatomical location, hardware filtering, optical `ophys` defaults (indicator, excitation/emission wavelengths), and a per-channel **NWB Export Role** override table (`intracellular_cc`, `intracellular_vc`, `ttl_stimulus`, `optical_ophys`, `auxiliary`).
 
 `NWBExporter` pre-scales trace arrays directly into 64-bit SI base units
 (`volts` or `amperes`) and writes `conversion=1.0` on every series so downstream

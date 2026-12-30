@@ -204,11 +204,11 @@ Plugin discovery always includes `~/.synaptipy/plugins/` (user additions). Examp
 
 Synaptipy exports raw traces and analysis results to [Neurodata Without Borders (NWB) 2.x](https://www.nwb.org):
 
-- Raw electrophysiology traces pre-scaled to SI base units (`volts` / `amperes`, `conversion=1.0`) and stored as `CurrentClampSeries` / `VoltageClampSeries`
-- Sweep-level organisation via `IntracellularRecordingsTable`, `SimultaneousRecordingsTable`, and `SequentialRecordingsTable` (NWB 2.x icephys hierarchy)
-- Stimulus waveform reconstruction from ABF step and linear ramp (`nEpochType == 2`) epoch metadata when the command channel is absent; a three-step fallback (raw channel -> synthetic reconstruction -> `stimulus=None` with a warning) preserves NWB conformance
-- Scalar analysis metrics written as a `scalar_metrics` `DynamicTable` alongside discrete event, gating curve, variance-mean, and single-channel dwell-time `DynamicTable` objects inside `/processing/analysis`, plus preprocessing provenance in `/processing/preprocessing`
-- Electrode metadata and session provenance fields (including temperature, liquid junction potential offset, and digital filter provenance in session `notes`)
+- Role-aware channel routing: intracellular traces pre-scaled to SI base units (`volts` / `amperes`, `conversion=1.0`) as `CurrentClampSeries` / `VoltageClampSeries` with hardware clamp-compensation telemetry, digital TTL triggers routed to `/stimulus/presentation` `TimeSeries`, 1-D optical ROI traces exported via `pynwb.ophys` (`ImagingPlane` -> `PlaneSegmentation` -> `DfOverF` or `Fluorescence` -> `RoiResponseSeries`), and auxiliary/field channels stored as `/acquisition` `TimeSeries`
+- Monotonic non-overlapping multi-sweep session timelines, protocol-segmented `SequentialRecordingsTable` rows (`IntracellularRecordingsTable` -> `SimultaneousRecordingsTable` -> `SequentialRecordingsTable` -> `RepetitionsTable` -> `ExperimentalConditionsTable`), and table-driven NWB 2.x import supporting third-party DANDI datasets, `<file.nwb>::<protocol>` splitting, metadata round-trip, and linear resampling of `> 2%`-jittered `timestamps`
+- Stimulus waveform reconstruction from digitized command channels, ABF step and linear ramp (`nEpochType == 2`) epoch metadata, or `ProtocolMap` step/ramp/pulse synthesis (`stimulus=None` with a warning when absent)
+- Top-level `nwbfile.units` spike tables with `obs_intervals`, scalar metrics (`scalar_metrics`), and discrete event (`trial_index`, `time_s`, `session_time_s`, `tau_weighted_ms`), gating curve, variance-mean, and single-channel dwell-time `DynamicTable` containers inside `/processing/analysis`, plus preprocessing provenance in `/processing/preprocessing`
+- Tiered and opt-in Strict DANDI validation (`strict_dandi=True`) covering binomial/`NCBITaxon` species normalization (omitting invalid `"unknown species"`), ISO 8601 `age` or `date_of_birth`, BIDS-safe `subject_id`/`session_id`, `"Last, First"` experimenter lists, and typed `NWBFile` provenance (`was_generated_by`, `protocol`, `pharmacology`, `slices`) alongside session `notes`
 
 ---
 

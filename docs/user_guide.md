@@ -213,7 +213,7 @@ from additional formats delegated to Neo readers:
 | Format | Extension(s) | Verification Tier | Notes |
 |---|---|---|---|
 | Axon Binary Format | `.abf` | **Validated (Hardware)** | `AxonIO` + `pyABF` rescue + command/epoch extraction (`ephy_testing_data` & demo ABF) |
-| Neurodata Without Borders | `.nwb` | **Validated (Hardware)** | `NWBIO` + NWBv1 HDF5 rescue + `ophys` `RoiResponseSeries` / `TimeSeries` + NWB 2.x export |
+| Neurodata Without Borders | `.nwb` | **Validated (Hardware)** | Table-driven NWB 2.x reader (`IntracellularRecordingsTable`, `SequentialRecordingsTable`, multi-protocol `::protocol`, irregular `timestamps` resampling) + NWBv1 HDF5 rescue + `pynwb.ophys` `DfOverF`/`Fluorescence` + DANDI-compliant NWB 2.x export |
 | HEKA PatchMaster | `.dat`, `.pul` | **Validated (Hardware)** | Native `DAT2`/`DAT1` multi-series protocol splitting + `.pgf` command & temperature extraction (`miniML` & `PatchView` datasets) |
 | Strathclyde WinWCP / WinEDR | `.wcp`, `.edr` | **Validated (Hardware)** | `WinWcpIO` and `WinEdrIO` (`ephy_testing_data` & demo WCP) |
 | AxoGraph | `.axgx`, `.axgd` | **Validated (Hardware)** | `AxographIO` single- and multi-sweep recordings (`ephy_testing_data`) |
@@ -691,28 +691,32 @@ All overlay settings are persisted via `QSettings` and restored across sessions.
 :::{note}
 The NWB exporter writes:
 
-- Voltage and current traces as `CurrentClampSeries` / `VoltageClampSeries`
-  pre-scaled to SI base units (`volts` / `amperes`, including `uV` and `uA`)
-  with `conversion=1.0`
-- Electrode, device, and required subject metadata, plus structured provenance
-  in `NWBFile.notes` recording acquisition temperature (for $Q_{10}$ scaling),
-  liquid junction potential (`liquid_junction_potential_mv`), and digital
-  filter parameters (`filter_params`)
-- **Stimulus waveforms** via a 3-step fallback: (1) raw digitized command
-  waveform from the acquisition file; (2) synthetic step (`nEpochType == 1`)
-  and linear ramp (`nEpochType == 2`) command waveforms reconstructed from ABF
-  `EpochSections` metadata (description notes `"Synthetic stimulus array
-  reconstructed from protocol metadata."`); (3) `stimulus=None` with a warning
-  appended to the response trace description when no waveform is available
-- **`IntracellularRecordingsTable`**, **`SimultaneousRecordingsTable`**, and
-  **`SequentialRecordingsTable`** for NWB 2.x intracellular sweep grouping
-- **`/processing/analysis`** (`ProcessingModule`) containing the
-  `scalar_metrics` `DynamicTable` (`channel`, `analysis`, `metric`, `value`)
-  and per-channel discrete-event (`time_s`, `amplitude`), voltage-clamp curve,
-  variance-mean, or single-channel dwell-time `DynamicTable` objects from
-  `_raw_arrays`
-- **`/processing/preprocessing`** (`ProcessingModule`) containing the
-  `preprocessing_steps` `DynamicTable` (`timestamp`, `operation`, `parameters`)
+- **4-way role-routed series** (auto-detected with per-channel override in the
+  **Channels / Electrodes** tab): intracellular traces as `CurrentClampSeries`
+  or `VoltageClampSeries` in SI base units (`volts` / `amperes`, `conversion=1.0`),
+  digital TTL triggers as `/stimulus/presentation` `TimeSeries`, 1-D optical
+  ROI traces as `pynwb.ophys` `RoiResponseSeries` (`DfOverF` or `Fluorescence`
+  linked to `PlaneSegmentation` and `ImagingPlane`), and auxiliary/field traces
+  as `/acquisition` `TimeSeries`
+- **Tiered and Strict DANDI metadata**: normalizes common species names and
+  `"Last, First"` experimenter lists, omits `Subject.species` when blank rather
+  than writing `"unknown species"`, populates typed `NWBFile` provenance
+  (`was_generated_by`, `protocol`, `pharmacology`, `slices`) alongside
+  `NWBFile.notes` (temperature, LJP, filter provenance), and provides an opt-in
+  **Enforce Strict DANDI Archive Validation** mode (`strict_dandi=True`)
+- **Stimulus waveforms and clamp telemetry**: 3-step stimulus fallback (raw
+  digitized command, ABF `EpochSections` step/ramp synthesis, or `ProtocolMap`
+  synthesis) plus hardware clamp-compensation telemetry (`bias_current`,
+  `bridge_balance`, `capacitance_compensation`, `whole_cell_capacitance_comp`,
+  `whole_cell_series_resistance_comp`, `initial_access_resistance`)
+- **Monotonic sweep timelines and protocol-segmented sweep tables**:
+  non-overlapping sweep `starting_time` offsets (restored to `0`-based sweeps on
+  round-trip import), `IntracellularRecordingsTable`,
+  `SimultaneousRecordingsTable`, protocol-split `SequentialRecordingsTable`,
+  and top-level `nwbfile.units` with `obs_intervals`
+- **`/processing/analysis`** (`scalar_metrics` plus discrete-event tables with
+  `trial_index`, `time_s`, `session_time_s`, `tau_weighted_ms`, and 1-D curve or
+  dwell-time tables) and **`/processing/preprocessing`** (`preprocessing_steps`)
 
 See [NWB Export Mapping](nwb_mapping.md) for full container mapping details.
 :::
