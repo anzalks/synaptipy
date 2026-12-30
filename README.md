@@ -166,7 +166,7 @@ Trace rendering is implemented via PyQtGraph's CPU-vectorized native raster engi
 
 ### Cross-file trial averaging
 
-The Explorer tab implements grand-average construction across multiple files and trials. In **Cycle Single Trial** mode, the user captures individual trials via **Add Current Trial to Avg Set**. Trials from different files may be accumulated; the selection persists across the session. Activation of **Plot Selected Avg** overlays the mean trace. When recordings of different durations are selected, shorter trials are padded with `NaN` up to the maximum array length. This allows the application to produce a grand average that preserves the full length of the longest recording, smoothly dropping the statistical *N* at the tails rather than truncating data.
+The Explorer tab constructs grand averages across multiple files and trials. In **Cycle Single Trial** mode, the user marks individual trials via **Mark Current Trial** and moves them into the session set via **Add Marked Trials to Set**, viewing the grand average with **Plot Selected Avg**. When selected recordings differ in duration, time-aligned averaging truncates by default to the full-contributor overlap window so a trial ending early cannot introduce a dropout step artifact (`extend_ragged_tail=True` optionally extends trailing tails with C0 baseline continuity at each contributor boundary). Multi-sweep protocols (I-V, F-I, and voltage-clamp gating curves) collapse technical repeats per command step within each file first so every cell contributes equal weight before step-aligned cross-file pooling, and digital TTL channels aggregate in the event domain via median onset and offset timestamps.
 
 ---
 

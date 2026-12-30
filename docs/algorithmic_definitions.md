@@ -692,6 +692,8 @@ V_{i_k} - V_{\text{foot},k} & \text{(positive polarity)}
 \end{cases}
 $$
 
+In template detection (`detect_events_template`), the pre-onset guard scales with the template rise time constant ($\text{onset\_guard\_ms} = \operatorname{clip}(3\,\tau_{\text{rise,ms}}, 0.8, 15.0)$) so the local foot window precedes slow rising phases. Across detected events, `characterize_detected_events` reports both parametric summaries (`mean_amplitude`, `amplitude_sd`) and skewed-distribution summaries (`median_amplitude`, `amplitude_iqr`, `median_iei_ms`, `iei_iqr_ms`), alongside the amplitude-weighted bi-exponential decay time constant (`mean_tau_weighted_ms`, `tau_weighted_sd_ms`, $\tau_w = (|A_f|\tau_f + |A_s|\tau_s) / (|A_f| + |A_s|)$, bounded to 500 nonlinear fits per sweep).
+
 ---
 
 ## 8. I-V Curve
@@ -705,12 +707,7 @@ I_n = I_{\text{start}} + n \times I_{\text{step}}, \qquad
 \Delta V_n = \bar{V}_{\text{response},n} - \bar{V}_{\text{baseline},n}
 $$
 
-**Subthreshold Ohmic sweep selection:** To prevent active action potentials on
-depolarising steps (including early adapting spikes prior to the late
-steady-state window) from distorting the passive slope resistance, sweeps whose
-maximum post-baseline voltage reaches or exceeds $-15.0\,\text{mV}$
-($\max_{t \ge t_{\text{base,end}}} V_n(t) \ge -15.0\,\text{mV}$) are excluded
-from linear regression whenever at least two subthreshold sweeps exist:
+**Replicate step grouping and suprathreshold spike excision:** Replicate sweeps sharing the same injected current step (within $\max(0.5\,\text{pA}, 1\%$ of the command span$)$) are averaged per unique step level before regression. On depolarising sweeps that cross $-15.0\,\text{mV}$ (`spiking_sweep_indices`), action potentials and fast afterhyperpolarisations (`-1.5 ms` before to `+12.0 ms` after each crossing) are excised prior to computing the plateau voltage $\bar{V}_{\text{response},n}$, and purely subthreshold steps anchor the ordinary least-squares slope whenever at least two subthreshold levels exist:
 
 $$
 R_{\text{in,aggregate}} \;(\text{M}\Omega) =
@@ -755,29 +752,21 @@ $$
 f_{\text{burst}} = \frac{N_{\text{bursts}}}{T_{\text{window}}}
 $$
 
+**Quiescent inter-burst potential (`inter_burst_voltage_mv`):** Between consecutive bursts $m$ and $m+1$, Synaptipy excludes a post-burst afterhyperpolarisation guard ($\max(15.0\,\text{ms},\; 5 \times \overline{\text{HW}})$ after the final spike of burst $m$) and a pre-burst onset guard ($2.0\,\text{ms}$ before the first spike of burst $m+1$), computing the sample-count-weighted mean membrane potential across all remaining quiescent samples.
+
 ---
 
 ## 10. Excitability (F-I Curve)
 
 **Module:** `firing_dynamics.py` | **Registry name:** `excitability_analysis`
 
-For each sweep $n$ (optionally clipped to `[analysis_start_s, analysis_end_s]`)
-with injected current $I_n$ and window duration $T_{\text{window},n}$, let
-$N_n$ be the detected spike count and $t_1, \ldots, t_{N_n}$ the spike peak
-timestamps:
+For each unique current step $n$ (grouping replicate steps within $\max(0.5\,\text{pA}, 1\%$ of the step span$)$ and clipping to `[analysis_start_s, analysis_end_s]` when specified) with injected current $I_n$ and active step duration $T_{\text{step},n}$, let $N_n$ be the detected spike count and $t_1, \ldots, t_{N_n}$ the spike peak timestamps. Synaptipy defines the canonical F-I firing rate uniformly across $N_n \in \{0, 1, \ge 2\}$ as the sustained stimulus-epoch rate:
 
 $$
-f_n =
-\begin{cases}
-0 & N_n = 0 \\
-\dfrac{N_n}{T_{\text{window},n}} & N_n = 1 \;\text{(single-spike censorship guard)} \\[8pt]
-\dfrac{N_n}{T_{\text{window},n}} & N_n \ge 2,\; (t_{N_n} - t_1) < 0.25\,T_{\text{window},n},\; (t_{\text{end}} - t_{N_n}) > 0.5\,T_{\text{window},n} \;\text{(depolarisation block)} \\[8pt]
-\dfrac{N_n - 1}{t_{N_n} - t_1} & \text{otherwise (mean instantaneous firing rate)}
-\end{cases}
+f_n = \frac{N_n}{T_{\text{step},n}}
 $$
 
-The sustained window rate $N_n / T_{\text{window},n}$ is also retained for all
-sweeps in `window_frequencies`.
+Using a single rate definition across zero-spike, single-spike, and multi-spike sweeps avoids the $2\times$ to $10\times$ discontinuity between $N_n = 1$ ($1 / T_{\text{step},n}$) and an early adapting doublet under $(N_n - 1)/(t_{N_n} - t_1)$. Mean instantaneous inter-spike-interval firing rates $(N_n - 1)/(t_{N_n} - t_1)$ for sweeps with $N_n \ge 2$ are reported separately in `instantaneous_isi_frequencies` alongside `window_frequencies`.
 
 - **Rheobase (`rheobase_pa`):** Minimum current $I_n$ (after sorting sweeps by
   ascending $I_n$) eliciting $N_n \ge 1$ spike ($i_{\text{rheo}}$).
@@ -927,7 +916,7 @@ sample standard deviation (`spike_jitter_sample_sd_ms`, `ddof=1` for
 $N_{\text{resp}} \ge 2$) are reported. Peak evoked amplitude
 (`mean_response_amplitude`) is measured per stimulus over
 `[t_stim + t_blank, t_stim + amplitude_window_ms]` relative to the preceding
-`baseline_window_ms` mean.
+`baseline_window_ms` mean. Pulses whose baseline-subtracted extremum falls below $3.5\,\hat{\sigma}_{\text{quiescent}}$ are classified as $0.0$ synaptic failures (`failure_rate`), separating overall `mean_response_amplitude` (which includes $0.0$ failures) from `mean_potency` and `potency_sd` (evaluated strictly across responsive pulses $R_k > 0$).
 
 ### 13.2 Two-Pulse and N-Pulse Paired-Pulse Ratio (`paired_pulse_ratio`)
 
@@ -937,8 +926,7 @@ searching for subsequent response peaks on the **residual-subtracted waveform**
 and evaluating the fitted exponential decay tail of preceding response(s) **at
 the subsequent response's actual peak timestamp $t_{\text{peak},i}$** rather
 than at stimulus onset $t_{\text{stim},i}$ (Zucker & Regehr, 2002;
-Wesseling & Lo, 2002; Thanawala & Regehr, 2013; individual pulse amplitudes are
-always exported alongside ratios per Kim & Alger, 2001).
+Wesseling & Lo, 2002; Thanawala & Regehr, 2013). Sub-noise pulses ($< 3.5\,\hat{\sigma}_{\text{quiescent}}$) are recorded as $0.0$ synaptic failures (`failure_count`, `failure_rate`, `mean_potency`). Across multi-trial recordings, Synaptipy computes the ratio-of-means ensemble estimator `ensemble_ppr_ratio_of_means` $= \overline{R}_2 / \overline{R}_1$ alongside per-sweep `mean_ppr_per_trial` and emits `ppr_spurious_facilitation_warning` whenever $\text{CV}_{R_1} > 0.25$ (Kim & Alger, 2001).
 
 ### 13.3 Stimulus Train Short-Term Plasticity (`stimulus_train_stp`)
 
@@ -1492,8 +1480,7 @@ step or ramp parameters (`start_v_mv`, `step_v_mv`, or
    $I_{\text{leak}}(V) = V / R_{\text{leak}} + I_0$ over passive sweeps inside
    `[leak_v_min_mv, leak_v_max_mv]`, subtracts $I_{\text{leak}}(V_k)$ from all
    sweeps, and reports seal/leak resistance $R_{\text{leak}}$ in $\text{G}\Omega$.
-   Setting `leak_mode="pn_subpulse"` scales and subtracts designated sub-pulse
-   sweeps (Armstrong & Bezanilla, 1974).
+   Setting `leak_mode="pn_subpulse"` zeroes each sub-pulse against its own pre-step baseline window before scaling and subtracting designated sub-pulse sweeps (Armstrong & Bezanilla, 1974), and `ljp_applied_mv` records the effective liquid-junction-potential offset applied once per run.
 2. **Liquid junction potential and residual $R_s$ drop (`apply_clamp_corrections`):**
    Unshifted DAC or manual command voltages are corrected by session LJP
    ($V_m = V_{\text{cmd}} - V_{\text{LJP}}$; skipped when $V_{\text{cmd}}$ comes
@@ -1556,8 +1543,8 @@ fitting continuously across `[ramp_start_s, ramp_end_s]`.
 ### 18.3 Steady-State Inactivation and Window Current (`ion_inactivation`)
 
 Conditioning prepulse potentials $V_{\text{pre},k}$ in `[prepulse_start_s, prepulse_end_s]`
-and normalized test-pulse peak currents $h_k = I_{\text{test},k} / I_{\max}$ in
-`[test_start_s, test_end_s]` are fitted with an optional non-inactivating
+and raw test-pulse peak currents $I_{\text{test},k}$ in
+`[test_start_s, test_end_s]` are fitted to an unnormalised Boltzmann upper asymptote $A_{\text{top}}$ and normalized as $h_k = I_{\text{test},k} / A_{\text{top}}$ (preventing sparse prepulse grids from pinning the largest sampled point to `1.0`), with an optional non-inactivating
 pedestal $c \in [0, 1]$ (`non_inactivating_pct = 100 * c`):
 
 $$
@@ -1591,7 +1578,7 @@ Controlled by `protocol_mode`:
    mode, normalized $I_{\text{tail}}(0)$ vs. prepulse $V_{\text{step}}$ is fitted
    with a Boltzmann curve (driving-force-independent activation $G\text{-}V$);
    in `variable_tail_deact` mode, $\tau_{\text{deact}}(V_{\text{tail}})$ and tail
-   zero-crossing $E_{\text{rev,tail}}$ are extracted.
+   zero-crossing $E_{\text{rev,tail}}$ are extracted, gating `mean_tau_deact_ms` on active tails whose peak amplitude reaches at least $3\,\text{RMS}_{\text{noise}}$ and $10\%$ of the maximum tail current.
 2. **Recovery from inactivation (`recovery_inactivation`):** Per-sweep Pulse-1
    and variable-$\Delta t$ Pulse-2 windows are detected automatically from
    command-epoch transitions (falling back to `initial_delta_t_ms + k * step_delta_t_ms`),
@@ -1622,8 +1609,8 @@ Controlled by `sub_mode`:
    $$
    \sigma^2(t) = \frac{1}{2(M - 1)} \sum_{k=1}^{M-1} \bigl[I_{k+1}(t) - I_k(t)\bigr]^2
    $$
-   Binning $\sigma^2(t)$ against $|\langle I(t) \rangle|$ over the monotonic
-   post-peak decay phase fits the binomial variance-mean parabola:
+   Pair-count-weighted binning of $\sigma^2(t)$ against $|\langle I(t) \rangle|$ over the monotonic
+   post-peak decay phase (emitting a rundown warning when first-to-last sweep peak current drifts by $> 15\%$) fits the binomial variance-mean parabola:
    $$
    \sigma^2(\langle I \rangle) = i\,\langle I \rangle - \frac{\langle I \rangle^2}{N} + \sigma_0^2
    $$
@@ -1641,10 +1628,30 @@ Controlled by `sub_mode`:
      $-3\,\text{dB}$ filter dead time $t_d = \max(\texttt{dead\_time\_us}\cdot 10^{-6},\; 0.179 / f_c)$,
      computing $NP_o = \frac{1}{L}\sum_{n=1}^{L} s_n$, opening frequency, and
      mean open/closed durations.
-   - **Sigworth-Sine log-dwell histogram:** Bins $\log_{10}(\Delta t_{\text{ms}})$
+   - **Sigworth-Sine log-dwell histogram and dead-time MLE:** Excludes sweep-boundary right-censored first and last intervals prior to dwell estimation, reports the dead-time-corrected exponential maximum-likelihood mean dwell time $\hat{\tau} = \overline{\Delta t} - t_d$ (`tau_open_ms`, `tau_closed_ms`), and bins $\log_{10}(\Delta t_{\text{ms}})$
      with square-root ordinate $\sqrt{\text{count}}$ so exponential dwell-time
      components peak at $\Delta t = \tau_{\text{open}}$ and $\tau_{\text{closed}}$
      with uniform ordinate variance.
+
+---
+
+## 19. Unified Execution Kernel and Biophysical Aggregation Policies
+
+**Modules:** `core/analysis/execution_kernel.py`, `core/analysis/protocol_averaging.py`, `core/averaging.py`
+
+Interactive GUI tabs (`MetadataDrivenAnalysisTab`, `AnalysisPlotManager`), `BatchAnalysisEngine`, and headless/MCP execution (`execute_recording_analysis`) route parameter resolution, per-sweep preprocessing (`Trial QC -> Per-Sweep Preprocessing -> Time-Aligned Average`), and multi-trial aggregation through one Qt-free execution kernel. Every registered analysis declares an explicit `aggregation_policy`:
+
+1. **`per_trial_features`** (`spike_detection`, `phase_plane_analysis`, `train_dynamics`, `burst_analysis`, `event_detection_threshold`, `event_detection_deconvolution`, `optogenetic_sync`): Because action potentials and spontaneous synaptic currents vary in latency across sweeps, `"average"` extracts features per eligible sweep first and pools them analytically. Event-level means and population standard deviations combine per-sweep triples $(n_k, \mu_k, \sigma_k)$ via the exact Huygens-Steiner parallel-axis variance decomposition:
+   $$
+   \mu_{\text{pool}} = \frac{\sum_k n_k \mu_k}{\sum_k n_k},
+   \qquad
+   \sigma_{\text{pool}}^2 = \frac{\sum_k n_k \bigl[\sigma_k^2 + (\mu_k - \mu_{\text{pool}})^2\bigr]}{\sum_k n_k}
+   $$
+   Inter-spike and inter-event intervals pool strictly within-sweep intervals (`cv`, `cv2`, `lv`, `median_iei_ms`), and `spike_detection` constructs a peak-aligned action-potential ensemble waveform ($\pm 2\,\text{ms}$ to $+5\,\text{ms}$ around each spike peak). An explicit opt-in `Waveform Average (Phase-Locked Only)` mode (`scope="waveform_average"` or `force_waveform_average=True`) forces time-domain waveform averaging with an attenuation warning.
+2. **`phase_locked_waveform`** (`rmp_analysis`, `rin_analysis`, `tau_analysis`, `sag_ratio_analysis`, `capacitance_analysis`, `paired_pulse_ratio`, `stimulus_train_stp`): Averages conditioned sweeps aligned on a common relative physical time grid after verifying uniform command levels within $\max(0.5\,\text{pA}\text{ or }0.5\,\text{mV},\; 1\%$ of the protocol step span$)$ (`enforce_uniform_command_for_waveform_average`; the same guard blocks `reference_mean` subtraction across stepped command families). For `rmp_analysis` and `paired_pulse_ratio`, cross-sweep drift (`rmp_drift_rate_mv_per_sweep`) and ratio-of-means `ensemble_ppr_ratio_of_means` are attached from the underlying per-sweep ensemble.
+3. **`multi_sweep_curve`** (`iv_curve_analysis`, `excitability_analysis`, `ion_activation`, `ion_inactivation`, `ion_dynamic_kinetics`, `ion_voltage_ramp`, `ion_unitary_pharmacology`): Collapses technical repeats per command step within each recording first so every cell receives equal weight before aligning matching command steps across files (`align_and_average_multi_sweep_protocols`; `excitability_analysis` extracts per-cell F-I curves prior to cross-cell step averaging).
+
+**Ragged-duration overlap and digital TTL event-domain aggregation:** When sweeps differ in duration, `compute_time_aligned_average` truncates by default to the full-contributor overlap interval ($N(t) = N_{\text{included}}$) so mid-trace sweep dropouts cannot inject step discontinuities; setting `extend_ragged_tail=True` enables C0 baseline-matched tail extension across contributor boundaries. Digital TTL secondary channels (`is_likely_digital_ttl_channel`) never pass through analog `numpy.mean`; `aggregate_ttl_traces` extracts rising and falling edges per sweep and synthesizes clean binary pulses from median onset and offset timestamps while warning whenever onset jitter exceeds $2.0\,\text{ms}$.
 
 ---
 

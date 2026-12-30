@@ -310,13 +310,22 @@ screen. The default widths are 320 px (left), 800 px (centre), and 360 px
   channel, a recognised compatible physical dimension, and the same relative
   acquisition-time origin. Voltage inputs are converted to mV and current
   inputs to pA before pooling. Compatible recordings with different sample
-  counts are interpolated to a common physical time axis; samples outside a
-  recording's acquisition interval do not contribute. A compatibility dialog
-  lists every excluded source and its reason, while the included sources remain
-  available for analysis. Cross-file averaging is aligned to relative
-  acquisition time; stimulus-onset and manual-marker alignment are not applied
-  automatically, so align recordings externally when their stimulus timing
-  differs.
+  counts are interpolated to a common physical time axis and truncated by
+  default to the full-contributor overlap window so mid-trace sweep dropouts
+  cannot introduce step jumps (`extend_ragged_tail=True` optionally extends
+  trailing tails with C0 baseline continuity). Digital TTL secondary channels
+  aggregate in the event domain via median onset and offset timestamps (warning
+  when trigger jitter exceeds `2.0 ms`), and multi-sweep protocols (I-V, F-I,
+  and voltage-clamp gating curves) collapse technical repeats per command step
+  within each file before aligning matching steps across files with equal cell
+  weight. On non-phase-locked spike and spontaneous-event tabs, selecting
+  **Average** extracts features per trial first and pools them via
+  Huygens-Steiner variance decomposition (with an explicit **Waveform Average
+  (Phase-Locked Only)** option when time-domain averaging is intended), whereas
+  stepped command sweeps differing by more than `max(0.5 pA or 0.5 mV, 1% of
+  step span)` are guarded against single-trace waveform averaging. A
+  compatibility dialog lists every excluded source and its reason, while the
+  included sources remain available for analysis.
 - **Channel Selection**: Choose which channel to view from the dropdown
 - **Channel Visibility**: Use the per-channel show/hide checkboxes to hide channels
   you are not inspecting. When a channel is hidden its plot row collapses

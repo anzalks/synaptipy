@@ -864,7 +864,7 @@ Draggable baseline (blue), peak-search (orange), and steady-state (green) region
 #### Methods
 
 - Per sweep $n$: $I_n = I_{\text{start}} + n \cdot I_{\text{step}}$ and $\Delta V_n = \bar{V}_{\text{response},n} - \bar{V}_{\text{baseline},n}$.
-- **Subthreshold Ohmic sweep filtering**: sweeps whose maximum response-window voltage reaches $\ge -15.0\,\text{mV}$ (suprathreshold spiking sweeps) are automatically excluded from linear regression when at least 2 subthreshold sweeps exist, preventing active action potentials from distorting $R_{\text{in,aggregate}}$.
+- **Replicate step grouping and suprathreshold spike excision**: replicate sweeps at the same current step are averaged per unique step level before regression; on depolarising sweeps reaching $\ge -15.0\,\text{mV}$ (`spiking_sweep_indices`), action potentials and fast afterhyperpolarisations (`-1.5 ms` to `+12.0 ms` around crossings) are excised from the plateau mean while purely subthreshold steps anchor linear regression when at least 2 subthreshold levels exist.
 - **Linear regression**: $\Delta V$ vs. $\Delta I_{\text{nA}}$ yields slope `rin_aggregate_mohm` (MOhm), `iv_intercept`, and `iv_r_squared`.
 - **Dynamic Rectification Index** (`rectification_index`): ratio of chord conductance $|I| / |\Delta V|$ at the most hyperpolarised step to that at the smallest negative step ($> 1$ indicates inward rectification; $1.0$ indicates linear Ohmic behaviour).
 
@@ -1020,7 +1020,7 @@ Popup phase-plane plot ($dV/dt$ vs. $V$) with threshold and peak-$dV/dt$ markers
 
 #### Methods
 
-1. **Per-sweep firing rate**: uses mean instantaneous rate $(N - 1)/(t_{\text{last}} - t_{\text{first}})$ for sustained firing, with automatic fallback to sustained window rate $N / T_{\text{window}}$ under **single-spike censorship** ($N = 1$) or **early depolarisation block** ($2 \le N \le 3$ ceasing within the first 25% of the window).
+1. **Per-sweep firing rate**: groups replicate current steps within $\max(0.5\,\text{pA}, 1\%$ of the step span$)$ and evaluates the uniform stimulus-epoch firing rate $f_n = N_n / T_{\text{step},n}$ across $N_n \in \{0, 1, \ge 2\}$, reporting mean instantaneous ISI rates $(N_n - 1)/(t_{\text{last}} - t_{\text{first}})$ separately in `instantaneous_isi_frequencies`.
 2. **Rheobase** (`rheobase_pa`): minimum current eliciting $\ge 1$ spike.
 3. **Depolarisation-block-aware F-I regression**: linear regression $f = \text{slope} \cdot I + b$ (Hz/pA) fitted from rheobase **up to the maximum firing frequency sweep** ($\arg\max f$), truncating post-peak depolarisation-block sweeps.
 4. **Adaptation Ratio & Spike Broadening**: per-sweep `adaptation_ratios` = $\text{ISI}_{\text{last}} / \text{ISI}_{\text{first}}$ (for $\ge 3$ spikes) and `broadening_indices` = $\text{HW}_{\text{last}} / \text{HW}_{\text{first}}$.
@@ -1028,7 +1028,7 @@ Popup phase-plane plot ($dV/dt$ vs. $V$) with threshold and peak-$dV/dt$ markers
 #### Results
 
 `rheobase_pa`, `fi_slope`, `fi_r_squared`, `fi_p_value`, `fi_slope_se`,
-`max_freq_hz`, `frequencies`, `adaptation_ratios`, `broadening_indices`,
+`max_freq_hz`, `frequencies`, `instantaneous_isi_frequencies`, `adaptation_ratios`, `broadening_indices`,
 `current_steps`
 
 #### Visualization

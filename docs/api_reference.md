@@ -148,6 +148,29 @@ records each included or excluded source, channel ID, original units, canonical
 units, and reason. Averaging uses relative acquisition time; it does not infer
 stimulus onset or manually placed markers.
 
+#### Unified Execution Kernel and Protocol Averaging
+
+Shared Qt-free execution kernel (`execution_kernel.py`) and protocol-aware
+averaging utilities (`protocol_averaging.py`) enforcing identical parameter
+resolution, per-sweep preprocessing before averaging, command-step uniformity
+guards, event-domain TTL trigger synthesis, Huygens-Steiner per-trial feature
+pooling, and step-aligned cross-file curve aggregation across interactive GUI
+tabs, `BatchAnalysisEngine`, and headless/MCP execution.
+
+```{eval-rst}
+.. automodule:: synaptipy.core.analysis.execution_kernel
+   :members:
+   :undoc-members: False
+   :show-inheritance:
+```
+
+```{eval-rst}
+.. automodule:: synaptipy.core.analysis.protocol_averaging
+   :members:
+   :undoc-members: False
+   :show-inheritance:
+```
+
 #### Analysis Result Contract
 
 All registered analyses execute through `AnalysisRegistry.execute`, which emits
