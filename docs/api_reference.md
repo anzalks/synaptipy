@@ -390,8 +390,12 @@ Command-line interface backing the `synaptipy-batch` entry point (`run` and
 synaptipy-batch list-analyses
 synaptipy-batch run recording1.abf recording2.abf \
     --pipeline pipeline.json \
-    --output batch_results.csv \
+    --output batch_results.xlsx \
+    --format xlsx \
     --max-workers 4
+synaptipy-batch export-traces recording1.abf \
+    --output recording1_traces.npz \
+    --format npz
 ```
 
 ---
@@ -555,9 +559,38 @@ objects) without requiring external spreadsheet libraries.
 
 ```python
 from pathlib import Path
-from synaptipy.shared.xlsx_exporter import write_dataframe_to_xlsx
+from synaptipy.shared.xlsx_exporter import write_dataframe_to_xlsx, write_multi_sheet_xlsx
 
 write_dataframe_to_xlsx(results_df, Path("batch_results.xlsx"), sheet_name="Results")
+write_multi_sheet_xlsx(
+    [("Summary", results_df), ("Provenance", provenance_df)],
+    Path("multi_sheet_bundle.xlsx"),
+)
+```
+
+---
+
+#### Waveform Trace Exporter
+
+Exports raw, preprocessed, or trial-averaged waveforms (with paired stimulus
+command waveforms and lazy per-sweep memory eviction) to round-trippable `CSV`
+and `TSV`, compressed MATLAB `.mat`, and NumPy `.npz`.
+
+```{eval-rst}
+.. automodule:: synaptipy.infrastructure.exporters.trace_exporter
+   :members:
+   :undoc-members: False
+   :show-inheritance:
+```
+
+##### Usage Example
+
+```python
+from pathlib import Path
+from synaptipy.infrastructure.exporters.trace_exporter import TraceExporter
+
+TraceExporter.export_traces(recording, Path("cell_traces.csv"), fmt="csv", mode="raw")
+TraceExporter.export_traces(recording, Path("cell_traces.mat"), fmt="mat", mode="averaged")
 ```
 
 ---

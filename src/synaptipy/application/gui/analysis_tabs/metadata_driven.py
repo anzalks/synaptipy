@@ -4076,16 +4076,28 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         else:
             cur_ds = self._current_plot_data.get("data_source")
             if cur_ds == "average" and not self._should_render_waveform_average_curve("average"):
-                return
-            blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
-            time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
-            clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
-            data_arr = (
-                np.asarray(clean_tr, dtype=float)
-                if (clean_tr is not None and len(clean_tr) == len(time_arr))
-                else np.asarray(self._current_plot_data["data"], dtype=float)
-            )
-            segments = self._slice_trace_overlay_pairs(time_arr, data_arr, pairs, blanked_spans)
+                ch_obj = (
+                    self._selected_item_recording.channels.get(self.signal_channel_combobox.currentData())
+                    if (self._selected_item_recording and self.signal_channel_combobox)
+                    else None
+                )
+                n_tr_ch = int(getattr(ch_obj, "num_trials", 0) or 0) if ch_obj is not None else 0
+                if ch_obj is None or n_tr_ch <= 0:
+                    return
+                synth_tr = [(ti, {}) for ti in range(n_tr_ch)]
+                segments = self._collect_pulse_grouped_trial_overlays(ch_obj, synth_tr, pairs, is_baseline_role) or []
+                if not segments:
+                    return
+            else:
+                blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
+                time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
+                clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
+                data_arr = (
+                    np.asarray(clean_tr, dtype=float)
+                    if (clean_tr is not None and len(clean_tr) == len(time_arr))
+                    else np.asarray(self._current_plot_data["data"], dtype=float)
+                )
+                segments = self._slice_trace_overlay_pairs(time_arr, data_arr, pairs, blanked_spans)
 
         role = "baseline_overlay" if is_baseline_role else "trace_overlay"
         z_val = 58 if is_baseline_role else 60

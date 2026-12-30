@@ -230,10 +230,15 @@ def test_explorer_tab_nan_batching_pool_release_and_cached_preprocessing(qtbot):
     explorer = ExplorerTab(NeoAdapter(), NWBExporter(), status_bar)
     qtbot.addWidget(explorer)
 
-    # Small recording (2 trials <= 8): 2 trial PlotDataItems + 1 Average PlotDataItem = 3 visible items
+    # Default mode is "Overlay All Trials" (no waveform average curve -> 2 trial PlotDataItems)
     rec_small = _build_recording(num_trials=2, num_samples=400)
     explorer.config_panel.downsample_cb.setChecked(False)
     explorer._display_recording(rec_small)
+    vis_default = [it for it in explorer.plot_canvas.channel_plot_data_items["0"] if it.isVisible()]
+    assert len(vis_default) == 2
+
+    # Switch to "Overlay All + Waveform Avg" (index 1): 2 trial PlotDataItems + 1 Average PlotDataItem = 3 visible items
+    explorer.config_panel.plot_mode_combo.setCurrentIndex(1)
     vis_small = [it for it in explorer.plot_canvas.channel_plot_data_items["0"] if it.isVisible()]
     assert len(vis_small) == 3
     assert vis_small[0].opts.get("clipToView") is True

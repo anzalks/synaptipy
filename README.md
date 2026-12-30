@@ -107,11 +107,14 @@ methods workflows:
 synaptipy-batch run \
   --pipeline pipeline.json \
   --output results.csv \
+  --format wide \
   recording.abf
+
+# Export raw or trial-averaged waveforms to CSV, TSV, MAT, or NPZ:
+synaptipy-batch export-traces recording.abf --output waveforms.npz --format npz
 ```
 
-The CLI writes `results.csv` plus a companion `results_provenance.json` file
-containing the software version, input files, and full pipeline configuration.
+The CLI writes pure RFC 4180 CSV (or `--format tidy`, `prism`, `xlsx`, `json`) plus a companion `<stem>_provenance.json` file recording the software version, input files, and pipeline configuration.
 
 ---
 
@@ -172,7 +175,7 @@ The Explorer tab constructs grand averages across multiple files and trials. In 
 
 ## Batch Processing
 
-The batch processing engine implements a composable pipeline architecture in which registered analysis routines and preprocessors (including paired control/blocker `reference_subtraction`) are chained sequentially. Analysis operations execute in a background worker thread; the graphical interface remains responsive during execution. Recording metadata (sampling rate, gain, acquisition datetime) are extracted automatically. Results are exported to CSV in wide format (scalar metrics), tidy long format, relational per-event tables (`<stem>_events.csv` containing `Entity_Type`, per-event peak, baseline, raw and fitted amplitudes, stimulus-to-peak and onset-to-peak latencies, 10-90% rise, tau rise, 90-10% decay, tau decay, FWHM, AUC, and charge), derived gating/diary/dwell curve tables (`<stem>_curves.csv`), separated action-potential tables (`<stem>_spikes.csv`), and spike/artifact-subtracted trace files (`<stem>_cleaned_trace.csv`); all tabular outputs are compatible with Python/Pandas, R, GraphPad Prism, and MATLAB. NWB 2.x export includes icephys sweep tables, a three-step stimulus reconstruction fallback, and `/processing/analysis` `DynamicTable` containers storing scalar metrics, per-event synaptic kinetic arrays, derived gating curve and single-channel dwell-time vectors, and separated `{channel}_{analysis}_spikes` tables for FAIR-compliant data archival.
+The batch processing engine implements a composable pipeline architecture in which registered analysis routines and preprocessors (including paired control/blocker `reference_subtraction`) are chained sequentially. Analysis operations execute in a background worker thread and stream completed rows live into the Batch dialog table as each file or sweep finishes. Recording metadata (sampling rate, gain, acquisition datetime) are extracted automatically. Tabular results export across five unified layouts from the Exporter tab, Batch dialog, Session Summary dialog, `synaptipy-batch --format`, HeadlessWorkspace, and MCP: pure RFC 4180 wide CSV (with companion `<stem>_provenance.json`, `<stem>_events.csv`, `<stem>_curves.csv`, `<stem>_spikes.csv`, and `<stem>_cleaned_trace.csv`), tidy long CSV, GraphPad Prism grouped columns (averaging per source recording by default to prevent sweep-level pseudoreplication), single-file multi-sheet Excel `.xlsx` (`Summary`, `Tidy`, `Events`, `Spikes`, `Curves`, `Provenance`), and clean JSON. Raw, preprocessed, and trial-averaged waveforms export to round-trippable `CSV`/`TSV`, compressed MATLAB `.mat`, and NumPy `.npz`, and figures export to `PNG`, lossless `TIFF`, quality-95 `JPG`, peak-preserving 10,000-vertex pure-vector `SVG`, and 300-DPI TrueType `PDF` (`pdf.fonttype = 42`). NWB 2.x export includes icephys sweep tables, a three-step stimulus reconstruction fallback, and `/processing/analysis` `DynamicTable` containers storing scalar metrics, per-event synaptic kinetic arrays, derived gating curve and single-channel dwell-time vectors, and separated `{channel}_{analysis}_spikes` tables for FAIR-compliant data archival.
 
 ---
 

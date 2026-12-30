@@ -277,7 +277,8 @@ screen. The default widths are 320 px (left), 800 px (centre), and 360 px
 ### Plot Options
 
 - **Plot Mode**:
-  - "Overlay All + Avg": Shows all trials with configurable background sweep transparency and the average highlighted
+  - "Overlay All Trials" (default): Shows all trials overlaid without a point-by-point waveform average so variable-latency spikes and synaptic events are not visually attenuated
+  - "Overlay All + Waveform Avg": Shows all trials with configurable background sweep transparency and the point-by-point waveform average highlighted
   - "Cycle Single Trial": Shows one trial at a time at full `100%` opacity with navigation controls
 - **Performance**:
   - `_force_opaque_trials`: For datasets with >10 overlapping trials, enable "Force Opaque Single Trials" in **View > Plot Customization...** to improve rendering performance.
@@ -725,30 +726,26 @@ See [NWB Export Mapping](nwb_mapping.md) for full container mapping details.
 
 ![Exporter Tab - Export Analysis Results](tutorial/screenshots/exporter_analysis_results.png)
 
-1. Navigate to the "Analysis Results" sub-tab in the Exporter tab
-2. Click "Refresh Results" to see all saved analysis results
-3. Select which results to export
-4. Specify the CSV output file location
-5. Click "Export Selected" to create the output:
-   - Exported CSV tables round general floating-point metrics to 6 significant
-     figures while preserving **10 significant figures** (`%.10g`) for all
-     timestamps, spike/event times, onsets, latencies, delays, and ISIs so
-     sub-millisecond timing across long recordings is never truncated.
-   - Every exported CSV writes a companion `<stem>_provenance.json` recording
-     the Synaptipy version, UTC timestamp, source files, analysis parameters,
-     and dependency versions.
-   - **Note**: If your exported results contain *multiple different types of analysis* (e.g. some RMP results and some Spike Detection results), Synaptipy generates a **ZIP Archive** containing separate CSV files for each unique analysis type, including custom plugin columns.
+1. Navigate to the "Export Analysis Results" sub-tab in the Exporter tab (or click **Export Results...** in the Batch dialog or **Export Session...** in the Session Summary dialog)
+2. Choose one of the five unified tabular layouts:
+   - **Wide CSV (RFC 4180)** - pure RFC 4180 CSV without `#` comment preamble lines, accompanied by `<stem>_provenance.json` and applicable `<stem>_events.csv`, `<stem>_curves.csv`, `<stem>_spikes.csv`, and `<stem>_cleaned_trace.csv` companions
+   - **Tidy Long CSV (R / seaborn)** - normalized `File, Group, Channel, Sweep, Analysis, Metric, Value, Unit` rows
+   - **GraphPad Prism (Grouped Columns)** - one column per experimental condition, averaging sweeps within each source file by default (`aggregate_by_file=True`) to avoid sweep-level pseudoreplication; writes a multi-sheet `.xlsx` workbook or per-metric `<stem>_prism_<metric>.csv` / `.zip` bundle
+   - **Multi-Sheet Excel (.xlsx)** - bundles `Summary`, `Tidy`, `Events`, `Spikes`, `Curves`, and `Provenance` tabs into one dependency-free `.xlsx` workbook without loose sidecar CSVs (writing `<stem>_cleaned_trace.csv` alongside only when cleaned waveform traces exist)
+   - **Clean JSON (.json)** - structured JSON array stripping private `_*` and `plot_payload` keys
+3. Exported tables round general scalar floats to 6 significant figures while preserving **10 significant figures** (`%.10g`) for timestamps, spike/event times, onsets, latencies, delays, ISIs, and log10 dwell-time curve coordinates, and sanitize leading formula characters (`=`, `+`, `-`, `@`, control tabs/newlines) on text headers and cells.
 
-#### GraphPad Prism Export
+### Exporting Waveform Traces
 
-For direct import into GraphPad Prism, use `CSVExporter.export_to_prism_format`
-from the Python API. The method writes a **grouped-column** CSV where each
-column represents one experimental condition and each row is a replicate
-observation. Pass `aggregate_by_file=True` when `results` contains multiple
-sweeps per cell/recording so sweeps from the same source file are averaged into
-a single biological-replicate mean per group prior to export, avoiding
-sweep-level pseudoreplication. Columns of unequal length are padded with empty
-cells so Prism computes group statistics without warnings.
+Select the **Export Waveform Traces** sub-tab in the Exporter tab (or invoke `synaptipy-batch export-traces`, `HeadlessWorkspace.export_traces`, or MCP `export_traces`) to export **Raw**, **Preprocessed** (applying the active Explorer or Headless conditioning pipeline), or **Trial-Averaged** waveforms in:
+
+- **CSV (`.csv`)** and **TSV (`.tsv`)** - consolidated multi-sweep files (`# sampling_rate=<Hz>` metadata header plus `sweep, time_s, <Channel> (<Unit>)` and paired `<Channel>_cmd (<Unit>)` columns) that round-trip directly back into `NeoAdapter.read_recording`, with an optional toggle to split one file per sweep
+- **MATLAB (`.mat`)** - compressed MAT-file storing sweep matrices, `time_s`, `sampling_rate_hz`, and channel unit fields
+- **NumPy Archive (`.npz`)** - compressed archive storing sweep matrices, `time_s`, `sampling_rate_hz`, and `metadata_json`
+
+#### GraphPad Prism Python API
+
+For scripted GraphPad Prism exports, call `CSVExporter.export_results(..., layout="prism", aggregate_by_file=True)` or `CSVExporter.export_to_prism_format`:
 
 ```python
 from pathlib import Path
@@ -764,27 +761,20 @@ exporter.export_to_prism_format(
 )
 ```
 
-The output CSV columns are the unique group labels; each value is rounded to
-six significant figures, and a companion `<stem>_provenance.json` is written
-alongside the Prism CSV.
-
 ### Exporting Plots
 
 ![Plot Export Dialog](tutorial/screenshots/plot_export_dialog.png)
 
-Every Explorer and Analyser sub-tab includes a **Save Plot** button. The export
-dialog provides three predefined presets for common publication workflows:
+Every Explorer, Analyser, and popup plot window includes a **Save Plot** button. The export dialog provides four presets:
 
 | Preset | Format | Resolution | Typical use |
 |--------|--------|------------|-------------|
-| Journal Quality | PDF (vector) | 300 DPI | Manuscript figure submission |
+| Journal Quality | PDF (hybrid vector + 300 DPI) | 300 DPI | Manuscript figure submission (`pdf.fonttype = 42`) |
+| Lossless TIFF | TIFF (24-bit RGB, LZW/uncompressed) | 300 DPI | Journal submission portals requiring lossless raster TIFF |
 | Presentation | PNG (raster) | 150 DPI | Slide decks and posters |
 | Web | PNG (raster) | 72 DPI | Online supplementary material |
 
-Select **Custom** to choose format (PNG, JPG, SVG, PDF) and DPI independently.
-Vector formats (SVG, PDF) retain editable text elements suitable for post-hoc
-annotation in illustration software, and a JSON provenance sidecar is written
-next to each exported figure.
+Select **Custom** to choose format (`PNG`, `TIFF`, `JPG` at quality 95, `SVG`, or `PDF`) and DPI (`72-1200`) independently. GUI `SVG` exports remain pure vector with editable `<text>` labels (zero embedded `<image>` tags) and cap dense waveforms at 10,000 peak-preserving min-max vertices per trace so action-potential extrema remain intact without multi-megabyte vector paths. Popup **Save Plot** propagates the active `Recording` into `<figure>.provenance.json`, popup **Export Data** writes full-resolution NaN-free sweep columns, and Headless/MCP `render_plot` supports `figure_type="trace" | "summary" | "auto"` across I-V, F-I, Boltzmann G-V / inactivation, phase-plane, NSFA, STP, ISI, and single-channel dwell-time summary plots.
 
 ## Advanced Options
 
@@ -1120,16 +1110,25 @@ synaptipy-batch list-analyses           # Print all registered analysis and prep
 # Run a JSON pipeline on one or more recording files:
 synaptipy-batch run cell_01.abf cell_02.abf \
     --pipeline pipeline.json \
-    --output results/batch_summary.csv \
+    --output results/batch_summary.xlsx \
+    --format xlsx \
     --channel Vm_prime \
     --max-workers 2 \
     --cross-file-average
+
+# Export raw or trial-averaged waveforms to CSV, TSV, MAT, or NPZ:
+synaptipy-batch export-traces cell_01.abf \
+    --output results/cell_01_traces.npz \
+    --format npz \
+    --mode raw
 ```
 
 `synaptipy-batch run` flags:
 - `<files...>`: One or more input recording paths (positional, required).
 - `--pipeline <JSON>`: Path to a JSON file containing either a non-empty list of task objects or `{"pipeline": [...]}` (required).
-- `--output <CSV>`: Destination CSV path; also writes `<stem>_provenance.json` next to the CSV (required).
+- `--output <PATH>`: Destination output path; writes `<stem>_provenance.json` alongside CSV/JSON outputs or embeds a `Provenance` sheet inside `.xlsx` workbooks (required).
+- `--format {wide,tidy,prism,xlsx,json}`: Tabular layout (`wide` RFC 4180 CSV by default).
+- `--no-aggregate-prism`: Export individual sweep rows in `prism` layout instead of averaging per recording/cell.
 - `--channel <CH>`: Channel name or ID to include; repeatable (`--channel Vm --channel Im`).
 - `--max-workers <N>`: Number of file-level worker processes (default `1`).
 - `--cross-file-average`: Pool compatible trials across files before running analyses.

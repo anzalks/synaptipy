@@ -50,8 +50,10 @@ def test_bug26_exporter_tab_preserves_sodium_na_none_and_direct_csv_path(qtbot, 
     assert written_zip == zip_out and zip_out.is_file()
     with zipfile.ZipFile(zip_out, "r") as zf:
         names = zf.namelist()
-    assert len(names) == 1
-    assert all(ch not in names[0] for ch in ':*?"<>|\\')
+    csv_names = [n for n in names if n.endswith(".csv")]
+    assert len(csv_names) == 1
+    assert any(n.endswith("_provenance.json") for n in names)
+    assert all(ch not in n for n in names for ch in ':*?"<>|\\')
 
 
 def test_bug40_explorer_display_recording_does_not_close_cached_recording(qtbot, tmp_path):

@@ -547,12 +547,12 @@ _OPTIONAL_EVENT_CSV_COLUMNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
     ("Tau_Rise_ms", ("event_tau_rise_ms",)),
     ("Decay_Time_90_10_ms", ("event_decay_times_ms", "event_decay_times", "decay_times")),
     ("Tau_Decay_ms", ("event_tau_decay_ms",)),
-    ("Tau_Weighted_ms", ("event_tau_weighted_ms",)),
+    ("Tau_Weighted_ms", ("event_tau_weighted_ms", "_event_tau_weighted_ms")),
     ("Tau_Fast_ms", ("event_tau_fast_ms",)),
     ("Tau_Slow_ms", ("event_tau_slow_ms",)),
     ("FWHM_ms", ("event_fwhm_ms", "half_widths")),
-    ("Max_dVdt_Vs", ("max_dvdt",)),
-    ("Min_dVdt_Vs", ("min_dvdt",)),
+    ("Max_dVdt_Vs", ("max_dvdt", "max_dvdts")),
+    ("Min_dVdt_Vs", ("min_dvdt", "min_dvdts")),
     ("fAHP_Depth_mV", ("fahp_depths",)),
     ("mAHP_Depth_mV", ("mahp_depths",)),
     ("ADP_Amplitude_mV", ("adp_amplitudes",)),
@@ -561,6 +561,7 @@ _OPTIONAL_EVENT_CSV_COLUMNS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 
 _KNOWN_CURVE_FAMILIES: Tuple[Tuple[str, ...], ...] = (
+    ("current_steps", "delta_vs", "steady_state_voltages", "baseline_voltages"),
     ("iv_currents", "iv_voltages"),
     (
         "current_steps",
@@ -571,13 +572,18 @@ _KNOWN_CURVE_FAMILIES: Tuple[Tuple[str, ...], ...] = (
         "adaptation_ratios",
         "broadening_indices",
     ),
+    ("voltage_steps_mv", "current_responses", "conductance_values"),
     ("command_voltages_mv", "peak_currents_pa", "steady_currents_pa", "conductances_ns", "g_norm"),
+    ("prepulse_voltages_mv", "test_currents", "availability_h"),
     ("prepulse_voltages_mv", "test_peak_currents_pa", "inactivation_norm"),
+    ("ramp_voltage_mv", "ramp_current", "ramp_conductance"),
     ("pulse_numbers", "amplitudes_raw", "amplitudes_corrected", "amplitudes_norm", "ratios"),
+    ("_nsfa_mean_i", "_nsfa_var_i", "_nsfa_fit_var"),
     ("mean_current_pa", "variance_pa2"),
     ("concentrations", "responses", "responses_norm"),
     ("sweep_indices", "rmp_per_sweep"),
     ("diary_times_s", "diary_amplitudes"),
+    ("_dwell_log10_ms", "_dwell_sqrt_counts", "_dwell_fit_counts"),
     ("dwell_times_ms",),
     ("open_dwell_times_ms",),
     ("closed_dwell_times_ms",),
@@ -615,9 +621,16 @@ def _extract_event_array_source(row: Dict[str, Any]) -> Dict[str, Any]:
         for rk, rv in metrics["_raw_arrays"].items():
             src.setdefault(rk, rv)
     spec = row.get("specific_data") if isinstance(row.get("specific_data"), dict) else {}
+    allowed_priv_prefixes = ("_event_", "_spike_", "_nsfa_", "_dwell_")
     for container in (metrics, spec, row):
         for k, v in container.items():
-            if k in src or str(k).startswith("_") or not isinstance(v, (list, tuple, np.ndarray)):
+            if not isinstance(v, (list, tuple, np.ndarray)):
+                continue
+            ks = str(k)
+            if ks.startswith("_") and ks.endswith("_raw") and len(ks) > 5:
+                src.setdefault(ks[1:-4], v)
+                continue
+            if k in src or (ks.startswith("_") and not ks.startswith(allowed_priv_prefixes)):
                 continue
             src[k] = v
     return src
@@ -1170,17 +1183,9 @@ class CSVExporter:
     @staticmethod
     def _extract_aligned_curve_arrays(row: Dict[str, Any]) -> List[Tuple[str, np.ndarray]]:
         """Return equal-length 1-D curve or dwell-time arrays from *row* across GUI, Batch, and Headless schemas."""
-        src = _extract_event_array_source(row)
-        if src:
-            known = CSVExporter._match_known_curve_family(src)
-            if known:
-                return known
-
         raw = row.get("_raw_arrays")
         if not isinstance(raw, dict) and isinstance(row.get("metrics"), dict):
             raw = row["metrics"].get("_raw_arrays")
-        if not isinstance(raw, dict) or not raw:
-            return []
         event_keys = (
             "event_times",
             "peak_times",
@@ -1189,17 +1194,23 @@ class CSVExporter:
             "event_trial_indices",
             "spike_trial_indices",
         )
-        if any(k in raw for k in event_keys):
-            return []
-        arrays = [
-            (str(key), arr)
-            for key, val in raw.items()
-            if not str(key).startswith("_") and (arr := _coerce_1d_float_array(val)) is not None
-        ]
-        if not arrays:
-            return []
-        n_pts = len(arrays[0][1])
-        return [(k, a) for k, a in arrays if len(a) == n_pts]
+        if isinstance(raw, dict) and raw and not any(k in raw for k in event_keys):
+            arrays = [
+                (str(key), arr)
+                for key, val in raw.items()
+                if (not str(key).startswith("_") or str(key).startswith(("_dwell_", "_nsfa_")))
+                and (arr := _coerce_1d_float_array(val)) is not None
+            ]
+            if arrays:
+                n_pts = len(arrays[0][1])
+                return [(k, a) for k, a in arrays if len(a) == n_pts]
+
+        src = _extract_event_array_source(row)
+        if src:
+            known = CSVExporter._match_known_curve_family(src)
+            if known:
+                return known
+        return []
 
     @staticmethod
     def _collect_curve_rows_from_result(row: Dict[str, Any], col_order: List[str]) -> List[Dict[str, Any]]:
@@ -1369,7 +1380,7 @@ class CSVExporter:
                         break
 
             amps_arr = None
-            for ak in ("event_local_amplitudes", "event_amplitudes", "spike_amplitudes"):
+            for ak in ("event_local_amplitudes", "event_amplitudes", "spike_amplitudes", "amplitudes"):
                 cand = _coerce_1d_float_array(src.get(ak))
                 if cand is not None and (times_arr is None or len(cand) == len(times_arr)):
                     amps_arr = cand
@@ -1385,7 +1396,17 @@ class CSVExporter:
             a_vec = amps_arr if amps_arr is not None else np.full(len(t_vec), np.nan)
             n_events = max(len(t_vec), len(a_vec))
             trial_list = _resolve_per_item_trial_list(
-                src, row, n_events, ("event_trial_indices", "spike_trial_indices", "trial_indices")
+                src,
+                row,
+                n_events,
+                (
+                    "event_trial_indices",
+                    "_event_trial_indices",
+                    "_event_trials",
+                    "spike_trial_indices",
+                    "_spike_trials",
+                    "trial_indices",
+                ),
             )
             type_list = _coerce_1d_str_list(src.get("event_types"), n_events)
             if type_list is not None:
@@ -1742,6 +1763,14 @@ class CSVExporter:
             "segment_start_s",
             "segment_end_s",
             "recording_duration_s",
+            "analyzed_trial_indices",
+            "average_alignment_method",
+            "included_trial_indices",
+            "excluded_trial_indices",
+            "qc_summary",
+            "contributor_count",
+            "aggregation_policy",
+            "trial_count_analyzed",
             "analysis_result_schema_version",
             "analysis_result_warnings",
             "schema_version",

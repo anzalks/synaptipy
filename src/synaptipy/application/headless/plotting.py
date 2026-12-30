@@ -1014,9 +1014,34 @@ def render_trace_figure(
 
 
 _SUMMARY_XY_SPECS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
+    ("current_steps", "delta_vs", "I-V Relationship", "Current (pA)", "Voltage Response (mV)", "scatter_ols"),
     ("iv_currents", "iv_voltages", "I-V Relationship", "Current (pA)", "Voltage (mV)", "scatter_ols"),
     ("current_steps", "frequencies", "F-I Excitability Curve", "Current (pA)", "Firing Rate (Hz)", "fi_fit"),
+    (
+        "voltage_steps_mv",
+        "conductance_values",
+        "Boltzmann Activation (G-V)",
+        "Command Voltage (mV)",
+        "Conductance (nS)",
+        "boltzmann_act",
+    ),
     ("command_voltages_mv", "g_norm", "Boltzmann Activation", "Command Voltage (mV)", "G / G_max", "boltzmann_act"),
+    (
+        "voltage_steps_mv",
+        "current_responses",
+        "Activation I-V Curve",
+        "Command Voltage (mV)",
+        "Current (pA)",
+        "precomputed_fit",
+    ),
+    (
+        "prepulse_voltages_mv",
+        "availability_h",
+        "Steady-State Inactivation",
+        "Prepulse Voltage (mV)",
+        "I / I_max",
+        "boltzmann_inact",
+    ),
     (
         "prepulse_voltages_mv",
         "inactivation_norm",
@@ -1025,8 +1050,27 @@ _SUMMARY_XY_SPECS: Tuple[Tuple[str, str, str, str, str, str], ...] = (
         "I / I_max",
         "boltzmann_inact",
     ),
+    (
+        "ramp_voltage_mv",
+        "ramp_conductance",
+        "Ramp G-V Curve",
+        "Membrane Potential (mV)",
+        "Conductance (nS)",
+        "line_fit",
+    ),
+    ("ramp_voltage_mv", "ramp_current", "Ramp I-V Curve", "Membrane Potential (mV)", "Current (pA)", "line_fit"),
     ("voltage", "dvdt", "Phase-Plane Portrait", "Membrane Potential (mV)", "dV/dt (V/s)", "phase_loop"),
+    ("_nsfa_mean_i", "_nsfa_var_i", "Non-Stationary Noise (NSFA)", "Mean Current (pA)", "Variance (pA^2)", "nsfa"),
     ("mean_current_pa", "variance_pa2", "Non-Stationary Noise (NSFA)", "Mean Current (pA)", "Variance (pA^2)", "nsfa"),
+    (
+        "_dwell_log10_ms",
+        "_dwell_sqrt_counts",
+        "Single-Channel Dwell-Time Distribution",
+        "Log10 Dwell Time (ms)",
+        "Count (sqrt-scaled Sigworth-Sine)",
+        "dwell_binned",
+    ),
+    ("primary_x", "primary_y", "Derived Biophysical Profile", "X", "Y", "precomputed_fit"),
     ("concentrations", "responses_norm", "Dose-Response Curve", "Concentration", "Normalized Response", "hill"),
     ("concentrations", "responses", "Dose-Response Curve", "Concentration", "Response", "hill"),
     ("pulse_numbers", "amplitudes_norm", "Short-Term Plasticity Profile", "Pulse Number", "R_n / R_1", "line_markers"),
@@ -1058,7 +1102,17 @@ def _resolve_summary_figure_spec(raw_metrics: Optional[Dict[str, Any]]) -> Optio
         xa = _lookup_summary_array(raw_metrics, x_k)
         ya = _lookup_summary_array(raw_metrics, y_k)
         if xa is not None and ya is not None and len(xa) == len(ya):
-            return {"x": xa, "y": ya, "title": title, "xlabel": x_lbl, "ylabel": y_lbl, "style": style}
+            dyn_x = _metric_lookup(raw_metrics, "_primary_x_label") if x_k == "primary_x" else None
+            dyn_y = _metric_lookup(raw_metrics, "_primary_y_label") if y_k == "primary_y" else None
+            dyn_t = _metric_lookup(raw_metrics, "_primary_title") if x_k == "primary_x" else None
+            return {
+                "x": xa,
+                "y": ya,
+                "title": str(dyn_t) if dyn_t else title,
+                "xlabel": str(dyn_x) if dyn_x else x_lbl,
+                "ylabel": str(dyn_y) if dyn_y else y_lbl,
+                "style": style,
+            }
     for dw_k in ("dwell_times_ms", "open_dwell_times_ms", "closed_dwell_times_ms"):
         da = _lookup_summary_array(raw_metrics, dw_k)
         if da is not None and int(np.count_nonzero(np.isfinite(da) & (da > 0))) >= 2:
@@ -1096,8 +1150,31 @@ def _draw_linear_or_fi_summary_fit(ax: Any, style: str, grid: np.ndarray, raw_m:
             ax.plot(g_sub, float(ic) + float(sl) * g_sub, color="#d62728", lw=1.6, label="F-I Gain Fit")
 
 
+def _try_draw_precomputed_fit(ax: Any, raw_m: Dict[str, Any]) -> bool:
+    """Draw precomputed core fit vectors (e.g. `_fit_v_mv`/`_fit_g`, `_fit_x`/`_fit_y`, `_nsfa_fit_var`) if present."""
+    for fx_k, fy_k in (
+        ("_fit_v_mv", "_fit_g"),
+        ("_fit_v_mv", "_fit_h"),
+        ("_fit_iv_v_mv", "_fit_iv_i"),
+        ("_fit_x", "_fit_y"),
+        ("_nsfa_mean_i", "_nsfa_fit_var"),
+        ("_dwell_log10_ms", "_dwell_fit_counts"),
+    ):
+        fx = _lookup_summary_array(raw_m, fx_k)
+        fy = _lookup_summary_array(raw_m, fy_k)
+        if fx is not None and fy is not None and len(fx) == len(fy):
+            fin = np.isfinite(fx) & np.isfinite(fy)
+            if int(np.count_nonzero(fin)) >= 2:
+                order = np.argsort(fx[fin])
+                ax.plot(fx[fin][order], fy[fin][order], color="#d62728", lw=1.7, label="Model Fit", zorder=9)
+                return True
+    return False
+
+
 def _draw_summary_fit_curve(ax: Any, style: str, xa: np.ndarray, ya: np.ndarray, raw_m: Dict[str, Any]) -> None:
-    """Overlay analytical or regression fit curves (I-V, F-I, Boltzmann, NSFA) onto *ax*."""
+    """Overlay precomputed, analytical, or regression fit curves (I-V, F-I, Boltzmann, NSFA) onto *ax*."""
+    if _try_draw_precomputed_fit(ax, raw_m):
+        return
     fin = np.isfinite(xa) & np.isfinite(ya)
     xf = xa[fin]
     if xf.size < 2:
@@ -1107,10 +1184,14 @@ def _draw_summary_fit_curve(ax: Any, style: str, xa: np.ndarray, ya: np.ndarray,
         _draw_linear_or_fi_summary_fit(ax, style, grid, raw_m)
     elif style in ("boltzmann_act", "boltzmann_inact"):
         vh = _metric_lookup(raw_m, "v_half_mv")
-        sk = _metric_lookup(raw_m, "slope_k_mv")
+        sk = _metric_lookup(raw_m, "k_mv")
+        if sk is None:
+            sk = _metric_lookup(raw_m, "slope_k_mv")
+        gmax = _metric_lookup(raw_m, "g_max_ns") if style == "boltzmann_act" else None
+        scale = float(gmax) if (gmax is not None and math.isfinite(float(gmax)) and float(np.nanmax(ya)) > 1.2) else 1.0
         if vh is not None and sk is not None and math.isfinite(float(vh)) and abs(float(sk)) > 1e-6:
             sign = -1.0 if style == "boltzmann_act" else 1.0
-            fit_y = 1.0 / (1.0 + np.exp(sign * (grid - float(vh)) / abs(float(sk))))
+            fit_y = scale / (1.0 + np.exp(sign * (grid - float(vh)) / abs(float(sk))))
             ax.plot(grid, fit_y, color="#d62728", lw=1.7, label="Boltzmann Fit")
     elif style == "nsfa":
         u_i = _metric_lookup(raw_m, "unitary_current_pa")
@@ -1134,10 +1215,17 @@ def _draw_summary_primary_series(ax: Any, spec: Dict[str, Any], raw_metrics: Dic
         widths = np.diff(edges) * 0.88
         ax.bar(centers, np.sqrt(counts.astype(float)), width=widths, color="#1f77b4", alpha=0.75, edgecolor="#111827")
         return
+    if style == "dwell_binned":
+        fin = np.isfinite(xa) & np.isfinite(ya)
+        xf, yf = xa[fin], ya[fin]
+        bw = float(np.median(np.diff(xf))) * 0.88 if xf.size >= 2 else 0.18
+        ax.bar(xf, yf, width=max(0.05, bw), color="#1f77b4", alpha=0.75, edgecolor="#111827", label="Dwell Histogram")
+        _try_draw_precomputed_fit(ax, raw_metrics)
+        return
     if style == "phase_loop":
         ax.plot(xa, ya, color="#1f77b4", lw=1.2, alpha=0.85, label="dV/dt vs V")
         th_v = _metric_lookup(raw_metrics, "_plot_threshold_v") or _metric_lookup(raw_metrics, "threshold_v")
-        if th_v is not None and math.isfinite(float(th_v)):
+        if isinstance(th_v, (int, float, np.number)) and math.isfinite(float(th_v)):
             ax.axvline(float(th_v), color="#d62728", ls="--", lw=1.1, label="Threshold")
         return
     if style == "ap_band":
@@ -1147,7 +1235,10 @@ def _draw_summary_primary_series(ax: Any, spec: Dict[str, Any], raw_metrics: Dic
             ax.fill_between(xa, ya - sd_a, ya + sd_a, color="#1f77b4", alpha=0.25, label="Mean +/- SD")
         return
     fin = np.isfinite(xa) & np.isfinite(ya)
-    if style == "line_markers":
+    if style == "line_fit":
+        ax.plot(xa[fin], ya[fin], color="#1f77b4", lw=1.2, alpha=0.85, label="Ramp")
+        _try_draw_precomputed_fit(ax, raw_metrics)
+    elif style == "line_markers":
         ax.plot(xa[fin], ya[fin], color="#1f77b4", marker="o", ms=5.0, lw=1.4)
     else:
         ax.scatter(xa[fin], ya[fin], color="#1f77b4", edgecolor="#111827", s=34, zorder=6, label="Measured")

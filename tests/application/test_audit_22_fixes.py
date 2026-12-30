@@ -97,7 +97,7 @@ def test_sec02_plugin_dialog_exception_fails_closed_and_workers_require_explicit
     mock_qapp.instance.return_value = mock_app_inst
 
     with (
-        patch.dict("sys.modules", {"PySide6.QtWidgets": MagicMock(QApplication=mock_qapp)}),
+        patch("PySide6.QtWidgets.QApplication", mock_qapp),
         patch.object(pm, "_read_plugin_setting", return_value=""),
         patch.object(pm, "_write_plugin_setting") as write_setting_mock,
         patch.object(

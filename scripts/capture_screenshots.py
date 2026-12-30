@@ -1758,7 +1758,7 @@ def _capture_cross_file_average(window: Any, analyser: Any, sm: Any, output_dir:
     window.tab_widget.setCurrentIndex(0)
     _pump(3)
     _load_explorer(window, _ABF_SPIKING, [_ABF_SPIKING, _ABF_PASSIVE], 0)
-    explorer.config_panel.plot_mode_combo.setCurrentIndex(1)  # Cycle Single Trial
+    explorer.config_panel.plot_mode_combo.setCurrentText("Cycle Single Trial")
     _pump(5)
 
     # --- Step 2: Mark trial 5 and trial 12 from ABF21 ---
@@ -1967,7 +1967,8 @@ def _capture_batch_and_mcp_dialogs(window: Any, output_dir: Path) -> List[str]:
         _pump(15)
         for col_i in range(batch_dlg.results_table.columnCount()):
             hdr_item = batch_dlg.results_table.horizontalHeaderItem(col_i)
-            hdr_txt = hdr_item.text() if hdr_item is not None else ""
+            raw_k = (hdr_item.toolTip() if hdr_item is not None else "") or ""
+            hdr_txt = raw_k or ((hdr_item.text() if hdr_item is not None else "").strip().lower().replace(" ", "_"))
             if hdr_txt in ("subject_id", "cell_id", "file_path", "protocol", "protocol_fingerprint"):
                 batch_dlg.results_table.setColumnHidden(col_i, True)
         _pump(10)

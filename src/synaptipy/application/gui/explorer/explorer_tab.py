@@ -497,12 +497,12 @@ class ExplorerTab(QtWidgets.QWidget):
         left_scroll.setWidgetResizable(True)
         left_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        left_scroll.setMinimumWidth(260)
         left_scroll.setWidget(self.config_panel)
         splitter.addWidget(left_scroll)
 
         # CENTER PANEL (vertical splitter: plot on top, controls below)
         center_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        center_splitter.setMinimumWidth(260)
 
         # 1. Top widget: plot canvas + Y/X scrollbars
         top_widget = QtWidgets.QWidget()
@@ -641,9 +641,11 @@ class ExplorerTab(QtWidgets.QWidget):
         right_scroll.setWidgetResizable(True)
         right_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         right_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        right_scroll.setMinimumWidth(270)
         right_scroll.setWidget(right_widget)
         splitter.addWidget(right_scroll)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
         splitter.setSizes([320, 800, 360])
 
     def _connect_signals(self):

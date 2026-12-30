@@ -86,6 +86,10 @@ class ExplorerConfigPanel(QtWidgets.QWidget):
         pm_layout.addWidget(QtWidgets.QLabel("Plot Mode:"))
         self.plot_mode_combo = QtWidgets.QComboBox()
         self.plot_mode_combo.addItems(["Overlay All Trials", "Overlay All + Waveform Avg", "Cycle Single Trial"])
+        self.plot_mode_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.plot_mode_combo.setMinimumContentsLength(14)
         self.plot_mode_combo.currentIndexChanged.connect(self.plot_mode_changed.emit)
         self.plot_mode_combo.currentIndexChanged.connect(self._update_visibility)
         pm_layout.addWidget(self.plot_mode_combo)

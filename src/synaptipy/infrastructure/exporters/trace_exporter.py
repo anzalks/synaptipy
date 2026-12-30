@@ -373,9 +373,9 @@ class TraceExporter:
                 "sampling_rate_hz": info["sampling_rate_hz"],
                 "cmd_units": info.get("cmd_units"),
             }
+            payload["sampling_rate_hz"] = np.array(float(info["sampling_rate_hz"]), dtype=np.float64)
             if fmt == "mat":
                 payload[f"{key_base}_units"] = str(info["units"])
-                payload["sampling_rate_hz"] = float(info["sampling_rate_hz"])
 
         if fmt == "mat":
             from scipy.io import savemat

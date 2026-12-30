@@ -107,7 +107,8 @@ electrophysiology data files. It supports all formats handled by the Neo library
 ### 1.3 Display Configuration Panel
 
 - **Plot Mode**
-  - *Overlay All + Average* - All trials with average highlighted in bold.
+  - *Overlay All Trials* (default) - Overlays all trials without a point-by-point waveform average so variable-latency spikes and synaptic events retain full amplitude.
+  - *Overlay All + Waveform Avg* - All trials with the point-by-point waveform average highlighted in bold.
   - *Cycle Single Trial* - One trial at a time with Prev/Next buttons.
 - **Auto Downsample** - Reduces data density automatically for large files.
 - **Manual Trial Averaging** (Cycle mode) - **Mark Current Trial** (queue the
@@ -1724,25 +1725,15 @@ elements) remain inline as lists.
 
 ### 5.6 Export Formats
 
-Click **"Export Results..."** to save:
+Completed rows stream live into the Batch dialog table (`File Name`, `Channel`, `Scope`, `Analysis`, followed immediately by computed biophysical metrics). Click **"Export Results..."** to save in any of the five unified layouts:
 
-| Format | Extension | Notes |
+| Format / Layout | Extension | Notes |
 |--------|-----------|-------|
-| **CSV** | `.csv` | Comment header with batch metadata (`#`-prefixed lines), companion `<stem>_provenance.json`, relational `<stem>_events.csv` / `<stem>_spikes.csv` / `<stem>_curves.csv` sidecars when applicable, and 10-significant-figure timestamps. Private columns stripped. |
-| **Excel** | `.xlsx` | Workbook exported via Synaptipy's built-in `.xlsx` writer (`Batch Results` sheet, no external Excel package required) plus companion `<stem>_events.csv` sidecars when applicable. Private columns stripped. |
-| **JSON** | `.json` | Array of records with `indent=2`. Arrays are preserved as lists for programmatic consumption. |
-
-CSV files include a reproducibility header:
-
-```text
-# Synaptipy Batch Analysis Export
-# Exported: 2026-03-03T14:22:01
-# Files processed: 12
-# Pipeline: rmp_analysis -> spike_detection
-# Rows: 48
-#
-file_name,file_path,channel,...
-```
+| **Wide CSV** | `.csv` | Pure RFC 4180 CSV (no `#` comment lines inside the CSV), companion `<stem>_provenance.json`, relational `<stem>_events.csv` (`Trial`, `Tau_Weighted_ms`, and 10 per-spike AP columns) / `<stem>_spikes.csv` / `<stem>_curves.csv` / `<stem>_cleaned_trace.csv` sidecars when applicable, and 10-significant-figure timestamps. Private `_*` and `plot_payload` keys stripped. |
+| **Tidy Long CSV** | `.csv` | Normalized `File, Group, Channel, Sweep, Analysis, Metric, Value, Unit` table with 10-significant-figure timestamps and companion `<stem>_provenance.json`. |
+| **GraphPad Prism** | `.xlsx` / `.csv` / `.zip` | Grouped condition columns averaged per source file by default (`aggregate_by_file=True`) to prevent sweep-level pseudoreplication. |
+| **Multi-Sheet Excel** | `.xlsx` | Single dependency-free workbook bundling `Summary`, `Tidy`, `Events`, `Spikes`, `Curves`, and `Provenance` tabs without loose sidecar CSVs (writing `<stem>_cleaned_trace.csv` alongside only when cleaned waveform traces exist). |
+| **Clean JSON** | `.json` | Array of clean public records (`indent=2`) stripping private `_*` and `plot_payload` keys. |
 
 ### 5.7 Programmatic and Headless CLI Batch Usage
 
@@ -1857,30 +1848,26 @@ and derived gating curve or single-channel dwell-time vectors are embedded in
 `DynamicTable`s) and preprocessing provenance in `/processing/preprocessing`.
 See [NWB Export Mapping](../nwb_mapping.md) for full details.
 
-### 6.2 Analysis Results Export
+### 6.2 Analysis Results and Waveform Trace Export
 
 ![Exporter Tab - Analysis Results](screenshots/exporter_analysis_results.png)
 
-- Table: Analysis Type, Source File, Data Source, Value, Timestamp, Details.
-- Select/deselect individual results with checkboxes.
-- **Refresh Results** syncs with the latest session accumulation.
-- Export to **CSV** (with 10-significant-figure timestamps and companion `<stem>_provenance.json`, plus `CSVExporter.export_to_prism_format(..., aggregate_by_file=True)` for GraphPad Prism) or **JSON**.
+- **Export Analysis Results** - Select saved results and choose **Wide CSV (RFC 4180)**, **Tidy Long CSV**, **GraphPad Prism** (with **Aggregate by recording/cell** checked by default), **Multi-Sheet Excel (`.xlsx`)**, or **Clean JSON (`.json`)**.
+- **Export Waveform Traces** - Export **Raw**, **Preprocessed**, or **Trial-Averaged** waveforms (with optional paired stimulus command columns and per-sweep CSV/TSV splitting) to round-trippable **CSV (`.csv`)**, **TSV (`.tsv`)**, **MATLAB (`.mat`)**, or **NumPy Archive (`.npz`)**.
 
 ### 6.3 Plot Export
 
 ![Plot Export Dialog](screenshots/plot_export_dialog.png)
 
-Every Explorer and Analyser sub-tab has a **"Save Plot"** button that opens an
-export dialog with the following options:
+Every Explorer, Analyser, and popup plot window has a **"Save Plot"** button that opens an export dialog with the following options:
 
 - **Preset selector** - Choose from predefined configurations:
-  - *Journal Quality (300 DPI, PDF)* - Vector format at 300 DPI for manuscript submission.
+  - *Journal Quality (300 DPI, PDF)* - Hybrid vector + 300-DPI canvas with TrueType text (`pdf.fonttype = 42`).
+  - *Lossless TIFF (300 DPI, TIFF)* - Lossless 24-bit RGB TIFF with embedded DPI metadata.
   - *Presentation (150 DPI, PNG)* - Raster format at 150 DPI for slide decks.
   - *Web (72 DPI, PNG)* - Compact raster for online documentation or reports.
-  - *Custom* - Manual control over format and resolution.
-- **Format** - PNG, JPG, SVG, or PDF. Vector formats (SVG, PDF) retain editable
-  text and scale without loss, accompanied by a JSON provenance sidecar.
-- **DPI** - Configurable resolution from 72 to 1200 DPI.
+  - *Custom* - Manual control over format (`PNG`, `TIFF`, `JPG` quality 95, `SVG`, `PDF`) and resolution (`72-1200 DPI`).
+- **Pure-vector SVG vertex budget** - GUI `SVG` exports keep `<text>` labels editable (zero `<image>` raster tags) while capping dense waveforms at 10,000 peak-preserving min-max vertices per trace, accompanied by a `<figure>.provenance.json` sidecar.
 
 ---
 
