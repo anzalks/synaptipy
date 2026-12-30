@@ -183,6 +183,7 @@ class AddStepDialog(QtWidgets.QDialog):
         self.setWindowTitle("Add Analysis Step")
         self.setMinimumWidth(450)
         self._result_config = None
+        self._edited_params = set()
         self._setup_ui()
 
     def _setup_ui(self):
@@ -248,7 +249,8 @@ class AddStepDialog(QtWidgets.QDialog):
         self.scope_group = QtWidgets.QButtonGroup(self)
 
         scope_options = [
-            ("average", "Average Trace", "Analyze the averaged trace across all trials"),
+            ("average", "Average Trace", "Pool per-trial features or average waveform"),
+            ("waveform_average", "Waveform Average", "Force time-aligned waveform average"),
             ("selected_trials_average", "Average Selected", "Analyze the average of explicit trials (e.g. 0, 2, 4)"),
             ("all_trials", "All Trials", "Analyze each trial separately"),
             ("selected_trials", "Selected Trials", "Analyze specific trials separately"),
@@ -259,6 +261,7 @@ class AddStepDialog(QtWidgets.QDialog):
 
         for scope_id, scope_name, scope_desc in scope_options:
             radio = QtWidgets.QRadioButton(f"{scope_name} - {scope_desc}")
+            radio.setToolTip(scope_desc)
             radio.setProperty("scope_id", scope_id)
             self.scope_group.addButton(radio)
             scope_layout.addWidget(radio)
@@ -360,6 +363,7 @@ class AddStepDialog(QtWidgets.QDialog):
         for widget in self.param_widgets.values():
             self.params_layout.removeRow(widget)
         self.param_widgets.clear()
+        self._edited_params.clear()
 
         # Hide scope when preprocessing is selected
         meta = AnalysisRegistry.get_metadata(analysis_name)
@@ -424,6 +428,7 @@ class AddStepDialog(QtWidgets.QDialog):
                 if tooltip:
                     spin.setToolTip(tooltip)
                 spin.valueChanged.connect(self._update_conditional_param_visibility)
+                spin.valueChanged.connect(lambda *_a, n=name: self._edited_params.add(n))
                 self.params_layout.addRow(label, spin)
                 self.param_widgets[name] = spin
 
@@ -439,6 +444,7 @@ class AddStepDialog(QtWidgets.QDialog):
                 if tooltip:
                     combo.setToolTip(tooltip)
                 combo.currentTextChanged.connect(self._update_conditional_param_visibility)
+                combo.currentTextChanged.connect(lambda *_a, n=name: self._edited_params.add(n))
                 self.params_layout.addRow(label, combo)
                 self.param_widgets[name] = combo
 
@@ -448,6 +454,7 @@ class AddStepDialog(QtWidgets.QDialog):
                 if tooltip:
                     checkbox.setToolTip(tooltip)
                 checkbox.toggled.connect(self._update_conditional_param_visibility)
+                checkbox.toggled.connect(lambda *_a, n=name: self._edited_params.add(n))
                 self.params_layout.addRow(label, checkbox)
                 self.param_widgets[name] = checkbox
 
@@ -456,6 +463,7 @@ class AddStepDialog(QtWidgets.QDialog):
                 line_edit.setText(str(param.get("default", "")))
                 if tooltip:
                     line_edit.setToolTip(tooltip)
+                line_edit.textChanged.connect(lambda *_a, n=name: self._edited_params.add(n))
                 self.params_layout.addRow(label, line_edit)
                 self.param_widgets[name] = line_edit
 
@@ -511,6 +519,7 @@ class AddStepDialog(QtWidgets.QDialog):
         spinbox.setSingleStep(10 ** (-min(decimals, 4)))
         if tooltip:
             spinbox.setToolTip(tooltip)
+        spinbox.valueChanged.connect(lambda *_a, n=name: self._edited_params.add(n))
         self.params_layout.addRow(label, spinbox)
         self.param_widgets[name] = spinbox
 
@@ -541,19 +550,29 @@ class AddStepDialog(QtWidgets.QDialog):
         elif selected_scope in ("selected_trials", "selected_trials_average"):
             params["trial_indices"] = self.selected_trials_input.text().strip()
 
+        clamp_mode_defaults = {
+            p.get("name"): p.get("default")
+            for p in getattr(self, "_param_defs", [])
+            if isinstance(p, dict) and p.get("default_by_clamp_mode")
+        }
         for name, widget in self.param_widgets.items():
             if name.startswith("_"):
                 continue
             if isinstance(widget, QtWidgets.QDoubleSpinBox):
-                params[name] = widget.value()
+                val = widget.value()
             elif isinstance(widget, QtWidgets.QComboBox):
-                params[name] = widget.currentText()
+                val = widget.currentText()
             elif isinstance(widget, QtWidgets.QSpinBox):
-                params[name] = widget.value()
+                val = widget.value()
             elif isinstance(widget, QtWidgets.QCheckBox):
-                params[name] = widget.isChecked()
+                val = widget.isChecked()
             elif isinstance(widget, QtWidgets.QLineEdit):
-                params[name] = widget.text()
+                val = widget.text()
+            else:
+                continue
+            if name in clamp_mode_defaults and name not in self._edited_params and val == clamp_mode_defaults[name]:
+                continue
+            params[name] = val
 
         self._result_config = {"analysis": analysis_name, "scope": selected_scope, "params": params}
         if not self.secondary_channel_group.isHidden():
@@ -605,6 +624,7 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             max_ram_allocation_gb=performance.get("max_ram_allocation_gb"),
             parallelize_sweeps=bool(performance.get("parallelize_sweeps", False)),
             random_seed=performance.get("random_seed"),
+            session_ljp_mv=float(SessionManager().liquid_junction_potential_mv),
         )
 
         self.setWindowTitle("Batch Analysis")
@@ -984,6 +1004,7 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
             channel_filter = [c.strip() for c in channel_filter_text.split(",") if c.strip()]
 
         # Create and start worker
+        self.engine.session_ljp_mv = float(SessionManager().liquid_junction_potential_mv)
         cross_file_average = self.cross_file_avg_checkbox.isChecked()
         self.worker = BatchWorker(
             engine=self.engine,
@@ -1398,6 +1419,8 @@ class BatchAnalysisDialog(QtWidgets.QDialog):
                 scope = result_data["scope"]
                 if scope == "average":
                     result_data["data_source_used"] = "Average"
+                elif scope == "waveform_average":
+                    result_data["data_source_used"] = "Waveform Average"
                 elif scope == "selected_trials_average":
                     result_data["data_source_used"] = "Selected Average"
                 elif scope in ["specific_trial", "all_trials", "first_trial", "selected_trials"]:

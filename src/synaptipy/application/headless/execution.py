@@ -536,16 +536,24 @@ def _prepare_run_params(
     meta: Dict[str, Any],
     channel_units: str,
     caller_params: Optional[Dict[str, Any]],
+    *,
+    recording: Optional[Recording] = None,
+    pipeline: Optional[SignalProcessingPipeline] = None,
+    session_ljp_mv: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Merge UI parameter defaults, caller overrides, and unit forwarding."""
-    run_params: Dict[str, Any] = {}
-    for ui_p in meta.get("ui_params", []) or []:
-        if isinstance(ui_p, dict) and "name" in ui_p and "default" in ui_p:
-            run_params[str(ui_p["name"])] = copy.deepcopy(ui_p["default"])
-    if caller_params:
-        run_params.update(copy.deepcopy(caller_params))
-    _forward_channel_units(analysis_func, analysis_name, meta, run_params, channel_units)
-    return run_params
+    """Merge UI defaults, clamp-mode defaults, caller overrides, units, and LJP provenance via execution_kernel."""
+    from synaptipy.core.analysis.execution_kernel import resolve_execution_params
+
+    return resolve_execution_params(
+        analysis_name,
+        analysis_func,
+        meta,
+        channel_units,
+        caller_params,
+        recording=recording,
+        pipeline=pipeline,
+        session_ljp_mv=session_ljp_mv,
+    )
 
 
 def _resolve_secondary_requirement(
@@ -613,7 +621,7 @@ def _determine_candidate_indices(
         chosen = int(trial_indices[0]) if (norm_scope == "first_trial" and trial_indices) else int(trial_index)
         return norm_scope, _validate_trial_bounds([chosen], n_trials)
 
-    if norm_scope in ("average", "all_trials", "channel_set", "selected_trials", "multi_trial"):
+    if norm_scope in ("average", "waveform_average", "all_trials", "channel_set", "selected_trials", "multi_trial"):
         if trial_indices is not None:
             return norm_scope, _validate_trial_bounds(trial_indices, n_trials)
         return norm_scope, list(range(n_trials))
@@ -711,47 +719,26 @@ def _stream_average_trace(
     context_traces_out: Optional[List[Tuple[np.ndarray, np.ndarray]]] = None,
     context_max_sweeps: int = 10,
     context_max_points: int = 1000,
+    extend_ragged_tail: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray, List[TrialQCDecision], List[int]]:
-    """Stream sweeps one at a time into a running average without allocating a full N x M matrix."""
-    has_steps = bool(pipeline is not None and pipeline.get_steps())
-    running_sum: Optional[np.ndarray] = None
-    running_counts: Optional[np.ndarray] = None
-    ref_time: Optional[np.ndarray] = None
-    decisions: List[TrialQCDecision] = []
-    included_indices: List[int] = []
+    """Compute time-aligned full-overlap preprocessed average across *candidate_indices* via execution_kernel."""
+    from synaptipy.core.analysis.execution_kernel import build_preprocessed_average
 
-    for idx in candidate_indices:
-        raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, idx)
-        try:
-            decision = assess_trial_eligibility(raw_d, raw_t, idx, manually_excluded=excluded_set)
-            decisions.append(decision)
-            if not decision.included:
-                continue
-            d_arr = np.asarray(raw_d, dtype=np.float64)
-            t_arr = np.asarray(raw_t, dtype=np.float64)
-            if has_steps and pipeline is not None:
-                try:
-                    proc = pipeline.process(
-                        d_arr, sampling_rate, time_vector=t_arr, trial_index=idx, units=channel.units
-                    )
-                except TypeError:
-                    proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
-                if proc is not None:
-                    d_arr = np.asarray(proc, dtype=np.float64)
-            if context_traces_out is not None and len(context_traces_out) < context_max_sweeps:
-                ctx_y, ctx_x = downsample_trace_minmax(d_arr, t_arr, max_points=context_max_points)
-                context_traces_out.append((ctx_x, ctx_y))
-            running_sum, running_counts, ref_time = _accumulate_sweep_sum(
-                running_sum, running_counts, ref_time, d_arr, t_arr
-            )
-            included_indices.append(idx)
-        finally:
-            _release_if_streamed(channel, idx, was_unloaded)
-
-    if running_sum is None or running_counts is None or ref_time is None or not included_indices:
+    avg, conditioned = build_preprocessed_average(
+        channel,
+        candidate_indices,
+        excluded_trials=excluded_set,
+        pipeline=pipeline,
+        sampling_rate=sampling_rate,
+        extend_ragged_tail=extend_ragged_tail,
+    )
+    if avg.is_empty or avg.data is None or avg.time is None or not avg.included_indices:
         raise AnalysisError(f"No eligible trials available for averaging on channel '{channel.id}'.")
-
-    return running_sum / np.maximum(running_counts, 1), ref_time, decisions, included_indices
+    if context_traces_out is not None:
+        for _, d_arr, t_arr in conditioned[:context_max_sweeps]:
+            ctx_y, ctx_x = downsample_trace_minmax(d_arr, t_arr, max_points=context_max_points)
+            context_traces_out.append((ctx_x, ctx_y))
+    return avg.data, avg.time, list(avg.decisions), list(avg.included_indices)
 
 
 def _slice_trace_window(
@@ -808,6 +795,17 @@ def _inject_command_waveforms(
             run_params["_trial_t_starts_s"] = ts_sel
 
 
+def _forward_recording_metadata(recording: Recording, target_params: Dict[str, Any]) -> None:
+    """Copy ABF epoch metadata and ProtocolMap from *recording* onto *target_params*."""
+    rec_meta = getattr(recording, "metadata", None)
+    if isinstance(rec_meta, dict) and "abf_epochs" in rec_meta:
+        target_params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
+        target_params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
+        target_params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
+    if getattr(recording, "protocol_map", None) is not None:
+        target_params.setdefault("_protocol_map", recording.protocol_map)
+
+
 def _inject_multi_trial_context(
     analysis_func: Callable,
     run_params: Dict[str, Any],
@@ -820,13 +818,43 @@ def _inject_multi_trial_context(
     if not _func_accepts_var_kwargs(analysis_func):
         return
     _inject_command_waveforms(run_params, channel, included_indices, win_slice)
-    rec_meta = getattr(recording, "metadata", None)
-    if isinstance(rec_meta, dict) and "abf_epochs" in rec_meta:
-        run_params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
-        run_params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
-        run_params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
-    if getattr(recording, "protocol_map", None) is not None:
-        run_params.setdefault("_protocol_map", recording.protocol_map)
+    if win_slice is not None:
+        run_params.setdefault("_window_restricted", True)
+    _forward_recording_metadata(recording, run_params)
+
+
+def _inject_single_or_average_context(
+    analysis_func: Callable,
+    call_params: Dict[str, Any],
+    recording: Recording,
+    channel: Channel,
+    trial_indices: Sequence[int],
+    average_cmd: bool = False,
+) -> bool:
+    """Forward embedded DAC command trace and epoch metadata to single-sweep or averaged executions."""
+    if not _func_accepts_var_kwargs(analysis_func):
+        return False
+    raw_cmd = getattr(channel, "current_data_trials", None) or []
+    if raw_cmd and "_command_trials" not in call_params and trial_indices:
+        if average_cmd:
+            valid_cmds = [
+                np.asarray(raw_cmd[i], dtype=float)
+                for i in trial_indices
+                if 0 <= i < len(raw_cmd) and raw_cmd[i] is not None
+            ]
+            if valid_cmds:
+                ref_len = len(valid_cmds[0])
+                same_len = [arr for arr in valid_cmds if len(arr) == ref_len]
+                if same_len:
+                    call_params["_command_trials"] = [np.mean(np.vstack(same_len), axis=0)]
+                    call_params["_command_units"] = getattr(channel, "current_units", None)
+        else:
+            idx = int(trial_indices[0])
+            if 0 <= idx < len(raw_cmd) and raw_cmd[idx] is not None:
+                call_params["_command_trials"] = [np.asarray(raw_cmd[idx], dtype=float)]
+                call_params["_command_units"] = getattr(channel, "current_units", None)
+    _forward_recording_metadata(recording, call_params)
+    return True
 
 
 def _ensure_raw_arrays_attached(raw_metrics: Dict[str, Any]) -> None:
@@ -885,6 +913,60 @@ def _ensure_raw_arrays_attached(raw_metrics: Dict[str, Any]) -> None:
         raw_metrics["_raw_arrays"] = extracted
 
 
+def _slice_command_trials_in_place(
+    call_params: Dict[str, Any],
+    full_len: int,
+    win_offset: int,
+    sliced_len: int,
+    accepts_var_kw: bool,
+) -> None:
+    """Slice ``_command_trials`` in *call_params* when ``time_window`` restricts the primary trace."""
+    if sliced_len >= full_len:
+        return
+    if accepts_var_kw:
+        call_params["_window_restricted"] = True
+    cmd_trials = call_params.get("_command_trials")
+    if isinstance(cmd_trials, list) and cmd_trials:
+        call_params["_command_trials"] = [
+            (arr[win_offset : win_offset + sliced_len] if len(arr) == full_len else arr) for arr in cmd_trials
+        ]
+
+
+def _recompute_per_trial_rmp_ensemble(
+    combined_raw: Dict[str, Any],
+    per_trial_raw: Sequence[Tuple[int, Dict[str, Any]]],
+) -> None:
+    """Populate true cross-sweep RMP SD, linear drift rate, and per-sweep vectors after per-trial loops."""
+    rmp_per_sweep: List[float] = []
+    sweep_indices: List[int] = []
+    valid_idxs: List[float] = []
+    valid_rmps: List[float] = []
+    for pos, (sw_idx, sw_m) in enumerate(per_trial_raw):
+        val = sw_m.get("rmp_mv")
+        sweep_indices.append(int(sw_idx))
+        if isinstance(val, (int, float, np.integer, np.floating)) and math.isfinite(float(val)):
+            vf = float(val)
+            rmp_per_sweep.append(vf)
+            valid_idxs.append(float(pos))
+            valid_rmps.append(vf)
+        else:
+            rmp_per_sweep.append(float("nan"))
+    if not valid_rmps:
+        return
+    rmp_mean = float(np.mean(valid_rmps))
+    rmp_std = float(np.std(valid_rmps))
+    drift_rate = 0.0
+    if len(valid_rmps) >= 2 and np.ptp(valid_idxs) > 0:
+        drift_rate = float(np.polyfit(np.asarray(valid_idxs), np.asarray(valid_rmps), 1)[0])
+    combined_raw["rmp_mv"] = rmp_mean
+    combined_raw["rmp_std"] = rmp_std
+    combined_raw["rmp_drift_rate_mv_per_sweep"] = drift_rate
+    combined_raw["rmp_per_sweep"] = rmp_per_sweep
+    combined_raw["sweep_indices"] = sweep_indices
+    combined_raw["rmp_mv_plus_sd"] = rmp_mean + rmp_std
+    combined_raw["rmp_mv_minus_sd"] = rmp_mean - rmp_std
+
+
 def _execute_single_or_average(
     analysis_name: str,
     full_data: np.ndarray,
@@ -896,20 +978,37 @@ def _execute_single_or_average(
     sec_indices: Sequence[int],
     average_sec: bool,
     time_window: Optional[Tuple[float, float]],
+    *,
+    accepts_var_kw: bool = False,
 ) -> Tuple[Dict[str, Any], List[str]]:
     """Execute a 1-D trace analysis with optional window slicing and coordinate remapping."""
     d_exec, t_exec, win_offset = _slice_trace_window(full_data, full_time, time_window)
     call_params = dict(run_params)
+    _slice_command_trials_in_place(call_params, len(full_time), win_offset, len(t_exec), accepts_var_kw)
 
+    sec_warnings: List[str] = []
     if sec_channel is not None and sec_param_name and sec_param_name not in call_params:
         if average_sec:
-            sec_d, _, _, _ = _stream_average_trace(sec_channel, sec_indices, set(), None, sampling_rate)
+            from synaptipy.core.analysis.execution_kernel import build_secondary_average_or_ttl
+
+            ttl_thresh = float(call_params.get("ttl_threshold", 2.5) or 2.5)
+            sec_d_opt, sec_warnings = build_secondary_average_or_ttl(
+                sec_channel,
+                sec_indices,
+                full_time,
+                param_name=sec_param_name,
+                ttl_threshold=ttl_thresh,
+                extend_ragged_tail=bool(call_params.get("extend_ragged_tail", False)),
+            )
+            if sec_d_opt is None:
+                raise AnalysisError(f"Secondary channel '{sec_channel.id}' produced no valid averaged data.")
+            sec_d = sec_d_opt
         else:
             sec_raw, _, sec_unloaded = _read_sweep_streaming(sec_channel, sec_indices[0])
             try:
                 if sec_raw is None:
                     raise AnalysisError(f"Secondary channel '{sec_channel.id}' has no data at trial {sec_indices[0]}.")
-                sec_d = np.array(sec_raw, dtype=float, copy=sec_unloaded)
+                sec_d = np.array(sec_raw, dtype=float, copy=True) if sec_unloaded else np.asarray(sec_raw, dtype=float)
             finally:
                 _release_if_streamed(sec_channel, sec_indices[0], sec_unloaded)
         if len(sec_d) == len(full_time) and len(t_exec) < len(sec_d):
@@ -925,7 +1024,7 @@ def _execute_single_or_average(
         remap_window_sliced_metrics(raw_metrics, win_offset, full_trace=full_data)
     _ensure_raw_arrays_attached(raw_metrics)
 
-    return raw_metrics, list(res.warnings)
+    return raw_metrics, sec_warnings + list(res.warnings)
 
 
 def _collect_eligible_trials(  # noqa: C901
@@ -1023,6 +1122,8 @@ def _execute_multi_trial_list(
 
 
 def _execute_per_trial_loop(  # noqa: C901
+    recording: Recording,
+    analysis_func: Callable,
     analysis_name: str,
     channel: Channel,
     candidate_indices: Sequence[int],
@@ -1034,14 +1135,19 @@ def _execute_per_trial_loop(  # noqa: C901
     sec_param_name: str,
     time_window: Optional[Tuple[float, float]],
 ) -> Tuple[Dict[str, Any], List[str], List[TrialQCDecision]]:
-    """Stream per-trial 1-D execution for expects_list=False under scope='all_trials'."""
+    """Stream per-trial 1-D execution and pool scientifically via execution_kernel."""
+    from synaptipy.core.analysis.execution_kernel import (
+        aggregate_per_trial_results,
+        build_analyseppr_ensemble_matrix,
+    )
+
     has_steps = bool(pipeline is not None and pipeline.get_steps())
     decisions: List[TrialQCDecision] = []
     trial_summaries: List[Dict[str, Any]] = []
-    per_trial_raw: List[Tuple[int, Dict[str, Any]]] = []
+    per_trial_entries: List[Tuple[int, Dict[str, Any], float]] = []
+    traces_for_ap: List[np.ndarray] = []
     warnings_acc: List[str] = []
-    first_raw: Optional[Dict[str, Any]] = None
-    first_idx: int = 0
+    ens_cache: Dict[Tuple[int, int], Optional[np.ndarray]] = {}
 
     for idx in candidate_indices:
         raw_d, raw_t, was_unloaded = _read_sweep_streaming(channel, idx)
@@ -1050,8 +1156,8 @@ def _execute_per_trial_loop(  # noqa: C901
             decisions.append(decision)
             if not decision.included:
                 continue
-            d_arr = np.asarray(raw_d, dtype=float)
-            t_arr = np.asarray(raw_t, dtype=float)
+            d_arr = np.array(raw_d, dtype=float, copy=True) if was_unloaded else np.asarray(raw_d, dtype=float)
+            t_arr = np.array(raw_t, dtype=float, copy=True) if was_unloaded else np.asarray(raw_t, dtype=float)
             if has_steps and pipeline is not None:
                 try:
                     proc = pipeline.process(
@@ -1061,56 +1167,58 @@ def _execute_per_trial_loop(  # noqa: C901
                     proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
                 if proc is not None:
                     d_arr = np.asarray(proc, dtype=float)
+            _, t_sl, win_off = _slice_trace_window(d_arr, t_arr, time_window)
+            dur_s = float(t_sl[-1] - t_sl[0]) if len(t_sl) > 1 else 0.0
+            sw_params = dict(run_params)
+            if sw_params.get("reject_artifacts", False) and "_ensemble_traces" not in sw_params:
+                ekey = (len(t_sl), win_off)
+                if ekey not in ens_cache:
+                    ens_cache[ekey] = build_analyseppr_ensemble_matrix(
+                        channel, candidate_indices, len(t_sl), win_offset=win_off, pipeline=pipeline
+                    )
+                if ens_cache[ekey] is not None:
+                    sw_params["_ensemble_traces"] = ens_cache[ekey]
+            has_kw = _inject_single_or_average_context(
+                analysis_func, sw_params, recording, channel, [idx], average_cmd=False
+            )
             raw_m, warns = _execute_single_or_average(
                 analysis_name,
                 d_arr,
                 t_arr,
                 sampling_rate,
-                run_params,
+                sw_params,
                 sec_channel,
                 sec_param_name,
                 [idx],
                 False,
                 time_window,
+                accepts_var_kw=has_kw,
             )
             warnings_acc.extend(warns)
-            if first_raw is None:
-                first_raw = raw_m
-                first_idx = int(idx)
-            per_trial_raw.append((int(idx), raw_m))
+            per_trial_entries.append((int(idx), raw_m, dur_s))
+            if analysis_name == "spike_detection":
+                traces_for_ap.append(d_arr)
             trial_summaries.append({"trial_index": int(idx), "metrics": sanitize_public_metrics(raw_m)})
         finally:
             _release_if_streamed(channel, idx, was_unloaded)
 
-    if not trial_summaries or first_raw is None:
+    if not per_trial_entries:
         raise AnalysisError(f"No eligible trials available on channel '{channel.id}' after trial QC.")
 
-    combined_raw = dict(first_raw)
-    if len(per_trial_raw) > 1:
-        for m_key, first_val in first_raw.items():
-            if str(m_key).startswith("_") or isinstance(first_val, (bool, np.bool_)):
-                continue
-            if isinstance(first_val, (int, float, np.integer, np.floating)):
-                vals = [
-                    float(sw_m[m_key])
-                    for _, sw_m in per_trial_raw
-                    if isinstance(sw_m.get(m_key), (int, float, np.integer, np.floating))
-                    and not isinstance(sw_m.get(m_key), (bool, np.bool_))
-                    and math.isfinite(float(sw_m[m_key]))
-                ]
-                if m_key in ("spike_count", "event_count", "burst_count", "spikes_ignored_count"):
-                    combined_raw[m_key] = int(sum(vals))
-                elif vals:
-                    combined_raw[m_key] = float(np.mean(vals))
-    combined_raw["trial_count_analyzed"] = len(trial_summaries)
-    combined_raw["analyzed_trial_indices"] = [int(idx) for idx, _ in per_trial_raw]
+    combined_raw = aggregate_per_trial_results(
+        analysis_name,
+        per_trial_entries,
+        traces_for_ap_ensemble=traces_for_ap if analysis_name == "spike_detection" else None,
+        sampling_rate=sampling_rate,
+    )
     combined_raw["per_trial_metrics"] = trial_summaries
-    combined_raw["_per_trial_raw"] = per_trial_raw
-    combined_raw["_effective_trial_index"] = first_idx
+    _ensure_raw_arrays_attached(combined_raw)
     return combined_raw, warnings_acc, decisions
 
 
 def _execute_single_sweep_trial(
+    recording: Recording,
+    analysis_func: Callable,
     analysis_name: str,
     channel: Channel,
     idx: int,
@@ -1137,17 +1245,31 @@ def _execute_single_sweep_trial(
                 proc = pipeline.process(d_arr, sampling_rate, time_vector=t_arr, trial_index=idx)
             if proc is not None:
                 d_arr = np.asarray(proc, dtype=float)
+        sw_params = dict(run_params)
+        if sw_params.get("reject_artifacts", False) and "_ensemble_traces" not in sw_params:
+            from synaptipy.core.analysis.execution_kernel import build_analyseppr_ensemble_matrix
+
+            _, t_sl, win_off = _slice_trace_window(d_arr, t_arr, time_window)
+            ens_mat = build_analyseppr_ensemble_matrix(
+                channel, list(range(channel.num_trials)), len(t_sl), win_offset=win_off, pipeline=pipeline
+            )
+            if ens_mat is not None:
+                sw_params["_ensemble_traces"] = ens_mat
+        has_kw = _inject_single_or_average_context(
+            analysis_func, sw_params, recording, channel, [idx], average_cmd=False
+        )
         raw_metrics, warnings = _execute_single_or_average(
             analysis_name,
             d_arr,
             t_arr,
             sampling_rate,
-            run_params,
+            sw_params,
             sec_channel,
             sec_param_name,
             [idx],
             False,
             time_window,
+            accepts_var_kw=has_kw,
         )
         raw_metrics["_effective_trial_index"] = int(idx)
         return raw_metrics, warnings, [decision]
@@ -1187,6 +1309,141 @@ def _has_upstream_ljp(recording: Recording, pipeline: Optional[SignalProcessingP
     return False
 
 
+def _attach_waveform_average_cross_trial_stats(
+    recording: Recording,
+    analysis_func: Callable,
+    analysis_name: str,
+    channel: Channel,
+    conditioned_sweeps: Sequence[Tuple[int, np.ndarray, np.ndarray]],
+    sampling_rate: float,
+    run_params: Dict[str, Any],
+    sec_channel: Optional[Channel],
+    sec_param_name: str,
+    time_window: Optional[Tuple[float, float]],
+    raw_m: Dict[str, Any],
+) -> None:
+    """Populate cross-sweep RMP drift/SD and Kim & Alger (2001) ensemble PPR on waveform-averaged runs."""
+    if analysis_name not in ("rmp_analysis", "paired_pulse_ratio") or len(conditioned_sweeps) < 2:
+        return
+    from synaptipy.core.analysis.execution_kernel import attach_cross_trial_ensemble_metrics
+
+    per_tr: List[Tuple[int, Dict[str, Any], float]] = []
+    for idx_i, tr_i, tm_i in conditioned_sweeps:
+        p_sw = dict(run_params)
+        if _func_accepts_var_kwargs(analysis_func):
+            p_sw["_skip_plot_overlays"] = True
+        has_kw = _inject_single_or_average_context(analysis_func, p_sw, recording, channel, [idx_i], average_cmd=False)
+        try:
+            m_i, _ = _execute_single_or_average(
+                analysis_name,
+                tr_i,
+                tm_i,
+                sampling_rate,
+                p_sw,
+                sec_channel,
+                sec_param_name,
+                [idx_i],
+                False,
+                time_window,
+                accepts_var_kw=has_kw,
+            )
+            dur_i = float(tm_i[-1] - tm_i[0]) if len(tm_i) > 1 else 0.0
+            per_tr.append((int(idx_i), m_i, dur_i))
+        except Exception:
+            continue
+    if len(per_tr) >= 2:
+        attach_cross_trial_ensemble_metrics(analysis_name, raw_m, per_tr)
+
+
+def _execute_headless_waveform_average(
+    recording: Recording,
+    channel: Channel,
+    analysis_func: Callable,
+    analysis_name: str,
+    policy: str,
+    force_wf: bool,
+    cand_indices: Sequence[int],
+    excluded_set: Set[int],
+    pipeline: Optional[SignalProcessingPipeline],
+    sampling_rate: float,
+    run_params: Dict[str, Any],
+    sec_channel: Optional[Channel],
+    sec_param_name: str,
+    time_window: Optional[Tuple[float, float]],
+) -> Tuple[Dict[str, Any], List[str], List[TrialQCDecision]]:
+    """Run phase-locked (or explicit opt-in) waveform averaging with command-step guards and ensemble stats."""
+    from synaptipy.core.analysis.execution_kernel import (
+        PER_TRIAL_FEATURES,
+        build_analyseppr_ensemble_matrix,
+        build_preprocessed_average,
+        enforce_uniform_command_for_waveform_average,
+    )
+
+    ext_tail = bool(run_params.get("extend_ragged_tail", False))
+    avg_res, conditioned = build_preprocessed_average(
+        channel,
+        cand_indices,
+        excluded_trials=excluded_set,
+        pipeline=pipeline,
+        sampling_rate=sampling_rate,
+        extend_ragged_tail=ext_tail,
+    )
+    if avg_res.is_empty or avg_res.data is None or avg_res.time is None or not avg_res.included_indices:
+        raise AnalysisError(f"No eligible trials available for averaging on channel '{channel.id}'.")
+
+    included = list(avg_res.included_indices)
+    enforce_uniform_command_for_waveform_average(channel, included, recording=recording, analysis_name=analysis_name)
+
+    avg_params = dict(run_params)
+    if avg_params.get("reject_artifacts", False) and "_ensemble_traces" not in avg_params:
+        _, t_sl, win_off = _slice_trace_window(avg_res.data, avg_res.time, time_window)
+        ens_mat = build_analyseppr_ensemble_matrix(
+            channel,
+            included,
+            len(t_sl),
+            win_offset=win_off,
+            preconditioned_sweeps=[tr for _, tr, _ in conditioned],
+        )
+        if ens_mat is not None:
+            avg_params["_ensemble_traces"] = ens_mat
+
+    has_kw = _inject_single_or_average_context(
+        analysis_func, avg_params, recording, channel, included, average_cmd=True
+    )
+    raw_m, warns = _execute_single_or_average(
+        analysis_name,
+        avg_res.data,
+        avg_res.time,
+        sampling_rate,
+        avg_params,
+        sec_channel,
+        sec_param_name,
+        included,
+        True,
+        time_window,
+        accepts_var_kw=has_kw,
+    )
+    if force_wf and policy == PER_TRIAL_FEATURES and len(included) > 1:
+        warns = [
+            "Waveform average requested on a non-phase-locked analysis; "
+            "time-jittered spikes or spontaneous events may be attenuated."
+        ] + list(warns)
+    _attach_waveform_average_cross_trial_stats(
+        recording,
+        analysis_func,
+        analysis_name,
+        channel,
+        conditioned,
+        sampling_rate,
+        avg_params,
+        sec_channel,
+        sec_param_name,
+        time_window,
+        raw_m,
+    )
+    return raw_m, warns, list(avg_res.decisions)
+
+
 def _dispatch_scoped_execution(
     recording: Recording,
     channel: Channel,
@@ -1204,29 +1461,52 @@ def _dispatch_scoped_execution(
     time_window: Optional[Tuple[float, float]],
 ) -> Tuple[Dict[str, Any], List[str], List[TrialQCDecision]]:
     """Route validated recording execution to average, multi-trial list, per-trial, or single-sweep paths."""
+    from synaptipy.core.analysis.execution_kernel import PER_TRIAL_FEATURES, get_aggregation_policy
+
     if _has_upstream_ljp(recording, pipeline) and _func_accepts_var_kwargs(analysis_func):
         run_params = dict(run_params)
         run_params.setdefault("_ljp_already_applied", True)
 
-    if norm_scope == "average" and not expects_list:
-        avg_d, avg_t, decisions, included = _stream_average_trace(
-            channel, cand_indices, excluded_set, pipeline, sampling_rate
-        )
-        raw_m, warns = _execute_single_or_average(
+    meta_entry = AnalysisRegistry.get_metadata(analysis_name) or {}
+    policy = get_aggregation_policy(analysis_name, meta_entry)
+    force_wf = bool(run_params.get("force_waveform_average", False)) or norm_scope == "waveform_average"
+
+    if norm_scope in ("average", "waveform_average") and not expects_list:
+        if policy == PER_TRIAL_FEATURES and not force_wf and len(cand_indices) > 1:
+            return _execute_per_trial_loop(
+                recording,
+                analysis_func,
+                analysis_name,
+                channel,
+                cand_indices,
+                excluded_set,
+                pipeline,
+                sampling_rate,
+                run_params,
+                sec_channel,
+                sec_param_name,
+                time_window,
+            )
+        return _execute_headless_waveform_average(
+            recording,
+            channel,
+            analysis_func,
             analysis_name,
-            avg_d,
-            avg_t,
+            policy,
+            force_wf,
+            cand_indices,
+            excluded_set,
+            pipeline,
             sampling_rate,
             run_params,
             sec_channel,
             sec_param_name,
-            included,
-            True,
             time_window,
         )
-        return raw_m, warns, decisions
-
-    if expects_list:
+    list_mode = expects_list or (
+        bool(meta_entry.get("requires_multi_trial", False)) and norm_scope in ("channel_set", "multi_trial")
+    )
+    if list_mode:
         d_list, t_list, decisions, included, win_bounds = _collect_eligible_trials(
             channel, cand_indices, excluded_set, pipeline, sampling_rate, time_window
         )
@@ -1248,6 +1528,8 @@ def _dispatch_scoped_execution(
 
     if norm_scope in ("all_trials", "selected_trials", "channel_set", "multi_trial"):
         return _execute_per_trial_loop(
+            recording,
+            analysis_func,
             analysis_name,
             channel,
             cand_indices,
@@ -1261,6 +1543,8 @@ def _dispatch_scoped_execution(
         )
 
     return _execute_single_sweep_trial(
+        recording,
+        analysis_func,
         analysis_name,
         channel,
         cand_indices[0],
@@ -1287,6 +1571,7 @@ def execute_recording_analysis(
     params: Optional[Dict[str, Any]] = None,
     secondary_channel_id: Optional[str] = None,
     time_window: Optional[Tuple[float, float]] = None,
+    session_ljp_mv: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Execute a registered analysis on *recording* with full unit, protocol, and trial-QC enforcement."""
     _ensure_core_analyses_imported()
@@ -1310,7 +1595,16 @@ def execute_recording_analysis(
             f"{', '.join(supported_units)}, not {channel_units or 'unknown units'}."
         )
 
-    run_params = _prepare_run_params(analysis_func, analysis_name, meta, channel_units, params)
+    run_params = _prepare_run_params(
+        analysis_func,
+        analysis_name,
+        meta,
+        channel_units,
+        params,
+        recording=recording,
+        pipeline=pipeline,
+        session_ljp_mv=session_ljp_mv,
+    )
     sec_channel, sec_param_name, stim_supplied = _resolve_secondary_requirement(
         recording, analysis_name, meta, run_params, secondary_channel_id
     )
@@ -1321,7 +1615,7 @@ def execute_recording_analysis(
         channel, scope, trial_index, trial_indices, expects_list, requirement.requires_multi_trial
     )
     is_multi_list = expects_list and len(cand_indices) > 1
-    combine_trials = norm_scope in ("average", "channel_set", "multi_trial") or is_multi_list
+    combine_trials = norm_scope in ("average", "waveform_average", "channel_set", "multi_trial") or is_multi_list
     _enforce_protocol_compatibility(recording, channel, analysis_name, cand_indices, combine_trials, stim_supplied)
 
     excluded_set: Set[int] = {int(i) for i in (excluded_trials or ())}
@@ -1350,7 +1644,11 @@ def execute_recording_analysis(
     eff_trial_idx = int(
         raw_metrics.get(
             "_effective_trial_index",
-            (-1 if (expects_list or norm_scope == "average") else (cand_indices[0] if cand_indices else trial_index)),
+            (
+                -1
+                if (expects_list or norm_scope in ("average", "waveform_average"))
+                else (cand_indices[0] if cand_indices else trial_index)
+            ),
         )
     )
     eff_public_params = {
@@ -1368,6 +1666,7 @@ def execute_recording_analysis(
         "sampling_rate": sampling_rate,
         "public_metrics": sanitize_public_metrics(raw_metrics),
         "raw_metrics": raw_metrics,
+        "warnings": list(warnings),
         "total_events": total_events,
         "qc_summary": qc_summary,
     }

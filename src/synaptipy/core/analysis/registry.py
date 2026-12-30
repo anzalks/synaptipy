@@ -167,36 +167,39 @@ class AnalysisRegistry:
         return AnalysisResult.from_raw(name, result)
 
     @classmethod
-    def get_metadata(cls, name: str) -> Dict[str, Any]:
-        """
-        Retrieve metadata for a registered analysis function.
+    def _assign_contract_key(cls, name: str, metadata: Dict[str, Any], key: str, value: Any) -> None:
+        metadata[key] = value
+        if name in cls._original_metadata:
+            cls._original_metadata[name][key] = value.copy() if isinstance(value, dict) else value
 
-        Args:
-            name: The registered name of the function
-
-        Returns:
-            Dictionary of metadata, or empty dict if not found
-        """
-        metadata = cls._metadata.get(name, {})
-        # Tests and plugin reloads can rebuild the registry after the core
-        # package's import-time contract pass.  Restore the supplied-analysis
-        # protocol declaration lazily so a factory reset/reload never drops a
-        # scientific execution requirement.
-        if metadata and "protocol_requirements" not in metadata:
+    @classmethod
+    def _restore_builtin_contracts(cls, name: str, metadata: Dict[str, Any]) -> None:
+        """Lazily restore protocol requirements and aggregation policy after registry reloads."""
+        if "protocol_requirements" not in metadata:
             try:
                 from synaptipy.core.protocols import BUILTIN_ANALYSIS_REQUIREMENTS
 
-                requirement = BUILTIN_ANALYSIS_REQUIREMENTS.get(name)
-                if requirement is not None:
-                    declaration = requirement.as_dict()
-                    metadata["protocol_requirements"] = declaration
-                    if name in cls._original_metadata:
-                        cls._original_metadata[name]["protocol_requirements"] = declaration.copy()
+                req = BUILTIN_ANALYSIS_REQUIREMENTS.get(name)
+                if req is not None:
+                    cls._assign_contract_key(name, metadata, "protocol_requirements", req.as_dict())
             except ImportError:
-                # The registry is importable before all optional core modules;
-                # returning normal metadata remains preferable to failing a
-                # plugin import in that narrow bootstrap window.
                 pass
+        if "aggregation_policy" not in metadata:
+            try:
+                from synaptipy.core.analysis.execution_kernel import BUILTIN_AGGREGATION_POLICIES
+
+                pol = BUILTIN_AGGREGATION_POLICIES.get(name)
+                if pol is not None:
+                    cls._assign_contract_key(name, metadata, "aggregation_policy", pol)
+            except ImportError:
+                pass
+
+    @classmethod
+    def get_metadata(cls, name: str) -> Dict[str, Any]:
+        """Retrieve metadata for a registered analysis function, or empty dict if not found."""
+        metadata = cls._metadata.get(name, {})
+        if metadata:
+            cls._restore_builtin_contracts(name, metadata)
         return metadata
 
     @classmethod

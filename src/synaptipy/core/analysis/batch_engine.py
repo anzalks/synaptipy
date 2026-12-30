@@ -34,17 +34,37 @@ import pandas as pd
 
 # Import analysis package to trigger all registrations
 import synaptipy.core.analysis  # noqa: F401 - Import triggers all registrations
+from synaptipy.core.analysis.contracts import AnalysisResult
 from synaptipy.core.analysis.cross_file_utils import (
     average_time_aligned_trials,
     canonical_unit_and_scale,
     sampling_rate_from_timebase,
     time_bases_compatible,
 )
+from synaptipy.core.analysis.execution_kernel import (
+    MULTI_SWEEP_CURVE,
+    PER_TRIAL_FEATURES,
+    aggregate_per_trial_results,
+    attach_cross_trial_ensemble_metrics,
+    average_cross_file_excitability_curves,
+    build_analyseppr_ensemble_matrix,
+    build_secondary_average_or_ttl,
+    build_step_aligned_cross_file_family,
+    enforce_uniform_command_for_waveform_average,
+    func_accepts_var_kwargs,
+    get_aggregation_policy,
+    resolve_execution_params,
+)
+from synaptipy.core.analysis.protocol_averaging import (
+    aggregate_ttl_traces,
+    infer_clamp_mode_from_units,
+    is_likely_digital_ttl_channel,
+)
 from synaptipy.core.analysis.registry import AnalysisRegistry
 from synaptipy.core.averaging import compute_time_aligned_average
 from synaptipy.core.data_model import Channel, Recording
 from synaptipy.core.protocols import ProtocolMap, ResolvedProtocol, resolve_protocols, slice_segment
-from synaptipy.core.trial_qc import summarise_trial_qc
+from synaptipy.core.trial_qc import assess_trial_eligibility, summarise_trial_qc
 
 if TYPE_CHECKING:
     from synaptipy.infrastructure.file_readers import NeoAdapter
@@ -384,6 +404,74 @@ def _inject_multi_trial_context_params(
     _forward_recording_epoch_metadata(recording, target_params)
 
 
+def _resolve_single_or_average_command(
+    channel: Any,
+    trial_idx: Optional[int],
+    scope: str,
+    selected_trial_indices: Optional[List[int]],
+    protocol: Optional[ResolvedProtocol] = None,
+) -> Optional[np.ndarray]:
+    """Return the embedded DAC command array aligned to a single sweep, segment, or trial average."""
+    raw_cmd = getattr(channel, "current_data_trials", None) or []
+    if not raw_cmd:
+        return None
+    if scope in ("average", "waveform_average", "selected_trials_average"):
+        n_tot = getattr(channel, "num_trials", 0) or len(raw_cmd)
+        idxs = (
+            selected_trial_indices
+            if (scope == "selected_trials_average" and selected_trial_indices is not None)
+            else list(range(n_tot))
+        )
+        valid = [
+            np.asarray(raw_cmd[i], dtype=np.float64) for i in idxs if 0 <= i < len(raw_cmd) and raw_cmd[i] is not None
+        ]
+        if not valid:
+            return None
+        same_len = [arr for arr in valid if len(arr) == len(valid[0])]
+        cmd_arr = np.mean(np.vstack(same_len), axis=0)
+        avg_t = (
+            channel.get_relative_averaged_time_vector()
+            if hasattr(channel, "get_relative_averaged_time_vector")
+            else None
+        )
+        if protocol is not None and avg_t is not None and len(cmd_arr) == len(avg_t):
+            cmd_arr, _ = slice_segment(cmd_arr, avg_t, protocol)
+        return cmd_arr
+
+    idx = 0 if trial_idx is None else int(trial_idx)
+    if not (0 <= idx < len(raw_cmd) and raw_cmd[idx] is not None):
+        return None
+    cmd_arr = np.asarray(raw_cmd[idx], dtype=np.float64)
+    full_t = channel.get_relative_time_vector(idx) if hasattr(channel, "get_relative_time_vector") else None
+    if protocol is not None and full_t is not None and len(cmd_arr) == len(full_t):
+        cmd_arr, _ = slice_segment(cmd_arr, full_t, protocol)
+    return cmd_arr
+
+
+def _inject_single_trial_context_params(
+    analysis_func: Callable,
+    target_params: Dict[str, Any],
+    recording: Optional[Any],
+    channel: Any,
+    trial_idx: Optional[int],
+    scope: str,
+    selected_trial_indices: Optional[List[int]],
+    protocol: Optional[ResolvedProtocol] = None,
+    context: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Forward embedded DAC command waveforms and epoch metadata to single-sweep or averaged tasks."""
+    if not _func_accepts_var_kw(analysis_func):
+        return
+    if _recording_has_ljp_applied(recording, context):
+        target_params.setdefault("_ljp_already_applied", True)
+    if "_command_trials" not in target_params:
+        cmd_arr = _resolve_single_or_average_command(channel, trial_idx, scope, selected_trial_indices, protocol)
+        if cmd_arr is not None:
+            target_params["_command_trials"] = [cmd_arr]
+            target_params["_command_units"] = getattr(channel, "current_units", None)
+    _forward_recording_epoch_metadata(recording, target_params)
+
+
 def _match_reference_channel(ref_rec: Any, channel: Any, channel_name: str) -> Any:
     """Select the matching channel from *ref_rec* by ID, name, physical units, or first channel."""
     ch_id = getattr(channel, "id", None)
@@ -601,9 +689,49 @@ def _annotate_ensemble_ppr_ratio_of_means(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
+def _apply_rmp_group_ensemble_stats(df: pd.DataFrame, grp: pd.DataFrame) -> None:
+    """Populate cross-sweep ``rmp_std`` and ``rmp_drift_rate_mv_per_sweep`` on one channel group."""
+    if len(grp) < 2:
+        return
+    t_vals = pd.to_numeric(grp["trial_index"], errors="coerce")
+    r_vals = pd.to_numeric(grp["rmp_mv"], errors="coerce")
+    valid = t_vals.notna() & r_vals.notna()
+    if int(valid.sum()) < 2:
+        return
+    x_arr = t_vals[valid].to_numpy(dtype=float)
+    y_arr = r_vals[valid].to_numpy(dtype=float)
+    if np.ptp(x_arr) <= 0.0:
+        return
+    ens_std = float(np.std(y_arr))
+    slope = float(np.polyfit(x_arr, y_arr, 1)[0])
+    df.loc[grp.index, "rmp_ensemble_std"] = ens_std
+    drift_unset = "rmp_drift_rate_mv_per_sweep" not in df.columns or bool(
+        (pd.to_numeric(grp["rmp_drift_rate_mv_per_sweep"], errors="coerce").fillna(0.0) == 0.0).all()
+    )
+    if drift_unset:
+        df.loc[grp.index, "rmp_drift_rate_mv_per_sweep"] = slope
+    if "rmp_std" in df.columns and bool((pd.to_numeric(grp["rmp_std"], errors="coerce").fillna(0.0) == 0.0).all()):
+        df.loc[grp.index, "rmp_std"] = ens_std
+
+
+def _annotate_ensemble_rmp_drift(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute cross-sweep RMP SD and linear drift rate across multi-trial ``rmp_analysis`` rows."""
+    required = ("analysis", "rmp_mv", "trial_index")
+    if df.empty or any(col not in df.columns for col in required):
+        return df
+    rmp_mask = df["analysis"] == "rmp_analysis"
+    group_cols = [c for c in ("file_path", "file_name", "channel") if c in df.columns]
+    if not bool(rmp_mask.any()) or not group_cols:
+        return df
+    for _, grp in df.loc[rmp_mask].groupby(group_cols, dropna=False):
+        _apply_rmp_group_ensemble_stats(df, grp)
+    return df
+
+
 def _postprocess_batch_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Apply cross-row scientific post-processing (same-cell window currents and ensemble PPR)."""
+    """Apply cross-row scientific post-processing (same-cell window currents, ensemble PPR, and RMP drift)."""
     df = _pair_batch_window_currents(df)
+    df = _annotate_ensemble_rmp_drift(df)
     return _annotate_ensemble_ppr_ratio_of_means(df)
 
 
@@ -683,6 +811,7 @@ class BatchAnalysisEngine:
         random_seed: Optional[int] = None,
         parallelize_sweeps: bool = False,
         require_explicit_plugin_trust: bool = True,
+        session_ljp_mv: Optional[float] = None,
     ):
         """
         Initialize the batch analysis engine.
@@ -711,6 +840,7 @@ class BatchAnalysisEngine:
         self.random_seed: Optional[int] = int(random_seed) if random_seed is not None else None
         self.parallelize_sweeps: bool = bool(parallelize_sweeps)
         self.require_explicit_plugin_trust: bool = bool(require_explicit_plugin_trust)
+        self.session_ljp_mv: Optional[float] = float(session_ljp_mv) if session_ljp_mv is not None else None
         self._sweep_executor: Optional[ProcessPoolExecutor] = None
         self._active_parallelize_sweeps: bool = False
         cpu_count = multiprocessing.cpu_count()
@@ -1155,6 +1285,7 @@ class BatchAnalysisEngine:
                     self.random_seed,
                     orig_idx,
                     self.require_explicit_plugin_trust,
+                    self.session_ljp_mv,
                 )
                 future_to_idx[future] = orig_idx
 
@@ -1531,6 +1662,8 @@ class BatchAnalysisEngine:
                 continue
 
             fs_ch = float(getattr(channel, "sampling_rate", 0.0) or 0.0)
+            raw_cmds = getattr(channel, "current_data_trials", None) or []
+            cmd_units = getattr(channel, "current_units", None)
             for trial_index in indices:
                 was_unloaded = bool(
                     getattr(channel, "loader", None) is not None
@@ -1546,6 +1679,7 @@ class BatchAnalysisEngine:
                 try:
                     if data is None or time is None:
                         continue
+                    qc_dec = assess_trial_eligibility(data, time, trial_index)
                     sec_raw_data = sec_channel.get_data(trial_index) if sec_channel is not None else None
                     sec_raw_time = (
                         sec_channel.get_relative_time_vector(trial_index) if sec_channel is not None else None
@@ -1561,6 +1695,11 @@ class BatchAnalysisEngine:
                         stimulus_timing_supplied=plan["timing_supplied"],
                     ):
                         key = (channel_name, units, protocol.protocol_fingerprint)
+                        if not qc_dec.included:
+                            plan["excluded"].setdefault(key, []).append(
+                                f"{file_name}: trial {trial_index} excluded by QC ({qc_dec.reason})"
+                            )
+                            continue
                         if protocol.status == "incompatible":
                             plan["excluded"].setdefault(key, []).append(
                                 f"{file_name}: trial {trial_index} ({'; '.join(protocol.missing)})"
@@ -1580,6 +1719,8 @@ class BatchAnalysisEngine:
                                 "file_path": file_path,
                                 "traces": [],
                                 "times": [],
+                                "cmd_traces": [],
+                                "cmd_units": cmd_units,
                                 "sec_traces": [],
                                 "sec_times": [],
                                 "sec_name": getattr(sec_channel, "name", None) if sec_channel else None,
@@ -1592,6 +1733,13 @@ class BatchAnalysisEngine:
                             scaled_seg = np.asarray(prep_fn(scaled_seg, seg_t, fs_ch, **prep_params), dtype=float)
                         bucket["traces"].append(scaled_seg)
                         bucket["times"].append(seg_t)
+                        if 0 <= trial_index < len(raw_cmds) and raw_cmds[trial_index] is not None:
+                            raw_c = np.asarray(raw_cmds[trial_index], dtype=float)
+                            c_seg, _ = (
+                                slice_segment(raw_c, time, protocol) if len(raw_c) == len(time) else (raw_c, seg_t)
+                            )
+                            if len(c_seg) == len(scaled_seg):
+                                bucket["cmd_traces"].append(c_seg)
                         if sec_channel is not None and sec_raw_data is not None and sec_raw_time is not None:
                             sec_seg_d, sec_seg_t = slice_segment(sec_raw_data, sec_raw_time, protocol)
                             if len(sec_seg_d) > 0:
@@ -1609,13 +1757,20 @@ class BatchAnalysisEngine:
                         elif trial_index < len(sec_channel.data_trials):
                             sec_channel.data_trials[trial_index] = None
 
+        ttl_th = float(params.get("ttl_threshold", 2.5) or 2.5)
         for key, bucket in file_buckets.items():
             avg_t, avg_tr = average_time_aligned_trials(bucket["traces"], bucket["times"])
             if avg_t is None or avg_tr is None:
                 continue
             sec_t, sec_tr = (None, None)
             if bucket["sec_traces"]:
-                sec_t, sec_tr = average_time_aligned_trials(bucket["sec_traces"], bucket["sec_times"])
+                if is_likely_digital_ttl_channel(bucket["sec_name"], secondary_key, bucket["sec_traces"][0]):
+                    sec_tr, _, _ = aggregate_ttl_traces(
+                        bucket["sec_traces"], bucket["sec_times"], avg_t, threshold=ttl_th
+                    )
+                    sec_t = avg_t
+                else:
+                    sec_t, sec_tr = average_time_aligned_trials(bucket["sec_traces"], bucket["sec_times"])
             plan["groups"][key].append(
                 {
                     "source_key": source_key,
@@ -1628,6 +1783,18 @@ class BatchAnalysisEngine:
                     "sec_trace": sec_tr,
                     "sec_name": bucket["sec_name"],
                     "protocol": bucket["protocol"],
+                    "sweep_traces": list(bucket["traces"]),
+                    "sweep_times": list(bucket["times"]),
+                    "command_trials": (
+                        list(bucket["cmd_traces"]) if len(bucket["cmd_traces"]) == len(bucket["traces"]) else None
+                    ),
+                    "command_units": bucket["cmd_units"],
+                    "sweep_sec_traces": (
+                        list(bucket["sec_traces"]) if len(bucket["sec_traces"]) == len(bucket["traces"]) else None
+                    ),
+                    "sweep_sec_times": (
+                        list(bucket["sec_times"]) if len(bucket["sec_times"]) == len(bucket["traces"]) else None
+                    ),
                 }
             )
 
@@ -1637,10 +1804,19 @@ class BatchAnalysisEngine:
         master_trace: np.ndarray,
         per_file_sec_traces: List[np.ndarray],
         per_file_sec_times: List[np.ndarray],
+        *,
+        sec_name: Optional[str] = None,
+        sec_param_name: Optional[str] = None,
+        ttl_threshold: float = 2.5,
     ) -> Optional[np.ndarray]:
-        """Average per-file secondary traces and align onto *master_time* if needed."""
+        """Aggregate per-file secondary traces (event-domain for digital TTL, time-aligned for analog)."""
         if not per_file_sec_traces:
             return None
+        if is_likely_digital_ttl_channel(sec_name, sec_param_name, per_file_sec_traces[0]):
+            synth, _, _ = aggregate_ttl_traces(
+                per_file_sec_traces, per_file_sec_times, master_time, threshold=ttl_threshold
+            )
+            return synth
         sec_master_t, sec_master_tr = average_time_aligned_trials(per_file_sec_traces, per_file_sec_times)
         if sec_master_tr is None or sec_master_t is None:
             return None
@@ -1700,6 +1876,114 @@ class BatchAnalysisEngine:
             contributor_rows,
         )
 
+    @staticmethod
+    def _run_cross_file_multi_sweep_curve(
+        analysis_name: str,
+        analysis_func: Optional[Callable],
+        units: str,
+        secondary_key: Optional[str],
+        sampling_rate: float,
+        clean_params: Dict[str, Any],
+        compat_entries: List[Dict[str, Any]],
+    ) -> Optional[Any]:
+        """Run cross-file step-aligned curve averaging for MULTI_SWEEP_CURVE analyses."""
+        fam_inputs = [
+            {
+                "traces": e["sweep_traces"],
+                "times": e["sweep_times"],
+                "command_trials": e.get("command_trials"),
+                "command_units": e.get("command_units"),
+                "sec_traces": e.get("sweep_sec_traces"),
+                "sec_times": e.get("sweep_sec_times"),
+            }
+            for e in compat_entries
+            if e.get("sweep_traces")
+        ]
+        if not fam_inputs:
+            return None
+        p_multi = dict(clean_params)
+        if secondary_key:
+            p_multi.pop(secondary_key, None)
+        if analysis_name == "excitability_analysis":
+            fi_m = average_cross_file_excitability_curves(fam_inputs, sampling_rate, p_multi)
+            if fi_m is not None:
+                return AnalysisResult(analysis_name=analysis_name, metrics=fi_m)
+        fam = build_step_aligned_cross_file_family(fam_inputs, clamp_mode=infer_clamp_mode_from_units(units))
+        if fam is None:
+            return None
+        if fam.get("command_trials") and func_accepts_var_kwargs(analysis_func):
+            p_multi["_command_trials"] = fam["command_trials"]
+            cmd_u = next((fi["command_units"] for fi in fam_inputs if fi.get("command_units")), None)
+            if cmd_u:
+                p_multi.setdefault("_command_units", cmd_u)
+        if fam.get("secondary_trials") and secondary_key:
+            p_multi[secondary_key] = fam["secondary_trials"]
+        return AnalysisRegistry.execute(analysis_name, fam["data_list"], fam["time_list"], sampling_rate, **p_multi)
+
+    @staticmethod
+    def _run_cross_file_pooled_per_trial(
+        analysis_name: str,
+        secondary_key: Optional[str],
+        sampling_rate: float,
+        clean_params: Dict[str, Any],
+        compat_entries: List[Dict[str, Any]],
+    ) -> Optional[AnalysisResult]:
+        """Pool per-sweep feature extractions across contributing files for PER_TRIAL_FEATURES analyses."""
+        per_tr_all: List[Tuple[int, Dict[str, Any], float]] = []
+        seq_i = 0
+        for entry in compat_entries:
+            sw_trs = entry.get("sweep_traces") or [entry["trace"]]
+            sw_tms = entry.get("sweep_times") or [entry["time"]]
+            sw_secs = entry.get("sweep_sec_traces")
+            fs_e = float(sampling_rate_from_timebase(sw_tms[0]) or sampling_rate)
+            for k_s, (tr_k, tm_k) in enumerate(zip(sw_trs, sw_tms)):
+                p_k = dict(clean_params)
+                if secondary_key and sw_secs and k_s < len(sw_secs):
+                    p_k[secondary_key] = sw_secs[k_s]
+                res_k = AnalysisRegistry.execute(analysis_name, tr_k, tm_k, fs_e, **p_k)
+                dur_k = float(tm_k[-1] - tm_k[0]) if len(tm_k) > 1 else 0.0
+                per_tr_all.append((seq_i, dict(res_k.metrics), dur_k))
+                seq_i += 1
+        if not per_tr_all:
+            return None
+        pooled = aggregate_per_trial_results(analysis_name, per_tr_all, sampling_rate=sampling_rate)
+        return AnalysisResult(analysis_name=analysis_name, metrics=pooled)
+
+    def _execute_cross_file_group_analysis(
+        self,
+        analysis_name: str,
+        analysis_func: Optional[Callable],
+        units: str,
+        master_trace: np.ndarray,
+        master_time: np.ndarray,
+        master_secondary_trace: Optional[np.ndarray],
+        secondary_key: Optional[str],
+        sampling_rate: float,
+        clean_params: Dict[str, Any],
+        compat_entries: List[Dict[str, Any]],
+    ) -> Any:
+        """Dispatch cross-file execution according to the analysis's biophysical aggregation policy."""
+        reg_meta = AnalysisRegistry.get_metadata(analysis_name) or {}
+        policy = get_aggregation_policy(analysis_name, reg_meta)
+
+        if policy == MULTI_SWEEP_CURVE:
+            multi_res = self._run_cross_file_multi_sweep_curve(
+                analysis_name, analysis_func, units, secondary_key, sampling_rate, clean_params, compat_entries
+            )
+            if multi_res is not None:
+                return multi_res
+
+        if policy == PER_TRIAL_FEATURES and not clean_params.get("force_waveform_average", False):
+            pooled_res = self._run_cross_file_pooled_per_trial(
+                analysis_name, secondary_key, sampling_rate, clean_params, compat_entries
+            )
+            if pooled_res is not None:
+                return pooled_res
+
+        if secondary_key and master_secondary_trace is not None and secondary_key not in clean_params:
+            clean_params[secondary_key] = master_secondary_trace
+        return AnalysisRegistry.execute(analysis_name, master_trace, master_time, sampling_rate, **clean_params)
+
     def _finalize_cross_file_plan(self, plan: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Execute cross-file master averaging for one compiled task plan."""
         out_rows: List[Dict[str, Any]] = list(plan["file_errors"])
@@ -1710,6 +1994,7 @@ class BatchAnalysisEngine:
         secondary_key = plan["secondary_key"]
         secondary_selector = plan["secondary_selector"]
         excluded = plan["excluded"]
+        reg_meta = AnalysisRegistry.get_metadata(analysis_name) or {}
 
         for group_key, entries in plan["groups"].items():
             if not entries:
@@ -1725,20 +2010,34 @@ class BatchAnalysisEngine:
                 contributor_rows,
             ) = self._collect_compatible_cross_file_entries(group_key, entries, excluded)
 
+            compat_paths = {r["file_path"] for r in contributor_rows}
+            compat_entries = [e for e in entries if e["file_path"] in compat_paths]
             master_time, master_trace = average_time_aligned_trials(per_file_traces, per_file_times)
             if master_time is None or master_trace is None or used_protocol is None:
                 continue
-            master_secondary_trace = self._resolve_master_secondary_trace(
-                master_time, master_trace, per_file_sec_traces, per_file_sec_times
-            )
-            sampling_rate = sampling_rate_from_timebase(master_time)
-            clean_params = {
+            raw_clean = {
                 k: v for k, v in params.items() if k not in {"trial_index", "trial_indices", "secondary_channel"}
             }
-            if secondary_key and master_secondary_trace is not None and secondary_key not in clean_params:
-                clean_params[secondary_key] = master_secondary_trace
-            _inject_channel_units_param(analysis_func, analysis_name, clean_params, units)
-            _inject_batch_overlay_skip(analysis_func, clean_params)
+            clean_params = resolve_execution_params(
+                analysis_name,
+                analysis_func,
+                reg_meta,
+                units,
+                raw_clean,
+                session_ljp_mv=self.session_ljp_mv,
+                skip_plot_overlays=True,
+            )
+            ttl_th = float(clean_params.get("ttl_threshold", 2.5) or 2.5)
+            master_secondary_trace = self._resolve_master_secondary_trace(
+                master_time,
+                master_trace,
+                per_file_sec_traces,
+                per_file_sec_times,
+                sec_name=sec_display_name,
+                sec_param_name=secondary_key,
+                ttl_threshold=ttl_th,
+            )
+            sampling_rate = sampling_rate_from_timebase(master_time)
             meta = {
                 "file_name": "CROSS_FILE_MASTER_AVERAGE",
                 "file_path": f"CROSS_FILE_PROTOCOL_AVERAGE ({len(per_file_traces)} files)",
@@ -1757,8 +2056,17 @@ class BatchAnalysisEngine:
             if master_secondary_trace is not None:
                 meta["secondary_channel"] = sec_display_name or str(secondary_selector or secondary_key)
             try:
-                analysis_result = AnalysisRegistry.execute(
-                    analysis_name, master_trace, master_time, sampling_rate, **clean_params
+                analysis_result = self._execute_cross_file_group_analysis(
+                    analysis_name,
+                    analysis_func,
+                    units,
+                    master_trace,
+                    master_time,
+                    master_secondary_trace,
+                    secondary_key,
+                    sampling_rate,
+                    clean_params,
+                    compat_entries,
                 )
                 result = analysis_result.export_row(**meta)
                 self._sanitise_result_for_export(result)
@@ -2251,6 +2559,22 @@ class BatchAnalysisEngine:
                 }
             ], None
 
+        if not is_preprocessing:
+            sec_in_params = params.pop("secondary_channel", None) if isinstance(params, dict) else None
+            params = resolve_execution_params(
+                analysis_name,
+                analysis_func,
+                meta,
+                channel_units,
+                params,
+                recording=recording,
+                context=context,
+                session_ljp_mv=self.session_ljp_mv,
+                skip_plot_overlays=True,
+            )
+            if sec_in_params is not None:
+                params["secondary_channel"] = sec_in_params
+
         manual_timing_active = _is_manual_stimulus_timing_active(meta, params)
         secondary_config = meta.get("requires_secondary_channel")
         secondary_channel = None
@@ -2385,7 +2709,7 @@ class BatchAnalysisEngine:
                     if scope == "selected_trials_average" and isinstance(ctx_sel, list):
                         selected_trial_indices = list(ctx_sel)
 
-            elif ctx_scope == "selected_trials" and scope in ("average", "selected_trials_average"):
+            elif ctx_scope == "selected_trials" and scope in ("average", "waveform_average", "selected_trials_average"):
                 trial_indices_str = params.get("trial_indices", "") if scope == "selected_trials_average" else ""
                 can_adapt = not trial_indices_str
                 sub_data = context["data"]
@@ -2424,8 +2748,8 @@ class BatchAnalysisEngine:
                         average_qc_metadata = summarise_trial_qc(average.decisions)
                         average_qc_metadata["average_alignment_method"] = average.alignment_method
 
-            # Adaptation: If we have 'all_trials' data but need 'average'
-            elif context["scope"] == "all_trials" and scope == "average":
+            # Adaptation: If we have 'all_trials' data but need 'average' or 'waveform_average'
+            elif context["scope"] == "all_trials" and scope in ("average", "waveform_average"):
                 try:
                     if len(context["data"]) > 0:
                         average = compute_time_aligned_average(context["data"], context["time"])
@@ -2563,7 +2887,7 @@ class BatchAnalysisEngine:
                     }
                 ], None
 
-            if scope == "average":
+            if scope in ("average", "waveform_average"):
                 if isinstance(channel, Channel):
                     average = channel.get_time_aligned_average()
                     data = average.data
@@ -2576,6 +2900,7 @@ class BatchAnalysisEngine:
             elif scope == "all_trials":
                 data = []
                 time = []
+                qc_kept_all: List[int] = []
                 for i in range(channel.num_trials):
                     if (
                         is_lazy_ch
@@ -2585,11 +2910,22 @@ class BatchAnalysisEngine:
                         unloaded_lazy_trials.append(i)
                     d = channel.get_data(i)
                     t = channel.get_relative_time_vector(i)
+                    if (
+                        not is_preprocessing
+                        and isinstance(channel, Channel)
+                        and not assess_trial_eligibility(d, t, i).included
+                    ):
+                        if i in unloaded_lazy_trials and hasattr(channel, "evict_loaded_trial"):
+                            channel.evict_loaded_trial(i)
+                        continue
                     if d is not None:
                         data.append(np.array(d, copy=True) if i in unloaded_lazy_trials else d)
                         time.append(t)
+                        qc_kept_all.append(i)
                     if i in unloaded_lazy_trials and hasattr(channel, "evict_loaded_trial"):
                         channel.evict_loaded_trial(i)
+                if not is_preprocessing and isinstance(channel, Channel) and len(qc_kept_all) < channel.num_trials:
+                    selected_trial_indices = qc_kept_all
 
             elif scope == "selected_trials":
                 data = []
@@ -2618,6 +2954,7 @@ class BatchAnalysisEngine:
                 else:
                     selected_indices = list(range(channel.num_trials))
 
+                qc_kept_sel: List[int] = []
                 for i in selected_indices:
                     was_unloaded_i = (
                         is_lazy_ch
@@ -2626,12 +2963,23 @@ class BatchAnalysisEngine:
                     )
                     d = channel.get_data(i)
                     t = channel.get_relative_time_vector(i)
+                    if (
+                        not is_preprocessing
+                        and isinstance(channel, Channel)
+                        and not assess_trial_eligibility(d, t, i).included
+                    ):
+                        if was_unloaded_i and hasattr(channel, "evict_loaded_trial"):
+                            channel.evict_loaded_trial(i)
+                        continue
                     if d is not None:
                         data.append(np.array(d, copy=True) if was_unloaded_i else d)
                         time.append(t)
+                        qc_kept_sel.append(i)
                     if was_unloaded_i and hasattr(channel, "evict_loaded_trial"):
                         channel.evict_loaded_trial(i)
-                selected_trial_indices = selected_indices
+                selected_trial_indices = (
+                    qc_kept_sel if isinstance(channel, Channel) and not is_preprocessing else selected_indices
+                )
 
             elif scope == "selected_trials_average":
                 trial_indices_str = params.get("trial_indices", "")
@@ -2681,15 +3029,25 @@ class BatchAnalysisEngine:
                 time = channel.get_relative_time_vector(idx)
 
             elif scope == "channel_set":
-                # channel_set usually implies list of all trials
+                # channel_set usually implies list of all QC-eligible trials
                 data = []
                 time = []
+                qc_kept_cs: List[int] = []
                 for i in range(channel.num_trials):
                     d = channel.get_data(i)
                     t = channel.get_relative_time_vector(i)
+                    if (
+                        not is_preprocessing
+                        and isinstance(channel, Channel)
+                        and not assess_trial_eligibility(d, t, i).included
+                    ):
+                        continue
                     if d is not None:
                         data.append(d)
                         time.append(t)
+                        qc_kept_cs.append(i)
+                if not is_preprocessing and isinstance(channel, Channel) and len(qc_kept_cs) < channel.num_trials:
+                    selected_trial_indices = qc_kept_cs
 
         # Validation
         if data is None or (isinstance(data, list) and len(data) == 0):
@@ -2707,7 +3065,7 @@ class BatchAnalysisEngine:
         # when they combine explicit, incompatible protocol assignments.
         # Recordings without a protocol map remain ``needs_review``.
         if protocol_enabled and (
-            scope in ("average", "selected_trials_average", "channel_set")
+            scope in ("average", "waveform_average", "selected_trials_average", "channel_set")
             or (expects_list and scope in ("all_trials", "selected_trials"))
         ):
             if scope in ("selected_trials", "selected_trials_average") and selected_trial_indices is not None:
@@ -2843,10 +3201,32 @@ class BatchAnalysisEngine:
                     """Return the secondary trace aligned with the requested primary scope and protocol segment."""
                     if secondary_channel is None:
                         return None
-                    if scope in ("average", "selected_trials_average"):
-                        indices = selected_trial_indices if scope == "selected_trials_average" else None
-                        avg_sec = secondary_channel.get_time_aligned_average(indices)
-                        sec_d, sec_t = avg_sec.data, avg_sec.time
+                    if scope in ("average", "waveform_average", "selected_trials_average"):
+                        indices = (
+                            selected_trial_indices
+                            if (scope == "selected_trials_average" and selected_trial_indices is not None)
+                            else list(range(getattr(secondary_channel, "num_trials", total_trials)))
+                        )
+                        ref_t = (
+                            np.asarray(time, dtype=float)
+                            if isinstance(time, np.ndarray)
+                            else secondary_channel.get_relative_time_vector(indices[0] if indices else 0)
+                        )
+                        if isinstance(secondary_channel, Channel) and ref_t is not None and indices:
+                            ttl_th = float(params.get("ttl_threshold", 2.5) or 2.5)
+                            sec_d, _ = build_secondary_average_or_ttl(
+                                secondary_channel,
+                                indices,
+                                ref_t,
+                                param_name=secondary_param_name,
+                                ttl_threshold=ttl_th,
+                            )
+                            sec_t = ref_t
+                        else:
+                            avg_sec = secondary_channel.get_time_aligned_average(
+                                selected_trial_indices if scope == "selected_trials_average" else None
+                            )
+                            sec_d, sec_t = avg_sec.data, avg_sec.time
                     else:
                         index = 0 if trial_idx is None else trial_idx
                         sec_d = secondary_channel.get_data(index)
@@ -2871,15 +3251,28 @@ class BatchAnalysisEngine:
                         raise ValueError("The selected secondary channel does not contain every requested trial.")
                     return traces
 
-                _cached_ens: Dict[int, Optional[np.ndarray]] = {}
+                _cached_ens: Dict[Tuple[int, int], Optional[np.ndarray]] = {}
 
-                def _channel_ensemble_for_len(n_len: int) -> Optional[np.ndarray]:
-                    if n_len in _cached_ens:
-                        return _cached_ens[n_len]
+                def _channel_ensemble_for_len(n_len: int, win_offset: int = 0) -> Optional[np.ndarray]:
+                    ekey = (int(n_len), int(win_offset))
+                    if ekey in _cached_ens:
+                        return _cached_ens[ekey]
                     if total_trials < 2:
-                        _cached_ens[n_len] = None
+                        _cached_ens[ekey] = None
                         return None
                     ctx_data_list = context.get("data") if isinstance(context, dict) else None
+                    idxs = selected_trial_indices or list(range(total_trials))
+                    if isinstance(channel, Channel):
+                        mat = build_analyseppr_ensemble_matrix(
+                            channel,
+                            idxs,
+                            n_len,
+                            win_offset=win_offset,
+                            preconditioned_sweeps=ctx_data_list if isinstance(ctx_data_list, list) else None,
+                            sampling_rate=sampling_rate,
+                        )
+                        _cached_ens[ekey] = mat
+                        return mat
                     rows = []
                     if isinstance(ctx_data_list, list) and len(ctx_data_list) >= 2:
                         for tr_d in ctx_data_list[:32]:
@@ -2887,32 +3280,44 @@ class BatchAnalysisEngine:
                                 rows.append(np.asarray(tr_d, dtype=np.float64))
                     if len(rows) < 2:
                         rows = []
-                        idxs = (selected_trial_indices or list(range(total_trials)))[:32]
-                        for i_tr in idxs:
+                        for i_tr in idxs[:32]:
                             tr_d = channel.get_data(i_tr)
                             if tr_d is not None and len(tr_d) == n_len:
                                 rows.append(np.asarray(tr_d, dtype=np.float64))
                     mat = np.vstack(rows) if len(rows) >= 2 else None
-                    _cached_ens[n_len] = mat
+                    _cached_ens[ekey] = mat
                     return mat
 
                 def run_single(d, t, trial_idx=None, protocol: Optional[ResolvedProtocol] = None):
                     _seed_trial_rng(self.random_seed, file_idx, 0 if trial_idx is None else int(trial_idx))
-                    # Remove trial_index / trial_indices from params if present
                     p = params.copy()
                     p.pop("trial_index", None)
                     p.pop("trial_indices", None)
                     _inject_channel_units_param(analysis_func, analysis_name, p, channel_units)
                     _inject_batch_overlay_skip(analysis_func, p)
-                    if _recording_has_ljp_applied(recording, context) and _func_accepts_var_kw(analysis_func):
-                        p.setdefault("_ljp_already_applied", True)
+                    _inject_single_trial_context_params(
+                        analysis_func,
+                        p,
+                        recording,
+                        channel,
+                        trial_idx,
+                        scope,
+                        selected_trial_indices,
+                        protocol=protocol,
+                        context=context,
+                    )
                     if secondary_channel is not None:
                         trace = secondary_trace(trial_idx, protocol=protocol)
                         if trace is None:
                             raise ValueError("The selected secondary channel has no matching trial.")
                         p[secondary_param_name] = trace
                     if p.get("reject_artifacts", False) and "_ensemble_traces" not in p and isinstance(d, np.ndarray):
-                        ens_m = _channel_ensemble_for_len(len(d))
+                        w_off = 0
+                        if protocol is not None and hasattr(channel, "get_relative_time_vector"):
+                            ref_tv = channel.get_relative_time_vector(0 if trial_idx is None else int(trial_idx))
+                            if ref_tv is not None and t is not None and len(t) > 0 and len(t) < len(ref_tv):
+                                w_off = int(np.searchsorted(ref_tv, float(t[0])))
+                        ens_m = _channel_ensemble_for_len(len(d), w_off)
                         if ens_m is not None:
                             p["_ensemble_traces"] = ens_m
 
@@ -3021,8 +3426,9 @@ class BatchAnalysisEngine:
                         results.append(res)
                     else:
                         # Iterate 'all_trials' or 'selected_trials'
-                        # For 'selected_trials', extract the specific indices used
-                        if scope == "selected_trials":
+                        if selected_trial_indices is not None:
+                            indices_list = list(selected_trial_indices)
+                        elif scope == "selected_trials":
                             trial_indices_str = task.get("params", {}).get("trial_indices", "")
                             if trial_indices_str:
                                 from synaptipy.shared.utils import parse_trial_selection_string
@@ -3049,6 +3455,15 @@ class BatchAnalysisEngine:
                         else:
                             indices_list = list(range(total_trials))
 
+                        if isinstance(channel, Channel) and len(data) == len(indices_list):
+                            filt_d, filt_t, filt_idx = [], [], []
+                            for d_sw, t_sw, r_idx in zip(data, time, indices_list):
+                                if assess_trial_eligibility(d_sw, t_sw, r_idx).included:
+                                    filt_d.append(d_sw)
+                                    filt_t.append(t_sw)
+                                    filt_idx.append(r_idx)
+                            data, time, indices_list = filt_d, filt_t, filt_idx
+
                         par_rows = self._try_execute_trials_sweep_parallel(
                             data=data,
                             time=time,
@@ -3064,6 +3479,7 @@ class BatchAnalysisEngine:
                             ensemble_fn=_channel_ensemble_for_len,
                             protocols_fn=protocols_for_trial,
                             recording=recording,
+                            channel=channel,
                             context=context,
                             export_ctx={
                                 "file_name": file_path.name,
@@ -3097,12 +3513,95 @@ class BatchAnalysisEngine:
                 elif scope == "first_trial":
                     results.extend(run_segmented(data, time, 0))
                 else:
-                    # Single trace (average, first_trial)
+                    # Single summary row ("average" or "selected_trials_average")
                     protocol = None
                     if protocol_enabled:
                         contexts = protocols_for_trial(0, time)
                         protocol = contexts[0] if len(contexts) == 1 else None
-                    results.append(run_single(data, time, protocol=protocol))
+                    cand_avg_idxs = (
+                        list(selected_trial_indices)
+                        if selected_trial_indices is not None
+                        else list(range(total_trials))
+                    )
+                    policy = get_aggregation_policy(analysis_name, meta)
+                    force_wf = bool(params.get("force_waveform_average", False)) or scope == "waveform_average"
+                    if (
+                        isinstance(channel, Channel)
+                        and policy == PER_TRIAL_FEATURES
+                        and not force_wf
+                        and len(cand_avg_idxs) > 1
+                    ):
+                        row = self._execute_batch_pooled_average_row(
+                            recording=recording,
+                            channel=channel,
+                            channel_name=channel_name,
+                            channel_units=channel_units,
+                            analysis_name=analysis_name,
+                            analysis_func=analysis_func,
+                            meta=meta,
+                            scope=scope,
+                            sampling_rate=sampling_rate,
+                            params=params,
+                            cand_indices=cand_avg_idxs,
+                            selected_trial_indices=selected_trial_indices,
+                            secondary_channel=secondary_channel,
+                            secondary_param_name=secondary_param_name,
+                            ensemble_fn=_channel_ensemble_for_len,
+                            protocol=protocol,
+                            context=context,
+                            file_path=file_path,
+                            file_idx=file_idx,
+                            total_trials=total_trials,
+                        )
+                        results.append(row)
+                    else:
+                        elig_avg_idxs = [
+                            i_c
+                            for i_c in cand_avg_idxs
+                            if not isinstance(channel, Channel)
+                            or assess_trial_eligibility(
+                                channel.get_data(i_c), channel.get_relative_time_vector(i_c), i_c
+                            ).included
+                        ]
+                        if isinstance(channel, Channel):
+                            enforce_uniform_command_for_waveform_average(
+                                channel, elig_avg_idxs, recording=recording, analysis_name=analysis_name
+                            )
+                        seg_d, seg_t = (
+                            slice_segment(data, time, protocol)
+                            if (protocol is not None and isinstance(data, np.ndarray) and isinstance(time, np.ndarray))
+                            else (data, time)
+                        )
+                        row = run_single(seg_d, seg_t, protocol=protocol)
+                        if policy == PER_TRIAL_FEATURES and force_wf and isinstance(row, dict):
+                            wf_msg = (
+                                f"Waveform averaging applied to '{analysis_name}' (force_waveform_average=True); "
+                                "non-phase-locked spikes or events may be attenuated."
+                            )
+                            existing_w = str(row.get("warnings") or "").strip()
+                            row["warnings"] = f"{existing_w}; {wf_msg}" if existing_w else wf_msg
+                        if (
+                            isinstance(channel, Channel)
+                            and analysis_name in ("rmp_analysis", "paired_pulse_ratio")
+                            and len(elig_avg_idxs) >= 2
+                        ):
+                            self._attach_batch_waveform_average_ensemble(
+                                row=row,
+                                recording=recording,
+                                channel=channel,
+                                analysis_name=analysis_name,
+                                analysis_func=analysis_func,
+                                channel_units=channel_units,
+                                sampling_rate=sampling_rate,
+                                params=params,
+                                eligible_indices=elig_avg_idxs,
+                                secondary_channel=secondary_channel,
+                                secondary_param_name=secondary_param_name,
+                                ensemble_fn=_channel_ensemble_for_len,
+                                protocol=protocol,
+                                context=context,
+                            )
+                        results.append(row)
 
                 return results, None  # No context update
 
@@ -3120,6 +3619,214 @@ class BatchAnalysisEngine:
                         "debug_trace": traceback.format_exc(),
                     }
                 ], None
+
+    def _resolve_sweep_from_context_or_channel(
+        self,
+        channel: Channel,
+        trial_idx: int,
+        context: Optional[Dict[str, Any]],
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], bool]:
+        """Fetch sweep *trial_idx* from preprocessed batch *context* when available, else from *channel*."""
+        has_ctx = (
+            isinstance(context, dict)
+            and isinstance(context.get("data"), list)
+            and isinstance(context.get("time"), list)
+        )
+        if has_ctx and context is not None:
+            ctx_sel = context.get("selected_trial_indices")
+            if isinstance(ctx_sel, list) and trial_idx in ctx_sel:
+                pos = ctx_sel.index(trial_idx)
+                return context["data"][pos], context["time"][pos], False
+            if ctx_sel is None and 0 <= trial_idx < len(context["data"]):
+                return context["data"][trial_idx], context["time"][trial_idx], False
+        is_lazy = getattr(channel, "loader", None) is not None
+        unloaded_slot = trial_idx >= len(channel.data_trials) or channel.data_trials[trial_idx] is None
+        was_unloaded = bool(is_lazy and unloaded_slot)
+        d_raw = channel.get_data(trial_idx)
+        t_raw = channel.get_relative_time_vector(trial_idx)
+        if was_unloaded and d_raw is not None and t_raw is not None:
+            return np.array(d_raw, dtype=float, copy=True), np.array(t_raw, dtype=float, copy=True), True
+        return d_raw, t_raw, was_unloaded
+
+    @staticmethod
+    def _prepare_batch_sweep_for_trial(
+        d_raw: np.ndarray,
+        t_raw: np.ndarray,
+        idx_i: int,
+        secondary_channel: Any,
+        secondary_param_name: str,
+        ensemble_fn: Optional[Callable[..., Optional[np.ndarray]]],
+        protocol: Optional[ResolvedProtocol],
+        p_sw: Dict[str, Any],
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """Slice primary and secondary sweeps for *protocol* and inject ``_ensemble_traces`` onto *p_sw*."""
+        d_sw = np.asarray(d_raw, dtype=float)
+        t_sw = np.asarray(t_raw, dtype=float)
+        w_off = 0
+        if protocol is not None:
+            seg_d, seg_t = slice_segment(d_sw, t_sw, protocol)
+            if len(seg_d) == 0:
+                return None
+            w_off = int(np.searchsorted(t_sw, float(seg_t[0]))) if len(seg_t) < len(t_sw) else 0
+            d_sw, t_sw = seg_d, seg_t
+        if secondary_channel is not None:
+            sec_d = secondary_channel.get_data(idx_i)
+            if sec_d is None:
+                raise ValueError(f"Secondary channel missing trial {idx_i}.")
+            sec_t = (
+                secondary_channel.get_relative_time_vector(idx_i)
+                if hasattr(secondary_channel, "get_relative_time_vector")
+                else None
+            )
+            if protocol is not None and sec_t is not None and len(sec_d) == len(sec_t):
+                sec_d, _ = slice_segment(sec_d, sec_t, protocol)
+            p_sw[secondary_param_name] = sec_d
+        if ensemble_fn is not None and p_sw.get("reject_artifacts", False) and "_ensemble_traces" not in p_sw:
+            ens_m = ensemble_fn(len(d_sw), w_off)
+            if ens_m is not None:
+                p_sw["_ensemble_traces"] = ens_m
+        return d_sw, t_sw
+
+    def _execute_batch_pooled_average_row(
+        self,
+        *,
+        recording: Any,
+        channel: Channel,
+        channel_name: str,
+        channel_units: str,
+        analysis_name: str,
+        analysis_func: Callable,
+        meta: Dict[str, Any],
+        scope: str,
+        sampling_rate: float,
+        params: Dict[str, Any],
+        cand_indices: List[int],
+        selected_trial_indices: Optional[List[int]],
+        secondary_channel: Any,
+        secondary_param_name: str,
+        ensemble_fn: Callable[..., Optional[np.ndarray]],
+        protocol: Optional[ResolvedProtocol],
+        context: Optional[Dict[str, Any]],
+        file_path: Path,
+        file_idx: int,
+        total_trials: int,
+    ) -> Dict[str, Any]:
+        """Run per-trial feature extraction for ``scope='average'`` and emit one pooled summary row."""
+        decisions = []
+        per_trial_entries: List[Tuple[int, Dict[str, Any], float]] = []
+        for idx_i in cand_indices:
+            d_raw, t_raw, was_unloaded = self._resolve_sweep_from_context_or_channel(channel, idx_i, context)
+            try:
+                dec = assess_trial_eligibility(d_raw, t_raw, idx_i)
+                decisions.append(dec)
+                if not dec.included or d_raw is None or t_raw is None:
+                    continue
+                _seed_trial_rng(self.random_seed, file_idx, int(idx_i))
+                p_sw = params.copy()
+                p_sw.pop("trial_index", None)
+                p_sw.pop("trial_indices", None)
+                _inject_channel_units_param(analysis_func, analysis_name, p_sw, channel_units)
+                _inject_batch_overlay_skip(analysis_func, p_sw)
+                _inject_single_trial_context_params(
+                    analysis_func,
+                    p_sw,
+                    recording,
+                    channel,
+                    idx_i,
+                    "specific_trial",
+                    [idx_i],
+                    protocol=protocol,
+                    context=context,
+                )
+                prep_pair = self._prepare_batch_sweep_for_trial(
+                    d_raw, t_raw, idx_i, secondary_channel, secondary_param_name, ensemble_fn, protocol, p_sw
+                )
+                if prep_pair is None:
+                    continue
+                d_sw, t_sw = prep_pair
+                res_i = AnalysisRegistry.execute(analysis_name, d_sw, t_sw, sampling_rate, **p_sw)
+                dur_i = float(t_sw[-1] - t_sw[0]) if len(t_sw) > 1 else 0.0
+                per_trial_entries.append((int(idx_i), dict(res_i.metrics), dur_i))
+            finally:
+                if was_unloaded and hasattr(channel, "evict_loaded_trial"):
+                    channel.evict_loaded_trial(idx_i)
+
+        pooled_m = aggregate_per_trial_results(analysis_name, per_trial_entries, sampling_rate=sampling_rate)
+        pooled_res = AnalysisResult(analysis_name=analysis_name, metrics=pooled_m)
+        qc_meta = summarise_trial_qc(decisions)
+        qc_meta["average_alignment_method"] = "pooled_per_trial_features"
+        sec_lbl = (
+            (getattr(secondary_channel, "name", None) or secondary_param_name)
+            if secondary_channel is not None
+            else None
+        )
+        tr_cnt = (
+            len(selected_trial_indices)
+            if scope == "selected_trials_average" and selected_trial_indices is not None
+            else total_trials
+        )
+        export_ctx = {
+            "file_name": file_path.name,
+            "file_path": str(file_path),
+            "channel_name": channel_name,
+            "analysis_name": analysis_name,
+            "scope": scope,
+            "sampling_rate": sampling_rate,
+            "trial_count_for_row": tr_cnt,
+            "selected_trial_indices": selected_trial_indices,
+            "average_qc_metadata": qc_meta,
+            "secondary_label": sec_lbl,
+        }
+        proto_meta = protocol.as_result_metadata() if protocol is not None else None
+        return _format_sweep_export_row(pooled_res, export_ctx, None, proto_meta)
+
+    def _attach_batch_waveform_average_ensemble(
+        self,
+        *,
+        row: Dict[str, Any],
+        recording: Any,
+        channel: Channel,
+        analysis_name: str,
+        analysis_func: Callable,
+        channel_units: str,
+        sampling_rate: float,
+        params: Dict[str, Any],
+        eligible_indices: List[int],
+        secondary_channel: Any,
+        secondary_param_name: str,
+        ensemble_fn: Optional[Callable[..., Optional[np.ndarray]]] = None,
+        protocol: Optional[ResolvedProtocol],
+        context: Optional[Dict[str, Any]],
+    ) -> None:
+        """Populate cross-sweep RMP drift/SD or Kim & Alger (2001) ensemble PPR on batch waveform averages."""
+        per_tr: List[Tuple[int, Dict[str, Any], float]] = []
+        for idx_i in eligible_indices:
+            d_raw, t_raw, was_unloaded = self._resolve_sweep_from_context_or_channel(channel, idx_i, context)
+            try:
+                if d_raw is None or t_raw is None:
+                    continue
+                p_i = params.copy()
+                p_i.pop("trial_index", None)
+                p_i.pop("trial_indices", None)
+                _inject_channel_units_param(analysis_func, analysis_name, p_i, channel_units)
+                _inject_batch_overlay_skip(analysis_func, p_i)
+                prep_pair = self._prepare_batch_sweep_for_trial(
+                    d_raw, t_raw, idx_i, secondary_channel, secondary_param_name, ensemble_fn, protocol, p_i
+                )
+                if prep_pair is None:
+                    continue
+                d_sw, t_sw = prep_pair
+                res_i = AnalysisRegistry.execute(analysis_name, d_sw, t_sw, sampling_rate, **p_i)
+                dur_i = float(t_sw[-1] - t_sw[0]) if len(t_sw) > 1 else 0.0
+                per_tr.append((int(idx_i), dict(res_i.metrics), dur_i))
+            except Exception:
+                continue
+            finally:
+                if was_unloaded and hasattr(channel, "evict_loaded_trial"):
+                    channel.evict_loaded_trial(idx_i)
+        if len(per_tr) >= 2:
+            attach_cross_trial_ensemble_metrics(analysis_name, row, per_tr)
+            self._sanitise_result_for_export(row)
 
     def _try_execute_trials_sweep_parallel(
         self,
@@ -3140,6 +3847,7 @@ class BatchAnalysisEngine:
         export_ctx: Dict[str, Any],
         file_idx: int,
         recording: Optional[Any] = None,
+        channel: Any = None,
         context: Optional[Dict[str, Any]] = None,
     ) -> Optional[List[Dict[str, Any]]]:
         """Distribute per-sweep segments across :attr:`_sweep_executor` when enabled and RAM-safe."""
@@ -3151,8 +3859,13 @@ class BatchAnalysisEngine:
         base_params.pop("trial_indices", None)
         _inject_channel_units_param(analysis_func, analysis_name, base_params, channel_units)
         _inject_batch_overlay_skip(analysis_func, base_params)
-        if _recording_has_ljp_applied(recording, context) and _func_accepts_var_kw(analysis_func):
-            base_params.setdefault("_ljp_already_applied", True)
+        accepts_kw = _func_accepts_var_kw(analysis_func)
+        if accepts_kw:
+            if _recording_has_ljp_applied(recording, context):
+                base_params.setdefault("_ljp_already_applied", True)
+            _forward_recording_epoch_metadata(recording, base_params)
+            if channel is not None and getattr(channel, "current_units", None) and "_command_units" not in base_params:
+                base_params["_command_units"] = getattr(channel, "current_units", None)
 
         work_items, prebuilt_rows, max_item_bytes, ens_by_len = _build_sweep_work_items(
             data=data,
@@ -3164,6 +3877,7 @@ class BatchAnalysisEngine:
             ensemble_fn=ensemble_fn,
             protocols_fn=protocols_fn,
             export_ctx=export_ctx,
+            channel=channel if accepts_kw else None,
         )
 
         workers, chunk_size = _compute_sweep_parallel_plan(
@@ -3321,15 +4035,17 @@ def _build_sweep_work_items(  # noqa: C901
     ensemble_fn: Callable[[int], Optional[np.ndarray]],
     protocols_fn: Callable[[int, Any], List[ResolvedProtocol]],
     export_ctx: Dict[str, Any],
+    channel: Any = None,
 ) -> Tuple[
-    List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]]]],
+    List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]], Any]],
     List[Tuple[int, Dict[str, Any]]],
     int,
     Dict[int, np.ndarray],
 ]:
     """Package per-trial slices into pickle-safe worker tuples with deterministic row order IDs."""
     need_ens = bool(base_params.get("reject_artifacts", False) and "_ensemble_traces" not in base_params)
-    work_items: List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]]]] = []
+    raw_cmd = (getattr(channel, "current_data_trials", None) or []) if channel is not None else []
+    work_items: List[Tuple[int, int, Any, Any, Any, Optional[Dict[str, Any]], Any]] = []
     prebuilt_rows: List[Tuple[int, Dict[str, Any]]] = []
     ens_by_len: Dict[int, np.ndarray] = {}
     packed_t_by_id: Dict[int, Any] = {}
@@ -3346,6 +4062,16 @@ def _build_sweep_work_items(  # noqa: C901
                 raise ValueError("The selected secondary channel has no matching trial.")
             if hasattr(secondary_channel, "get_relative_time_vector"):
                 sec_t_full = secondary_channel.get_relative_time_vector(real_idx)
+        cmd_full = (
+            np.asarray(raw_cmd[real_idx], dtype=np.float64)
+            if (0 <= real_idx < len(raw_cmd) and raw_cmd[real_idx] is not None)
+            else None
+        )
+        cmd_t_full = (
+            channel.get_relative_time_vector(real_idx)
+            if (cmd_full is not None and hasattr(channel, "get_relative_time_vector"))
+            else None
+        )
 
         valid_slices, err_rows = _slice_trial_segments_for_sweep_pool(d, t, real_idx, protocols_fn, export_ctx)
         for err_row in err_rows:
@@ -3365,6 +4091,18 @@ def _build_sweep_work_items(  # noqa: C901
             ):
                 sec_mask = (sec_t_full >= float(seg_t[0])) & (sec_t_full <= float(seg_t[-1]))
                 sec_tr = sec_tr_full[sec_mask]
+            cmd_tr = cmd_full
+            if (
+                cmd_full is not None
+                and proto_meta is not None
+                and isinstance(seg_t, np.ndarray)
+                and seg_t.size > 0
+                and cmd_t_full is not None
+                and len(cmd_full) == len(cmd_t_full)
+                and len(seg_d) != len(d)
+            ):
+                cmd_mask = (cmd_t_full >= float(seg_t[0])) & (cmd_t_full <= float(seg_t[-1]))
+                cmd_tr = cmd_full[cmd_mask]
             ens_mat = None
             if need_ens and isinstance(seg_d, np.ndarray):
                 ens_mat = ensemble_fn(len(seg_d))
@@ -3374,7 +4112,7 @@ def _build_sweep_work_items(  # noqa: C901
             t_id = id(seg_t)
             if t_id not in packed_t_by_id:
                 packed_t_by_id[t_id] = _pack_ipc_time_vector(seg_t)
-            work_items.append((order_idx, real_idx, seg_d, packed_t_by_id[t_id], sec_tr, proto_meta))
+            work_items.append((order_idx, real_idx, seg_d, packed_t_by_id[t_id], sec_tr, proto_meta, cmd_tr))
             order_idx += 1
 
     return work_items, prebuilt_rows, max_item_bytes, ens_by_len
@@ -3406,12 +4144,16 @@ def _worker_process_sweep_chunk(
 
     out: List[Tuple[int, Dict[str, Any]]] = []
     try:
-        for order_idx, trial_idx, seg_d, raw_seg_t, sec_tr, proto_meta in chunk_payload["items"]:
+        for item in chunk_payload["items"]:
+            order_idx, trial_idx, seg_d, raw_seg_t, sec_tr, proto_meta = item[:6]
+            cmd_tr = item[6] if len(item) > 6 else None
             seg_t = _unpack_ipc_time_vector(raw_seg_t, time_cache)
             _seed_trial_rng(base_seed, file_idx, int(trial_idx))
             p = dict(base_params)
             if sec_param_name and sec_tr is not None:
                 p[sec_param_name] = sec_tr
+            if cmd_tr is not None and "_command_trials" not in p:
+                p["_command_trials"] = [cmd_tr]
             if isinstance(seg_d, np.ndarray) and len(seg_d) in ens_by_len and "_ensemble_traces" not in p:
                 p["_ensemble_traces"] = ens_by_len[len(seg_d)]
             analysis_result = AnalysisRegistry.execute(analysis_name, seg_d, seg_t, sampling_rate, **p)
@@ -3430,6 +4172,7 @@ def _worker_process_file(
     random_seed: Optional[int] = None,
     file_idx: int = 0,
     require_explicit_plugin_trust: bool = True,
+    session_ljp_mv: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Process a single file in an isolated worker process.
 
@@ -3467,6 +4210,8 @@ def _worker_process_file(
         engine_kwargs["random_seed"] = random_seed
     if not require_explicit_plugin_trust:
         engine_kwargs["require_explicit_plugin_trust"] = False
+    if session_ljp_mv is not None:
+        engine_kwargs["session_ljp_mv"] = session_ljp_mv
     engine = BatchAnalysisEngine(**engine_kwargs)
     try:
         df = engine._run_batch_sequential(

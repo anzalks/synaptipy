@@ -978,6 +978,9 @@ class AnalyserTab(QtWidgets.QWidget):
                             ds_val = current_tab.data_source_combobox.currentData()
                             if ds_val == "average":
                                 scope = "average"
+                            elif ds_val == "waveform_average":
+                                scope = "waveform_average"
+                                params["force_waveform_average"] = True
 
                         task_entry: Dict[str, Any] = {
                             "analysis": registry_name,

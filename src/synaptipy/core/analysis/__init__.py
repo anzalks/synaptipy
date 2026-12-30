@@ -32,6 +32,7 @@ from . import single_spike  # noqa: F401 - registers: spike_detection, phase_pla
 from . import synaptic_events  # noqa: F401 - registers event-detection analyses
 from .contracts import ANALYSIS_RESULT_SCHEMA_VERSION, AnalysisResult  # noqa: F401
 from .epoch_manager import Epoch, EpochManager  # noqa: F401
+from .execution_kernel import BUILTIN_AGGREGATION_POLICIES, apply_builtin_aggregation_policies  # noqa: F401
 
 # Expose stable direct-analysis helpers.
 from .passive_properties import calculate_rin, calculate_rmp, calculate_sag_ratio, calculate_tau
@@ -40,10 +41,9 @@ from .passive_properties import calculate_rin, calculate_rmp, calculate_sag_rati
 from .registry import AnalysisRegistry  # noqa: F401
 from .single_spike import detect_spikes_threshold
 
-# Attach a common, inspectable protocol contract to every supplied analysis.
-# External plugins are deliberately not modified; they can opt in by declaring
-# ``protocol_requirements`` in their own registry metadata.
+# Attach common protocol and biophysical aggregation contracts to supplied analyses.
 apply_builtin_protocol_requirements(AnalysisRegistry)
+apply_builtin_aggregation_policies(AnalysisRegistry)
 
 # Define what `from synaptipy.core.analysis import *` imports
 __all__ = [

@@ -29,6 +29,7 @@ from synaptipy.application.gui.analysis_tabs.base import AnalysisNotConfigured, 
 from synaptipy.application.headless.execution import remap_window_sliced_metrics
 from synaptipy.core.analysis.contracts import PER_EVENT_COLUMN_SPECS
 from synaptipy.core.analysis.registry import AnalysisRegistry
+from synaptipy.core.data_model import Channel
 from synaptipy.shared.plot_customization import get_hv_line_pen, get_scatter_pen_and_brush
 from synaptipy.shared.styling import style_button
 
@@ -456,6 +457,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             ("test_start_s", "test_end_s"),
             ("tail_start_s", "tail_end_s"),
             ("ramp_start_s", "ramp_end_s"),
+            ("stim_start_time", "fit_duration"),
         ]
         ui_param_names = {p.get("name") for p in self.metadata.get("ui_params", [])}
         has_regions = any(s in ui_param_names and e in ui_param_names for s, e in region_param_names)
@@ -563,6 +565,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         # Apply channel-aware defaults for the newly generated widgets, then
         # re-run so the tab shows results for the method that is now selected.
+        self._sync_waveform_average_source_option()
         supported_units = tuple(self.metadata.get("supported_channel_units", ()))
         if supported_units and self._selected_item_recording and self.signal_channel_combobox:
             cur_ch = self._selected_item_recording.channels.get(self.signal_channel_combobox.currentData())
@@ -786,6 +789,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         bind_region_tracked("test_start_s", "test_end_s", (255, 0, 0))
         bind_region_tracked("tail_start_s", "tail_end_s", (255, 140, 0))
         bind_region_tracked("ramp_start_s", "ramp_end_s", (220, 40, 40))
+        self._bind_duration_interactive_region("stim_start_time", "fit_duration", (255, 140, 0))
 
         if self._region_mode_combo is not None and hasattr(self, "permanent_params_layout"):
             try:
@@ -795,6 +799,58 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         # Apply region mode visibility
         self._apply_region_mode()
+
+    def _bind_duration_interactive_region(
+        self, start_key: str, dur_key: str, color_tuple: Tuple[int, int, int]
+    ) -> None:
+        """Bind a ``(start, duration)`` spinbox pair (e.g. Tau fit window) to a draggable LinearRegionItem."""
+        if not self.plot_widget or not hasattr(self, "param_generator"):
+            return
+        widgets = self.param_generator.widgets
+        if start_key not in widgets or dur_key not in widgets:
+            return
+        start_w = widgets[start_key]
+        dur_w = widgets[dur_key]
+        s_val = float(start_w.value())
+        region = pg.LinearRegionItem(
+            values=[s_val, s_val + max(1e-4, float(dur_w.value()))],
+            brush=pg.mkBrush(*color_tuple, 50),
+            pen=pg.mkPen(*color_tuple, 200),
+        )
+        self.plot_widget.addItem(region)
+        self._interactive_regions[start_key] = region
+        self._region_spinbox_keys[start_key] = dur_key
+
+        def _update_spinboxes():
+            if self._syncing_regions:
+                return
+            self._syncing_regions = True
+            try:
+                auto_w = widgets.get("auto_detect_pulse")
+                if isinstance(auto_w, QtWidgets.QCheckBox) and auto_w.isChecked():
+                    b_auto = auto_w.blockSignals(True)
+                    auto_w.setChecked(False)
+                    auto_w.blockSignals(b_auto)
+                min_x, max_x = region.getRegion()
+                start_w.setValue(min_x)
+                dur_w.setValue(max(1e-4, max_x - min_x))
+            finally:
+                self._syncing_regions = False
+            self._on_param_changed()
+
+        def _update_region():
+            if self._syncing_regions:
+                return
+            self._syncing_regions = True
+            try:
+                sv = float(start_w.value())
+                region.setRegion([sv, sv + max(1e-4, float(dur_w.value()))])
+            finally:
+                self._syncing_regions = False
+
+        region.sigRegionChangeFinished.connect(_update_spinboxes)
+        start_w.valueChanged.connect(_update_region)
+        dur_w.valueChanged.connect(_update_region)
 
     def _on_region_mode_changed(self, _index=None):
         """Toggle interactive region items visible/hidden."""
@@ -863,11 +919,66 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         # Re-apply region mode visibility
         self._apply_region_mode()
 
+    def _sync_waveform_average_source_option(self) -> None:
+        """Show or hide 'Waveform Average (Phase-Locked Only)' when switching sub-analyses."""
+        combo = self.data_source_combobox
+        if combo is None or not self._selected_item_recording or not self.signal_channel_combobox:
+            return
+        from synaptipy.core.analysis.execution_kernel import PER_TRIAL_FEATURES, get_aggregation_policy
+
+        chan_id = self.signal_channel_combobox.currentData()
+        ch = self._selected_item_recording.channels.get(chan_id) if chan_id is not None else None
+        n_tr = int(getattr(ch, "num_trials", 0) or len(getattr(ch, "data_trials", []) or [])) if ch else 0
+        want_wf = n_tr > 1 and get_aggregation_policy(self.analysis_name, self.metadata) == PER_TRIAL_FEATURES
+        wf_idx = combo.findData("waveform_average")
+        if want_wf and wf_idx < 0:
+            avg_idx = combo.findData("average")
+            blk = combo.blockSignals(True)
+            combo.insertItem(
+                avg_idx + 1 if avg_idx >= 0 else 1,
+                "Waveform Average (Phase-Locked Only)",
+                userData="waveform_average",
+            )
+            combo.blockSignals(blk)
+        elif not want_wf and wf_idx >= 0:
+            was_wf = combo.currentIndex() == wf_idx
+            blk = combo.blockSignals(True)
+            combo.removeItem(wf_idx)
+            if was_wf:
+                avg_idx = combo.findData("average")
+                if avg_idx >= 0:
+                    combo.setCurrentIndex(avg_idx)
+            combo.blockSignals(blk)
+            if was_wf:
+                self._plot_selected_data()
+
+    def _is_pooled_multi_trial_curation_blocked(self) -> bool:
+        """Block click-to-curate on pooled multi-trial displays and prompt switching to a single trial."""
+        if not self.data_source_combobox or self.data_source_combobox.currentData() != "average":
+            return False
+        from synaptipy.core.analysis.execution_kernel import PER_TRIAL_FEATURES, get_aggregation_policy
+
+        if get_aggregation_policy(self.analysis_name, self.metadata) != PER_TRIAL_FEATURES:
+            return False
+        if not self._selected_item_recording or not self.signal_channel_combobox:
+            return False
+        ch = self._selected_item_recording.channels.get(self.signal_channel_combobox.currentData())
+        n_tr = int(getattr(ch, "num_trials", 0) or len(getattr(ch, "data_trials", []) or [])) if ch else 0
+        if n_tr <= 1:
+            return False
+        msg = "Select an individual Trial in Data Source to manually add or remove single-sweep events."
+        self._render_message_banner([], [msg])
+        if hasattr(self, "status_label") and self.status_label:
+            self.status_label.setText(f"Status: {msg}")
+        return True
+
     def _on_event_marker_clicked(self, scatter, points, ev):
         """Remove event marker on click (curation)."""
         if len(points) == 0:
             return
         ev.accept()
+        if self._is_pooled_multi_trial_curation_blocked():
+            return
 
         pos = points[0].pos()
         clicked_time = pos.x()
@@ -889,6 +1000,8 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if not ev.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier:
             return
         if not self._current_plot_data or self._event_markers_item is None or not self.plot_widget:
+            return
+        if self._is_pooled_multi_trial_curation_blocked():
             return
 
         vb = (
@@ -1084,15 +1197,51 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             combo.setCurrentIndex(matches[0])
             log.debug("Preselected stimulus channel %r from its name.", combo.currentData())
 
-    def _inject_secondary_channel_data(self, params: Dict[str, Any], data: Dict[str, Any]):
-        """Load data from the secondary channel and inject it into params.
+    def _resolve_cross_file_secondary_trace(
+        self,
+        sec_chan_id: Any,
+        sec_channel: Any,
+        data: Dict[str, Any],
+        params: Dict[str, Any],
+    ) -> Optional[np.ndarray]:
+        """Aggregate a secondary channel across ``_analysis_items`` for Cross-File Average mode."""
+        from synaptipy.core.analysis.cross_file_utils import (
+            _aggregate_cross_file_ttl_channel,
+            compute_cross_file_average,
+        )
+        from synaptipy.core.analysis.protocol_averaging import is_likely_digital_ttl_channel
 
-        When *requires_secondary_channel* metadata is configured and the
-        user has selected a valid secondary channel, this method reads the
-        raw data from that channel (same data-source / trial as the primary)
-        and stores it in ``params[param_name]`` so the analysis wrapper
-        receives it via **kwargs.
-        """
+        rec_items = [
+            it for it in self._analysis_items if it.get("target_type") in ("Recording", "Current Trial")
+        ] or list(self._analysis_items)
+        parsed_trials = self._determine_cross_file_trials()
+        sec_idx = 0
+        if self._selected_item_recording and sec_chan_id in self._selected_item_recording.channels:
+            sorted_ids = sorted(self._selected_item_recording.channels.keys())
+            sec_idx = sorted_ids.index(sec_chan_id)
+        target_t = data.get("raw_time") if isinstance(data, dict) and data.get("raw_time") is not None else None
+        if target_t is None and isinstance(data, dict):
+            target_t = data.get("time")
+
+        sample_d = sec_channel.get_data(0) if hasattr(sec_channel, "get_data") else None
+        sec_name = getattr(sec_channel, "name", None)
+        if is_likely_digital_ttl_channel(sec_name, self._secondary_channel_param_name, sample_d):
+            ttl_res = _aggregate_cross_file_ttl_channel(
+                rec_items, parsed_trials, sec_idx, str(sec_chan_id), self.neo_adapter, target_t
+            )
+            if ttl_res is not None:
+                return ttl_res[1]
+        cf_sec = compute_cross_file_average(
+            rec_items, parsed_trials, sec_idx, self.neo_adapter, channel_id=str(sec_chan_id)
+        )
+        if cf_sec.data is not None and cf_sec.time is not None:
+            if target_t is not None and cf_sec.data.shape != target_t.shape and cf_sec.time.size >= 2:
+                return np.interp(target_t, cf_sec.time, cf_sec.data)
+            return cf_sec.data
+        return None
+
+    def _inject_secondary_channel_data(self, params: Dict[str, Any], data: Dict[str, Any]):
+        """Load data from the secondary channel and inject it into params."""
         if (
             not self._secondary_channel_combobox
             or not self._secondary_channel_param_name
@@ -1109,21 +1258,51 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             log.warning("Secondary channel '%s' not found in recording.", sec_chan_id)
             return
 
-        # Determine which trial / data-source the primary channel is using
-        trial_index = 0
-        if self.data_source_combobox:
+        ds = data.get("data_source") if isinstance(data, dict) else None
+        if ds is None and self.data_source_combobox:
             ds = self.data_source_combobox.currentData()
-            if isinstance(ds, int):
-                trial_index = ds
-            elif ds == "average":
-                # Use average of the secondary channel (respecting filtered trial selection)
-                sel_trials = sorted(self._filtered_indices) if getattr(self, "_filtered_indices", None) else None
-                avg = channel.get_averaged_data(trial_indices=sel_trials)
-                if avg is not None:
-                    params[self._secondary_channel_param_name] = avg
+
+        if ds == "cross_file_average":
+            cf_sec_d = self._resolve_cross_file_secondary_trace(sec_chan_id, channel, data, params)
+            if cf_sec_d is not None:
+                params[self._secondary_channel_param_name] = cf_sec_d
+                return
+
+        trial_index = 0
+        if isinstance(ds, int):
+            trial_index = ds
+        elif ds in ("average", "waveform_average"):
+            from synaptipy.core.analysis.execution_kernel import build_secondary_average_or_ttl
+
+            n_tr = getattr(channel, "num_trials", 0) or len(getattr(channel, "data_trials", []) or [])
+            sel_trials = (
+                sorted(i for i in self._filtered_indices if 0 <= i < n_tr)
+                if getattr(self, "_filtered_indices", None)
+                else list(range(n_tr))
+            )
+            full_t = (
+                self._current_plot_data.get("time")
+                if self._current_plot_data and self._current_plot_data.get("time") is not None
+                else (data.get("time") if isinstance(data, dict) else None)
+            )
+            if isinstance(channel, Channel) and full_t is not None and sel_trials:
+                ttl_th = float(params.get("ttl_threshold", 2.5) or 2.5)
+                sec_avg, ttl_warns = build_secondary_average_or_ttl(
+                    channel,
+                    sel_trials,
+                    np.asarray(full_t, dtype=float),
+                    param_name=self._secondary_channel_param_name,
+                    ttl_threshold=ttl_th,
+                )
+                if ttl_warns:
+                    params["_secondary_ttl_warnings"] = ttl_warns
+                if sec_avg is not None:
+                    params[self._secondary_channel_param_name] = sec_avg
                     return
-                # Fall back to trial 0
-                trial_index = 0
+            avg = channel.get_averaged_data(trial_indices=sel_trials or None)
+            if avg is not None:
+                params[self._secondary_channel_param_name] = avg
+                return
 
         sec_data = channel.get_data(trial_index)
         if sec_data is not None:
@@ -1482,16 +1661,367 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self.results_table.setItem(row, 0, QtWidgets.QTableWidgetItem(k))
             self.results_table.setItem(row, 1, QtWidgets.QTableWidgetItem(v))
 
-    def _execute_core_analysis(self, params: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:  # noqa: C901
-        """Run the registered analysis function."""
-        func = AnalysisRegistry.get_function(self.analysis_name)
-        if not func:
-            # The analysis was unregistered (e.g. plugin hot-reload in progress).
-            # Return None so the caller exits quietly without showing an error popup.
-            log.debug(f"_execute_core_analysis: '{self.analysis_name}' not in registry — skipping silently.")
+    def _get_session_ljp_mv(self) -> Optional[float]:
+        """Read the active session LJP (mV) without raising when SessionManager is unavailable."""
+        try:
+            from synaptipy.application.session_manager import SessionManager
+
+            return float(SessionManager().liquid_junction_potential_mv)
+        except (ImportError, RuntimeError, ValueError, TypeError):
             return None
 
-        # Check if the analysis requires all trials (supports both requires_multi_trial and expects_list)
+    def _execute_gui_pooled_per_trial(
+        self,
+        func: Any,
+        base_params: Dict[str, Any],
+        channel: Any,
+        cand_indices: List[int],
+        data: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Execute a PER_TRIAL_FEATURES analysis across QC-passing trials and pool via execution_kernel."""
+        from synaptipy.core.analysis.execution_kernel import aggregate_per_trial_results
+        from synaptipy.core.trial_qc import assess_trial_eligibility
+        from synaptipy.shared.error_handling import AnalysisError
+
+        fs = float(data.get("sampling_rate", getattr(channel, "sampling_rate", 10000.0)) or 10000.0)
+        chan_id = self.signal_channel_combobox.currentData() if self.signal_channel_combobox else "0"
+        win_start = base_params.get("t_start")
+        win_end = base_params.get("t_end")
+        has_win = win_start is not None and win_end is not None and float(win_end) > float(win_start)
+        sec_channel = None
+        if self._secondary_channel_combobox and self._secondary_channel_param_name:
+            sec_id = self._secondary_channel_combobox.currentData()
+            if sec_id is not None and self._selected_item_recording:
+                sec_channel = self._selected_item_recording.channels.get(sec_id)
+
+        per_trial_entries: List[Tuple[int, Dict[str, Any], float]] = []
+        ap_traces: List[np.ndarray] = []
+        warnings_acc: List[str] = []
+
+        for idx in cand_indices:
+            raw_d = channel.get_data(idx)
+            raw_t = channel.get_relative_time_vector(idx)
+            if not assess_trial_eligibility(raw_d, raw_t, idx).included or raw_d is None or raw_t is None:
+                continue
+            full_d = self._process_trial_cached(chan_id, idx, np.asarray(raw_d, dtype=float), fs, raw_t)
+            full_t = np.asarray(raw_t, dtype=float)
+            exec_d, exec_t = full_d, full_t
+            win_off = 0
+            sliced = False
+            if has_win:
+                w_mask = (full_t >= float(win_start)) & (full_t <= float(win_end))
+                if int(np.count_nonzero(w_mask)) >= 2:
+                    win_off = int(np.flatnonzero(w_mask)[0])
+                    exec_d = full_d[w_mask]
+                    exec_t = full_t[w_mask]
+                    sliced = len(exec_d) < len(full_d)
+
+            p_sw = dict(base_params)
+            p_sw.pop("_secondary_ttl_warnings", None)
+            if sec_channel is not None and self._secondary_channel_param_name:
+                sec_tr = sec_channel.get_data(idx)
+                if sec_tr is not None:
+                    sec_arr = np.asarray(sec_tr, dtype=float)
+                    if sliced and (win_off + len(exec_t)) <= len(sec_arr):
+                        sec_arr = sec_arr[win_off : win_off + len(exec_t)]
+                    p_sw[self._secondary_channel_param_name] = sec_arr
+            if p_sw.get("reject_artifacts", False) and "_ensemble_traces" not in p_sw:
+                ens_m = self._collect_channel_ensemble_traces(len(exec_d), win_off, fs)
+                if ens_m is not None:
+                    p_sw["_ensemble_traces"] = ens_m
+            sw_data_ctx = {"data_source": idx, "sampling_rate": fs, "time": exec_t, "data": exec_d}
+            self._inject_single_trial_gui_context(
+                func, p_sw, channel, sw_data_ctx, win_off, len(exec_t), len(full_d), sliced
+            )
+            res_sw = AnalysisRegistry.execute(self.analysis_name, exec_d, exec_t, fs, **p_sw)
+            sw_dict = res_sw.as_dict()
+            sw_m = dict(sw_dict.get("metrics", {}))
+            if sliced:
+                sw_m = remap_window_sliced_metrics(sw_m, win_off, full_trace=full_d)
+            warnings_acc.extend(sw_dict.get("warnings") or [])
+            dur_s = float(exec_t[-1] - exec_t[0]) if len(exec_t) > 1 else 0.0
+            per_trial_entries.append((int(idx), sw_m, dur_s))
+            if self.analysis_name == "spike_detection":
+                ap_traces.append(full_d)
+
+        if not per_trial_entries:
+            raise AnalysisError("No eligible trials available after Trial QC.")
+        pooled_m = aggregate_per_trial_results(
+            self.analysis_name,
+            per_trial_entries,
+            traces_for_ap_ensemble=ap_traces if self.analysis_name == "spike_detection" else None,
+            sampling_rate=fs,
+        )
+        return {
+            "module_used": self.metadata.get("module", self.analysis_name),
+            "metrics": pooled_m,
+            "warnings": warnings_acc,
+        }
+
+    def _collect_cross_file_sweep_entries(
+        self,
+        params: Dict[str, Any],
+        fs_fallback: float,
+    ) -> List[Dict[str, Any]]:
+        """Load QC-passing, unit-scaled, per-sweep preprocessed sweep families across ``_analysis_items``."""
+        from synaptipy.core.analysis.cross_file_utils import (
+            _channel_for_item,
+            _resolve_effective_trials,
+            canonical_unit_and_scale,
+        )
+        from synaptipy.core.data_model import Recording as _RecCls
+        from synaptipy.core.trial_qc import assess_trial_eligibility
+
+        chan_idx = self.signal_channel_combobox.currentIndex() if self.signal_channel_combobox else 0
+        chan_id = self.signal_channel_combobox.currentData() if self.signal_channel_combobox else None
+        sec_id = self._secondary_channel_combobox.currentData() if self._secondary_channel_combobox else None
+        parsed_trials = self._determine_cross_file_trials()
+        has_pipe = bool(
+            (self._active_preprocessing_settings or (self.pipeline and self.pipeline.get_steps())) and self.pipeline
+        )
+        win_s, win_e = params.get("t_start"), params.get("t_end")
+        has_win = win_s is not None and win_e is not None and float(win_e) > float(win_s)
+
+        rec_items = [
+            it for it in self._analysis_items if it.get("target_type") in ("Recording", "Current Trial")
+        ] or list(self._analysis_items)
+        entries: List[Dict[str, Any]] = []
+        for item in rec_items:
+            ref_rec = item.get("recording_ref")
+            path = item.get("path")
+            try:
+                if isinstance(ref_rec, _RecCls):
+                    rec = ref_rec
+                else:
+                    rec = self.neo_adapter.read_recording(path) if path else None
+            except Exception:
+                continue
+            if rec is None:
+                continue
+            ch = _channel_for_item(rec, chan_idx, str(chan_id) if chan_id is not None else None)
+            if ch is None:
+                continue
+            c_unit, scale = canonical_unit_and_scale(getattr(ch, "units", ""))
+            if c_unit is None or scale is None:
+                continue
+            sec_ch = rec.channels.get(sec_id) if (sec_id is not None and hasattr(rec, "channels")) else None
+            n_tr = int(getattr(ch, "num_trials", 0) or len(getattr(ch, "data_trials", []) or []))
+            eff_trials = _resolve_effective_trials(item, parsed_trials, num_trials=n_tr)
+            fs_ch = float(getattr(ch, "sampling_rate", 0.0) or fs_fallback or 10000.0)
+            raw_cmd = getattr(ch, "current_data_trials", None) or []
+
+            trs, tms, cmds, secs, sec_tms = [], [], [], [], []
+            for tr_i in eff_trials:
+                if tr_i < 0 or tr_i >= n_tr:
+                    continue
+                d_raw = ch.get_data(tr_i)
+                t_raw = ch.get_relative_time_vector(tr_i)
+                if not assess_trial_eligibility(d_raw, t_raw, tr_i).included or d_raw is None or t_raw is None:
+                    continue
+                d_arr = np.asarray(d_raw, dtype=float) * float(scale)
+                t_arr = np.asarray(t_raw, dtype=float)
+                if has_pipe and self.pipeline is not None:
+                    proc = self.pipeline.process(d_arr, fs_ch, t_arr, trial_index=tr_i, units=c_unit)
+                    if proc is not None:
+                        d_arr = np.asarray(proc, dtype=float)
+                c_arr = (
+                    np.asarray(raw_cmd[tr_i], dtype=float)
+                    if (0 <= tr_i < len(raw_cmd) and raw_cmd[tr_i] is not None)
+                    else None
+                )
+                s_raw = sec_ch.get_data(tr_i) if sec_ch is not None else None
+                s_arr = np.asarray(s_raw, dtype=float) if s_raw is not None else None
+                if has_win:
+                    w_m = (t_arr >= float(win_s)) & (t_arr <= float(win_e))
+                    if int(np.count_nonzero(w_m)) < 2:
+                        continue
+                    if c_arr is not None and len(c_arr) == len(t_arr):
+                        c_arr = c_arr[w_m]
+                    if s_arr is not None and len(s_arr) == len(t_arr):
+                        s_arr = s_arr[w_m]
+                    d_arr, t_arr = d_arr[w_m], t_arr[w_m]
+                trs.append(d_arr)
+                tms.append(t_arr)
+                if c_arr is not None:
+                    cmds.append(c_arr)
+                if s_arr is not None:
+                    secs.append(s_arr)
+                    sec_tms.append(t_arr)
+            if trs:
+                entries.append(
+                    {
+                        "traces": trs,
+                        "times": tms,
+                        "fs": fs_ch,
+                        "units": c_unit,
+                        "command_trials": cmds if len(cmds) == len(trs) else None,
+                        "command_units": getattr(ch, "current_units", None),
+                        "sec_traces": secs if len(secs) == len(trs) else None,
+                        "sec_times": sec_tms if len(sec_tms) == len(trs) else None,
+                    }
+                )
+        return entries
+
+    def _execute_gui_cross_file_special(
+        self,
+        func: Any,
+        metadata: Dict[str, Any],
+        params: Dict[str, Any],
+        data: Dict[str, Any],
+        channel_units: str,
+        requires_multi_trial: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """Handle Cross-File Average for multi-sweep curves and pooled per-trial feature analyses."""
+        from synaptipy.core.analysis.execution_kernel import (
+            PER_TRIAL_FEATURES,
+            aggregate_per_trial_results,
+            average_cross_file_excitability_curves,
+            build_step_aligned_cross_file_family,
+            func_accepts_var_kwargs,
+            get_aggregation_policy,
+        )
+        from synaptipy.core.analysis.protocol_averaging import infer_clamp_mode_from_units
+
+        policy = get_aggregation_policy(self.analysis_name, metadata)
+        fs = float(data.get("sampling_rate", 10000.0) or 10000.0)
+        if not requires_multi_trial and (policy != PER_TRIAL_FEATURES or params.get("force_waveform_average", False)):
+            return None
+
+        file_entries = self._collect_cross_file_sweep_entries(params, fs)
+        if not file_entries:
+            return None
+
+        clean_p = dict(params)
+        clean_p.pop("_secondary_ttl_warnings", None)
+        if requires_multi_trial:
+            if self._secondary_channel_param_name:
+                clean_p.pop(self._secondary_channel_param_name, None)
+            if self.analysis_name == "excitability_analysis":
+                fi_m = average_cross_file_excitability_curves(file_entries, fs, clean_p)
+                if fi_m is not None:
+                    return {"module_used": "firing_dynamics", "metrics": fi_m, "warnings": []}
+            fam = build_step_aligned_cross_file_family(
+                file_entries, clamp_mode=infer_clamp_mode_from_units(channel_units)
+            )
+            if fam is None:
+                return None
+            if fam.get("command_trials") and func_accepts_var_kwargs(func):
+                clean_p["_command_trials"] = fam["command_trials"]
+                for fe in file_entries:
+                    if fe.get("command_units"):
+                        clean_p.setdefault("_command_units", fe["command_units"])
+                        break
+            if fam.get("secondary_trials") and self._secondary_channel_param_name:
+                clean_p[self._secondary_channel_param_name] = fam["secondary_trials"]
+            res = AnalysisRegistry.execute(self.analysis_name, fam["data_list"], fam["time_list"], fs, **clean_p)
+            self._cache_activation_fit_if_applicable(res)
+            return res.as_dict()
+
+        # PER_TRIAL_FEATURES across files: extract per sweep and pool scientifically
+        per_tr_all: List[Tuple[int, Dict[str, Any], float]] = []
+        ap_all: List[np.ndarray] = []
+        warns_all: List[str] = []
+        seq_idx = 0
+        for fe in file_entries:
+            secs_fe = fe.get("sec_traces")
+            for k_sw, (tr_arr, tm_arr) in enumerate(zip(fe["traces"], fe["times"])):
+                p_sw = dict(clean_p)
+                if secs_fe and self._secondary_channel_param_name:
+                    p_sw[self._secondary_channel_param_name] = secs_fe[k_sw]
+                res_k = AnalysisRegistry.execute(self.analysis_name, tr_arr, tm_arr, float(fe["fs"]), **p_sw)
+                kd = res_k.as_dict()
+                warns_all.extend(kd.get("warnings") or [])
+                dur_k = float(tm_arr[-1] - tm_arr[0]) if len(tm_arr) > 1 else 0.0
+                per_tr_all.append((seq_idx, dict(kd.get("metrics", {})), dur_k))
+                if self.analysis_name == "spike_detection":
+                    ap_all.append(tr_arr)
+                seq_idx += 1
+        if not per_tr_all:
+            return None
+        pooled = aggregate_per_trial_results(
+            self.analysis_name,
+            per_tr_all,
+            traces_for_ap_ensemble=ap_all if self.analysis_name == "spike_detection" else None,
+            sampling_rate=fs,
+        )
+        return {"module_used": metadata.get("module", self.analysis_name), "metrics": pooled, "warnings": warns_all}
+
+    def _attach_gui_waveform_average_ensemble(
+        self,
+        func: Any,
+        base_params: Dict[str, Any],
+        channel: Any,
+        eligible_indices: List[int],
+        fs: float,
+        win_offset: int,
+        sliced_len: int,
+        is_window_sliced: bool,
+        res_dict: Dict[str, Any],
+    ) -> None:
+        """Attach cross-sweep RMP drift/SD or Kim & Alger (2001) ensemble PPR on GUI Average Trace."""
+        if self.analysis_name not in ("rmp_analysis", "paired_pulse_ratio") or len(eligible_indices) < 2:
+            return
+        if not isinstance(res_dict.get("metrics"), dict):
+            return
+        from synaptipy.core.analysis.execution_kernel import (
+            attach_cross_trial_ensemble_metrics,
+            func_accepts_var_kwargs,
+        )
+
+        chan_id = self.signal_channel_combobox.currentData() if self.signal_channel_combobox else "0"
+        sec_channel = None
+        if self._secondary_channel_combobox and self._secondary_channel_param_name and self._selected_item_recording:
+            sec_id = self._secondary_channel_combobox.currentData()
+            if sec_id is not None:
+                sec_channel = self._selected_item_recording.channels.get(sec_id)
+
+        per_tr: List[Tuple[int, Dict[str, Any], float]] = []
+        has_kw = func_accepts_var_kwargs(func)
+        for idx_i in eligible_indices:
+            raw_d = channel.get_data(idx_i)
+            raw_t = channel.get_relative_time_vector(idx_i)
+            if raw_d is None or raw_t is None:
+                continue
+            full_d = self._process_trial_cached(chan_id, idx_i, np.asarray(raw_d, dtype=float), fs, raw_t)
+            full_t = np.asarray(raw_t, dtype=float)
+            win_end_idx = win_offset + sliced_len
+            exec_d = full_d[win_offset:win_end_idx] if (is_window_sliced and win_end_idx <= len(full_d)) else full_d
+            exec_t = full_t[win_offset:win_end_idx] if (is_window_sliced and win_end_idx <= len(full_t)) else full_t
+            p_i = dict(base_params)
+            p_i.pop("_secondary_ttl_warnings", None)
+            if has_kw:
+                p_i["_skip_plot_overlays"] = True
+            if sec_channel is not None and self._secondary_channel_param_name:
+                s_tr = sec_channel.get_data(idx_i)
+                if s_tr is not None:
+                    s_arr = np.asarray(s_tr, dtype=float)
+                    if is_window_sliced and (win_offset + sliced_len) <= len(s_arr):
+                        s_arr = s_arr[win_offset : win_offset + sliced_len]
+                    p_i[self._secondary_channel_param_name] = s_arr
+            try:
+                r_i = AnalysisRegistry.execute(self.analysis_name, exec_d, exec_t, fs, **p_i)
+                dur_i = float(exec_t[-1] - exec_t[0]) if len(exec_t) > 1 else 0.0
+                per_tr.append((int(idx_i), dict(r_i.metrics), dur_i))
+            except Exception:
+                continue
+        if len(per_tr) >= 2:
+            attach_cross_trial_ensemble_metrics(self.analysis_name, res_dict["metrics"], per_tr)
+
+    def _execute_core_analysis(self, params: Dict[str, Any], data: Dict[str, Any]) -> Dict[str, Any]:  # noqa: C901
+        """Run the registered analysis function."""
+        from synaptipy.core.analysis.execution_kernel import (
+            PER_TRIAL_FEATURES,
+            enforce_uniform_command_for_waveform_average,
+            get_aggregation_policy,
+            resolve_execution_params,
+        )
+        from synaptipy.core.trial_qc import assess_trial_eligibility
+
+        func = AnalysisRegistry.get_function(self.analysis_name)
+        if not func:
+            log.debug(f"_execute_core_analysis: '{self.analysis_name}' not in registry - skipping silently.")
+            return None
+
         metadata = AnalysisRegistry.get_metadata(self.analysis_name)
         batch_cfg = metadata.get("batch_config") if isinstance(metadata.get("batch_config"), dict) else {}
         requires_multi_trial = bool(
@@ -1514,26 +2044,23 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 actual_units = channel_units or "unknown units"
                 raise AnalysisNotConfigured(f"{analysis_label} requires a channel in {supported}, not {actual_units}.")
 
-        if channel_units and channel_units != "unknown":
-            if self.analysis_name == "rin_analysis":
-                params.setdefault("units", channel_units)
-            if "channel_units" not in params:
-                try:
-                    sig = inspect.signature(func)
-                    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                    if has_var_kw or "channel_units" in sig.parameters:
-                        params["channel_units"] = channel_units
-                except (TypeError, ValueError):
-                    pass
+        active_pipe = self.pipeline if getattr(self, "_active_preprocessing_settings", None) else None
+        params = resolve_execution_params(
+            self.analysis_name,
+            func,
+            metadata,
+            channel_units,
+            params,
+            recording=self._selected_item_recording,
+            pipeline=active_pipe,
+            session_ljp_mv=self._get_session_ljp_mv(),
+        )
 
         protocol_contexts = self._update_protocol_readiness(data)
         incompatible = [context for context in protocol_contexts if context.status == "incompatible"]
         if incompatible:
             missing = incompatible[0].missing
             detail = "; ".join(missing)
-            # The usual way to hit a timing gap is an unselected stimulus channel,
-            # which the user can fix here and now.  Naming the Protocol Map instead
-            # sends them to a dialog they do not need.
             sec_cfg = metadata.get("requires_secondary_channel")
             if (
                 isinstance(sec_cfg, dict)
@@ -1542,7 +2069,6 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             ):
                 sec_label = str(sec_cfg.get("label", "secondary channel")).rstrip(":")
                 routes = [f"Select the {sec_label} above"]
-                # Offer the manual route only when this analysis actually has one.
                 manual_cfg = metadata.get("manual_stimulus_timing")
                 if isinstance(manual_cfg, dict):
                     toggle = self.param_generator.widgets.get(manual_cfg.get("param"))
@@ -1560,27 +2086,42 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         # --- Inject secondary channel data if configured ---
         self._inject_secondary_channel_data(params, data)
+        ttl_warns = list(params.pop("_secondary_ttl_warnings", []) or [])
+        is_cross_file_avg = isinstance(data, dict) and data.get("data_source") == "cross_file_average"
 
         try:
-            if requires_multi_trial and self._selected_item_recording and self.signal_channel_combobox:
-                # Fetch all trials systematically
+            if is_cross_file_avg:
+                cf_special = self._execute_gui_cross_file_special(
+                    func, metadata, params, data, channel_units, requires_multi_trial
+                )
+                if cf_special is not None:
+                    if ttl_warns:
+                        cf_special["warnings"] = ttl_warns + list(cf_special.get("warnings") or [])
+                    return cf_special
+
+            if (
+                requires_multi_trial
+                and not is_cross_file_avg
+                and self._selected_item_recording
+                and self.signal_channel_combobox
+            ):
                 chan_id = self.signal_channel_combobox.currentData()
                 channel = self._selected_item_recording.channels.get(chan_id)
                 if not channel:
                     raise ValueError(f"Channel {chan_id} not found for multi-trial analysis.")
 
-                num_trials = getattr(channel, "num_trials", 0)
-                if num_trials == 0:
-                    num_trials = len(getattr(channel, "data_trials", []))
-                if num_trials == 0:
-                    num_trials = getattr(channel, "trial_count", 0)
-
+                num_trials = (
+                    getattr(channel, "num_trials", 0)
+                    or len(getattr(channel, "data_trials", []))
+                    or getattr(channel, "trial_count", 0)
+                )
                 if num_trials == 0:
                     raise ValueError("No trials found in the selected channel.")
 
                 data_list = []
                 time_list = []
                 sec_data_list = []
+                eligible_trial_iter: List[int] = []
                 sec_channel = None
                 if self._secondary_channel_combobox and self._secondary_channel_param_name:
                     sec_chan_id = self._secondary_channel_combobox.currentData()
@@ -1600,12 +2141,18 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 for i in trial_iter:
                     trial_data = channel.get_data(i)
                     trial_time = channel.get_relative_time_vector(i)
+                    if (
+                        isinstance(channel, Channel)
+                        and not assess_trial_eligibility(trial_data, trial_time, i).included
+                    ):
+                        continue
 
                     if trial_data is not None and trial_time is not None:
-                        # Apply any global preprocessing if active
                         if hasattr(self, "_active_preprocessing_settings") and self._active_preprocessing_settings:
                             if hasattr(self, "pipeline"):
-                                processed = self.pipeline.process(trial_data, fs, trial_time, trial_index=i)
+                                processed = self.pipeline.process(
+                                    trial_data, fs, trial_time, trial_index=i, units=channel.units
+                                )
                                 if processed is not None:
                                     trial_data = processed
                         applied_mask = None
@@ -1618,6 +2165,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
                         data_list.append(trial_data)
                         time_list.append(trial_time)
+                        eligible_trial_iter.append(i)
 
                         if sec_channel is not None:
                             sec_trial = sec_channel.get_data(i)
@@ -1627,7 +2175,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                                 sec_data_list.append(sec_trial)
 
                 if not data_list:
-                    raise ValueError("Failed to load trial data.")
+                    raise ValueError("Failed to load eligible trial data.")
 
                 if (
                     sec_channel is not None
@@ -1643,51 +2191,110 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                     except (TypeError, ValueError):
                         pass
 
-                self._inject_multi_trial_ion_context(func, params, channel, trial_iter, win_start, win_end, has_win)
+                self._inject_multi_trial_ion_context(
+                    func, params, channel, eligible_trial_iter, win_start, win_end, has_win
+                )
 
-                # Call the function with lists
                 results = AnalysisRegistry.execute(self.analysis_name, data_list, time_list, fs, **params)
                 self._cache_activation_fit_if_applicable(results)
-            else:
-                # Standard single-trial execution
-                voltage = data["data"]
-                time = data["time"]
-                fs = data["sampling_rate"]
-                win_offset = int(data.get("_window_offset_idx", 0) or 0)
+                return results.as_dict()
 
-                # Guard secondary channel array slicing when primary trace was restricted
-                sec_key = self._secondary_channel_param_name
-                if (
-                    win_offset >= 0
-                    and sec_key
-                    and sec_key in params
-                    and isinstance(params[sec_key], np.ndarray)
-                    and self._current_plot_data
-                    and len(params[sec_key]) == len(self._current_plot_data.get("time", []))
-                    and len(time) < len(params[sec_key])
-                ):
-                    params[sec_key] = params[sec_key][win_offset : win_offset + len(time)]
+            # Single-trace, pooled per-trial ("average"), or explicit "waveform_average" execution
+            cur_ds = data.get("data_source") if isinstance(data, dict) else None
+            if cur_ds is None and self.data_source_combobox:
+                cur_ds = self.data_source_combobox.currentData()
+            policy = get_aggregation_policy(self.analysis_name, metadata)
+            force_wf = bool(params.get("force_waveform_average", False)) or cur_ds == "waveform_average"
 
-                if params.get("reject_artifacts", False) and "_ensemble_traces" not in params:
-                    ens_mat = self._collect_channel_ensemble_traces(len(voltage), win_offset, fs)
-                    if ens_mat is not None:
-                        params["_ensemble_traces"] = ens_mat
+            eligible_avg_indices: List[int] = []
+            if not is_cross_file_avg and cur_ds in ("average", "waveform_average") and channel_obj is not None:
+                n_tr_ch = int(
+                    getattr(channel_obj, "num_trials", 0) or len(getattr(channel_obj, "data_trials", []) or [])
+                )
+                cand_avg = (
+                    sorted(i for i in self._filtered_indices if 0 <= i < n_tr_ch)
+                    if getattr(self, "_filtered_indices", None)
+                    else list(range(n_tr_ch))
+                )
+                if policy == PER_TRIAL_FEATURES and not force_wf and len(cand_avg) > 1:
+                    return self._execute_gui_pooled_per_trial(func, params, channel_obj, cand_avg, data)
+                eligible_avg_indices = [
+                    idx_c
+                    for idx_c in cand_avg
+                    if not isinstance(channel_obj, Channel)
+                    or assess_trial_eligibility(
+                        channel_obj.get_data(idx_c), channel_obj.get_relative_time_vector(idx_c), idx_c
+                    ).included
+                ]
+                enforce_uniform_command_for_waveform_average(
+                    channel_obj,
+                    eligible_avg_indices,
+                    recording=self._selected_item_recording,
+                    analysis_name=self.analysis_name,
+                )
 
-                # Call the function with single arrays
-                results = AnalysisRegistry.execute(self.analysis_name, voltage, time, fs, **params)
-                res_dict = results.as_dict()
-                full_trace = self._current_plot_data.get("data") if self._current_plot_data else None
-                full_len = len(full_trace) if full_trace is not None else 0
-                is_window_sliced = (win_offset > 0) or (0 < len(voltage) < full_len)
-                if is_window_sliced and isinstance(res_dict.get("metrics"), dict):
-                    res_dict["metrics"] = remap_window_sliced_metrics(
-                        res_dict["metrics"],
-                        win_offset,
-                        full_trace=full_trace,
-                    )
-                return res_dict
+            voltage = data["data"]
+            time = data["time"]
+            fs = data["sampling_rate"]
+            win_offset = int(data.get("_window_offset_idx", 0) or 0)
 
-            return results.as_dict()
+            sec_key = self._secondary_channel_param_name
+            if (
+                win_offset >= 0
+                and sec_key
+                and sec_key in params
+                and isinstance(params[sec_key], np.ndarray)
+                and self._current_plot_data
+                and len(params[sec_key]) == len(self._current_plot_data.get("time", []))
+                and len(time) < len(params[sec_key])
+            ):
+                params[sec_key] = params[sec_key][win_offset : win_offset + len(time)]
+
+            if params.get("reject_artifacts", False) and "_ensemble_traces" not in params:
+                ens_mat = self._collect_channel_ensemble_traces(len(voltage), win_offset, fs)
+                if ens_mat is not None:
+                    params["_ensemble_traces"] = ens_mat
+
+            full_trace = self._current_plot_data.get("data") if self._current_plot_data else None
+            full_len = len(full_trace) if full_trace is not None else 0
+            is_window_sliced = (win_offset > 0) or (0 < len(voltage) < full_len)
+            self._inject_single_trial_gui_context(
+                func, params, channel_obj, data, win_offset, len(time), full_len, is_window_sliced
+            )
+
+            exec_v = [voltage] if (is_cross_file_avg and metadata.get("expects_list", False)) else voltage
+            exec_t = [time] if (is_cross_file_avg and metadata.get("expects_list", False)) else time
+
+            results = AnalysisRegistry.execute(self.analysis_name, exec_v, exec_t, fs, **params)
+            res_dict = results.as_dict()
+            if is_window_sliced and isinstance(res_dict.get("metrics"), dict):
+                res_dict["metrics"] = remap_window_sliced_metrics(
+                    res_dict["metrics"],
+                    win_offset,
+                    full_trace=full_trace,
+                )
+            extra_warns = list(ttl_warns)
+            if force_wf and policy == PER_TRIAL_FEATURES and len(eligible_avg_indices) > 1:
+                extra_warns.insert(
+                    0,
+                    "Waveform average requested on a non-phase-locked analysis; "
+                    "time-jittered spikes or spontaneous events may be attenuated.",
+                )
+            if extra_warns:
+                res_dict["warnings"] = extra_warns + list(res_dict.get("warnings") or [])
+            if not is_cross_file_avg and cur_ds in ("average", "waveform_average") and channel_obj is not None:
+                self._attach_gui_waveform_average_ensemble(
+                    func,
+                    params,
+                    channel_obj,
+                    eligible_avg_indices,
+                    float(fs),
+                    win_offset,
+                    len(time),
+                    is_window_sliced,
+                    res_dict,
+                )
+            return res_dict
 
         except AnalysisNotConfigured:
             raise
@@ -1698,10 +2305,12 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
     def _collect_channel_ensemble_traces(
         self, target_len: int, win_offset: int, fs: float, max_sweeps: int = 32
     ) -> Optional[np.ndarray]:
-        """Collect sibling trial sweeps of the active channel for multi-sweep AnalysePPR template estimation."""
+        """Collect QC-passing sibling trial sweeps of the active channel for AnalysePPR template estimation."""
         if not self._selected_item_recording or not self.signal_channel_combobox or target_len <= 0:
             return None
         try:
+            from synaptipy.core.analysis.execution_kernel import build_analyseppr_ensemble_matrix
+
             chan_id = self.signal_channel_combobox.currentData()
             channel = self._selected_item_recording.channels.get(chan_id)
             if not channel:
@@ -1713,22 +2322,17 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 sorted(i for i in self._filtered_indices if 0 <= i < n_tr)
                 if getattr(self, "_filtered_indices", None)
                 else list(range(n_tr))
-            )[:max_sweeps]
-            rows: List[np.ndarray] = []
-            for idx in indices:
-                tr = channel.get_data(idx)
-                if tr is None:
-                    continue
-                if getattr(self, "_active_preprocessing_settings", None) and hasattr(self, "pipeline"):
-                    t_vec = channel.get_relative_time_vector(idx)
-                    proc = self.pipeline.process(tr, fs, t_vec)
-                    if proc is not None:
-                        tr = proc
-                if len(tr) == target_len:
-                    rows.append(np.asarray(tr, dtype=np.float64))
-                elif win_offset >= 0 and (win_offset + target_len) <= len(tr):
-                    rows.append(np.asarray(tr[win_offset : win_offset + target_len], dtype=np.float64))
-            return np.vstack(rows) if len(rows) >= 2 else None
+            )
+            active_pipe = self.pipeline if getattr(self, "_active_preprocessing_settings", None) else None
+            return build_analyseppr_ensemble_matrix(
+                channel,
+                indices,
+                target_len,
+                win_offset=win_offset,
+                pipeline=active_pipe,
+                sampling_rate=fs,
+                max_sweeps=max_sweeps,
+            )
         except Exception:
             return None
 
@@ -2239,38 +2843,62 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             self.results_table.setRowCount(1)
 
         self._populate_per_event_details_table(results.get("metrics", {}) if isinstance(results, dict) else {})
-
-        # --- Sync Rin spinboxes AND interactive plot regions when auto-detect runs ---
         _results_flat = results.get("metrics", results) if isinstance(results, dict) else results
-        if isinstance(_results_flat, dict) and _results_flat.get("auto_detected") and hasattr(self, "param_generator"):
-            spinbox_map = {
-                "_used_baseline_start": "baseline_start",
-                "_used_baseline_end": "baseline_end",
-                "_used_response_start": "response_start",
-                "_used_response_end": "response_end",
-            }
-            widgets = self.param_generator.widgets
-            for result_key, param_key in spinbox_map.items():
-                val = _results_flat.get(result_key)
-                if val is not None and param_key in widgets:
-                    w = widgets[param_key]
-                    was_read_only = getattr(w, "isReadOnly", lambda: False)()
-                    if was_read_only and hasattr(w, "setReadOnly"):
-                        w.setReadOnly(False)
-                    blocked = w.blockSignals(True)
-                    w.setValue(val)
-                    w.blockSignals(blocked)
-                    if was_read_only and hasattr(w, "setReadOnly"):
-                        w.setReadOnly(True)
-            # Sync interactive LinearRegionItems so shaded regions match auto-detected windows
-            self._syncing_regions = True
-            try:
-                for s_key, e_key in (("baseline_start", "baseline_end"), ("response_start", "response_end")):
-                    reg = self._interactive_regions.get(s_key)
-                    if reg is not None and s_key in widgets and e_key in widgets:
-                        reg.setRegion([widgets[s_key].value(), widgets[e_key].value()])
-            finally:
-                self._syncing_regions = False
+        self._sync_auto_detected_params(_results_flat)
+
+    def _sync_auto_detected_params(self, results_flat: Any) -> None:
+        """Sync window spinboxes and interactive plot regions when ``auto_detected`` is active."""
+        if not (
+            isinstance(results_flat, dict) and results_flat.get("auto_detected") and hasattr(self, "param_generator")
+        ):
+            return
+        spinbox_map = {
+            "_used_baseline_start": "baseline_start",
+            "_used_baseline_end": "baseline_end",
+            "_used_response_start": "response_start",
+            "_used_response_end": "response_end",
+            "_used_baseline_start_s": "baseline_start_s",
+            "_used_baseline_end_s": "baseline_end_s",
+            "_used_response_start_s": "response_start_s",
+            "_used_response_end_s": "response_end_s",
+            "_used_peak_window_start": "peak_window_start",
+            "_used_peak_window_end": "peak_window_end",
+            "_used_ss_window_start": "ss_window_start",
+            "_used_ss_window_end": "ss_window_end",
+            "_used_stim_start_time": "stim_start_time",
+            "_used_stim_end_time": "stim_end_time",
+            "_used_fit_duration": "fit_duration",
+        }
+        widgets = self.param_generator.widgets
+        for result_key, param_key in spinbox_map.items():
+            val = results_flat.get(result_key)
+            if val is None or param_key not in widgets:
+                continue
+            w = widgets[param_key]
+            was_read_only = getattr(w, "isReadOnly", lambda: False)()
+            if was_read_only and hasattr(w, "setReadOnly"):
+                w.setReadOnly(False)
+            blocked = w.blockSignals(True)
+            w.setValue(val)
+            w.blockSignals(blocked)
+            if was_read_only and hasattr(w, "setReadOnly"):
+                w.setReadOnly(True)
+
+        self._syncing_regions = True
+        try:
+            for s_key, e_key in self._region_spinbox_keys.items():
+                reg = self._interactive_regions.get(s_key)
+                if reg is None or s_key not in widgets or e_key not in widgets:
+                    continue
+                s_val = float(widgets[s_key].value())
+                e_val = (
+                    s_val + max(1e-4, float(widgets[e_key].value()))
+                    if e_key == "fit_duration"
+                    else float(widgets[e_key].value())
+                )
+                reg.setRegion([s_val, e_val])
+        finally:
+            self._syncing_regions = False
 
     def _plot_analysis_visualizations(self, results: Dict[str, Any]):  # noqa: C901
         """
@@ -2384,45 +3012,29 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 from synaptipy.shared.plot_customization import get_scatter_size, get_scatter_symbol
 
                 if plot_cfg.get("show_spikes") and self._current_plot_data:
-                    spike_idx = self._val(result_item, "spike_indices")
-                    if spike_idx is not None and len(spike_idx) > 0:
-                        time_arr = self._current_plot_data["time"]
-                        data_arr = self._current_plot_data["data"]
-                        valid = np.array(spike_idx, dtype=int)
-                        valid = valid[(valid >= 0) & (valid < len(data_arr))]
-                        if len(valid) > 0:
-                            s_pen, s_brush = get_scatter_pen_and_brush()
-                            scatter = pg.ScatterPlotItem(
-                                x=time_arr[valid],
-                                y=data_arr[valid],
-                                size=get_scatter_size(),
-                                symbol=get_scatter_symbol(),
-                                pen=s_pen,
-                                brush=s_brush,
-                            )
-                            scatter._synaptipy_role = "scatter_markers"
-                            scatter.setZValue(50)
-                            self.plot_widget.addItem(scatter)
-                            self._dynamic_plot_items.append(scatter)
-
-                if plot_cfg.get("show_events") and self._current_plot_data:
-                    ev_times = self._val(result_item, plot_cfg.get("events_key", "event_times"))
-                    if ev_times is not None and len(ev_times) > 0:
-                        time_arr = self._current_plot_data["time"]
-                        data_arr = self._current_plot_data["data"]
-                        ev_arr = np.asarray(ev_times)
-                        idx = np.searchsorted(time_arr, ev_arr, side="left")
-                        idx = np.clip(idx, 0, len(time_arr) - 1)
-                        prev = np.clip(idx - 1, 0, len(time_arr) - 1)
-                        idx = np.where(
-                            np.abs(time_arr[prev] - ev_arr) < np.abs(time_arr[idx] - ev_arr),
-                            prev,
-                            idx,
-                        )
+                    sx_arr, sy_arr = self._resolve_trace_spike_coords(result_item)
+                    if sx_arr is not None and sy_arr is not None and len(sx_arr) > 0:
                         s_pen, s_brush = get_scatter_pen_and_brush()
                         scatter = pg.ScatterPlotItem(
-                            x=time_arr[idx],
-                            y=data_arr[idx],
+                            x=sx_arr,
+                            y=sy_arr,
+                            size=get_scatter_size(),
+                            symbol=get_scatter_symbol(),
+                            pen=s_pen,
+                            brush=s_brush,
+                        )
+                        scatter._synaptipy_role = "scatter_markers"
+                        scatter.setZValue(50)
+                        self.plot_widget.addItem(scatter)
+                        self._dynamic_plot_items.append(scatter)
+
+                if plot_cfg.get("show_events") and self._current_plot_data:
+                    ex_arr, ey_arr = self._resolve_trace_event_coords(plot_cfg, result_item)
+                    if ex_arr is not None and ey_arr is not None and len(ex_arr) > 0:
+                        s_pen, s_brush = get_scatter_pen_and_brush()
+                        scatter = pg.ScatterPlotItem(
+                            x=ex_arr,
+                            y=ey_arr,
                             size=get_scatter_size(),
                             pen=s_pen,
                             brush=s_brush,
@@ -2436,6 +3048,48 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
     # ------------------------------------------------------------------
     # Visualisation helpers (called by _plot_analysis_visualizations)
     # ------------------------------------------------------------------
+
+    def _resolve_trace_spike_coords(self, result_item: Any) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Resolve ``(x, y)`` spike coordinates, preferring explicit per-trial peak voltages when pooled."""
+        sp_t = self._val(result_item, "spike_times")
+        sp_v = self._val(result_item, "_plot_spike_voltages")
+        if sp_t is not None and sp_v is not None and len(sp_t) > 0 and len(sp_t) == len(sp_v):
+            tx = np.asarray(sp_t, dtype=float)
+            ty = np.asarray(sp_v, dtype=float)
+            fin = np.isfinite(tx) & np.isfinite(ty)
+            if np.any(fin):
+                return tx[fin], ty[fin]
+        spike_idx = self._val(result_item, "spike_indices")
+        if spike_idx is None or len(spike_idx) == 0 or not self._current_plot_data:
+            return None, None
+        time_arr = self._current_plot_data["time"]
+        data_arr = self._current_plot_data["data"]
+        valid = np.asarray(spike_idx, dtype=int)
+        valid = valid[(valid >= 0) & (valid < len(data_arr))]
+        return (time_arr[valid], data_arr[valid]) if len(valid) > 0 else (None, None)
+
+    def _resolve_trace_event_coords(
+        self, plot_cfg: Dict[str, Any], result_item: Any
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
+        """Resolve ``(x, y)`` event marker coordinates, preferring explicit per-trial peaks when pooled."""
+        ev_key = str(plot_cfg.get("events_key", "event_times"))
+        ev_times = self._val(result_item, ev_key)
+        if ev_times is None or len(ev_times) == 0 or not self._current_plot_data:
+            return None, None
+        ev_arr = np.asarray(ev_times, dtype=float)
+        pk_key = "_ap_event_peaks" if ev_key == "_ap_event_times" else f"{ev_key}_peaks"
+        ev_pks = self._val(result_item, pk_key)
+        if ev_pks is not None and len(ev_pks) == len(ev_arr):
+            py = np.asarray(ev_pks, dtype=float)
+            fin = np.isfinite(ev_arr) & np.isfinite(py)
+            if np.any(fin):
+                return ev_arr[fin], py[fin]
+        time_arr = self._current_plot_data["time"]
+        data_arr = self._current_plot_data["data"]
+        idx = np.clip(np.searchsorted(time_arr, ev_arr, side="left"), 0, len(time_arr) - 1)
+        prev = np.clip(idx - 1, 0, len(time_arr) - 1)
+        idx = np.where(np.abs(time_arr[prev] - ev_arr) < np.abs(time_arr[idx] - ev_arr), prev, idx)
+        return time_arr[idx], data_arr[idx]
 
     def _val(self, obj, key, default=None):
         """Extract a value from either a dict or an object attribute."""
@@ -2505,13 +3159,21 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         bursts = self._val_with_metrics(result, data_key) or []
         if not bursts:
             return
+        burst_vs = self._val_with_metrics(result, "_burst_spike_voltages") or []
+        has_bv = isinstance(burst_vs, list) and len(burst_vs) == len(bursts)
         y_offset = 0.0
         y_span = 1.0
         if self._current_plot_data:
             try:
                 d_arr = np.asarray(self._current_plot_data["data"], dtype=float)
+                y_min = float(np.nanmin(d_arr))
                 y_max = float(np.nanmax(d_arr))
-                y_span = float(np.nanmax(d_arr) - np.nanmin(d_arr))
+                if has_bv:
+                    flat_bv = [float(v) for sub in burst_vs for v in sub if np.isfinite(float(v))]
+                    if flat_bv:
+                        y_max = max(y_max, max(flat_bv))
+                        y_min = min(y_min, min(flat_bv))
+                y_span = float(y_max - y_min)
                 if not np.isfinite(y_span) or y_span <= 0:
                     y_span = max(abs(y_max) * 0.1, 1.0)
                 y_offset = y_max + 0.06 * y_span
@@ -2519,7 +3181,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 y_offset = 0.0
         color = cfg.get("color", "r")
         drawn_bracket = False
-        for burst_spikes in bursts:
+        for b_idx, burst_spikes in enumerate(bursts):
             if len(burst_spikes) >= 2:
                 b0, b1 = float(burst_spikes[0]), float(burst_spikes[-1])
                 tick_h = 0.03 * y_span
@@ -2531,11 +3193,18 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 self.plot_widget.addItem(item)
                 self._dynamic_plot_items.append(item)
                 drawn_bracket = True
-                if self._current_plot_data:
+                bs_arr = np.asarray(burst_spikes, dtype=float)
+                if has_bv and len(burst_vs[b_idx]) == len(bs_arr):
+                    bv_arr = np.asarray(burst_vs[b_idx], dtype=float)
+                    s_pen, s_brush = get_scatter_pen_and_brush()
+                    scatter = pg.ScatterPlotItem(x=bs_arr, y=bv_arr, size=8, pen=s_pen, brush=s_brush)
+                    scatter._synaptipy_role = "scatter_markers"
+                    self.plot_widget.addItem(scatter)
+                    self._dynamic_plot_items.append(scatter)
+                elif self._current_plot_data:
                     tv = np.asarray(self._current_plot_data["time"], dtype=float)
                     vv = np.asarray(self._current_plot_data["data"], dtype=float)
                     if len(tv) > 0 and len(vv) == len(tv):
-                        bs_arr = np.asarray(burst_spikes, dtype=float)
                         si = np.clip(np.searchsorted(tv, bs_arr, side="left"), 0, len(tv) - 1)
                         prev = np.clip(si - 1, 0, len(tv) - 1)
                         si = np.where(np.abs(tv[prev] - bs_arr) < np.abs(tv[si] - bs_arr), prev, si)
@@ -2817,11 +3486,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         self._dynamic_plot_items.append(curve)
 
     def _viz_result_hlines(self, cfg, result):
-        """Draw h-lines from named result keys (e.g. baseline_voltage_mv)."""
+        """Draw h-lines from named result keys (preferring raw-trace ``_plot_<key>`` coordinates when present)."""
         keys = cfg.get("keys", [])
         colors = cfg.get("colors", {})  # mapping key -> color string
         for key in keys:
-            y = self._val_with_metrics(result, key)
+            y = self._val_with_metrics(result, f"_plot_{key}") if not str(key).startswith("_plot_") else None
+            if y is None:
+                y = self._val_with_metrics(result, key)
             if y is not None and not np.isnan(y):
                 color = colors.get(key, "b")
                 if key not in self._result_hlines:
@@ -2840,7 +3511,15 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         else:
             self._overlay_label_offsets[label_key] = (float(dx), float(dy))
 
-    def _add_fit_tau_badge(self, cfg: Dict[str, Any], tau_val: float, x_arr: np.ndarray, y_arr: np.ndarray) -> None:
+    def _add_fit_tau_badge(
+        self,
+        cfg: Dict[str, Any],
+        tau_val: float,
+        x_arr: np.ndarray,
+        y_arr: np.ndarray,
+        *,
+        badge_text: Optional[str] = None,
+    ) -> None:
         """Render a draggable ``tau = ... ms`` annotation badge with a leader line to the fit curve."""
         from synaptipy.shared.draggable_text_item import DraggableTextItem
 
@@ -2855,7 +3534,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
 
         label_key = f"{self.analysis_name}:{cfg.get('x')}:{cfg.get('y')}:{cfg.get('tau_key') or 'primary'}"
         text_item = DraggableTextItem(
-            text=f"tau = {float(tau_val):.2f} ms",
+            text=badge_text or f"tau = {float(tau_val):.2f} ms",
             anchor=(0, 1),
             color=(255, 255, 255),
             fill=(0, 0, 0, 175),
@@ -2909,13 +3588,20 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         # Statistical annotation positioned cleanly within the fitted span (draggable by user)
         tau_key = cfg.get("tau_key")
         tau = self._val_with_metrics(result, tau_key) if tau_key else None
-        if tau is None and cfg.get("role") != "secondary_fit" and not cfg.get("suppress_tau_badge", False):
-            for fallback_key in ("tau_ms", "tau_fast_ms", "tau"):
-                tau = self._val_with_metrics(result, fallback_key)
-                if tau is not None:
-                    break
+        badge_txt: Optional[str] = None
+        if cfg.get("role") != "secondary_fit" and not cfg.get("suppress_tau_badge", False):
+            tf = self._val_with_metrics(result, "tau_fast_ms")
+            ts = self._val_with_metrics(result, "tau_slow_ms")
+            if tf is not None and ts is not None and np.isfinite(float(tf)) and np.isfinite(float(ts)):
+                tau = float(tf)
+                badge_txt = f"tau_fast = {float(tf):.2f} ms, tau_slow = {float(ts):.2f} ms"
+            elif tau is None:
+                for fallback_key in ("tau_ms", "tau_fast_ms", "tau"):
+                    tau = self._val_with_metrics(result, fallback_key)
+                    if tau is not None:
+                        break
         if tau is not None and np.isfinite(float(tau)):
-            self._add_fit_tau_badge(cfg, float(tau), x_arr, y_arr)
+            self._add_fit_tau_badge(cfg, float(tau), x_arr, y_arr, badge_text=badge_txt)
 
     # ------------------------------------------------------------------
     # fill_between helpers
@@ -3090,6 +3776,84 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                     out[(t_seg >= b0) & (t_seg <= b1)] = np.nan
         return out
 
+    def _slice_trace_overlay_pairs(
+        self,
+        time_arr: np.ndarray,
+        data_arr: np.ndarray,
+        pairs: List[Tuple[float, float]],
+        blanked_spans: Any,
+    ) -> List[Tuple[np.ndarray, np.ndarray]]:
+        """Slice ``(time_arr, data_arr)`` across *pairs* while masking *blanked_spans*."""
+        is_monotonic = len(time_arr) <= 1 or bool(np.all(time_arr[1:] >= time_arr[:-1]))
+        segs: List[Tuple[np.ndarray, np.ndarray]] = []
+        for s_val, e_val in pairs:
+            if is_monotonic:
+                i0 = int(np.searchsorted(time_arr, s_val, side="left"))
+                i1 = int(np.searchsorted(time_arr, e_val, side="right"))
+                if i1 <= i0:
+                    continue
+                t_seg, raw_y = time_arr[i0:i1], data_arr[i0:i1]
+            else:
+                mask = (time_arr >= s_val) & (time_arr <= e_val)
+                if not np.any(mask):
+                    continue
+                t_seg, raw_y = time_arr[mask], data_arr[mask]
+            y_seg = self._mask_blanked_spans_in_segment(t_seg, raw_y, blanked_spans)
+            if not np.all(np.isnan(y_seg)):
+                segs.append((t_seg, y_seg))
+        return segs
+
+    def _collect_pooled_trial_overlay_segments(
+        self,
+        start_key: Any,
+        end_key: Any,
+        is_baseline_role: bool,
+        result: Any,
+    ) -> Optional[List[Tuple[np.ndarray, np.ndarray]]]:
+        """Slice each trial's own preprocessed trace when pooled ``_per_trial_raw`` is active."""
+        n_tr_an = self._val_with_metrics(result, "trial_count_analyzed")
+        per_tr = self._val_with_metrics(result, "_per_trial_raw")
+        if not (isinstance(n_tr_an, int) and n_tr_an > 1 and isinstance(per_tr, list) and per_tr):
+            return None
+        if not (self._selected_item_recording and self.signal_channel_combobox and isinstance(start_key, str)):
+            return None
+        if start_key == "_window_starts_s":
+            return None
+        channel = self._selected_item_recording.channels.get(self.signal_channel_combobox.currentData())
+        if channel is None:
+            return None
+        from synaptipy.application.controllers.analysis_plot_manager import AnalysisPlotManager
+
+        all_segs: List[Tuple[np.ndarray, np.ndarray]] = []
+        for tr_idx, sw_m in per_tr:
+            if not isinstance(sw_m, dict):
+                continue
+            pairs = self._coerce_time_bounds_pairs(sw_m.get(start_key), sw_m.get(end_key))
+            if not pairs:
+                continue
+            raw_d = channel.get_data(int(tr_idx))
+            raw_t = channel.get_relative_time_vector(int(tr_idx))
+            if raw_d is None or raw_t is None:
+                continue
+            proc_d = AnalysisPlotManager._preprocess_sweep_cached(
+                channel,
+                int(tr_idx),
+                raw_d,
+                raw_t,
+                self._active_preprocessing_settings,
+                self._pipeline_process_adapter,
+            )
+            t_arr = np.asarray(raw_t, dtype=float)
+            clean_sw = sw_m.get("_artifact_cleaned_trace")
+            d_arr = (
+                np.asarray(clean_sw, dtype=float)
+                if (clean_sw is not None and len(clean_sw) == len(t_arr))
+                else np.asarray(proc_d, dtype=float)
+            )
+            bl_sp = None if is_baseline_role else sw_m.get("_blanked_spike_spans")
+            all_segs.extend(self._slice_trace_overlay_pairs(t_arr, d_arr, pairs, bl_sp))
+        return all_segs if all_segs else None
+
     def _viz_trace_overlay(self, cfg, result):
         """Draw semi-transparent line segment(s) over the raw trace to highlight analyzed window(s).
 
@@ -3131,35 +3895,20 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 soft_c = pen.color()
                 soft_c.setAlpha(min(soft_c.alpha(), 55))
                 pen = pg.mkPen(soft_c, width=max(1.2, pen.widthF() * 0.7))
-        blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
 
-        time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
-        clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
-        data_arr = (
-            np.asarray(clean_tr, dtype=float)
-            if (clean_tr is not None and len(clean_tr) == len(time_arr))
-            else np.asarray(self._current_plot_data["data"], dtype=float)
-        )
-        is_monotonic = len(time_arr) <= 1 or bool(np.all(time_arr[1:] >= time_arr[:-1]))
-        segments: List[Tuple[np.ndarray, np.ndarray]] = []
-        for s_val, e_val in pairs:
-            if is_monotonic:
-                i0 = int(np.searchsorted(time_arr, s_val, side="left"))
-                i1 = int(np.searchsorted(time_arr, e_val, side="right"))
-                if i1 <= i0:
-                    continue
-                t_seg = time_arr[i0:i1]
-                raw_y_seg = data_arr[i0:i1]
-            else:
-                mask = (time_arr >= s_val) & (time_arr <= e_val)
-                if not np.any(mask):
-                    continue
-                t_seg = time_arr[mask]
-                raw_y_seg = data_arr[mask]
-            y_seg = self._mask_blanked_spans_in_segment(t_seg, raw_y_seg, blanked_spans)
-            if np.all(np.isnan(y_seg)):
-                continue
-            segments.append((t_seg, y_seg))
+        pooled_segs = self._collect_pooled_trial_overlay_segments(start_key, end_key, is_baseline_role, result)
+        if pooled_segs is not None:
+            segments = pooled_segs
+        else:
+            blanked_spans = None if is_baseline_role else self._val_with_metrics(result, "_blanked_spike_spans")
+            time_arr = np.asarray(self._current_plot_data["time"], dtype=float)
+            clean_tr = self._val_with_metrics(result, "_artifact_cleaned_trace")
+            data_arr = (
+                np.asarray(clean_tr, dtype=float)
+                if (clean_tr is not None and len(clean_tr) == len(time_arr))
+                else np.asarray(self._current_plot_data["data"], dtype=float)
+            )
+            segments = self._slice_trace_overlay_pairs(time_arr, data_arr, pairs, blanked_spans)
 
         role = "baseline_overlay" if is_baseline_role else "trace_overlay"
         z_val = 58 if is_baseline_role else 60
@@ -3439,6 +4188,128 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         if vh is not None and sk is not None and np.isfinite(float(vh)) and np.isfinite(float(sk)) and float(sk) > 0:
             self._cached_ion_activation_fit = (float(vh), float(sk))
 
+    def _has_active_ljp_applied(self) -> bool:
+        """Return True when the active GUI pipeline or Recording metadata already applied LJP subtraction."""
+        pipe = getattr(self, "pipeline", None)
+        if pipe is not None and hasattr(pipe, "get_steps"):
+            for step in pipe.get_steps():
+                if not isinstance(step, dict):
+                    continue
+                if (
+                    str(step.get("type", "")).strip().lower() == "ljp"
+                    and abs(float(step.get("ljp_mv", step.get("ljp_correction_mv", step.get("offset_mv", 0.0))) or 0.0))
+                    > 1e-12
+                ):
+                    return True
+        rec = getattr(self, "_selected_item_recording", None)
+        if rec is None:
+            return False
+        rec_meta = getattr(rec, "metadata", None)
+        if isinstance(rec_meta, dict) and abs(float(rec_meta.get("ljp_applied_mv", 0.0) or 0.0)) > 1e-12:
+            return True
+        history = list(getattr(rec, "preprocessing_history", None) or [])
+        if isinstance(rec_meta, dict) and isinstance(rec_meta.get("processing_history"), list):
+            history.extend(rec_meta["processing_history"])
+        for entry in history:
+            if not isinstance(entry, dict):
+                continue
+            op = str(entry.get("operation") or entry.get("step_name") or entry.get("type") or "").strip().lower()
+            p_sub = entry.get("parameters") if isinstance(entry.get("parameters"), dict) else entry
+            if (
+                op in ("ljp", "ljp_correction")
+                or abs(float(p_sub.get("ljp_mv", p_sub.get("ljp_correction_mv", 0.0)) or 0.0)) > 1e-12
+            ):
+                return True
+        return False
+
+    def _resolve_gui_single_command_trace(
+        self,
+        channel_obj: Any,
+        data: Dict[str, Any],
+        win_offset: int,
+        sliced_len: int,
+        full_len: int,
+    ) -> Optional[np.ndarray]:
+        """Extract or average the embedded DAC command waveform matching the active GUI data source."""
+        raw_cmd = getattr(channel_obj, "current_data_trials", None) or []
+        if not raw_cmd:
+            return None
+        ds = data.get("data_source") if isinstance(data, dict) else None
+        if ds is None and self.data_source_combobox is not None:
+            ds = self.data_source_combobox.currentData()
+        cmd_arr: Optional[np.ndarray] = None
+        if ds in ("average", "waveform_average"):
+            n_tot = getattr(channel_obj, "num_trials", 0) or len(raw_cmd)
+            idxs = (
+                sorted(i for i in self._filtered_indices if 0 <= i < n_tot)
+                if getattr(self, "_filtered_indices", None)
+                else list(range(n_tot))
+            )
+            valid = [
+                np.asarray(raw_cmd[i], dtype=np.float64)
+                for i in idxs
+                if 0 <= i < len(raw_cmd) and raw_cmd[i] is not None
+            ]
+            if valid:
+                same_len = [arr for arr in valid if len(arr) == len(valid[0])]
+                if same_len:
+                    cmd_arr = np.mean(np.vstack(same_len), axis=0)
+        else:
+            t_idx = int(ds) if isinstance(ds, int) else 0
+            if 0 <= t_idx < len(raw_cmd) and raw_cmd[t_idx] is not None:
+                cmd_arr = np.asarray(raw_cmd[t_idx], dtype=np.float64)
+        if cmd_arr is not None and full_len > 0 and len(cmd_arr) == full_len and 0 < sliced_len < full_len:
+            cmd_arr = cmd_arr[win_offset : win_offset + sliced_len]
+        return cmd_arr
+
+    def _forward_gui_recording_context(self, params: Dict[str, Any]) -> None:
+        """Copy ABF epochs, ProtocolMap, LJP state, and Session LJP onto *params*."""
+        if self._has_active_ljp_applied():
+            params.setdefault("_ljp_already_applied", True)
+        rec = self._selected_item_recording
+        if rec is not None:
+            rec_meta = getattr(rec, "metadata", None)
+            if isinstance(rec_meta, dict) and "abf_epochs" in rec_meta:
+                params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
+                params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
+                params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
+            proto_map = getattr(rec, "protocol_map", None)
+            if proto_map is not None:
+                params.setdefault("_protocol_map", proto_map)
+        try:
+            from synaptipy.application.session_manager import SessionManager
+
+            params.setdefault("_session_ljp_mv", float(SessionManager().liquid_junction_potential_mv))
+        except (ImportError, RuntimeError, ValueError, TypeError):
+            pass
+
+    def _inject_single_trial_gui_context(
+        self,
+        func: Any,
+        params: Dict[str, Any],
+        channel_obj: Any,
+        data: Dict[str, Any],
+        win_offset: int,
+        sliced_len: int,
+        full_len: int,
+        is_window_sliced: bool,
+    ) -> None:
+        """Forward DAC command waveforms, epoch metadata, and LJP guards to single-trial GUI runs."""
+        try:
+            sig = inspect.signature(func)
+            if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                return
+        except (TypeError, ValueError):
+            return
+        if is_window_sliced:
+            params.setdefault("_window_restricted", True)
+        if channel_obj is not None and "_command_trials" not in params:
+            cmd_arr = self._resolve_gui_single_command_trace(channel_obj, data, win_offset, sliced_len, full_len)
+            if cmd_arr is not None:
+                params["_command_trials"] = [cmd_arr]
+                params["_command_units"] = getattr(channel_obj, "current_units", None)
+        self._forward_gui_recording_context(params)
+
     def _inject_multi_trial_ion_context(
         self,
         func: Any,
@@ -3456,6 +4327,13 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
                 return
         except (TypeError, ValueError):
             return
+
+        if has_win:
+            params.setdefault("_window_restricted", True)
+        if self.data_source_combobox is not None:
+            cur_ds = self.data_source_combobox.currentData()
+            if isinstance(cur_ds, int) and cur_ds in trial_iter:
+                params.setdefault("_active_trial_pos", trial_iter.index(cur_ds))
 
         raw_cmd = getattr(channel, "current_data_trials", None) or []
         if raw_cmd and "_command_trials" not in params:
@@ -3479,23 +4357,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             if len(ts_sel) == len(trial_iter):
                 params["_trial_t_starts_s"] = ts_sel
 
-        rec = self._selected_item_recording
-        if rec is not None:
-            rec_meta = getattr(rec, "metadata", None)
-            if isinstance(rec_meta, dict) and "abf_epochs" in rec_meta:
-                params.setdefault("_abf_epochs", rec_meta["abf_epochs"])
-                params.setdefault("_abf_holding_level", rec_meta.get("abf_holding_level", 0.0))
-                params.setdefault("_abf_pre_epoch_samples", rec_meta.get("abf_pre_epoch_samples", 0))
-            proto_map = getattr(rec, "protocol_map", None)
-            if proto_map is not None:
-                params.setdefault("_protocol_map", proto_map)
-
-        try:
-            from synaptipy.application.session_manager import SessionManager
-
-            params.setdefault("_session_ljp_mv", float(SessionManager().liquid_junction_potential_mv))
-        except Exception:
-            pass
+        self._forward_gui_recording_context(params)
 
     @staticmethod
     def _clear_popup_curves(curves: Dict[str, Any], popup_plot: Optional[pg.PlotItem] = None) -> None:
@@ -3705,7 +4567,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
         stats_lines: List[str] = []
         if stat_txt_raw and str(stat_txt_raw).strip():
             stats_lines = [line for line in str(stat_txt_raw).splitlines() if line.strip()]
-        elif has_linear_fit:
+        elif slope is not None and np.isfinite(float(slope)):
             stats_lines = [f"Slope = {float(slope):.3g}"]
             for rk in (cfg.get("r2_key"), "r_squared", "iv_r_squared", "fi_r_squared"):
                 if rk:
@@ -3822,7 +4684,7 @@ class MetadataDrivenAnalysisTab(BaseAnalysisTab):
             )
 
         min_len = min(len(voltage), len(dvdt))
-        curves["phase"].setData(np.array(voltage)[:min_len], np.array(dvdt)[:min_len])
+        curves["phase"].setData(np.array(voltage)[:min_len], np.array(dvdt)[:min_len], connect="finite")
 
         threshold_v = self._val(result, "threshold_v")
         threshold_dvdt = self._val(result, "threshold_dvdt")

@@ -1096,26 +1096,20 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         raw_time = self._current_plot_data["raw_time"]
         fs = self._current_plot_data.get("sampling_rate", 1.0)
         chan_id = self._current_plot_data.get("channel_id")
+        data_src_val = self._current_plot_data.get("data_source", "")
+
+        if data_src_val in ("average", "waveform_average") and self._selected_item_recording and chan_id:
+            if self._active_preprocessing_settings and self.pipeline:
+                self._rebuild_pipeline_from_settings()
+            self._plot_selected_data()
+            log.debug("Preprocessing applied per-sweep before averaging via AnalysisPlotManager")
+            return
 
         processed_data = raw_data.copy()
         if self._active_preprocessing_settings and self.pipeline:
             self._rebuild_pipeline_from_settings()
-            data_src_val = self._current_plot_data.get("data_source", "")
             t_idx = int(data_src_val) if str(data_src_val).isdigit() else 0
-            if data_src_val == "average" and "reference" in self._active_preprocessing_settings:
-                avg_pipe = copy.deepcopy(self.pipeline)
-                filt_idx = sorted(self._filtered_indices) if getattr(self, "_filtered_indices", None) else None
-                for st in avg_pipe._steps:
-                    if st.get("type") == "reference":
-                        st["method"] = "reference_mean"
-                        if filt_idx and isinstance(st.get("_reference_trials"), list):
-                            ref_list = st["_reference_trials"]
-                            sub_refs = [ref_list[i] for i in filt_idx if 0 <= i < len(ref_list)]
-                            if sub_refs:
-                                st["_reference_trials"] = sub_refs
-                result = avg_pipe.process(raw_data, fs, raw_time, trial_index=0)
-            else:
-                result = self.pipeline.process(raw_data, fs, raw_time, trial_index=t_idx)
+            result = self.pipeline.process(raw_data, fs, raw_time, trial_index=t_idx)
             if result is not None:
                 processed_data = result
 
@@ -1130,7 +1124,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         avg_pen = get_average_pen()
 
         # For average, plot individual trials first (background)
-        if data_source == "average" and self._selected_item_recording and chan_id:
+        if data_source in ("average", "waveform_average") and self._selected_item_recording and chan_id:
             channel = self._selected_item_recording.channels.get(chan_id)
             if channel:
                 # Get indices to plot
@@ -1167,13 +1161,27 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         log.debug("Preprocessing applied to cached data")
 
     def _pipeline_process_adapter(
-        self, data_in: np.ndarray, fs: float, params: Dict[str, Any], time_vector: Optional[np.ndarray] = None
+        self,
+        data_in: np.ndarray,
+        fs: float,
+        params: Dict[str, Any],
+        time_vector: Optional[np.ndarray] = None,
+        trial_index: Optional[int] = None,
     ) -> np.ndarray:
         """
         Adapter to make SignalProcessingPipeline compatible with AnalysisPlotManager's callback signature.
-        Ignores 'params' as the pipeline is already configured.
+        Forwards ``trial_index`` and physical channel units so per-sweep reference subtraction and unit steps match.
         """
-        return self.pipeline.process(data_in, fs, time_vector)
+        t_idx = int(trial_index) if trial_index is not None else 0
+        units = None
+        if self._selected_item_recording and self.signal_channel_combobox:
+            cid = self.signal_channel_combobox.currentData()
+            ch = self._selected_item_recording.channels.get(cid)
+            units = getattr(ch, "units", None) if ch is not None else None
+        try:
+            return self.pipeline.process(data_in, fs, time_vector, trial_index=t_idx, units=units)
+        except TypeError:
+            return self.pipeline.process(data_in, fs, time_vector, trial_index=t_idx)
 
     # --- END ADDED ---
     # --- END ADDED ---
@@ -1241,7 +1249,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             win_pen = get_selection_window_pen()
             auc_brush = get_auc_brush()
             cur_ds = (self._current_plot_data or {}).get("data_source", "")
-            is_solo_ds = cur_ds not in ("average", "cross_file_average")
+            is_solo_ds = cur_ds not in ("average", "waveform_average", "cross_file_average")
 
             items = self.plot_widget.items if hasattr(self.plot_widget, "items") else []
             for item in items:
@@ -2470,8 +2478,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             trials = getattr(first_channel, "data_trials", [])
             loaded_trials = [t for t in trials if t is not None]
             if len(loaded_trials) == num_trials:
-                lengths = set(len(t) for t in loaded_trials)
-                has_average = len(lengths) <= 1
+                has_average = num_trials > 0
             else:
                 # Not fully loaded. Default to Trial 1 for safety.
                 has_average = False
@@ -2479,8 +2486,13 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         # Force population of ALL options (Average + All Trials) to allow navigation
         # regardless of what was clicked in Explorer.
 
-        # 1. Add Average Trace (always available as overlay or calculation)
+        # 1. Add Average Trace (pooled per-trial summary for non-phase-locked analyses; waveform mean for phase-locked)
         self.data_source_combobox.addItem("Average Trace", userData="average")
+        from synaptipy.core.analysis.execution_kernel import PER_TRIAL_FEATURES, get_aggregation_policy
+
+        active_reg = str(getattr(self, "analysis_name", None) or self.get_registry_name())
+        if num_trials > 1 and get_aggregation_policy(active_reg) == PER_TRIAL_FEATURES:
+            self.data_source_combobox.addItem("Waveform Average (Phase-Locked Only)", userData="waveform_average")
 
         # 2. Add All Trials
         for i in range(num_trials):
@@ -2607,7 +2619,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         y_min: Optional[float] = None
         y_max: Optional[float] = None
         for _, _, d_arr in sweeps:
-            if len(d_arr) == 0:
+            if len(d_arr) == 0 or not np.any(np.isfinite(d_arr)):
                 continue
             cur_min = float(np.nanmin(d_arr))
             cur_max = float(np.nanmax(d_arr))
@@ -2779,7 +2791,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
 
             ctx_indices = (
                 sorted(self._filtered_indices)
-                if plot_package.data_source == "average" and getattr(self, "_filtered_indices", None)
+                if plot_package.data_source in ("average", "waveform_average")
+                and getattr(self, "_filtered_indices", None)
                 else []
             )
             ctx_sweeps: List[Tuple[Optional[int], np.ndarray, np.ndarray]] = [
@@ -2795,7 +2808,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             # 4. Plot Main Trace
             # When average is selected, plot all trials underneath with transparency
             # (skip when plot_package.context_traces already rendered the filtered trial traces)
-            if plot_package.data_source == "average":
+            if plot_package.data_source in ("average", "waveform_average"):
                 log.debug("[TRIAL-OVERLAY] data_source is 'average', plotting background trials")
                 indices_to_plot = []
                 if not plot_package.context_traces:
@@ -2981,29 +2994,21 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             )
         return result
 
-    def _determine_cross_file_trials(self) -> List[int]:
-        """Return the ordered list of 0-based trial indices for cross-file averaging.
-
-        Reads the trial-selection text widget when present; falls back to
-        ``[0]`` when the widget is absent or its text cannot be parsed.
-
-        Returns:
-            Sorted list of 0-based trial indices.
-        """
-        parsed_trials: List[int] = [0]
+    def _determine_cross_file_trials(self) -> Optional[List[int]]:
+        """Return explicit 0-based trial indices for cross-file averaging, or ``None`` for all trials per file."""
         if not (hasattr(self, "trial_selection_input") and self.trial_selection_input):
-            return parsed_trials
+            return None
         sel_text = self.trial_selection_input.text().strip()
-        if not (sel_text and self._selected_item_recording):
-            return parsed_trials
+        if not sel_text:
+            return None
+        if not self._selected_item_recording:
+            return [0]
         first_ch = next(iter(self._selected_item_recording.channels.values()), None)
         n_ref = getattr(first_ch, "num_trials", 1) if first_ch else 1
         from synaptipy.shared.utils import parse_trial_selection_string
 
         parsed = sorted(parse_trial_selection_string(sel_text, n_ref))
-        if parsed:
-            parsed_trials = parsed
-        return parsed_trials
+        return parsed if parsed else None
 
     def _build_unequal_length_warning(self, parsed_trials: List[int], channel_idx: int, n_files: int) -> str:
         """Return a warning string when cross-file traces have unequal lengths.
@@ -3189,10 +3194,13 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
             fs = float(self._current_plot_data["sampling_rate"])
         else:
             fs = float(sampling_rate_from_timebase(time_arr) or 1.0)
+        units = self._current_plot_data.get("units", "") if self._current_plot_data else ""
+        if not units and self._selected_item_recording and channel_id in self._selected_item_recording.channels:
+            units = getattr(self._selected_item_recording.channels[channel_id], "units", "") or ""
         processed = grand_avg.copy()
         has_pipeline_steps = bool(self.pipeline and self.pipeline.get_steps())
         if (self._active_preprocessing_settings or has_pipeline_steps) and self.pipeline:
-            result = self.pipeline.process(grand_avg, fs, time_arr)
+            result = self.pipeline.process(grand_avg, fs, time_arr, units=units or None)
             if result is not None:
                 processed = result
 
@@ -3200,7 +3208,6 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         chan_name = self._current_plot_data.get("channel_name", "") if self._current_plot_data else ""
         if not chan_name and self.signal_channel_combobox:
             chan_name = self.signal_channel_combobox.currentText()
-        units = self._current_plot_data.get("units", "") if self._current_plot_data else ""
         self._current_plot_data = {
             "data": processed,
             "time": time_arr,
@@ -3251,7 +3258,7 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
                 if per_result is not None:
                     p_time, p_arr = per_result
                     if has_pipeline_steps:
-                        proc_arr = self.pipeline.process(p_arr, fs, p_time)
+                        proc_arr = self.pipeline.process(p_arr, fs, p_time, units=units or None)
                         if proc_arr is not None:
                             p_arr = proc_arr
                     self.plot_widget.plot(p_time, p_arr, pen=trial_pen)
@@ -3594,6 +3601,8 @@ class BaseAnalysisTab(QtWidgets.QWidget, ABC, metaclass=QABCMeta):
         data_source_type = "Unknown"
         if data_source == "average":
             data_source_type = "Average"
+        elif data_source == "waveform_average":
+            data_source_type = "Waveform Average"
         elif data_source == "cross_file_average":
             data_source_type = "Cross-File Average"
         elif isinstance(data_source, int):
