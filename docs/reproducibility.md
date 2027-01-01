@@ -147,11 +147,19 @@ by the application, including visible trial selection where available.
 
 ## File-format Validation Tiers
 
-ABF and NWB are validated Synaptipy acquisition formats. Their reader,
-analysis, batch, and export paths have dedicated test coverage. Other formats
-discoverable through Neo are experimental until they receive equivalent
-end-to-end fixtures and validation tests. The extension list therefore
-describes reader discovery, not equal validation status for every format.
+Synaptipy declares explicit format validation tiers in
+`synaptipy.infrastructure.file_readers.format_support` (inspectable via
+`HeadlessWorkspace.list_supported_formats` and MCP `list_supported_formats`):
+
+- **Validated (`tier="validated"`, 19 extensions):** `.abf`, `.nwb` (v1 and v2
+  `icephys`/`ophys`), HEKA `.dat`/`.pul`, `.wcp`, `.edr`, `.axgx`/`.axgd`,
+  `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, user-enabled `.pkl`/`.pickle`, and
+  tabular `.csv`/`.tsv`/`.asc`/`.txt`. Their reader, Neo schema compliance,
+  batch analysis, and tabular/NWB 2.x export paths have dedicated automated
+  fixtures and end-to-end test coverage.
+- **Experimental (`tier="experimental"`):** Additional file extensions
+  discoverable upstream through Neo remain available for import and are labelled
+  experimental until dedicated end-to-end validation fixtures are added.
 
 ## Version Pinning Rationale
 

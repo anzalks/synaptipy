@@ -14,6 +14,7 @@ section alongside usage examples.
   - [File Readers](#file-readers)
   - [Analysis Modules](#analysis-modules)
   - [Batch Processing](#batch-processing)
+  - [Headless Workspace and Local MCP Server](#headless-workspace-and-local-mcp-server)
   - [Signal Processing](#signal-processing)
   - [Plugin System](#plugin-system)
   - [Exporters](#exporters)
@@ -396,6 +397,54 @@ synaptipy-batch run recording1.abf recording2.abf \
 synaptipy-batch export-traces recording1.abf \
     --output recording1_traces.npz \
     --format npz
+```
+
+---
+
+### Headless Workspace and Local MCP Server
+
+Qt-free session workspace (`HeadlessWorkspace`) and FastMCP / MCPServer
+factory (`create_mcp_server`) backing programmatic headless workflows and the
+`synaptipy-mcp` local `stdio` server.
+
+#### HeadlessWorkspace
+
+```{eval-rst}
+.. autoclass:: synaptipy.application.headless.workspace.HeadlessWorkspace
+   :members:
+   :undoc-members: False
+   :show-inheritance:
+```
+
+##### Usage Example
+
+```python
+from pathlib import Path
+from synaptipy.application.headless.workspace import HeadlessWorkspace
+
+ws = HeadlessWorkspace(allowed_roots=[Path("data")], max_ram_gb=4.0)
+opened = ws.open_recording("data/cell_01.abf")
+rec_id = opened["recording_id"]
+
+qc = ws.assess_recording_qc(rec_id, channel_id="0")
+run = ws.run_analysis(
+    rec_id,
+    "spike_detection",
+    channel_id="0",
+    scope="all_trials",
+    params={"threshold": -20.0, "refractory_period": 0.002},
+)
+ws.export_results_csv("data/spike_summary.xlsx", run_ids=[run["run_id"]], layout="xlsx")
+ws.close_all()
+```
+
+#### Local MCP Server (`synaptipy-mcp`)
+
+```{eval-rst}
+.. automodule:: synaptipy.application.mcp.server
+   :members: create_mcp_server, configure_stdio_hygiene, main
+   :undoc-members: False
+   :show-inheritance:
 ```
 
 ---

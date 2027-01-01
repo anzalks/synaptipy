@@ -33,7 +33,7 @@ The recommended approach for most users is to install Synaptipy directly via pip
 pip install synaptipy
 # Optional: include pyabf fallback reader alongside Neo
 pip install "synaptipy[formats]"
-# Optional: local MCP server for assistant-guided plugin drafting (see plugin guide)
+# Optional: local MCP server for headless analysis, exports, and plugin drafting
 pip install "synaptipy[mcp]"
 ```
 
@@ -115,6 +115,23 @@ synaptipy-batch export-traces recording.abf --output waveforms.npz --format npz
 ```
 
 The CLI writes pure RFC 4180 CSV (or `--format tidy`, `prism`, `xlsx`, `json`) plus a companion `<stem>_provenance.json` file recording the software version, input files, and pipeline configuration.
+
+### Local MCP server (Claude Code, Codex, Gemini CLI, desktop assistants)
+
+`synaptipy-mcp` exposes a Qt-free local Model Context Protocol (`stdio`) server built on `HeadlessWorkspace` and the shared execution kernel. It comes pre-bundled in standalone desktop installers (`.exe`, `.dmg`, `.AppImage`) and is installed on `PATH` via `pip install "synaptipy[mcp]"`.
+
+In default `--mode full`, connected local assistants can inspect recordings, assess sweep quality, assign stimulus protocols, configure signal conditioning, execute single-recording or multi-core batch analyses, render trace and summary PNG figures, export tables (`wide`, `tidy`, `prism`, `xlsx`, `json`), waveforms (`CSV`, `TSV`, `MAT`, `NPZ`), and DANDI-validated NWB 2.x archives, draft Methods text, and author sandbox-validated custom plugins. Use `--allowed-dir` to restrict reads and exports to specific directories, or `--mode drafts` to expose only the three offline synthetic-trace plugin-drafting tools:
+
+```bash
+# Claude Code:
+claude mcp add synaptipy -- /path/to/synaptipy-mcp --allowed-dir /path/to/recordings
+
+# OpenAI Codex CLI (~/.codex/config.toml):
+# [mcp_servers.synaptipy]
+# command = "/path/to/synaptipy-mcp"
+# args = ["--allowed-dir", "/path/to/recordings"]
+# tool_timeout_sec = 60
+```
 
 ---
 

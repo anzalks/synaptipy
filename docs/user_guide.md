@@ -124,13 +124,13 @@ Both distribution formats execute the same core analysis algorithms, batch engin
 | **Desktop GUI (`synaptipy`), 6 core modules, 21 analyses, 8 preprocessors** | Included | Included |
 | **Format readers (`pyabf` rescue, HEKA `.dat`/`.pul`, WinWCP, NWB v1/v2, CSV/TSV, Neo)** | All pre-bundled | Core readers included; install `"synaptipy[formats]"` for `pyabf` |
 | **Headless batch CLI (`synaptipy-batch`)** | Pre-bundled on all OSes (can also be placed directly on `PATH` via the Windows setup checkbox, `/Applications/Synaptipy.app/Contents/MacOS` on macOS, or `~/.local/bin/synaptipy-batch` symlink / `--batch` on Linux) | Installed directly on `PATH` (`synaptipy-batch`) |
-| **Local MCP plugin server (`synaptipy-mcp`) & `Help > Review Plugin Drafts...`** | Pre-bundled on all OSes (available on `PATH` via the same setup or directly at `synaptipy-mcp.exe`, `Contents/MacOS/synaptipy-mcp`, or `.AppImage --mcp`; local Docker needed only when running the sandbox container validator) | Install `"synaptipy[mcp]"` (local Docker needed only when running the sandbox container validator) |
+| **Local MCP server (`synaptipy-mcp`) & `Help > Review Plugin Drafts...`** | Pre-bundled on all OSes for `--mode full` headless analysis/export and `--mode drafts` plugin authoring (available on `PATH` via the same setup or directly at `synaptipy-mcp.exe`, `Contents/MacOS/synaptipy-mcp`, or `.AppImage --mcp`; local Docker needed only when running the sandbox plugin validator) | Install `"synaptipy[mcp]"` (local Docker needed only when running the sandbox plugin validator) |
 | **Offline documentation (`Help > Offline Documentation`)** | Pre-built QtHelp (`.qhc`) and HTML manual bundled for offline workstations | Pre-built QtHelp (`.qhc`) and HTML manual bundled in published PyPI wheels (`pip install synaptipy`); editable `git clone` checkouts build locally via `python scripts/build_offline_help.py` |
 | **Example plugins & demo recordings offline behavior** | Four example plugins are pre-bundled and copy offline via **Help > Download Example Plugins...**; **Help > Download Demo Data...** downloads `12.3 MB` of `.abf`/`.wcp` recordings from GitHub when online (copy `examples/data/` manually on air-gapped rigs) | Both download from GitHub when online (or load directly from `examples/plugins/` and `examples/data/` in a repository checkout) |
 | **OS file associations (`.abf`, `.nwb`, `.wcp`, `.smr`, `.dat`, `.ibw`, ...)** | Included (opt-in installer checkbox + **Open with** on Windows, `Finder` `Info.plist` document types on macOS, `.desktop` file entry on Linux) | Launch via `synaptipy <recording_path>` or configure OS **Open with** manually |
 | **Pure-Python & MCP-drafted custom plugins (`~/.synaptipy/plugins/`)** | Supported directly (NumPy/SciPy and the four example plugins are pre-bundled; open via **Help > Open Plugin Folder**) | Supported directly |
 | **External third-party framework plugins (`spikeinterface`, `tensorflow` + `miniML`, `igor2`)** | Cannot `pip install` packages into the frozen bundle; use a `pip` / Conda installation when external ML or spike-sorting libraries are required | Supported by running `pip install` inside the same Python environment |
-| **Programmatic Python / Jupyter scripting (`from synaptipy...`)** | Not applicable (frozen desktop bundle) | Full Python API (`BatchAnalysisEngine`, `NeoAdapter`, `NWBExporter`) |
+| **Programmatic Python / Jupyter scripting (`from synaptipy...`)** | Not applicable (frozen desktop bundle) | Full Python API (`HeadlessWorkspace`, `BatchAnalysisEngine`, `NeoAdapter`, `NWBExporter`) |
 | **How updates are applied** | Click **View release notes** on the update banner, download the new installer from the [Latest Stable Release](https://github.com/anzalks/synaptipy/releases/latest), and install/replace (`~/.synaptipy/` is preserved) | Run `python -m pip install --upgrade synaptipy` (or `"synaptipy[formats,mcp]"`) |
 
 ### Developer Installation
@@ -1132,6 +1132,56 @@ synaptipy-batch export-traces cell_01.abf \
 - `--channel <CH>`: Channel name or ID to include; repeatable (`--channel Vm --channel Im`).
 - `--max-workers <N>`: Number of file-level worker processes (default `1`).
 - `--cross-file-average`: Pool compatible trials across files before running analyses.
+
+#### Local MCP Server (`synaptipy-mcp`)
+
+`synaptipy-mcp` runs a Qt-free Model Context Protocol (`stdio`) server backed by `HeadlessWorkspace` and the shared execution kernel, allowing local command-line and desktop assistants (such as Claude Code, OpenAI Codex CLI, Gemini CLI, Claude Desktop, ChatGPT Desktop, and Cursor) to inspect and analyse recordings locally without uploading raw data externally.
+
+```bash
+synaptipy-mcp --version                 # Print version and exit
+synaptipy-mcp --prepare-validator       # Build the local Docker image for offline plugin validation
+
+# Start the full headless analysis, export, and plugin MCP server (default):
+synaptipy-mcp --mode full \
+    --allowed-dir /path/to/recordings \
+    --max-cached-recordings 8 \
+    --max-ram-gb 4.0
+
+# Start in offline plugin-drafting mode only (zero access to recording files):
+synaptipy-mcp --mode drafts
+```
+
+`synaptipy-mcp` flags:
+- `--mode {full,drafts}`: Tool surface mode (`full` by default). `full` exposes 36 tools across recording inspection, sweep quality control, `ProtocolMap` assignment, signal conditioning, single-recording and multi-file `BatchAnalysisEngine` runs, parameter templates, headless `Agg` plot rendering (`render_plot`), 5-layout tabular export (`wide`, `tidy`, `prism`, `xlsx`, `json`), waveform trace export (`CSV`, `TSV`, `MAT`, `NPZ`), DANDI-validated NWB 2.x export, Methods prose generation, and plugin management, alongside 6 `synaptipy://` resources and 4 guided workflow prompts. `drafts` exposes only the 3 offline synthetic-trace plugin-authoring tools (`get_plugin_context`, `save_plugin_draft`, `validate_plugin_draft`).
+- `--allowed-dir <DIR>`: Restrict file reading and export to the specified root directory; repeatable (`--allowed-dir /data/project_a --allowed-dir /data/project_b`).
+- `--max-cached-recordings <N>`: Maximum open recordings retained in the workspace LRU cache before evicting the oldest handle.
+- `--max-ram-gb <GIB>`: Maximum RAM budget in GiB for batch execution and in-memory trace/run caches.
+- `--prepare-validator`: Build the isolated `--network=none` local Docker validator image used by `validate_plugin_draft` and exit.
+
+Client registration examples (replace `/path/to/synaptipy-mcp` with the OS path from the table above or `synaptipy-mcp` when on `PATH`):
+
+- **Claude Code:**
+  ```bash
+  claude mcp add synaptipy -- /path/to/synaptipy-mcp --allowed-dir /path/to/recordings
+  ```
+- **OpenAI Codex CLI (`~/.codex/config.toml`):**
+  ```toml
+  [mcp_servers.synaptipy]
+  command = "/path/to/synaptipy-mcp"
+  args = ["--allowed-dir", "/path/to/recordings"]
+  tool_timeout_sec = 60
+  ```
+- **Claude Desktop / Gemini CLI / Cursor (`mcpServers` JSON):**
+  ```json
+  {
+    "mcpServers": {
+      "synaptipy": {
+        "command": "/path/to/synaptipy-mcp",
+        "args": ["--allowed-dir", "/path/to/recordings"]
+      }
+    }
+  }
+  ```
 
 ### Logging, Bug, and Crash Reporting
 

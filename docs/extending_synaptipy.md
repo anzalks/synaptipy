@@ -197,7 +197,13 @@ With a local Docker engine running in Linux container mode, prepare the offline 
 synaptipy-mcp --prepare-validator
 ```
 
-Register `synaptipy-mcp` in your local MCP client using the executable path from the table above:
+Register `synaptipy-mcp` in your local MCP client using the executable path from the table above. By default (`--mode full`), `synaptipy-mcp` exposes the complete 36-tool headless analysis, quality-control, plotting, batch, and export surface alongside plugin authoring (pass `--allowed-dir /path/to/recordings` in `args` to restrict filesystem access to selected data folders, or pass `--mode drafts` to expose strictly the three offline plugin-drafting tools with zero recording access):
+
+- **Claude Code (command line):**
+
+```bash
+claude mcp add synaptipy -- /absolute/path/to/synaptipy-mcp
+```
 
 - **JSON-configured clients** (for example, Claude Desktop under **Settings > Developer > Edit Config** or Gemini CLI in `~/.gemini/settings.json`; merge into an existing `mcpServers` object if present - see [Claude Desktop setup](https://py.sdk.modelcontextprotocol.io/get-started/real-host/#claude-desktop) and [Gemini CLI MCP setup](https://geminicli.com/docs/tools/mcp-server/)):
 
