@@ -3,10 +3,11 @@
 """
 Empirical scaling benchmark for Synaptipy's BatchAnalysisEngine.
 
-Reproduces **Figure 1** (``paper/results/benchmark_scaling.png``) in the
-Synaptipy manuscript.  To regenerate the figure::
+Generates the multi-worker batch scaling data for **Figure 3A–B**
+(``paper/analysis_results/benchmark_results_{os}.csv``) in the Synaptipy
+manuscript.  To regenerate the benchmark data::
 
-    python scripts/generate_benchmarks.py
+    python paper/scripts/generate_benchmarks.py
 
 Two recording types are benchmarked separately:
 
@@ -19,12 +20,12 @@ Two recording types are benchmarked separately:
 Wall-clock time is measured for max_workers in [1, 2, 4, 6, 8] with 3 timed
 repeats per configuration; both mean +/- SEM and median wall-clock time are reported.
 
-Results are written to paper/results/benchmark_results.csv and
-paper/results/benchmark_scaling.png by default.
+Results are written to ``paper/analysis_results/benchmark_results_{os}.csv``
+by default.
 
 Usage::
 
-    python scripts/generate_benchmarks.py [--output-dir PATH]
+    python paper/scripts/generate_benchmarks.py [--output-dir PATH]
 
 Note on worker counts for Apple M-series (2 efficiency + 6 performance cores):
 max_workers=6 typically gives the best throughput for CPU-bound tasks because
@@ -365,7 +366,7 @@ if __name__ == "__main__":
         "--output-dir",
         type=Path,
         default=_REPO_ROOT / "paper" / "analysis_results",
-        help="Output directory for CSV and PNG (default: paper/results/)",
+        help="Output directory for CSV results (default: paper/analysis_results/)",
     )
     args = parser.parse_args()
     main(args.output_dir)

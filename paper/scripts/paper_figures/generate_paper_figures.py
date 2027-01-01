@@ -46,15 +46,45 @@ def validate_inputs(repo_root: Path, scripts_dir: Path, paper_figures_dir: Path,
 
 
 def write_orchestrator_provenance(repo_root: Path, args: argparse.Namespace) -> None:
+    sys.path.insert(0, str(repo_root / "src"))
+    import synaptipy
+
+    git_commit = "unknown"
+    try:
+        res = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            git_commit = res.stdout.strip()
+    except Exception:
+        pass
+
     out_dir = repo_root / "paper" / "analysis_results"
     out_dir.mkdir(parents=True, exist_ok=True)
     serializable_args = {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()}
     payload = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": git_commit,
+        "synaptipy_version": synaptipy.__version__,
         "python": sys.version,
         "arguments": serializable_args,
     }
     (out_dir / "reproduction_orchestrator_provenance.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def _build_analysis_scripts(repo_root: Path, scripts_dir: Path, manifest_path: Path, args: argparse.Namespace):
+    analysis_scripts = [(scripts_dir / "generate_benchmarks.py", [])]
+    if not args.skip_rendering_benchmark:
+        analysis_scripts.append((scripts_dir / "benchmark_rendering_e2e.py", []))
+    table_args = ["--manifest", str(manifest_path)]
+    if args.force:
+        table_args.append("--force")
+    if args.skip_raw_plots:
+        table_args.append("--skip-plots")
+    if args.no_paper_update:
+        table_args.append("--no-paper-update")
+    if (repo_root / "paper" / "data" / "external_format_cache").is_dir():
+        analysis_scripts.append((scripts_dir / "verify_external_formats.py", ["--offline"]))
+    analysis_scripts.append((scripts_dir / "generate_paper_tables.py", table_args))
+    return analysis_scripts
 
 
 def main():
@@ -105,26 +135,11 @@ def main():
         print("Paper reproduction check passed.")
         return 0
 
-    # 1. Run Analysis Scripts (if requested)
     if args.run_analysis:
-        analysis_scripts = [
-            (scripts_dir / "generate_benchmarks.py", []),
-        ]
-        if not args.skip_rendering_benchmark:
-            analysis_scripts.append((scripts_dir / "benchmark_rendering_e2e.py", []))
-        table_args = ["--manifest", str(manifest_path)]
-        if args.force:
-            table_args.append("--force")
-        if args.skip_raw_plots:
-            table_args.append("--skip-plots")
-        if args.no_paper_update:
-            table_args.append("--no-paper-update")
-        analysis_scripts.append((scripts_dir / "generate_paper_tables.py", table_args))
-
         print("\n" + "#" * 60)
         print("PHASE 1: RUNNING ANALYSIS SCRIPTS")
         print("#" * 60)
-        for script, script_args in analysis_scripts:
+        for script, script_args in _build_analysis_scripts(repo_root, scripts_dir, manifest_path, args):
             run_script(script, script_args)
 
     # 2. Run Figure Scripts

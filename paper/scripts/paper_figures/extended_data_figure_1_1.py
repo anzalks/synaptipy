@@ -25,7 +25,13 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
-from plot_utils import ENEURO_TWO_COL_IN, PANEL_LABEL_SIZE, set_paper_styles  # noqa: E402
+from plot_utils import (  # noqa: E402
+    ENEURO_TWO_COL_IN,
+    PANEL_LABEL_SIZE,
+    darken_hex_for_label,
+    resolve_live_software_plot_styles,
+    set_paper_styles,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 sys.path.insert(0, str(REPO_ROOT / "src"))
@@ -72,6 +78,8 @@ SAGE_SOFT = "#E5F4F1"
 OCHRE = "#9E6B1E"
 OCHRE_MID = "#CFA55A"
 OCHRE_SOFT = "#FBF3E4"
+
+_OFFSCREEN_WIDGET_KEEPALIVE: list = []
 
 
 def verify_live_architecture_contract() -> None:
@@ -147,7 +155,8 @@ def verify_live_architecture_contract() -> None:
         raise AssertionError(f"HeadlessWorkspace parity check failed: GUI={gui_val} vs Headless={hl_val}")
     ws.close_all()
 
-    tab.close()
+    tab.hide()
+    _OFFSCREEN_WIDGET_KEEPALIVE.append(tab)
     app.processEvents()
     _verify_mcp_draft_validator_contract()
 
@@ -535,10 +544,12 @@ def draw_panel_a_anatomy(ax) -> None:
 
     ax.plot([sx + 2.35, sx + 2.35], [sy + 0.4, sy + sh - 2.6], color="#E2E8F0", linewidth=0.50, zorder=1.8)
 
+    st = resolve_live_software_plot_styles()
+    reg_col = st["interactive_region_color"]
     for y_b0, y_b1, b_col in (
         (24.7, 28.2, CHARCOAL),
         (12.8, 23.3, SLATE),
-        (8.4, 11.6, CORAL),
+        (8.4, 11.6, reg_col),
         (3.0, 6.6, SAGE),
     ):
         ax.plot([sx + 2.60, sx + 2.60], [y_b0, y_b1], color=b_col, linewidth=1.35, solid_capstyle="butt", zorder=2.4)
@@ -552,7 +563,7 @@ def draw_panel_a_anatomy(ax) -> None:
         ('  {"name": "mode", "type": "choice",', INK, "normal", 16.9),
         ('   "choices": ["linear", "mean"]},', MUTED, "normal", 15.0),
         ('  {"name": "ptp", "type": "bool"}],', INK, "normal", 13.3),
-        (' plots=[{"type": "interactive_region",', CORAL, "bold", 10.9),
+        (' plots=[{"type": "interactive_region",', reg_col, "bold", 10.9),
         ('         "data": ["t0", "t1"]}])', MUTED, "normal", 9.0),
         ("def rms_noise(V, t, fs, **params):", SAGE, "bold", 5.9),
         (' return {"rms_mv": float(...)}', CHARCOAL, "normal", 3.6),
@@ -573,7 +584,7 @@ def draw_panel_a_anatomy(ax) -> None:
 
     _draw_callout_bracket(ax, 15.3, 16.3, 24.7, 28.2, "GUI tab &\nmenu name", CHARCOAL)
     _draw_callout_bracket(ax, 15.3, 16.3, 12.8, 23.3, "Buttons &\ninput fields", SLATE)
-    _draw_callout_bracket(ax, 15.3, 16.3, 8.4, 11.6, "Overlay plot\nvalues & windows", CORAL)
+    _draw_callout_bracket(ax, 15.3, 16.3, 8.4, 11.6, "Overlay plot\nvalues & windows", reg_col)
     _draw_callout_bracket(ax, 15.3, 16.3, 3.0, 6.6, "Your Python\ncode", SAGE)
 
     # --- Direct 1-to-1 smooth connectors from code lines to generated UI controls (no duplicate schema cards) ---
@@ -582,7 +593,7 @@ def draw_panel_a_anatomy(ax) -> None:
     _bezier_leader(ax, (x_port, 20.8), (x_ctrl - 0.6, 28.0), color=SLATE, lw=0.72)
     _bezier_leader(ax, (x_port, 16.9), (x_ctrl - 0.6, 21.0), color=SLATE, lw=0.72)
     _bezier_leader(ax, (x_port, 13.3), (x_ctrl - 0.6, 12.6), color=SLATE, lw=0.72)
-    _bezier_leader(ax, (x_port, 10.0), (x_ctrl - 0.6, 5.6), color=CORAL, lw=0.72)
+    _bezier_leader(ax, (x_port, 10.0), (x_ctrl - 0.6, 5.6), color=reg_col, lw=0.72)
 
     for div_y in (24.1, 15.2, 9.7):
         ax.plot([56.6, 98.2], [div_y, div_y], color="#E4EAF0", linewidth=0.50, zorder=1)
@@ -610,24 +621,24 @@ def draw_panel_a_anatomy(ax) -> None:
     ax.text(75.2, 13.3, "Checkbox / toggle", fontsize=5.2, fontweight="bold", color=INK, va="center")
     ax.text(75.2, 11.1, "on / off option", fontsize=4.5, fontstyle="italic", color=MUTED, va="center")
 
-    # 4. Plot overlay (draggable time window + horizontal overlay value marker on trace)
+    # 4. Plot overlay (live software single_trial trace + interactive_region + baseline_overlay)
     _soft_card(ax, x_ctrl, 1.8, 16.6, 7.1, fc="white", ec=HAIRLINE, lw=0.55, r=0.18, zorder=2)
     tw = np.linspace(0.0, 1.0, 180)
     vw = _idealized_ap_burst(tw)
-    ax.add_patch(Rectangle((x_ctrl + 1.0, 2.2), 3.9, 6.3, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.3))
+    ax.add_patch(Rectangle((x_ctrl + 1.0, 2.2), 3.9, 6.3, facecolor=reg_col, alpha=0.14, edgecolor="none", zorder=2.3))
     for hx in (x_ctrl + 1.0, x_ctrl + 4.9):
-        ax.plot([hx, hx], [2.2, 8.5], color=CORAL, linestyle="--", linewidth=0.65, zorder=3.5)
-        ax.add_patch(Circle((hx, 5.3), radius=0.36, facecolor="white", edgecolor=CORAL, linewidth=0.7, zorder=4))
+        ax.plot([hx, hx], [2.2, 8.5], color=reg_col, linestyle="--", linewidth=0.65, zorder=3.5)
+        ax.add_patch(Circle((hx, 5.3), radius=0.36, facecolor="white", edgecolor=reg_col, linewidth=0.7, zorder=4))
     ax.plot(
         [x_ctrl + 0.6, x_ctrl + 16.0],
         [3.35, 3.35],
-        color=SAGE,
-        linestyle=":",
+        color=st["baseline_overlay_color"],
+        linestyle="--",
         linewidth=0.75,
         zorder=3.1,
     )
-    ax.plot(x_ctrl + 0.6 + 15.2 * tw, 3.35 + 4.35 * vw, color=INK, linewidth=0.8, zorder=3.2)
-    _arrow(ax, (x_ctrl + 1.25, 7.8), (x_ctrl + 4.65, 7.8), color=CORAL, lw=0.55, both=True, ms=4.2)
+    ax.plot(x_ctrl + 0.6 + 15.2 * tw, 3.35 + 4.35 * vw, color=st["single_trial_color"], linewidth=0.85, zorder=3.2)
+    _arrow(ax, (x_ctrl + 1.25, 7.8), (x_ctrl + 4.65, 7.8), color=reg_col, lw=0.55, both=True, ms=4.2)
     _draw_cursor_pointer(ax, x_ctrl + 5.05, 5.0, scale=0.82, zorder=6)
     ax.text(75.2, 6.7, "Plot overlay", fontsize=5.2, fontweight="bold", color=INK, va="center")
     ax.text(
@@ -670,9 +681,10 @@ def _draw_plugin_stage_b(ax) -> None:
         va="center",
     )
 
+    st = resolve_live_software_plot_styles()
     for y0_s, y1_s, col_s, lbl_s in (
         (cy + 10.6, cy + 13.8, SLATE, "inputs (t0, t1, mode)"),
-        (cy + 6.6, cy + 9.4, CORAL, "plot window & markers"),
+        (cy + 6.6, cy + 9.4, st["interactive_region_color"], "plot window & markers"),
         (cy + 1.8, cy + 5.4, SAGE, "def rms_noise(V, t):"),
     ):
         ax.plot([cx + 1.0, cx + 1.0], [y0_s, y1_s], color=col_s, linewidth=1.35, solid_capstyle="butt", zorder=3.2)
@@ -815,7 +827,9 @@ def _draw_parallel_modes_stage_b(ax) -> None:
         zorder=4,
     )
 
-    # Mini live waveform plot inside GUI branch
+    # Mini live waveform plot inside GUI branch (connected to live software colors)
+    st = resolve_live_software_plot_styles()
+    reg_col = st["interactive_region_color"]
     px, py_p, pw_p, ph_p = gx + 16.5, gy + 1.1, 26.2, 8.3
     _soft_card(ax, px, py_p, pw_p, ph_p, fc="white", ec=HAIRLINE, lw=0.52, r=0.18, zorder=2.4)
     t_g = np.linspace(0.0, 1.0, 220)
@@ -823,18 +837,40 @@ def _draw_parallel_modes_stage_b(ax) -> None:
     v_sub = _idealized_subthreshold(t_g, amp=-0.16)
     rx0, rx1 = px + 1.6, px + 6.6
     ax.add_patch(
-        Rectangle((rx0, py_p + 0.5), rx1 - rx0, ph_p - 1.0, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.5)
+        Rectangle((rx0, py_p + 0.5), rx1 - rx0, ph_p - 1.0, facecolor=reg_col, alpha=0.14, edgecolor="none", zorder=2.5)
     )
     for rx_i in (rx0, rx1):
-        ax.plot([rx_i, rx_i], [py_p + 0.5, py_p + ph_p - 0.5], color=CORAL, linestyle="--", linewidth=0.60, zorder=3.5)
-        ax.add_patch(
-            Circle((rx_i, py_p + ph_p * 0.5), radius=0.32, facecolor="white", edgecolor=CORAL, linewidth=0.65, zorder=4)
+        ax.plot(
+            [rx_i, rx_i], [py_p + 0.5, py_p + ph_p - 0.5], color=reg_col, linestyle="--", linewidth=0.60, zorder=3.5
         )
-    ax.plot(px + 1.2 + (pw_p - 2.4) * t_g, py_p + 2.1 + 5.2 * v_sub, color="#CBD5E1", linewidth=0.55, zorder=2.9)
+        ax.add_patch(
+            Circle(
+                (rx_i, py_p + ph_p * 0.5), radius=0.32, facecolor="white", edgecolor=reg_col, linewidth=0.65, zorder=4
+            )
+        )
     ax.plot(
-        [px + 0.8, px + pw_p - 0.8], [py_p + 2.1, py_p + 2.1], color=SAGE, linestyle=":", linewidth=0.65, zorder=3.1
+        px + 1.2 + (pw_p - 2.4) * t_g,
+        py_p + 2.1 + 5.2 * v_sub,
+        color=st["single_trial_color"],
+        alpha=0.30,
+        linewidth=0.55,
+        zorder=2.9,
     )
-    ax.plot(px + 1.2 + (pw_p - 2.4) * t_g, py_p + 2.1 + 5.4 * v_g, color=INK, linewidth=0.85, zorder=3.4)
+    ax.plot(
+        [px + 0.8, px + pw_p - 0.8],
+        [py_p + 2.1, py_p + 2.1],
+        color=st["baseline_overlay_color"],
+        linestyle="--",
+        linewidth=0.65,
+        zorder=3.1,
+    )
+    ax.plot(
+        px + 1.2 + (pw_p - 2.4) * t_g,
+        py_p + 2.1 + 5.4 * v_g,
+        color=st["single_trial_color"],
+        linewidth=0.88,
+        zorder=3.4,
+    )
     _draw_cursor_pointer(ax, rx1 + 0.15, py_p + ph_p * 0.46, scale=0.68, zorder=5.5)
     sbx, sby = px + pw_p - 3.2, py_p + 0.9
     ax.plot([sbx, sbx + 1.9], [sby, sby], color=CHARCOAL, linewidth=0.75, zorder=4)
@@ -897,7 +933,13 @@ def _draw_parallel_modes_stage_b(ax) -> None:
 
     _draw_neuron_pipette_glyph(ax, bx + 3.8, by + 4.3, scale=0.72)
     tm = np.linspace(0.0, 1.0, 100)
-    ax.plot(bx + 5.7 + 10.6 * tm, by + 3.7 + 2.5 * _idealized_ap_burst(tm), color=INK, linewidth=0.68, zorder=4.2)
+    ax.plot(
+        bx + 5.7 + 10.6 * tm,
+        by + 3.7 + 2.5 * _idealized_ap_burst(tm),
+        color=st["single_trial_color"],
+        linewidth=0.72,
+        zorder=4.2,
+    )
     ax.text(
         bx + 9.7,
         by + 2.0,
@@ -917,7 +959,7 @@ def _draw_parallel_modes_stage_b(ax) -> None:
     ax.text(
         ex + 1.0,
         ey + eh - 1.35,
-        "Summary table & NWB",
+        "Tables, traces & NWB",
         fontsize=4.05,
         fontweight="bold",
         color=INK,
@@ -1074,30 +1116,87 @@ def _draw_docker_validator_stage(ax) -> None:
     tx_map = px + 1.4 + plot_w * ts
     vy_map = py + 2.8 + (vs + 65.0) / 6.0 * 5.6
 
+    st = resolve_live_software_plot_styles()
     bx0 = px + 1.4 + plot_w * 0.10
     bx1 = px + 1.4 + plot_w * 0.24
     rx0 = px + 1.4 + plot_w * 0.50
     rx1 = px + 1.4 + plot_w * 0.64
-    ax.add_patch(Rectangle((bx0, py + 1.0), bx1 - bx0, ph - 2.4, facecolor=SLATE_SOFT, edgecolor="none", zorder=2.7))
-    ax.add_patch(Rectangle((rx0, py + 1.0), rx1 - rx0, ph - 2.4, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.7))
-    ax.plot([bx0, bx1], [py + 2.8, py + 2.8], color=SLATE, linestyle="--", linewidth=0.7, zorder=3.4)
-    ax.plot([rx0, rx1], [py + 8.4, py + 8.4], color=CORAL, linestyle="--", linewidth=0.7, zorder=3.4)
-    ax.plot(tx_map, vy_map, color=INK, linewidth=0.95, zorder=3.6)
+    ax.add_patch(
+        Rectangle(
+            (bx0, py + 1.0),
+            bx1 - bx0,
+            ph - 2.4,
+            facecolor=st["baseline_overlay_color"],
+            alpha=0.14,
+            edgecolor="none",
+            zorder=2.7,
+        )
+    )
+    ax.add_patch(
+        Rectangle(
+            (rx0, py + 1.0),
+            rx1 - rx0,
+            ph - 2.4,
+            facecolor=st["trace_overlay_color"],
+            alpha=0.16,
+            edgecolor="none",
+            zorder=2.7,
+        )
+    )
+    ax.plot(
+        [bx0, bx1], [py + 2.8, py + 2.8], color=st["baseline_overlay_color"], linestyle="--", linewidth=0.75, zorder=3.4
+    )
+    ax.plot([rx0, rx1], [py + 8.4, py + 8.4], color=st["hv_line_color"], linestyle="--", linewidth=0.75, zorder=3.4)
+    ax.plot(tx_map, vy_map, color=st["single_trial_color"], linewidth=0.98, zorder=3.6)
 
     brk_x = px + 1.4 + plot_w + 0.8
-    ax.plot([rx1, brk_x + 0.3], [py + 8.4, py + 8.4], color=CORAL_MID, linestyle=":", linewidth=0.55, zorder=3.2)
     ax.plot(
-        [px + 1.4 + plot_w, brk_x + 0.3],
-        [py + 2.8, py + 2.8],
-        color=CORAL_MID,
+        [rx1, brk_x + 0.3],
+        [py + 8.4, py + 8.4],
+        color=st["hv_line_color"],
+        alpha=0.55,
         linestyle=":",
         linewidth=0.55,
         zorder=3.2,
     )
-    _arrow(ax, (brk_x, py + 2.8), (brk_x, py + 8.4), color=CORAL, lw=0.65, both=True, ms=4.2)
-    ax.text(brk_x + 0.65, py + 6.1, "+6.0 mV", fontsize=4.05, fontweight="bold", color=CORAL, va="center", zorder=4)
-    ax.text(bx0, py + ph - 1.5, "Base (-65 mV)", fontsize=3.8, color=SLATE, va="center", zorder=4)
-    ax.text(rx0 - 0.8, py + ph - 1.5, "Resp (-59 mV)", fontsize=3.8, color=CORAL, va="center", zorder=4)
+    ax.plot(
+        [px + 1.4 + plot_w, brk_x + 0.3],
+        [py + 2.8, py + 2.8],
+        color=st["baseline_overlay_color"],
+        alpha=0.55,
+        linestyle=":",
+        linewidth=0.55,
+        zorder=3.2,
+    )
+    _arrow(ax, (brk_x, py + 2.8), (brk_x, py + 8.4), color=st["hv_line_color"], lw=0.65, both=True, ms=4.2)
+    ax.text(
+        brk_x + 0.65,
+        py + 6.1,
+        "+6.0 mV",
+        fontsize=4.05,
+        fontweight="bold",
+        color=darken_hex_for_label(st["hv_line_color"]),
+        va="center",
+        zorder=4,
+    )
+    ax.text(
+        bx0,
+        py + ph - 1.5,
+        "Base (-65 mV)",
+        fontsize=3.8,
+        color=darken_hex_for_label(st["baseline_overlay_color"]),
+        va="center",
+        zorder=4,
+    )
+    ax.text(
+        rx0 - 0.8,
+        py + ph - 1.5,
+        "Resp (-59 mV)",
+        fontsize=3.8,
+        color=darken_hex_for_label(st["hv_line_color"]),
+        va="center",
+        zorder=4,
+    )
 
     sbx, sby = px + pw - 3.3, py + 1.2
     ax.plot([sbx, sbx + 2.0], [sby, sby], color=CHARCOAL, linewidth=0.8, zorder=4)
@@ -1342,3 +1441,7 @@ def build_extended_data_figure_1_1() -> None:
 
 if __name__ == "__main__":
     build_extended_data_figure_1_1()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    if os.environ.get("QT_QPA_PLATFORM") == "offscreen":
+        os._exit(0)

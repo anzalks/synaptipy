@@ -59,10 +59,11 @@ def _extract_measured_raw(rend_res, mode_name):
     return ns, means, sems
 
 
-def _extract_measured_e2e(e2e_res, renderer, benchmark_mode):
-    """Return measured E2E (n_trials, mean_ms, sem_ms) for a specific benchmark_mode."""
+def _extract_measured_e2e(e2e_res, renderer, benchmark_modes):
+    """Return measured E2E (n_trials, mean_ms, sem_ms) for one or more compatible benchmark_mode aliases."""
+    valid_modes = {benchmark_modes} if isinstance(benchmark_modes, str) else set(benchmark_modes)
     rows = sorted(
-        [r for r in e2e_res if r["renderer"] == renderer and r["benchmark_mode"] == benchmark_mode],
+        [r for r in e2e_res if r["renderer"] == renderer and r["benchmark_mode"] in valid_modes],
         key=lambda x: int(x["n_trials"]),
     )
     ns = [int(r["n_trials"]) for r in rows]
@@ -73,6 +74,7 @@ def _extract_measured_e2e(e2e_res, renderer, benchmark_mode):
 
 def main():
     set_paper_styles()
+    plt.rcParams["svg.fonttype"] = "none"
 
     repo_root = Path(__file__).resolve().parent.parent.parent.parent
     data_dir = repo_root / "paper" / "analysis_results"
@@ -153,8 +155,10 @@ def main():
     # =======================================================================
     ax_rend = axes[1, 0]
     sw_rend_n, sw_rend_med, sw_rend_sem = _extract_measured_raw(rend_res, "software_transparent")
-    sw_undec_n, sw_undec_med, sw_undec_sem = _extract_measured_e2e(e2e_res, "software", "overlay_avg_undecimated")
-    sw_e2e_n, sw_e2e_med, sw_e2e_sem = _extract_measured_e2e(e2e_res, "software", "overlay_avg")
+    sw_undec_n, sw_undec_med, sw_undec_sem = _extract_measured_e2e(
+        e2e_res, "software", ("overlay_all_undecimated", "overlay_avg_undecimated")
+    )
+    sw_e2e_n, sw_e2e_med, sw_e2e_sem = _extract_measured_e2e(e2e_res, "software", ("overlay_all", "overlay_avg"))
 
     if sw_rend_med:
         ax_rend.errorbar(
@@ -173,7 +177,7 @@ def main():
             yerr=sw_undec_sem,
             fmt="^:",
             color=COLORS["red"],
-            label="Full GUI (undecimated)",
+            label="Full GUI (adaptive NaN-batched)",
             zorder=3.5,
         )
     if sw_e2e_med:
@@ -206,8 +210,10 @@ def main():
     # =======================================================================
     ax_gl = axes[1, 1]
     gl_rend_n, gl_rend_med, gl_rend_sem = _extract_measured_raw(rend_res, "opengl_transparent")
-    gl_undec_n, gl_undec_med, gl_undec_sem = _extract_measured_e2e(e2e_res, "opengl", "overlay_avg_undecimated")
-    gl_e2e_n, gl_e2e_med, gl_e2e_sem = _extract_measured_e2e(e2e_res, "opengl", "overlay_avg")
+    gl_undec_n, gl_undec_med, gl_undec_sem = _extract_measured_e2e(
+        e2e_res, "opengl", ("overlay_all_undecimated", "overlay_avg_undecimated")
+    )
+    gl_e2e_n, gl_e2e_med, gl_e2e_sem = _extract_measured_e2e(e2e_res, "opengl", ("overlay_all", "overlay_avg"))
 
     if gl_rend_med:
         ax_gl.errorbar(
@@ -226,7 +232,7 @@ def main():
             yerr=gl_undec_sem,
             fmt="^:",
             color=COLORS["red"],
-            label="Full GUI (undecimated)",
+            label="Full GUI (adaptive NaN-batched)",
             zorder=3.5,
         )
     if gl_e2e_med:

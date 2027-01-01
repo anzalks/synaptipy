@@ -11,7 +11,8 @@ Downloads SHA-256-pinned public electrophysiology recordings defined in
 1. ``NeoAdapter.read_recording(...)`` (including multi-series HEKA protocol splitting)
 2. ``neo.test.tools.assert_neo_object_is_compliant(block)``
 3. ``BatchAnalysisEngine.run_batch(...)``
-4. ``CSVExporter`` and ``NWBExporter`` + ``pynwb.validate(...)``
+4. ``CSVExporter`` (CSV, multi-sheet ``.xlsx``, clean ``.json``), ``TraceExporter`` (``.npz``),
+   and ``NWBExporter`` + ``pynwb.validate(...)``
 """
 
 from __future__ import annotations
@@ -33,9 +34,11 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 from neo.test.tools import assert_neo_object_is_compliant  # noqa: E402
 from pynwb import NWBHDF5IO, validate  # noqa: E402
 
+import synaptipy  # noqa: E402
 from synaptipy.core.analysis.batch_engine import BatchAnalysisEngine  # noqa: E402
 from synaptipy.infrastructure.exporters.csv_exporter import CSVExporter  # noqa: E402
 from synaptipy.infrastructure.exporters.nwb_exporter import NWBExporter  # noqa: E402
+from synaptipy.infrastructure.exporters.trace_exporter import TraceExporter  # noqa: E402
 from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter  # noqa: E402
 
 
@@ -46,7 +49,7 @@ def _ensure_cached_file(cache_dir: Path, filename: str, url: str, expected_sha25
         if offline:
             raise FileNotFoundError(f"Cached file missing in offline mode: {dest}")
         cache_dir.mkdir(parents=True, exist_ok=True)
-        req = urllib.request.Request(url, headers={"User-Agent": "SynaptiPy-FormatAudit/0.1.10"})
+        req = urllib.request.Request(url, headers={"User-Agent": f"SynaptiPy-FormatAudit/{synaptipy.__version__}"})
         with urllib.request.urlopen(req, timeout=60) as resp:
             dest.write_bytes(resp.read())
 
@@ -54,6 +57,37 @@ def _ensure_cached_file(cache_dir: Path, filename: str, url: str, expected_sha25
     if expected_sha256 and digest != expected_sha256:
         raise ValueError(f"SHA-256 mismatch for '{filename}': expected {expected_sha256}, got {digest}")
     return dest
+
+
+def _verify_all_exports(rec, row_records: List[Dict[str, Any]], entry: Dict[str, Any], tmp: Path, tag: str) -> None:
+    """Exercise CSV, multi-sheet XLSX, clean JSON, NPZ waveform trace, and pynwb-validated NWB 2.x export."""
+    csv_exporter = CSVExporter()
+    if not csv_exporter.export_analysis_results(row_records, tmp / f"res_{tag}.csv"):
+        raise RuntimeError(f"CSV export failed for {entry['filename']}")
+    if not csv_exporter.export_results(row_records, tmp / f"res_{tag}.xlsx", layout="xlsx"):
+        raise RuntimeError(f"Multi-sheet XLSX export failed for {entry['filename']}")
+    if not csv_exporter.export_results(row_records, tmp / f"res_{tag}.json", layout="json"):
+        raise RuntimeError(f"Clean JSON export failed for {entry['filename']}")
+
+    trace_info = TraceExporter.export_traces(rec, tmp / f"traces_{tag}.npz", fmt="npz", trial_indices=[0])
+    if not trace_info.get("files_written"):
+        raise RuntimeError(f"Waveform trace NPZ export failed for {entry['filename']}")
+
+    nwb_out = tmp / f"res_{tag}.nwb"
+    meta = {
+        "session_description": f"Format verification: {entry['format']}",
+        "identifier": str(uuid.uuid4()),
+        "session_start_time": datetime.datetime.now(datetime.timezone.utc),
+        "subject_id": entry["id"],
+        "species": "Mus musculus",
+        "device_name": "Electrophysiology Amplifier",
+        "device_description": entry["format"],
+    }
+    NWBExporter().export(rec, nwb_out, meta, analysis_results=row_records)
+    with NWBHDF5IO(str(nwb_out), "r") as io:
+        val_errs = validate(io=io)
+        if val_errs:
+            raise RuntimeError(f"NWB 2.x validation failed for {entry['filename']}: {val_errs}")
 
 
 def run_verification(manifest_path: Path, offline: bool = False) -> List[Dict[str, Any]]:
@@ -100,25 +134,7 @@ def run_verification(manifest_path: Path, offline: bool = False) -> List[Dict[st
                 if df.empty:
                     raise RuntimeError(f"BatchAnalysisEngine returned empty table for {entry['filename']} ({proto})")
 
-                csv_out = tmp / f"res_{item_idx}_{proto_idx}.csv"
-                if not CSVExporter().export_analysis_results(df.to_dict("records"), csv_out):
-                    raise RuntimeError(f"CSV export failed for {entry['filename']}")
-
-                nwb_out = tmp / f"res_{item_idx}_{proto_idx}.nwb"
-                meta = {
-                    "session_description": f"Format verification: {entry['format']}",
-                    "identifier": str(uuid.uuid4()),
-                    "session_start_time": datetime.datetime.now(datetime.timezone.utc),
-                    "subject_id": entry["id"],
-                    "species": "Mus musculus",
-                    "device_name": "Electrophysiology Amplifier",
-                    "device_description": entry["format"],
-                }
-                NWBExporter().export(rec, nwb_out, meta, analysis_results=df.to_dict("records"))
-                with NWBHDF5IO(str(nwb_out), "r") as io:
-                    val_errs = validate(io=io)
-                    if val_errs:
-                        raise RuntimeError(f"NWB 2.x validation failed for {entry['filename']}: {val_errs}")
+                _verify_all_exports(rec, df.to_dict("records"), entry, tmp, f"{item_idx}_{proto_idx}")
 
                 results.append(
                     {
@@ -127,7 +143,10 @@ def run_verification(manifest_path: Path, offline: bool = False) -> List[Dict[st
                         "extension": entry["extension"],
                         "filename": entry["filename"],
                         "protocol": proto,
+                        "synaptipy_version": synaptipy.__version__,
                         "neo_compliant": True,
+                        "tabular_exports_valid": True,
+                        "trace_export_valid": True,
                         "nwb_valid": True,
                         "channels_loaded": len(rec.channels),
                         "primary_channel": ch0.name,

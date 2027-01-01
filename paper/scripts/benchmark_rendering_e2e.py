@@ -8,12 +8,13 @@ Runs TWO benchmark suites SERIALLY, each in its own subprocess:
   Suite 1 — Raw pyqtgraph layer (ExplorerPlotCanvas)
     Measures how long pyqtgraph takes to update a plot containing N overlaid
     voltage traces under software (QPainter) and OpenGL rendering.
-    N in [5, 10, 20, 30, 50].  Results → rendering_results_{os}.csv
+    N in [10, 20, 30, 40, 50].  Results → rendering_results_{os}.csv
 
   Suite 2 — End-to-end full application (MainWindow)
     Drives the complete SynaptiPy application stack and measures
-    _update_plot() latency for OVERLAY_AVG and CYCLE_SINGLE modes.
-    N in [5, 10, 15, 20] (capped to actual trial count in file).
+    _update_plot() latency for OVERLAY_ALL (both explicit 10x peak-decimated
+    and NaN-batched adaptive LOD) and CYCLE_SINGLE modes.
+    N in [10, 20, 30, 40, 50] (replicated across sliding sweep windows).
     Results → e2e_rendering_results_{os}.csv
 
 After both suites finish, figure_03.py is regenerated automatically.
@@ -227,8 +228,7 @@ def _child_raw_rendering(mode: str) -> None:  # noqa: C901
         sem_ms = round(float(np.std(valid_arr, ddof=1) / np.sqrt(len(valid_arr))), 3) if len(valid_arr) > 1 else 0.0
         results[n_trials] = {"mean_ms": mean_ms, "sem_ms": sem_ms}
 
-    parent_widget.close()
-    app.quit()
+    parent_widget.hide()
     print(json.dumps(results))
 
 
@@ -359,8 +359,8 @@ def _child_e2e(mode: str) -> None:  # noqa: C901
         "cycle_single": None,
     }
 
-    # OVERLAY_AVG
-    explorer.current_plot_mode = explorer.PlotMode.OVERLAY_AVG
+    # OVERLAY_ALL (v0.1.15 protocol-safe default multi-sweep overlay mode)
+    explorer.current_plot_mode = explorer.PlotMode.OVERLAY_ALL
 
     # Lock full-recording X/Y range across all N levels (matching Suite 1) so N=10 (< 20-trial
     # step protocol) does not oscillate Y-axis ticks between passive (-45 mV) and spiking (+42 mV)
@@ -446,7 +446,7 @@ def _child_e2e(mode: str) -> None:  # noqa: C901
     print(f"  [{mode}] cycle_single: mean={results['cycle_single']['mean_ms']:.2f} ms", file=sys.stderr, flush=True)
 
     print(json.dumps(results))
-    window.close()
+    window.hide()
     for _ in range(3):
         app.processEvents()
 
@@ -523,10 +523,10 @@ def _save_e2e_csv(
     fieldnames = ["renderer", "benchmark_mode", "n_trials", "total_samples", "mean_ms", "sem_ms"]
     rows = []
     for label, bmode, data in [
-        ("software", "overlay_avg", sw),
-        ("software", "overlay_avg_undecimated", sw_undec or {}),
-        ("opengl", "overlay_avg", gl),
-        ("opengl", "overlay_avg_undecimated", gl_undec or {}),
+        ("software", "overlay_all", sw),
+        ("software", "overlay_all_undecimated", sw_undec or {}),
+        ("opengl", "overlay_all", gl),
+        ("opengl", "overlay_all_undecimated", gl_undec or {}),
     ]:
         for entry in data.get("overlay", []):
             rows.append(
@@ -539,7 +539,7 @@ def _save_e2e_csv(
                     "sem_ms": entry["sem_ms"],
                 }
             )
-        if bmode == "overlay_avg":
+        if bmode == "overlay_all":
             cs = data.get("cycle_single")
             if cs:
                 rows.append(
@@ -587,9 +587,9 @@ def _load_existing_e2e_csv(csv_path: Path) -> dict:
             }
             if bmode == "cycle_single" and rend in loaded:
                 loaded[rend]["cycle_single"] = entry
-            elif bmode == "overlay_avg" and rend in loaded:
+            elif bmode in ("overlay_all", "overlay_avg") and rend in loaded:
                 loaded[rend]["overlay"].append(entry)
-            elif bmode == "overlay_avg_undecimated" and f"{rend}_undecimated" in loaded:
+            elif bmode in ("overlay_all_undecimated", "overlay_avg_undecimated") and f"{rend}_undecimated" in loaded:
                 loaded[f"{rend}_undecimated"]["overlay"].append(entry)
     return loaded
 
@@ -674,7 +674,7 @@ def run(output_dir: Path, e2e_only: bool = False, suite1_only: bool = False, onl
             n = sw_e["n_trials"]
             s, g = sw_e["mean_ms"], gl_e["mean_ms"]
             ratio = s / g if g else float("nan")
-            print(f"  {'OVERLAY_AVG':<20} {n:>4}  {s:>10.2f}ms  {g:>10.2f}ms  {ratio:>7.2f}x")
+            print(f"  {'OVERLAY_ALL':<20} {n:>4}  {s:>10.2f}ms  {g:>10.2f}ms  {ratio:>7.2f}x")
         sw_cs, gl_cs = sw.get("cycle_single"), gl.get("cycle_single")
         if sw_cs and gl_cs:
             s, g = sw_cs["mean_ms"], gl_cs["mean_ms"]

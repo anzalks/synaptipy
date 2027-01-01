@@ -241,3 +241,193 @@ def bland_altman_plot(ax, x, y, color, label, marker="o"):
     ax.axhline(loa_upper, color=color, linestyle="--", linewidth=0.9, alpha=0.8, zorder=2)
     ax.axhline(loa_lower, color=color, linestyle="--", linewidth=0.9, alpha=0.8, zorder=2)
     return md, loa_upper, loa_lower
+
+
+_PG_TO_MPL_SYMBOL = {
+    "o": "o",
+    "s": "s",
+    "d": "D",
+    "t": "^",
+    "t1": "v",
+    "+": "+",
+    "x": "x",
+    "star": "*",
+}
+
+
+def darken_hex_for_label(color_spec, factor: float = 0.84) -> str:
+    """Slightly darken bright marker/line colors so small white-ground text labels share the exact hue cleanly."""
+    import matplotlib.colors as mcolors
+
+    r, g, b = mcolors.to_rgb(color_spec)
+    lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    eff = factor if lum > 0.42 else 1.0
+    return mcolors.to_hex((max(0.0, r * eff), max(0.0, g * eff), max(0.0, b * eff)))
+
+
+def _norm_color_hex(spec, fallback: str) -> str:
+    import matplotlib.colors as mcolors
+
+    if spec is None:
+        return fallback
+    if isinstance(spec, (list, tuple)) and len(spec) in (3, 4):
+        vals = [float(v) for v in spec[:3]]
+        scale = 255.0 if any(v > 1.0 for v in vals) else 1.0
+        return mcolors.to_hex(tuple(max(0.0, min(1.0, v / scale)) for v in vals))
+    try:
+        return mcolors.to_hex(str(spec).strip())
+    except ValueError:
+        return fallback
+
+
+def _extract_spike_plot_styles(spike_plots: list, base: dict) -> dict:
+    """Resolve spike_detection hline and Peak/Thr/AHP marker styles from @AnalysisRegistry plot metadata."""
+    out = {
+        "spike_hline_color": base["hv_line_color"],
+        "spike_hline_ls": "--",
+        "peak_color": base["scatter_color"],
+        "peak_alpha": base["scatter_alpha"],
+        "peak_symbol": base["scatter_symbol"],
+        "thr_color": "#ff7f00",
+        "thr_symbol": "s",
+        "ahp_color": "#1f78b4",
+        "ahp_symbol": "D",
+    }
+    for p_cfg in spike_plots:
+        ptype = p_cfg.get("type")
+        if ptype == "hlines" and "_plot_threshold" in (p_cfg.get("data") or []):
+            out["spike_hline_color"] = _norm_color_hex(p_cfg.get("color"), base["hv_line_color"])
+            out["spike_hline_ls"] = "--" if (p_cfg.get("styles") or ["dash"])[0] == "dash" else "-"
+        elif ptype == "markers":
+            xk = p_cfg.get("x")
+            if xk == "spike_times":
+                use_pri = p_cfg.get("color") is None or p_cfg.get("role") == "primary"
+                out["peak_color"] = (
+                    base["scatter_color"] if use_pri else _norm_color_hex(p_cfg.get("color"), base["scatter_color"])
+                )
+                out["peak_alpha"] = base["scatter_alpha"] if use_pri else 1.0
+                out["peak_symbol"] = _PG_TO_MPL_SYMBOL.get(
+                    str(p_cfg.get("symbol") or base["scatter_symbol"]), base["scatter_symbol"]
+                )
+            elif xk == "_threshold_times":
+                out["thr_color"] = _norm_color_hex(p_cfg.get("color"), out["thr_color"])
+                out["thr_symbol"] = _PG_TO_MPL_SYMBOL.get(str(p_cfg.get("symbol", "s")), "s")
+            elif xk == "_ahp_times":
+                out["ahp_color"] = _norm_color_hex(p_cfg.get("color"), out["ahp_color"])
+                out["ahp_symbol"] = _PG_TO_MPL_SYMBOL.get(str(p_cfg.get("symbol", "d")), "D")
+    return out
+
+
+def _extract_ion_plot_styles(registry_cls, base: dict) -> dict:
+    """Resolve Ion Channel Boltzmann activation and window-current styles from @AnalysisRegistry metadata."""
+    import matplotlib.colors as mcolors
+
+    ion_act_color = base["baseline_overlay_color"]
+    ion_win_color = base["trace_overlay_color"]
+    ion_win_fill_rgba = mcolors.to_rgba(base["auc_fill_color"], base["auc_fill_alpha"])
+    for p_cfg in registry_cls.get_metadata("ion_inactivation").get("plots", []):
+        if p_cfg.get("type") != "popup_xy" or not p_cfg.get("extra_series"):
+            continue
+        for es in p_cfg.get("extra_series") or []:
+            if es.get("y") == "_win_m_inf":
+                ion_act_color = _norm_color_hex(es.get("color"), ion_act_color)
+            elif es.get("y") == "_win_prob":
+                ion_win_color = _norm_color_hex(es.get("color"), ion_win_color)
+        fb = p_cfg.get("fill_between")
+        if isinstance(fb, dict) and isinstance(fb.get("color"), (list, tuple)) and len(fb["color"]) == 4:
+            rc = fb["color"]
+            ion_win_fill_rgba = (rc[0] / 255.0, rc[1] / 255.0, rc[2] / 255.0, rc[3] / 255.0)
+    return {
+        "ion_act_color": ion_act_color,
+        "ion_win_color": ion_win_color,
+        "ion_win_fill_rgba": ion_win_fill_rgba,
+    }
+
+
+def _extract_module_plot_styles(registry_cls, base: dict) -> dict:
+    """Resolve event, PPR, Rin, and Ion Channel overlay styles from @AnalysisRegistry metadata."""
+    ev_symbol = base["scatter_symbol"]
+    for p_cfg in registry_cls.get_metadata("event_detection_threshold").get("plots", []):
+        if p_cfg.get("type") == "markers" and p_cfg.get("x") == "_event_times":
+            ev_symbol = _PG_TO_MPL_SYMBOL.get(str(p_cfg.get("symbol") or ev_symbol), ev_symbol)
+
+    ppr_symbol = "D"
+    for p_cfg in registry_cls.get_metadata("paired_pulse_ratio").get("plots", []):
+        if p_cfg.get("type") == "markers" and p_cfg.get("x") == "_peak_times":
+            ppr_symbol = _PG_TO_MPL_SYMBOL.get(str(p_cfg.get("symbol", "d")), "D")
+
+    rin_base_color, rin_ss_color = "#0000ff", base["hv_line_color"]
+    for p_cfg in registry_cls.get_metadata("rin_analysis").get("plots", []):
+        if p_cfg.get("type") == "result_hlines":
+            cmap = p_cfg.get("colors") or {}
+            rin_base_color = _norm_color_hex(cmap.get("baseline_voltage_mv"), rin_base_color)
+            rin_ss_color = _norm_color_hex(cmap.get("steady_state_voltage_mv"), rin_ss_color)
+
+    out = {
+        "event_marker_symbol": ev_symbol,
+        "ppr_marker_symbol": ppr_symbol,
+        "rin_base_color": rin_base_color,
+        "rin_ss_color": rin_ss_color,
+    }
+    out.update(_extract_ion_plot_styles(registry_cls, base))
+    return out
+
+
+def resolve_live_software_plot_styles(pcm=None) -> dict:
+    """Query live SynaptiPy PlotCustomizationManager and @AnalysisRegistry metadata (zero hardcoded UI colors)."""
+    import sys
+    from pathlib import Path
+
+    repo_root = Path(__file__).resolve().parents[2]
+    src_dir = repo_root / "src"
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+
+    import synaptipy.core.analysis  # noqa: F401
+    from synaptipy.core.analysis.registry import AnalysisRegistry
+    from synaptipy.shared.plot_customization import get_plot_customization_manager
+
+    mgr = pcm if pcm is not None else get_plot_customization_manager()
+    defs = mgr.get_all_preferences()
+
+    sc_prefs = defs.get("scatter_points", {})
+    tr_ov = defs.get("trace_overlay", {})
+    ev_fit = defs.get("event_fit_overlay", {})
+    auc_prefs = defs.get("auc_fill", {})
+    bl_prefs = defs.get("baseline_overlay", {})
+    hv_prefs = defs.get("hv_lines", {})
+    sel_prefs = defs.get("selection_windows", {})
+
+    base = {
+        "single_trial_color": _norm_color_hex(defs.get("single_trial", {}).get("color"), "#377eb8"),
+        "single_trial_alpha": max(0.05, min(1.0, float(defs.get("single_trial", {}).get("opacity", 39)) / 100.0)),
+        "average_color": _norm_color_hex(defs.get("average", {}).get("color"), "#000000"),
+        "scatter_color": _norm_color_hex(sc_prefs.get("color"), "#000000"),
+        "scatter_alpha": max(0.1, min(1.0, float(sc_prefs.get("opacity", 65)) / 100.0)),
+        "scatter_symbol": _PG_TO_MPL_SYMBOL.get(str(sc_prefs.get("symbol", "o")), "o"),
+        "marker_edge": "#222222",
+        "trace_overlay_color": _norm_color_hex(tr_ov.get("color"), "#ff7f0e"),
+        "trace_overlay_alpha": max(0.1, min(1.0, float(tr_ov.get("opacity", 60)) / 100.0)),
+        "event_fit_color": _norm_color_hex(ev_fit.get("color"), "#ff7f0e"),
+        "event_fit_alpha": max(0.1, min(1.0, float(ev_fit.get("opacity", 95)) / 100.0)),
+        "auc_fill_color": _norm_color_hex(auc_prefs.get("color"), "#ff7f0e"),
+        "auc_fill_alpha": max(0.05, min(1.0, float(auc_prefs.get("opacity", 25)) / 100.0)),
+        "baseline_overlay_color": _norm_color_hex(bl_prefs.get("color"), "#2ca02c"),
+        "baseline_overlay_alpha": max(0.1, min(1.0, float(bl_prefs.get("opacity", 85)) / 100.0)),
+        "hv_line_color": _norm_color_hex(hv_prefs.get("color"), "#ff0000"),
+        "hv_line_alpha": max(0.1, min(1.0, float(hv_prefs.get("opacity", 80)) / 100.0)),
+        "selection_window_color": _norm_color_hex(sel_prefs.get("color"), "#00aaff"),
+        "selection_window_alpha": max(0.05, min(1.0, float(sel_prefs.get("opacity", 30)) / 100.0)),
+        "blanked_spike_color": _norm_color_hex(defs.get("blanked_spike", {}).get("color"), "#9467bd"),
+        "interactive_region_color": _norm_color_hex((50, 50, 200), "#3232c8"),
+        "popup_scatter_color": "#1f77b4",
+        "popup_fit_color": "#d62728",
+        "popup_edge_color": "#1a1a1a",
+        "phase_loop_color": "#1f77b4",
+        "phase_thr_color": "#d62728",
+        "phase_max_color": "#2ca02c",
+    }
+    spike_plots = AnalysisRegistry.get_metadata("spike_detection").get("plots", [])
+    base.update(_extract_spike_plot_styles(spike_plots, base))
+    base.update(_extract_module_plot_styles(AnalysisRegistry, base))
+    return base

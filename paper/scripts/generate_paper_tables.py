@@ -99,6 +99,13 @@ def _git_commit() -> str:
 
 
 def _package_version(name: str) -> str:
+    if name == "synaptipy":
+        try:
+            import synaptipy
+
+            return str(synaptipy.__version__)
+        except Exception:
+            pass
     try:
         return metadata.version(name)
     except metadata.PackageNotFoundError:
@@ -1351,20 +1358,21 @@ def make_table3_md() -> str:
             f"**SynaptiPy (`v{ver}`)* **".replace("* **", "**\\*"),
             "Open-source (`AGPL-3.0`), Python 3.11–3.13 / PySide6",
             (
-                "All-sweep overlay + mean, single-sweep stepping, range/interleaved subset filter, "
-                "trial exclusion and cross-file trace averaging "
+                "Protocol-aware all-sweep overlay, opt-in phase-locked waveform mean, single-sweep stepping, "
+                "range/interleaved subset filter, trial exclusion and cross-file trace averaging "
                 "(current- & voltage-clamp, extracellular and 1-D optical)"
             ),
             (
-                "In-GUI, CLI, headless Python/MCP and parallel file/sweep "
-                "`BatchAnalysisEngine` from saved parameter presets"
+                "Unified Qt-free execution kernel across GUI, CLI, headless Python/35-tool MCP and parallel "
+                "file/sweep `BatchAnalysisEngine` from saved parameter presets"
             ),
             (
                 f"Validated across {n_exts} extensions (`.abf`, HEKA `.dat`/`.pul` series-split, `.wcp`, `.edr`, "
                 "`.axgx`/`.axgd`, `.smr`, `.rhd`/`.rhs`, `.vhdr`, `.mat`, user-enabled `.pkl`/`.pickle`, "
                 "NWB v1 protocol-split, NWB v2 `icephys`/`ophys` and `.csv`/`.tsv`/`.asc`/`.txt`), "
                 "plus remaining Neo formats; "
-                "exports CSV, XLSX, Prism tables and validated NWB 2.x"
+                "exports 5 tabular layouts (CSV, tidy CSV, XLSX, Prism, JSON), waveform traces (CSV, TSV, MAT, NPZ), "
+                "plots (TIFF, SVG, PDF) and DANDI-validated NWB 2.x"
             ),
             (
                 "Single user-enabled `@AnalysisRegistry` function drives GUI controls, trace overlays "

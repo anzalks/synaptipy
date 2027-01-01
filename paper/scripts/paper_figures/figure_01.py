@@ -5,11 +5,11 @@ Assembles the publication-ready eNeuro two-column Figure 1:
       inputs, SynaptiPy analytical core, and dual-mode GUI/batch execution
       (`figure_01_panel_a.draw_panel_a`).
   (B) Middle-left: Focused live capture of the `Explorer` tab displaying
-      overlaid current-clamp sweeps (`step_current_spiking.abf`) and the queued
-      multi-file `Analysis Set`, with editorial callout annotations.
+      protocol-safe overlaid current-clamp sweeps (`step_current_spiking.abf`)
+      and the queued multi-file `Analysis Set`, with editorial callouts.
   (C) Middle-right (aspect-matched to B): Focused live capture of the
       `Exporter` tab displaying saved measurements collected across files and
-      analysis modules into a summary table for CSV and NWB 2.x export.
+      analysis modules for 5-layout tabular, waveform-trace, and NWB 2.x export.
   (D) Bottom (full width): High-legibility live capture of the `Analyser` tab
       (`Spike Analysis` on canonical Trial 18) scrolled to generated
       parameter controls, overlaid with a vector single-AP zoom inset (`Thr`,
@@ -54,11 +54,16 @@ from figure_01_panel_a import (  # noqa: E402
     SAGE_SOFT,
     SLATE,
     SLATE_SOFT,
-    _extract_upsampled_real_ap,
     draw_panel_a,
     save_panel_a_svg,
 )
-from plot_utils import ENEURO_TWO_COL_IN, PANEL_LABEL_SIZE, set_paper_styles  # noqa: E402
+from plot_utils import (  # noqa: E402
+    ENEURO_TWO_COL_IN,
+    PANEL_LABEL_SIZE,
+    darken_hex_for_label,
+    resolve_live_software_plot_styles,
+    set_paper_styles,
+)
 from PySide6.QtCore import QBuffer, QIODevice, QLocale, Qt  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -67,6 +72,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QMessageBox,
     QSplitter,
 )
+from scipy.interpolate import CubicSpline  # noqa: E402
 
 QMessageBox.information = lambda *a, **k: QMessageBox.StandardButton.Ok
 QMessageBox.warning = lambda *a, **k: QMessageBox.StandardButton.Ok
@@ -82,6 +88,7 @@ from synaptipy.shared.plot_customization import get_plot_customization_manager  
 from synaptipy.shared.theme_manager import ThemeMode, apply_theme  # noqa: E402
 
 SPIKING_SWEEP_0BASED = 17  # Canonical 1-based Trial 18
+_OFFSCREEN_WIDGET_KEEPALIVE: List[Any] = []
 
 
 def _pump(app: QApplication, n: int = 12) -> None:
@@ -284,17 +291,15 @@ def _trim_explorer_chrome(explorer_tab) -> None:
 
 
 def _capture_explorer_panel(app: QApplication, win: MainWindow, data_dir: Path) -> np.ndarray:
-    """Capture Panel B: cropped Explorer view showing overlaid sweeps, bold grand average, and right sidebar."""
+    """Capture Panel B: cropped Explorer view showing protocol-safe overlaid sweeps and right sidebar."""
     abf_19 = data_dir / "passive_step_current.abf"
     abf_21 = data_dir / "step_current_spiking.abf"
     file_list = [p for p in sorted(data_dir.glob("*")) if p.suffix.lower() in {".abf", ".wcp"}]
     idx_21 = file_list.index(abf_21)
 
     pcm = get_plot_customization_manager()
-    orig_avg_w = pcm.defaults["average"]["width"]
     orig_trial_op = pcm.defaults["single_trial"]["opacity"]
-    pcm.defaults["average"]["width"] = 2.4
-    pcm.defaults["single_trial"]["opacity"] = 28
+    pcm.defaults["single_trial"]["opacity"] = 58
     pcm._pen_cache.clear()
 
     try:
@@ -321,7 +326,6 @@ def _capture_explorer_panel(app: QApplication, win: MainWindow, data_dir: Path) 
         x0 = int(round(crop_x_logical * scale))
         return full[:, x0:]
     finally:
-        pcm.defaults["average"]["width"] = orig_avg_w
         pcm.defaults["single_trial"]["opacity"] = orig_trial_op
         pcm._pen_cache.clear()
 
@@ -361,7 +365,7 @@ def _capture_exporter_panel(
         tbl.selectRow(0)
 
     # Size sub_tab directly to target_aspect so zero right-edge or bottom buttons are clipped
-    target_h = 460
+    target_h = 492
     target_w = int(round(target_h * target_aspect))
     win.resize(target_w + 48, target_h + 150)
     if sub_tab is not None:
@@ -410,8 +414,8 @@ def _focus_spike_tab_controls(app: QApplication, spike_tab) -> None:
         _pump(app, 15)
 
 
-def _capture_analyser_panel(app: QApplication, win: MainWindow) -> np.ndarray:
-    """Capture Panel D: full-width Analyser view on Trial 18 with unclipped controls and plot."""
+def _capture_analyser_panel(app: QApplication, win: MainWindow, data_dir: Path) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Capture Panel D and extract the exact live analysis result & PlotCustomizationManager styles."""
     win.resize(1260, 642)
     win.tab_widget.setCurrentIndex(1)
     _pump(app, 12)
@@ -422,9 +426,31 @@ def _capture_analyser_panel(app: QApplication, win: MainWindow) -> np.ndarray:
             spike_tab = win.analyser_tab.sub_tab_widget.widget(i)
             break
     _wait_tab_ready(app, spike_tab)
+    live_ctx: Dict[str, Any] = {}
     if spike_tab is not None:
         _focus_spike_tab_controls(app, spike_tab)
-    return _grab_to_numpy(win.analyser_tab.sub_tab_widget)
+        cur_plot = getattr(spike_tab, "_current_plot_data", None) or {}
+        last_res = getattr(spike_tab, "_last_analysis_result", None) or {}
+        metrics = last_res.get("metrics") if isinstance(last_res, dict) and "metrics" in last_res else last_res
+        if cur_plot.get("time") is not None and cur_plot.get("data") is not None and isinstance(metrics, dict):
+            live_ctx["time"] = np.asarray(cur_plot["time"], dtype=float).copy()
+            live_ctx["data"] = np.asarray(cur_plot["data"], dtype=float).copy()
+            live_ctx["metrics"] = dict(metrics)
+
+    if not live_ctx:
+        from synaptipy.core.analysis.registry import AnalysisRegistry
+
+        rec = NeoAdapter().read_recording(data_dir / "step_current_spiking.abf")
+        ch = next(iter(rec.channels.values()))
+        t_arr = np.asarray(ch.get_relative_time_vector(SPIKING_SWEEP_0BASED), dtype=float)
+        v_arr = np.asarray(ch.get_data(SPIKING_SWEEP_0BASED), dtype=float)
+        res_obj = AnalysisRegistry.execute("spike_detection", v_arr, t_arr, ch.sampling_rate)
+        live_ctx["time"] = t_arr
+        live_ctx["data"] = v_arr
+        live_ctx["metrics"] = dict(res_obj.metrics)
+
+    live_ctx["styles"] = resolve_live_software_plot_styles(get_plot_customization_manager())
+    return _grab_to_numpy(win.analyser_tab.sub_tab_widget), live_ctx
 
 
 def _style_image_panel(ax, img: np.ndarray, aspect_mode: str = "equal") -> None:
@@ -437,61 +463,173 @@ def _style_image_panel(ax, img: np.ndarray, aspect_mode: str = "equal") -> None:
         sp.set_linewidth(0.75)
 
 
-def _overlay_ap_loupe(ax_d, data_dir: Path) -> None:
-    """Draw a crisp vector Single-AP Landmark Zoom Loupe inside the open post-step space of Panel D."""
-    rec = NeoAdapter().read_recording(data_dir / "step_current_spiking.abf")
-    ch = next(iter(rec.channels.values()))
-    t_ap, v_ap, _, lm = _extract_upsampled_real_ap(
-        ch.get_relative_time_vector(SPIKING_SWEEP_0BASED), ch.get_data(SPIKING_SWEEP_0BASED)
-    )
-    t_ms = t_ap * 1000.0
+def _overlay_ap_loupe(ax_d, live_ctx: Dict[str, Any]) -> None:
+    """Draw vector Single-AP Zoom Loupe from exact live GUI waveform, landmarks, and PlotCustomizationManager."""
+    import matplotlib.colors as mcolors
+
+    t_full = live_ctx["time"]
+    v_full = live_ctx["data"]
+    metrics = live_ctx["metrics"]
+    st = live_ctx["styles"]
+
+    t_thr_s = float(metrics["_threshold_times"][0])
+    v_thr = float(metrics["_plot_threshold_voltages"][0])
+    t_pk_s = float(metrics["spike_times"][0])
+    v_pk = float(metrics["_plot_spike_voltages"][0])
+    t_ahp_s = float(metrics["_ahp_times"][0])
+    v_ahp = float(metrics["_plot_ahp_voltages"][0])
+    v_detect = float(metrics.get("_plot_threshold", metrics.get("threshold", -20.0)))
+
+    t_origin_s = t_thr_s - 0.0018
+    t_end_s = t_origin_s + 0.0079
+    win_mask = (t_full >= t_origin_s - 0.0006) & (t_full <= t_end_s + 0.0006)
+    cs = CubicSpline(t_full[win_mask], v_full[win_mask])
+    t_fine_s = np.linspace(t_origin_s - 0.0002, t_end_s - 0.0002, 1200)
+    v_fine = cs(t_fine_s)
+    t_ms = (t_fine_s - t_origin_s) * 1000.0
+
+    def _to_ms(ts):
+        return (np.asarray(ts, dtype=float) - t_origin_s) * 1000.0
+
+    # Exact FWHM half-width crossings matching single_spike.calculate_spike_features
+    v_half = 0.5 * (v_thr + v_pk)
+    up_mask = (t_fine_s >= t_thr_s) & (t_fine_s <= t_pk_s)
+    dn_mask = (t_fine_s >= t_pk_s) & (t_fine_s <= t_ahp_s)
+    t_hw1_ms = float(np.interp(v_half, v_fine[up_mask], t_ms[up_mask]))
+    t_hw2_ms = float(np.interp(v_half, v_fine[dn_mask][::-1], t_ms[dn_mask][::-1]))
 
     loupe = ax_d.inset_axes([0.755, 0.36, 0.200, 0.44])
     loupe.set_facecolor("#FFFFFF")
-    loupe.plot(t_ms, v_ap, color=INK, linewidth=1.0, zorder=3)
-    loupe.axhline(lm["v_thr"], xmin=0.05, xmax=0.45, color=OCHRE, linestyle=":", linewidth=0.75, zorder=2)
-    loupe.plot(
-        [lm["t_hw1"] * 1000.0, lm["t_hw2"] * 1000.0], [lm["v_half"], lm["v_half"]], color=SAGE, linewidth=1.25, zorder=4
+
+    # 1. Live AUC shaded area (_event_int_x[0], _event_int_y[0], _event_int_base[0]) from PlotCustomizationManager
+    int_x_list = metrics.get("_event_int_x") or []
+    int_y_list = metrics.get("_event_int_y") or []
+    int_b_list = metrics.get("_event_int_base") or []
+    if len(int_x_list) > 0 and len(int_y_list) > 0:
+        ix_s = np.asarray(int_x_list[0], dtype=float)
+        ib_v = np.asarray(int_b_list[0], dtype=float) if len(int_b_list) > 0 else np.full_like(ix_s, v_thr)
+        ix_fine_s = np.linspace(float(ix_s[0]), float(ix_s[-1]), 300)
+        ib_fine = np.interp(ix_fine_s, ix_s, ib_v)
+        loupe.fill_between(
+            _to_ms(ix_fine_s),
+            ib_fine,
+            cs(ix_fine_s),
+            facecolor=st["auc_fill_color"],
+            alpha=st["auc_fill_alpha"],
+            edgecolor="none",
+            zorder=2.2,
+        )
+
+    # 2. Live detection voltage threshold line (-20 mV red dashed hline in main plot)
+    loupe.axhline(
+        v_detect,
+        color=st["spike_hline_color"],
+        linestyle=st["spike_hline_ls"],
+        alpha=st["hv_line_alpha"],
+        linewidth=0.85,
+        zorder=2.4,
     )
-    loupe.scatter([lm["t_thr"] * 1000.0], [lm["v_thr"]], c=[OCHRE], marker="s", s=14, zorder=5)
-    loupe.scatter([lm["t_pk"] * 1000.0], [lm["v_pk"]], c=[CORAL], marker="o", s=16, zorder=5)
-    loupe.scatter([lm["t_ahp"] * 1000.0], [lm["v_ahp"]], c=[SLATE], marker="D", s=13, zorder=5)
-    loupe.set_xlim(-0.3, 7.6)
+
+    # 3. Live single_trial raw trace color (#377eb8) + trace_overlay analyzed window highlight (#ff7f0e)
+    loupe.plot(t_ms, v_fine, color=st["single_trial_color"], linewidth=1.05, zorder=3.0)
+    w_starts = metrics.get("_event_window_starts_s") or []
+    w_ends = metrics.get("_event_window_ends_s") or []
+    if len(w_starts) > 0 and len(w_ends) > 0:
+        ov_s = np.linspace(max(t_origin_s, float(w_starts[0])), min(t_end_s, float(w_ends[0])), 400)
+        loupe.plot(
+            _to_ms(ov_s),
+            cs(ov_s),
+            color=st["trace_overlay_color"],
+            alpha=st["trace_overlay_alpha"],
+            linewidth=2.0,
+            zorder=3.4,
+        )
+
+    # 4. Half-width chord (live baseline_overlay color #2ca02c) and threshold onset reference
+    loupe.plot(
+        [0.15, float(_to_ms(t_thr_s))], [v_thr, v_thr], color=st["thr_color"], linestyle=":", linewidth=0.75, zorder=2.8
+    )
+    loupe.plot([t_hw1_ms, t_hw2_ms], [v_half, v_half], color=st["baseline_overlay_color"], linewidth=1.25, zorder=4.0)
+
+    # 5. Live @AnalysisRegistry("spike_detection") markers (exact symbols, colors, alpha, and #222222 outlines)
+    loupe.scatter(
+        [float(_to_ms(t_thr_s))],
+        [v_thr],
+        facecolors=[st["thr_color"]],
+        edgecolors=[st["marker_edge"]],
+        marker=st["thr_symbol"],
+        s=18,
+        linewidths=0.6,
+        zorder=5.2,
+    )
+    loupe.scatter(
+        [float(_to_ms(t_pk_s))],
+        [v_pk],
+        facecolors=[mcolors.to_rgba(st["peak_color"], st["peak_alpha"])],
+        edgecolors=[st["marker_edge"]],
+        marker=st["peak_symbol"],
+        s=22,
+        linewidths=0.6,
+        zorder=5.3,
+    )
+    loupe.scatter(
+        [float(_to_ms(t_ahp_s))],
+        [v_ahp],
+        facecolors=[st["ahp_color"]],
+        edgecolors=[st["marker_edge"]],
+        marker=st["ahp_symbol"],
+        s=18,
+        linewidths=0.6,
+        zorder=5.2,
+    )
+    loupe.set_xlim(-0.2, 7.7)
     loupe.set_ylim(-74.0, 52.0)
 
-    # Biophysical landmark labels matching live GUI markers (Thr = orange/ochre square, AHP = blue/slate diamond)
+    # Labels dynamically derived from live software marker/overlay hues
     loupe.text(
-        lm["t_thr"] * 1000.0 - 0.18, lm["v_thr"] + 5.0, "Thr", fontsize=4.6, fontweight="bold", color=OCHRE, ha="right"
+        float(_to_ms(t_thr_s)) - 0.22,
+        v_thr + 5.0,
+        "Thr",
+        fontsize=4.6,
+        fontweight="bold",
+        color=darken_hex_for_label(st["thr_color"]),
+        ha="right",
     )
     loupe.text(
-        lm["t_pk"] * 1000.0 - 0.24, lm["v_pk"] - 1.5, "Peak", fontsize=4.6, fontweight="bold", color=CORAL, ha="right"
+        float(_to_ms(t_pk_s)) - 0.26,
+        v_pk - 1.5,
+        "Peak",
+        fontsize=4.6,
+        fontweight="bold",
+        color=darken_hex_for_label(st["peak_color"]),
+        ha="right",
     )
     loupe.text(
-        lm["t_hw2"] * 1000.0 + 0.18,
-        lm["v_half"] + 1.0,
+        t_hw2_ms + 0.20,
+        v_half + 1.0,
         "HW",
         fontsize=4.6,
         fontweight="bold",
-        color=SAGE,
+        color=darken_hex_for_label(st["baseline_overlay_color"]),
         ha="left",
         va="center",
     )
     loupe.text(
-        lm["t_ahp"] * 1000.0,
-        lm["v_ahp"] - 6.5,
+        float(_to_ms(t_ahp_s)),
+        v_ahp - 6.5,
         "AHP",
         fontsize=4.6,
         fontweight="bold",
-        color=SLATE,
+        color=darken_hex_for_label(st["ahp_color"]),
         ha="center",
         va="top",
     )
 
-    # Miniature 1 ms / 20 mV calibration scale bar placed in open right whitespace
-    loupe.plot([6.0, 7.0], [-25.0, -25.0], color=INK, linewidth=0.95)
-    loupe.plot([6.0, 6.0], [-25.0, -5.0], color=INK, linewidth=0.95)
-    loupe.text(6.5, -28.5, "1 ms", fontsize=4.6, ha="center", va="top", color=INK)
-    loupe.text(5.8, -15.0, "20 mV", fontsize=4.6, ha="right", va="center", color=INK)
+    # Miniature 1 ms / 20 mV calibration scale bar placed in open upper-right whitespace above -20 mV line
+    loupe.plot([6.05, 7.05], [0.0, 0.0], color=INK, linewidth=0.95)
+    loupe.plot([6.05, 6.05], [0.0, 20.0], color=INK, linewidth=0.95)
+    loupe.text(6.55, -3.2, "1 ms", fontsize=4.6, ha="center", va="top", color=INK)
+    loupe.text(5.85, 10.0, "20 mV", fontsize=4.6, ha="right", va="center", color=INK)
     loupe.text(
         0.96,
         0.94,
@@ -542,9 +680,10 @@ def build_figure_01() -> None:
     img_b = _capture_explorer_panel(app, win, data_dir)
     aspect_b = img_b.shape[1] / float(img_b.shape[0])
     img_c = _capture_exporter_panel(app, win, rows, target_aspect=aspect_b)
-    img_d = _capture_analyser_panel(app, win)
+    img_d, live_spike_ctx = _capture_analyser_panel(app, win, data_dir)
 
-    win.close()
+    win.hide()
+    _OFFSCREEN_WIDGET_KEEPALIVE.append(win)
     _pump(app, 5)
 
     set_paper_styles()
@@ -597,16 +736,16 @@ def build_figure_01() -> None:
     # Panel B (Middle-Left: Explorer)
     ax_b = fig.add_axes([pad_x_in / w_fig_in, y_bc_in / h_fig_in, w_half_in / w_fig_in, h_bc_in / h_fig_in])
     _style_image_panel(ax_b, img_b, aspect_mode="auto")
-    _callout_badge(ax_b, (0.33, 0.76), (0.455, 0.82), "Overlaid\nsweeps", SLATE, SLATE_SOFT, fs=5.5)
-    _callout_badge(ax_b, (0.334, 0.482), (0.455, 0.56), "Average\nsweep", INK, SLATE_SOFT, fs=5.5)
-    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Multi-file Analysis Set", SAGE, SAGE_SOFT, fs=5.6)
+    _callout_badge(ax_b, (0.33, 0.77), (0.455, 0.83), "Overlaid\nspiking sweeps", SLATE, SLATE_SOFT, fs=5.4)
+    _callout_badge(ax_b, (0.27, 0.43), (0.455, 0.57), "Subthreshold\ncurrent steps", INK, SLATE_SOFT, fs=5.4)
+    _callout_badge(ax_b, (0.82, 0.24), (0.82, 0.44), "Multi-file Analysis Set", SAGE, SAGE_SOFT, fs=5.5)
     _place_label("B", pad_x_in, y_bc_in + h_bc_in)
 
     # Panel C (Middle-Right: Exporter, aspect-matched to Panel B so top, bottom & outer right edges align flush)
     ax_c = fig.add_axes([x_c_in / w_fig_in, y_bc_in / h_fig_in, w_half_in / w_fig_in, h_bc_in / h_fig_in])
     _style_image_panel(ax_c, img_c, aspect_mode="auto")
-    _callout_badge(ax_c, (0.48, 0.94), (0.76, 0.94), "NWB 2.x & CSV export", OCHRE, OCHRE_SOFT, fs=5.6)
-    _callout_badge(ax_c, (0.49, 0.56), (0.49, 0.67), "Batch summary table", SAGE, SAGE_SOFT, fs=5.6)
+    _callout_badge(ax_c, (0.585, 0.955), (0.805, 0.945), "NWB 2.x, Tables & Traces", OCHRE, OCHRE_SOFT, fs=5.3)
+    _callout_badge(ax_c, (0.49, 0.50), (0.49, 0.62), "Batch summary table", SAGE, SAGE_SOFT, fs=5.5)
     _place_label("C", x_c_in, y_bc_in + h_bc_in)
 
     # Panel D (Bottom, full two-column width: Analyser on Trial 18 + Single-AP Zoom Loupe)
@@ -614,7 +753,7 @@ def build_figure_01() -> None:
     _style_image_panel(ax_d, img_d, aspect_mode="auto")
     _callout_badge(ax_d, (0.275, 0.76), (0.43, 0.90), "Generated parameter controls", SLATE, SLATE_SOFT, fs=6.0)
     _callout_badge(ax_d, (0.62, 0.77), (0.78, 0.90), "Detected AP peaks & thresholds", CORAL, CORAL_SOFT, fs=6.0)
-    _overlay_ap_loupe(ax_d, data_dir)
+    _overlay_ap_loupe(ax_d, live_spike_ctx)
     _place_label("D", pad_x_in, y_d_in + h_d_in)
 
     final_png = out_dir / "figure_01.png"

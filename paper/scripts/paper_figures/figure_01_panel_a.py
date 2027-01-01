@@ -41,7 +41,13 @@ import matplotlib.pyplot as plt  # noqa: E402
 REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
+if str(Path(__file__).resolve().parent.parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from plot_utils import darken_hex_for_label, resolve_live_software_plot_styles  # noqa: E402
+
+import synaptipy.core.analysis  # noqa: E402, F401
+from synaptipy.core.analysis.registry import AnalysisRegistry  # noqa: E402
 from synaptipy.infrastructure.file_readers.neo_adapter import NeoAdapter  # noqa: E402
 
 # Muted 4-tone Nature Methods / eNeuro print-editorial scientific palette
@@ -81,41 +87,51 @@ def _load_real_cortical_recording() -> Tuple[np.ndarray, np.ndarray, np.ndarray,
 def _extract_upsampled_real_ap(
     t_s: np.ndarray, v_mv: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Dict[str, Any]]:
-    """Extract the first real cortical AP from Trial 18 and spline-upsample to 200 kHz."""
-    dt = float(t_s[1] - t_s[0])
-    dv_dt = np.gradient(v_mv, dt) / 1000.0
-    crossings = np.where((dv_dt[:-1] < 20.0) & (dv_dt[1:] >= 20.0) & (t_s[:-1] > 0.05))[0]
-    c0 = int(crossings[0])
-    win_mask = (t_s >= t_s[c0] - 0.0020) & (t_s <= t_s[c0] + 0.0048)
-    t_win = t_s[win_mask] - (t_s[c0] - 0.0020)
-    v_win = v_mv[win_mask]
+    """Extract the first real cortical AP from Trial 18 via SynaptiPy's live spike_detection & phase_plane_analysis."""
+    fs_hz = float(round(1.0 / float(t_s[1] - t_s[0])))
+    spk_m = AnalysisRegistry.execute("spike_detection", v_mv, t_s, fs_hz).metrics
+    pp_m = AnalysisRegistry.execute("phase_plane_analysis", v_mv, t_s, fs_hz).metrics
 
-    cs = CubicSpline(t_win, v_win)
-    t_fine = np.linspace(0.0, float(t_win[-1]), 1400)
+    t_thr_s = float(spk_m["_threshold_times"][0])
+    v_thr = float(spk_m["_plot_threshold_voltages"][0])
+    t_pk_s = float(spk_m["spike_times"][0])
+    v_pk = float(spk_m["_plot_spike_voltages"][0])
+    t_ahp_s = float(spk_m["_ahp_times"][0])
+    v_ahp = float(spk_m["_plot_ahp_voltages"][0])
+
+    t0_s = t_thr_s - 0.0020
+    win_mask = (t_s >= t0_s - 0.0004) & (t_s <= t_thr_s + 0.0052)
+    cs = CubicSpline(t_s[win_mask] - t0_s, v_mv[win_mask])
+    t_fine = np.linspace(0.0, 0.0068, 1400)
     v_fine = cs(t_fine)
     dv_fine = cs(t_fine, 1) / 1000.0
 
-    idx_thr = int(np.where((dv_fine[:-1] < 20.0) & (dv_fine[1:] >= 20.0))[0][0])
-    idx_pk = int(np.argmax(v_fine))
-    idx_ahp = idx_pk + int(np.argmin(v_fine[idx_pk:]))
-    v_half = 0.5 * (v_fine[idx_thr] + v_fine[idx_pk])
+    t_thr_rel = t_thr_s - t0_s
+    t_pk_rel = t_pk_s - t0_s
+    t_ahp_rel = t_ahp_s - t0_s
+    v_half = 0.5 * (v_thr + v_pk)
+    up_mask = (t_fine >= t_thr_rel) & (t_fine <= t_pk_rel)
+    dn_mask = (t_fine >= t_pk_rel) & (t_fine <= t_ahp_rel)
+    t_hw1 = float(np.interp(v_half, v_fine[up_mask], t_fine[up_mask]))
+    t_hw2 = float(np.interp(v_half, v_fine[dn_mask][::-1], t_fine[dn_mask][::-1]))
 
-    t_hw1 = float(np.interp(v_half, v_fine[idx_thr : idx_pk + 1], t_fine[idx_thr : idx_pk + 1]))
-    fall_v = v_fine[idx_pk : idx_ahp + 1][::-1]
-    fall_t = t_fine[idx_pk : idx_ahp + 1][::-1]
-    t_hw2 = float(np.interp(v_half, fall_v, fall_t))
+    w_starts = spk_m.get("_event_window_starts_s") or [t_thr_s]
+    w_ends = spk_m.get("_event_window_ends_s") or [t_ahp_s]
+    dv_thr = float((pp_m.get("_thresh_marker_dvdt") or [20.0])[0])
 
     landmarks: Dict[str, Any] = {
-        "t_thr": float(t_fine[idx_thr]),
-        "v_thr": float(v_fine[idx_thr]),
-        "dv_thr": float(dv_fine[idx_thr]),
-        "t_pk": float(t_fine[idx_pk]),
-        "v_pk": float(v_fine[idx_pk]),
-        "t_ahp": float(t_fine[idx_ahp]),
-        "v_ahp": float(v_fine[idx_ahp]),
+        "t_thr": t_thr_rel,
+        "v_thr": v_thr,
+        "dv_thr": dv_thr,
+        "t_pk": t_pk_rel,
+        "v_pk": v_pk,
+        "t_ahp": t_ahp_rel,
+        "v_ahp": v_ahp,
         "v_half": float(v_half),
         "t_hw1": t_hw1,
         "t_hw2": t_hw2,
+        "w_start_rel": max(0.0, float(w_starts[0]) - t0_s),
+        "w_end_rel": min(float(t_fine[-1]), float(w_ends[0]) - t0_s),
         "idx_max_dv": int(np.argmax(dv_fine)),
         "idx_min_dv": int(np.argmin(dv_fine)),
     }
@@ -850,15 +866,24 @@ def _draw_format_card_visual(
     ts = np.linspace(0.0, 1.0, 100)
 
     if kind == "abf":
+        st = resolve_live_software_plot_styles()
         _card(ax, vx0, vy0, vx1 - vx0, vy1 - vy0, fc="white", ec=HAIRLINE, lw=0.45, r=0.18, zorder=2.7)
         vmin_s, vmax_s = -86.0, 46.0
-        for tr_v, tr_c, tr_lw in ((v_hyp_seg, "#9BB7D4", 0.50), (v_sub_seg, SLATE_MID, 0.55), (v_spk_seg, SLATE, 0.72)):
+        for tr_v, tr_a, tr_lw in ((v_hyp_seg, 0.35, 0.50), (v_sub_seg, 0.58, 0.55), (v_spk_seg, 1.0, 0.72)):
             sx_s, sy_s = _map_xy(t_seg, tr_v, vx0 + 0.45, vx1 - 0.45, vy0 + 1.35, vy1 - 0.35, ymin=vmin_s, ymax=vmax_s)
-            ax.plot(sx_s, sy_s, color=tr_c, linewidth=tr_lw, zorder=3.4)
-        for st_lv, st_c in ((0.20, "#E5A59B"), (0.52, CORAL_MID), (0.88, CORAL)):
+            ax.plot(sx_s, sy_s, color=st["single_trial_color"], alpha=tr_a, linewidth=tr_lw, zorder=3.4)
+        for st_lv, st_a in ((0.20, 0.38), (0.52, 0.65), (0.88, 0.95)):
             step_y = np.where((ts >= 0.18) & (ts <= 0.82), vy0 + 0.32 + 0.65 * st_lv, vy0 + 0.46)
-            ax.plot(vx0 + 0.45 + (vx1 - vx0 - 0.90) * ts, step_y, color=st_c, linewidth=0.48, zorder=3.3)
+            ax.plot(
+                vx0 + 0.45 + (vx1 - vx0 - 0.90) * ts,
+                step_y,
+                color=st["trace_overlay_color"],
+                alpha=st_a,
+                linewidth=0.48,
+                zorder=3.3,
+            )
     elif kind == "wcp":
+        st = resolve_live_software_plot_styles()
         for d_idx, off in enumerate((0.46, 0.23, 0.0)):
             _card(
                 ax,
@@ -878,10 +903,10 @@ def _draw_format_card_visual(
         for sc in (0.68, 0.92, 1.24):
             tr_w = sc * mean_psc + rng.normal(0.0, 0.035, ts.size)
             wx_i, wy_i = _map_xy(ts, tr_w, vx0 + 0.45, vx1 - 0.90, vy0 + 0.45, vy1 - 0.72, ymin=-1.15, ymax=0.22)
-            ax.plot(wx_i, wy_i, color="#AFCBE5", linewidth=0.45, zorder=3.2)
+            ax.plot(wx_i, wy_i, color=st["single_trial_color"], alpha=0.35, linewidth=0.45, zorder=3.2)
         wx_m, wy_m = _map_xy(ts, mean_psc, vx0 + 0.45, vx1 - 0.90, vy0 + 0.45, vy1 - 0.72, ymin=-1.15, ymax=0.22)
-        ax.plot(wx_m, wy_m, color=SLATE, linewidth=0.82, zorder=3.6)
-        ax.plot(wx_m[26:], wy_m[26:], color=CORAL, linestyle="--", linewidth=0.65, zorder=3.8)
+        ax.plot(wx_m, wy_m, color=st["single_trial_color"], linewidth=0.82, zorder=3.6)
+        ax.plot(wx_m[26:], wy_m[26:], color=st["event_fit_color"], linestyle="--", linewidth=0.72, zorder=3.8)
     elif kind == "nwb":
         _draw_nwb_card_visual(ax, vx0, vy0, col, soft)
     else:
@@ -1049,7 +1074,7 @@ def _draw_unified_data_model_card(ax, t_abf: np.ndarray, v_spk_abf: np.ndarray, 
     )
     m_sp = (t_abf >= 0.060) & (t_abf <= 0.260)
     sp_x, sp_y = _map_xy(t_abf[m_sp][::4], v_spk_abf[m_sp][::4], 15.65, 20.05, 5.45, 6.95)
-    ax.plot(sp_x, sp_y, color=SAGE, linewidth=0.60, zorder=4.0)
+    ax.plot(sp_x, sp_y, color=resolve_live_software_plot_styles()["single_trial_color"], linewidth=0.60, zorder=4.0)
 
 
 def _draw_left_column(
@@ -1210,17 +1235,23 @@ def _draw_dsp_strip(ax, fs: float, y_base: float = 54.4) -> None:
         zorder=4,
     )
 
+    st = resolve_live_software_plot_styles()
     _card(ax, 39.8, y_base + 1.8, 6.2, 4.2, fc="white", ec="#94A3B8", lw=0.50, r=0.16, zorder=3)
     fb = np.linspace(0, 1, 80)
     bode = (1.0 / (1.0 + (fb / 0.62) ** 6)) * (1.0 - 0.65 * np.exp(-(((fb - 0.25) / 0.035) ** 2)))
-    ax.plot(40.4 + 5.0 * fb, y_base + 2.4 + 2.6 * bode, color=SAGE, linewidth=0.8, zorder=3.6)
+    ax.plot(40.4 + 5.0 * fb, y_base + 2.4 + 2.6 * bode, color=st["baseline_overlay_color"], linewidth=0.8, zorder=3.6)
     _arrow(ax, (38.8, y_base + 3.9), (39.6, y_base + 3.9), color=CHARCOAL, lw=0.65, ms=4.2)
     _arrow(ax, (46.2, y_base + 3.9), (47.3, y_base + 3.9), color=CHARCOAL, lw=0.65, ms=4.2)
 
     ax.plot(
-        [47.6, 59.2], [float(y_zero_d[0]), float(y_zero_d[0])], color=CORAL, linestyle=":", linewidth=0.6, zorder=3.1
+        [47.6, 59.2],
+        [float(y_zero_d[0]), float(y_zero_d[0])],
+        color=st["baseline_overlay_color"],
+        linestyle="--",
+        linewidth=0.6,
+        zorder=3.1,
     )
-    ax.plot(cx_d, cy_d, color=SAGE, linewidth=0.95, zorder=3.6)
+    ax.plot(cx_d, cy_d, color=st["single_trial_color"], linewidth=0.95, zorder=3.6)
     ax.text(
         53.4,
         y_base + 0.65,
@@ -1247,7 +1278,10 @@ def _draw_passive_and_spike_tiles(
     fs: float,
 ) -> None:
     """Draw top row of biophysical tiles: Passive (RC + Ih ODE + tau_m fit) and Spikes (real AP + phase plane)."""
-    # Tile 1: Passive Properties
+    import matplotlib.colors as mcolors
+
+    st = resolve_live_software_plot_styles()
+    # Tile 1: Passive Properties (live single_trial trace + selection_windows + overlay_fit + rin_ss_color)
     _card(ax, x_left, y_top, tw, th, fc="white", ec=HAIRLINE, lw=0.55, r=0.20, zorder=2.4)
     ax.text(
         x_left + tw / 2.0,
@@ -1271,25 +1305,26 @@ def _draw_passive_and_spike_tiles(
             (float(ss_mx[0]), py0_1),
             float(ss_mx[1] - ss_mx[0]),
             py1_1 - py0_1,
-            facecolor=SLATE_SOFT,
+            facecolor=st["selection_window_color"],
+            alpha=st["selection_window_alpha"] * 0.55,
             edgecolor="none",
             zorder=2.6,
         )
     )
 
-    for tr_v, col_s, lw_s in zip(tr_p, ("#CBD5E1", "#94A3B8", SLATE), (0.55, 0.65, 0.85)):
+    for tr_v, alpha_s, lw_s in zip(tr_p, (0.30, 0.55, 1.0), (0.55, 0.65, 0.85)):
         mx_t, my_t = _map_xy(t_p, tr_v, px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
-        ax.plot(mx_t, my_t, color=col_s, linewidth=lw_s, zorder=3.2)
+        ax.plot(mx_t, my_t, color=st["single_trial_color"], alpha=alpha_s, linewidth=lw_s, zorder=3.2)
 
     mx_f, my_f = _map_xy(t_fit_p, v_fit_p, px0_1, px1_1, py0_1, py1_1, 0.0, 1.0, vmin_p, vmax_p)
-    ax.plot(mx_f, my_f, color=CORAL, linewidth=1.2, zorder=3.9)
+    ax.plot(mx_f, my_f, color=st["event_fit_color"], linewidth=1.25, zorder=3.9)
     ax.text(
         float(mx_f[35]) - 0.5,
         float(my_f[35]) - 1.5,
         r"$\tau_m$",
         fontsize=3.9 * fs,
         fontweight="bold",
-        color=CORAL,
+        color=darken_hex_for_label(st["event_fit_color"]),
         ha="right",
         va="center",
         zorder=4,
@@ -1301,7 +1336,8 @@ def _draw_passive_and_spike_tiles(
     ax.plot(
         [float(nad_x[0]), sag_x + 0.3],
         [float(nad_y[0]), float(nad_y[0])],
-        color=CORAL_MID,
+        color=st["rin_ss_color"],
+        alpha=0.55,
         linestyle=":",
         linewidth=0.55,
         zorder=3.3,
@@ -1309,19 +1345,20 @@ def _draw_passive_and_spike_tiles(
     ax.plot(
         [float(ss_mx[1]), sag_x + 0.3],
         [float(ss_y[0]), float(ss_y[0])],
-        color=CORAL_MID,
+        color=st["rin_ss_color"],
+        alpha=0.55,
         linestyle=":",
         linewidth=0.55,
         zorder=3.3,
     )
-    _arrow(ax, (sag_x, float(nad_y[0])), (sag_x, float(ss_y[0])), color=CORAL, lw=0.65, both=True, ms=3.4)
+    _arrow(ax, (sag_x, float(nad_y[0])), (sag_x, float(ss_y[0])), color=st["rin_ss_color"], lw=0.65, both=True, ms=3.4)
     ax.text(
         sag_x + 0.35,
         0.5 * float(nad_y[0] + ss_y[0]),
         "Sag",
         fontsize=3.45 * fs,
         fontweight="bold",
-        color=CORAL,
+        color=darken_hex_for_label(st["rin_ss_color"]),
         va="center",
         zorder=4,
     )
@@ -1330,12 +1367,13 @@ def _draw_passive_and_spike_tiles(
     ax.plot(
         ic_x,
         np.where((t_p >= 0.16) & (t_p <= 0.78), y_top + 1.15, y_top + 1.95),
-        color=OCHRE_MID,
+        color=CHARCOAL,
+        alpha=0.65,
         linewidth=0.65,
         zorder=3.3,
     )
 
-    # Tile 2: Real Cortical AP + True Numerical Phase Plane
+    # Tile 2: Real Cortical AP + True Numerical Phase Plane (exact live spike_detection & popup_phase styles)
     _card(ax, x_right, y_top, tw, th, fc="white", ec=HAIRLINE, lw=0.55, r=0.20, zorder=2.4)
     ax.text(
         x_right + tw / 2.0,
@@ -1354,7 +1392,18 @@ def _draw_passive_and_spike_tiles(
     vmin_a, vmax_a = float(np.min(v_ap)) - 2.0, float(np.max(v_ap)) + 2.0
 
     ap_mx, ap_my = _map_xy(t_ap, v_ap, ax0_2, ax1_2, ay0_2, ay1_2, tmin_a, tmax_a, vmin_a, vmax_a)
-    ax.plot(ap_mx, ap_my, color=INK, linewidth=0.9, zorder=3.5)
+    ax.plot(ap_mx, ap_my, color=st["single_trial_color"], linewidth=0.9, zorder=3.4)
+
+    ov_mask = (t_ap >= lm_ap["w_start_rel"]) & (t_ap <= lm_ap["w_end_rel"])
+    if np.any(ov_mask):
+        ax.plot(
+            ap_mx[ov_mask],
+            ap_my[ov_mask],
+            color=st["trace_overlay_color"],
+            alpha=st["trace_overlay_alpha"],
+            linewidth=1.55,
+            zorder=3.6,
+        )
 
     pts_t = [lm_ap["t_thr"], lm_ap["t_pk"], lm_ap["t_ahp"], lm_ap["t_hw1"], lm_ap["t_hw2"]]
     pts_v = [lm_ap["v_thr"], lm_ap["v_pk"], lm_ap["v_ahp"], lm_ap["v_half"], lm_ap["v_half"]]
@@ -1363,19 +1412,36 @@ def _draw_passive_and_spike_tiles(
     ax.plot(
         [ax0_2, float(lm_x[0]) + 1.5],
         [float(lm_y[0]), float(lm_y[0])],
-        color=OCHRE_MID,
+        color=st["thr_color"],
         linestyle=":",
         linewidth=0.55,
         zorder=3.1,
     )
-    ax.add_patch(Circle((float(lm_x[0]), float(lm_y[0])), radius=0.27, facecolor=OCHRE, zorder=4.2))
-    ax.text(ax0_2 + 0.1, float(lm_y[0]) + 0.55, "Thr", fontsize=3.35 * fs, fontweight="bold", color=OCHRE, zorder=4)
+    ax.scatter(
+        [float(lm_x[0])],
+        [float(lm_y[0])],
+        s=9.5,
+        facecolors=[st["thr_color"]],
+        edgecolors=[st["marker_edge"]],
+        marker=st["thr_symbol"],
+        linewidths=0.45,
+        zorder=4.3,
+    )
+    ax.text(
+        ax0_2 + 0.1,
+        float(lm_y[0]) + 0.55,
+        "Thr",
+        fontsize=3.35 * fs,
+        fontweight="bold",
+        color=darken_hex_for_label(st["thr_color"]),
+        zorder=4,
+    )
 
     ax.plot(
         [float(lm_x[3]), float(lm_x[4])],
         [float(lm_y[3]), float(lm_y[4])],
-        color=SAGE,
-        linewidth=1.0,
+        color=st["baseline_overlay_color"],
+        linewidth=1.05,
         solid_capstyle="butt",
         zorder=3.9,
     )
@@ -1385,20 +1451,38 @@ def _draw_passive_and_spike_tiles(
         "HW",
         fontsize=3.35 * fs,
         fontweight="bold",
-        color=SAGE,
+        color=darken_hex_for_label(st["baseline_overlay_color"]),
         va="center",
         zorder=4,
     )
 
-    ax.add_patch(Circle((float(lm_x[1]), float(lm_y[1])), radius=0.29, facecolor=CORAL, zorder=4.2))
-    ax.add_patch(Circle((float(lm_x[2]), float(lm_y[2])), radius=0.27, facecolor=SLATE, zorder=4.2))
+    ax.scatter(
+        [float(lm_x[1])],
+        [float(lm_y[1])],
+        s=11.0,
+        facecolors=[mcolors.to_rgba(st["peak_color"], st["peak_alpha"])],
+        edgecolors=[st["marker_edge"]],
+        marker=st["peak_symbol"],
+        linewidths=0.45,
+        zorder=4.4,
+    )
+    ax.scatter(
+        [float(lm_x[2])],
+        [float(lm_y[2])],
+        s=9.5,
+        facecolors=[st["ahp_color"]],
+        edgecolors=[st["marker_edge"]],
+        marker=st["ahp_symbol"],
+        linewidths=0.45,
+        zorder=4.3,
+    )
     ax.text(
         float(lm_x[2]),
         float(lm_y[2]) - 0.52,
         "AHP",
         fontsize=3.25 * fs,
         fontweight="bold",
-        color=SLATE,
+        color=darken_hex_for_label(st["ahp_color"]),
         ha="center",
         va="top",
         zorder=4,
@@ -1417,15 +1501,32 @@ def _draw_passive_and_spike_tiles(
         zorder=2.8,
     )
     ax.plot([px0_2, px0_2], [py0_2 - 0.15, py1_2 + 0.1], color=HAIRLINE, linewidth=0.5, zorder=2.8)
-    ax.plot(pp_x, pp_y, color=CORAL, linewidth=0.85, zorder=3.6)
+    ax.plot(pp_x, pp_y, color=st["phase_loop_color"], linewidth=0.88, zorder=3.6)
 
-    imax, imin = lm_ap["idx_max_dv"], lm_ap["idx_min_dv"]
+    imax = lm_ap["idx_max_dv"]
     thr_pp_x, thr_pp_y = _map_xy(
         [lm_ap["v_thr"]], [lm_ap["dv_thr"]], px0_2, px1_2, py0_2, py1_2, vmin_a, vmax_a, dv_min, dv_max
     )
-    ax.add_patch(Circle((float(thr_pp_x[0]), float(thr_pp_y[0])), radius=0.23, facecolor=OCHRE, zorder=4.2))
-    ax.add_patch(Circle((float(pp_x[imax]), float(pp_y[imax])), radius=0.26, facecolor=CORAL, zorder=4.2))
-    ax.add_patch(Circle((float(pp_x[imin]), float(pp_y[imin])), radius=0.25, facecolor=SLATE, zorder=4.2))
+    ax.scatter(
+        [float(thr_pp_x[0])],
+        [float(thr_pp_y[0])],
+        s=9.0,
+        facecolors=[st["phase_thr_color"]],
+        edgecolors=[st["popup_edge_color"]],
+        marker="o",
+        linewidths=0.45,
+        zorder=4.3,
+    )
+    ax.scatter(
+        [float(pp_x[imax])],
+        [float(pp_y[imax])],
+        s=9.5,
+        facecolors=[st["phase_max_color"]],
+        edgecolors=[st["popup_edge_color"]],
+        marker="D",
+        linewidths=0.45,
+        zorder=4.3,
+    )
     ax.text(
         0.5 * (px0_2 + px1_2),
         y_top + 1.25,
@@ -1495,11 +1596,22 @@ def _draw_synaptic_and_evoked_tiles(
     pks_mx, pks_my = _map_xy(t_s[pk_indices], spsc[pk_indices], sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
     dec_mx, dec_my = _map_xy(t_s[dec_mask], v_dec_fit, sx0_3, sx1_3, sy0_3, sy1_3, 0.0, 0.12, smin, smax)
 
-    ax.plot([sx0_3, sx1_3], [float(base_sy[0]), float(base_sy[0])], color=HAIRLINE, linewidth=0.5, zorder=2.8)
+    import matplotlib.colors as mcolors
+
+    st = resolve_live_software_plot_styles()
+    ax.plot(
+        [sx0_3, sx1_3],
+        [float(base_sy[0]), float(base_sy[0])],
+        color=st["baseline_overlay_color"],
+        linestyle="--",
+        linewidth=0.55,
+        zorder=2.8,
+    )
     ax.plot(
         [sx0_3, sx1_3],
         [float(thr_sy[0]), float(thr_sy[0])],
-        color=CORAL_MID,
+        color=st["hv_line_color"],
+        alpha=st["hv_line_alpha"],
         linestyle="--",
         linewidth=0.55,
         zorder=3.0,
@@ -1510,20 +1622,29 @@ def _draw_synaptic_and_evoked_tiles(
         "thr",
         fontsize=3.3 * fs,
         fontweight="bold",
-        color=CORAL,
+        color=darken_hex_for_label(st["hv_line_color"]),
         ha="center",
         zorder=4,
     )
-    ax.plot(tr_sx, tr_sy, color=SAGE, linewidth=0.75, zorder=3.4)
-    ax.plot(dec_mx, dec_my, color=CORAL, linewidth=1.15, zorder=3.9)
-    ax.scatter(pks_mx, pks_my, s=8.5, color=CORAL, zorder=4.2)
+    ax.plot(tr_sx, tr_sy, color=st["single_trial_color"], linewidth=0.75, zorder=3.4)
+    ax.plot(dec_mx, dec_my, color=st["event_fit_color"], linewidth=1.20, zorder=3.9)
+    ax.scatter(
+        pks_mx,
+        pks_my,
+        s=10.5,
+        facecolors=[mcolors.to_rgba(st["peak_color"], st["peak_alpha"])],
+        edgecolors=[st["marker_edge"]],
+        marker=st["event_marker_symbol"],
+        linewidths=0.45,
+        zorder=4.2,
+    )
     ax.text(
         float(dec_mx[len(dec_mx) // 2]) + 0.85,
         float(dec_my[len(dec_my) // 2]) - 1.4,
         r"$\tau_{\mathrm{dec}}$",
         fontsize=3.55 * fs,
         fontweight="bold",
-        color=CORAL,
+        color=darken_hex_for_label(st["event_fit_color"]),
         zorder=4,
     )
     ax.text(
@@ -1583,29 +1704,44 @@ def _draw_synaptic_and_evoked_tiles(
 
     ttl_v = np.where(((t_e >= st1) & (t_e <= st1 + pw_opt)) | ((t_e >= st2) & (t_e <= st2 + pw_opt)), 1.0, 0.0)
     ttl_x, _ = _map_xy(t_e, ttl_v, ex0_4, ex1_4, y_bot + 1.15, y_bot + 1.95, 0.0, 0.10, 0.0, 1.0)
-    ax.plot(ttl_x, y_bot + 1.15 + 0.75 * ttl_v, color=SLATE_MID, linewidth=0.6, zorder=3.3)
+    ax.plot(ttl_x, y_bot + 1.15 + 0.75 * ttl_v, color=st["selection_window_color"], linewidth=0.6, zorder=3.3)
 
     for sc_tr in (0.83, 1.15):
         tx_i, ty_i = _map_xy(t_e, evk_mean * sc_tr, ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
-        ax.plot(tx_i, ty_i, color="#DCE3EA", linewidth=0.5, zorder=2.9)
+        ax.plot(tx_i, ty_i, color=st["single_trial_color"], alpha=0.25, linewidth=0.5, zorder=2.9)
 
     _, ezero_y = _map_xy([0.0], [0.0], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
     ax.plot(
-        [ex0_4, ex1_4], [float(ezero_y[0]), float(ezero_y[0])], color=HAIRLINE, linestyle=":", linewidth=0.5, zorder=2.8
+        [ex0_4, ex1_4],
+        [float(ezero_y[0]), float(ezero_y[0])],
+        color=st["baseline_overlay_color"],
+        linestyle="--",
+        linewidth=0.5,
+        zorder=2.8,
     )
     mx_e, my_e = _map_xy(t_e, evk_mean, ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
-    ax.plot(mx_e, my_e, color=OCHRE, linewidth=0.95, zorder=3.6)
+    ax.plot(mx_e, my_e, color=st["single_trial_color"], linewidth=0.95, zorder=3.6)
 
     m_tail = t_e >= st2 + lat
     tail_x, tail_y = _map_xy(t_e[m_tail], e1[m_tail], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
-    ax.plot(tail_x, tail_y, color=CORAL, linestyle="--", linewidth=0.7, zorder=3.8)
+    ax.plot(tail_x, tail_y, color=st["event_fit_color"], linestyle="--", linewidth=0.80, zorder=3.8)
 
     idx_p1, idx_p2 = int(np.argmax(e1)), int(np.argmax(evk_mean))
     p1_x, p1_y, p2_x, p2_y = float(mx_e[idx_p1]), float(my_e[idx_p1]), float(mx_e[idx_p2]), float(my_e[idx_p2])
     _, p2_base_y = _map_xy([t_e[idx_p2]], [e1[idx_p2]], ex0_4, ex1_4, ey0_4, ey1_4, 0.0, 0.10, emin, emax)
+    ax.scatter(
+        [p1_x, p2_x],
+        [p1_y, p2_y],
+        s=9.5,
+        facecolors=[mcolors.to_rgba(st["peak_color"], st["peak_alpha"])],
+        edgecolors=[st["marker_edge"]],
+        marker=st["ppr_marker_symbol"],
+        linewidths=0.45,
+        zorder=4.2,
+    )
 
     _arrow(ax, (p1_x, float(ezero_y[0])), (p1_x, p1_y), color=CHARCOAL, lw=0.55, both=True, ms=3.2)
-    _arrow(ax, (p2_x, float(p2_base_y[0])), (p2_x, p2_y), color=CORAL, lw=0.6, both=True, ms=3.2)
+    _arrow(ax, (p2_x, float(p2_base_y[0])), (p2_x, p2_y), color=st["event_fit_color"], lw=0.6, both=True, ms=3.2)
     ax.text(
         p1_x + 0.4,
         p1_y + 0.35,
@@ -1623,7 +1759,7 @@ def _draw_synaptic_and_evoked_tiles(
         "A2",
         fontsize=3.4 * fs,
         fontweight="bold",
-        color=CORAL,
+        color=darken_hex_for_label(st["event_fit_color"]),
         ha="left",
         va="bottom",
         zorder=4,
@@ -1634,7 +1770,7 @@ def _draw_synaptic_and_evoked_tiles(
         "A2 / A1",
         fontsize=3.35 * fs,
         fontstyle="italic",
-        color=OCHRE,
+        color=darken_hex_for_label(st["event_fit_color"]),
         ha="right",
         zorder=4,
     )
@@ -1673,16 +1809,25 @@ def _draw_excitability_and_ion_channel_tiles(
     mx_fi_p, my_fi_p = _map_xy(i_steps, f_hz, fx0, fx1, fy0, fy1, -50.0, 215.0, -2.0, 44.0)
     rheo_x, rheo_y = _map_xy([-ic_fi / slope_fi], [0.0], fx0, fx1, fy0, fy1, -50.0, 215.0, -2.0, 44.0)
 
-    ax.plot(mx_fi_l, my_fi_l, color=CORAL, linestyle="--", linewidth=0.9, zorder=3.4)
-    ax.scatter(mx_fi_p, my_fi_p, s=8.5, facecolor=SLATE_SOFT, edgecolor=SLATE, linewidth=0.65, zorder=4.0)
-    ax.scatter(rheo_x, rheo_y, s=11.0, color=CORAL, zorder=4.2)
+    st = resolve_live_software_plot_styles()
+    ax.plot(mx_fi_l, my_fi_l, color=st["popup_fit_color"], linestyle="--", linewidth=0.95, zorder=3.4)
+    ax.scatter(
+        mx_fi_p,
+        my_fi_p,
+        s=8.5,
+        facecolor=st["popup_scatter_color"],
+        edgecolor=st["popup_edge_color"],
+        linewidth=0.55,
+        zorder=4.0,
+    )
+    ax.scatter(rheo_x, rheo_y, s=11.0, color=st["popup_fit_color"], zorder=4.2)
     ax.text(
         float(rheo_x[0]),
         fy0 - 1.15,
         "rheobase",
         fontsize=3.2 * fs,
         fontstyle="italic",
-        color=CORAL,
+        color=darken_hex_for_label(st["popup_fit_color"]),
         ha="center",
         zorder=4,
     )
@@ -1692,12 +1837,12 @@ def _draw_excitability_and_ion_channel_tiles(
         "dF / dI",
         fontsize=3.35 * fs,
         fontweight="bold",
-        color=SLATE,
+        color=darken_hex_for_label(st["popup_scatter_color"]),
         ha="right",
         zorder=4,
     )
 
-    # Tile 6: Ion Channels (Boltzmann Activation G-V, Inactivation h_inf & Window Current)
+    # Tile 6: Ion Channels (live ion_inactivation popup_xy extra_series & fill_between styles)
     _card(ax, x_right, y_row, tw, th, fc="white", ec=HAIRLINE, lw=0.55, r=0.20, zorder=2.4)
     ax.text(
         x_right + tw / 2.0,
@@ -1724,20 +1869,46 @@ def _draw_excitability_and_ion_channel_tiles(
     _, my_z = _map_xy(v_grid, np.zeros_like(v_grid), ix0, ix1, iy0, iy1, -95.0, 25.0, 0.0, 1.06)
 
     poly_pts = np.vstack([np.column_stack([mx_v, my_w]), np.column_stack([mx_v[::-1], my_z[::-1]])])
-    ax.add_patch(Polygon(poly_pts, closed=True, facecolor=OCHRE_SOFT, edgecolor="none", zorder=2.9))
-    ax.plot(mx_v, my_h, color=CORAL, linewidth=0.85, linestyle="--", zorder=3.5)
-    ax.plot(mx_v, my_m, color=SAGE, linewidth=0.95, zorder=3.6)
+    ax.add_patch(Polygon(poly_pts, closed=True, facecolor=st["ion_win_fill_rgba"], edgecolor="none", zorder=2.9))
+    ax.plot(mx_v, my_w, color=st["ion_win_color"], linewidth=0.75, zorder=3.3)
+    ax.plot(mx_v, my_h, color=st["popup_fit_color"], linewidth=0.90, zorder=3.5)
+    ax.plot(mx_v, my_m, color=st["ion_act_color"], linewidth=0.95, linestyle="--", zorder=3.6)
 
     v_pts = np.linspace(-80.0, 10.0, 7)
     g_pts = boltzmann_activation(v_pts, 1.0, -28.0, 7.5)
     px_g, py_g = _map_xy(v_pts, g_pts, ix0, ix1, iy0, iy1, -95.0, 25.0, 0.0, 1.06)
     v50_x, v50_y = _map_xy([-28.0], [0.5], ix0, ix1, iy0, iy1, -95.0, 25.0, 0.0, 1.06)
-    ax.scatter(px_g, py_g, s=6.5, facecolor="white", edgecolor=SAGE, linewidth=0.6, zorder=3.9)
-    ax.scatter(v50_x, v50_y, s=10.5, color=OCHRE, zorder=4.2)
+    ax.scatter(
+        px_g,
+        py_g,
+        s=7.0,
+        facecolor=st["popup_scatter_color"],
+        edgecolor=st["popup_edge_color"],
+        linewidth=0.5,
+        zorder=3.9,
+    )
+    ax.scatter(
+        v50_x, v50_y, s=10.5, color=st["ion_win_color"], edgecolor=st["popup_edge_color"], linewidth=0.45, zorder=4.2
+    )
 
-    ax.text(ix0 + 0.35, iy1 - 2.65, r"$h_\infty$", fontsize=3.35 * fs, fontweight="bold", color=CORAL, zorder=4)
     ax.text(
-        ix1 - 0.25, iy1 - 3.35, r"$G/G_{\max}$", fontsize=3.2 * fs, fontweight="bold", color=SAGE, ha="right", zorder=4
+        ix0 + 0.35,
+        iy1 - 2.65,
+        r"$h_\infty$",
+        fontsize=3.35 * fs,
+        fontweight="bold",
+        color=darken_hex_for_label(st["popup_fit_color"]),
+        zorder=4,
+    )
+    ax.text(
+        ix1 - 0.25,
+        iy1 - 3.35,
+        r"$G/G_{\max}$",
+        fontsize=3.2 * fs,
+        fontweight="bold",
+        color=darken_hex_for_label(st["ion_act_color"]),
+        ha="right",
+        zorder=4,
     )
     ax.text(
         float(v50_x[0]) + 0.65,
@@ -1745,7 +1916,7 @@ def _draw_excitability_and_ion_channel_tiles(
         r"$V_{1/2}$",
         fontsize=3.25 * fs,
         fontweight="bold",
-        color=OCHRE,
+        color=darken_hex_for_label(st["ion_win_color"]),
         va="top",
         zorder=4,
     )
@@ -1979,6 +2150,9 @@ def _draw_gui_mode_box(
     for gy_i in np.linspace(py + 2.6, py + ph - 2.4, 3):
         ax.plot([px + 0.2, px + pw - 0.2], [gy_i, gy_i], color="#F1F5F9", linewidth=0.4, zorder=2.55)
 
+    import matplotlib.colors as mcolors
+
+    st = resolve_live_software_plot_styles()
     m_gui = t_abf <= 0.43
     tg_r, v_spk_r, v_hyp_r, v_sub_r = t_abf[m_gui][::3], v_spk[m_gui][::3], v_hyp[m_gui][::3], v_sub[m_gui][::3]
     v_bad_r = v_sub_r + 14.5 - 3.5 * np.sin(2 * np.pi * 2.2 * tg_r)
@@ -1987,27 +2161,73 @@ def _draw_gui_mode_box(
 
     reg_x, _ = _map_xy([0.0, 0.055], [0.0, 0.0], gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
     rx0, rx1 = float(reg_x[0]), float(reg_x[1])
-    ax.add_patch(Rectangle((rx0, py + 0.5), rx1 - rx0, ph - 1.4, facecolor=CORAL_SOFT, edgecolor="none", zorder=2.6))
+    ax.add_patch(
+        Rectangle(
+            (rx0, py + 0.5),
+            rx1 - rx0,
+            ph - 1.4,
+            facecolor=st["interactive_region_color"],
+            alpha=0.13,
+            edgecolor="none",
+            zorder=2.6,
+        )
+    )
     for rx in (rx0, rx1):
-        ax.plot([rx, rx], [py + 0.5, py + ph - 0.9], color=CORAL, linestyle="--", linewidth=0.6, zorder=3.3)
+        ax.plot(
+            [rx, rx],
+            [py + 0.5, py + ph - 0.9],
+            color=st["interactive_region_color"],
+            linestyle="--",
+            linewidth=0.6,
+            zorder=3.3,
+        )
         ax.add_patch(
-            Circle((rx, py + ph * 0.48), radius=0.30, facecolor="white", edgecolor=CORAL, linewidth=0.6, zorder=3.8)
+            Circle(
+                (rx, py + ph * 0.48),
+                radius=0.30,
+                facecolor="white",
+                edgecolor=st["interactive_region_color"],
+                linewidth=0.6,
+                zorder=3.8,
+            )
         )
 
     for v_bg_i in (v_hyp_r, v_sub_r):
         bx_g, by_g = _map_xy(tg_r, v_bg_i, gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
-        ax.plot(bx_g, by_g, color="#CBD5E1", linewidth=0.52, zorder=2.8)
+        ax.plot(bx_g, by_g, color=st["single_trial_color"], alpha=0.30, linewidth=0.52, zorder=2.8)
 
     bad_x, bad_y = _map_xy(tg_r, v_bad_r, gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
-    ax.plot(bad_x, bad_y, color=CORAL_MID, linestyle="--", linewidth=0.52, zorder=2.9)
+    ax.plot(bad_x, bad_y, color=CORAL_MID, linestyle="--", linewidth=0.50, zorder=2.9)
+
+    _, hthr_y = _map_xy([0.0], [-20.0], gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
+    ax.plot(
+        [gx0_p, gx1_p],
+        [float(hthr_y[0]), float(hthr_y[0])],
+        color=st["spike_hline_color"],
+        alpha=st["hv_line_alpha"],
+        linestyle=st["spike_hline_ls"],
+        linewidth=0.5,
+        zorder=3.1,
+    )
 
     spk_x, spk_y = _map_xy(tg_r, v_spk_r, gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
-    ax.plot(spk_x, spk_y, color=INK, linewidth=0.72, zorder=3.4)
+    ax.plot(spk_x, spk_y, color=st["single_trial_color"], linewidth=0.72, zorder=3.4)
+    spk_hi = np.where(v_spk_r > -48.0, spk_y, np.nan)
+    ax.plot(spk_x, spk_hi, color=st["trace_overlay_color"], alpha=st["trace_overlay_alpha"], linewidth=0.95, zorder=3.5)
 
     t_fg, v_fg = t_abf[m_gui], v_spk[m_gui]
     pk_idx_g = np.where((v_fg[1:-1] > v_fg[:-2]) & (v_fg[1:-1] >= v_fg[2:]) & (v_fg[1:-1] > 10.0))[0] + 1
     pk_gx, pk_gy = _map_xy(t_fg[pk_idx_g], v_fg[pk_idx_g], gx0_p, gx1_p, gy0_p, gy1_p, 0.0, 0.43, vmin_g, vmax_g)
-    ax.scatter(pk_gx, pk_gy, s=3.8, color=CORAL, zorder=4.0)
+    ax.scatter(
+        pk_gx,
+        pk_gy,
+        s=5.0,
+        facecolors=[mcolors.to_rgba(st["peak_color"], st["peak_alpha"])],
+        edgecolors=[st["marker_edge"]],
+        marker=st["peak_symbol"],
+        linewidths=0.35,
+        zorder=4.0,
+    )
 
     _cursor_pointer(ax, rx1 + 0.15, py + ph * 0.45, s=0.65, zorder=5.2)
     ax.plot([px + pw - 3.2, px + pw - 1.1], [py + 1.0, py + 1.0], color=CHARCOAL, linewidth=0.8, zorder=4)
@@ -2128,10 +2348,11 @@ def _draw_right_column(
         va="center",
         zorder=4,
     )
+    st_r = resolve_live_software_plot_styles()
     cb_x, cb_y = _map_xy(tg_r, v_spk_r, 67.3, 77.9, 12.1, 16.5, 0.0, 0.43, vmin_g, vmax_g)
     ch_x, ch_y = _map_xy(tg_r, v_hyp_r, 67.3, 77.9, 12.1, 16.5, 0.0, 0.43, vmin_g, vmax_g)
-    ax.plot(ch_x, ch_y, color="#94A3B8", linewidth=0.5, zorder=3.4)
-    ax.plot(cb_x, cb_y, color=INK, linewidth=0.62, zorder=3.6)
+    ax.plot(ch_x, ch_y, color=st_r["single_trial_color"], alpha=0.38, linewidth=0.5, zorder=3.4)
+    ax.plot(cb_x, cb_y, color=st_r["single_trial_color"], linewidth=0.65, zorder=3.6)
 
     for wy_b, fill_w in ((8.8, 7.6), (7.1, 8.8), (5.4, 6.2)):
         ax.add_patch(
@@ -2147,11 +2368,10 @@ def _draw_right_column(
 
     tx, ty, tw_o, th_o = 82.8, 13.6, 15.0, 8.2
     _card(ax, tx, ty, tw_o, th_o, fc="white", ec=HAIRLINE, lw=0.55, r=0.20, zorder=2.8)
-    ax.plot([tx, tx + tw_o], [ty + th_o - 1.95, ty + th_o - 1.95], color=HAIRLINE, linewidth=0.45, zorder=3.1)
     ax.text(
         tx + tw_o / 2.0,
         ty + th_o - 1.0,
-        "Summary Table (CSV)",
+        "Tables & Traces",
         fontsize=4.05 * fs,
         fontweight="bold",
         color=INK,
@@ -2159,23 +2379,46 @@ def _draw_right_column(
         va="center",
         zorder=4,
     )
-    for ry in (ty + 2.0, ty + 3.8):
-        ax.plot([tx, tx + tw_o], [ry, ry], color=HAIRLINE, linewidth=0.4, zorder=3.1)
-    for cx_l in (tx + 5.2, tx + 9.4):
-        ax.plot([cx_l, cx_l], [ty, ty + th_o - 1.95], color=HAIRLINE, linewidth=0.4, zorder=3.1)
+    gx0, gx1, gy0, gy1 = tx + 0.75, tx + tw_o - 0.75, ty + 0.55, ty + th_o - 2.05
+    ax.add_patch(
+        Rectangle((gx0, gy0), gx1 - gx0, gy1 - gy0, facecolor="white", edgecolor=HAIRLINE, linewidth=0.42, zorder=3.0)
+    )
+    row_h = (gy1 - gy0) / 3.0
+    for r_k in (1, 2):
+        ry = gy0 + r_k * row_h
+        ax.plot([gx0, gx1], [ry, ry], color=HAIRLINE, linewidth=0.4, zorder=3.1)
+    c1_x, c2_x = gx0 + 4.55, gx0 + 8.35
+    for cx_l in (c1_x, c2_x):
+        ax.plot([cx_l, cx_l], [gy0, gy1], color=HAIRLINE, linewidth=0.4, zorder=3.1)
     for r_idx, (c0, c1, c2) in enumerate((("cell1", "18", "0.10"), ("cell2", "04", "0.08"), ("cell3", "12", "0.11"))):
-        yy = ty + 4.95 - r_idx * 1.95
+        yy = gy1 - (r_idx + 0.5) * row_h
         ax.text(
-            tx + 2.6, yy, c0, fontsize=3.45 * fs, family="monospace", color=MUTED, ha="center", va="center", zorder=4
+            0.5 * (gx0 + c1_x),
+            yy,
+            c0,
+            fontsize=3.40 * fs,
+            family="monospace",
+            color=MUTED,
+            ha="center",
+            va="center",
+            zorder=4,
         )
         ax.text(
-            tx + 7.3, yy, c1, fontsize=3.45 * fs, family="monospace", color=MUTED, ha="center", va="center", zorder=4
+            0.5 * (c1_x + c2_x),
+            yy,
+            c1,
+            fontsize=3.40 * fs,
+            family="monospace",
+            color=MUTED,
+            ha="center",
+            va="center",
+            zorder=4,
         )
         ax.text(
-            tx + 12.2,
+            0.5 * (c2_x + gx1),
             yy,
             c2,
-            fontsize=3.45 * fs,
+            fontsize=3.40 * fs,
             family="monospace",
             fontweight="bold",
             color=INK,
@@ -2186,7 +2429,6 @@ def _draw_right_column(
 
     nx, ny, nw_o, nh_o = 82.8, 4.2, 15.0, 8.0
     _card(ax, nx, ny, nw_o, nh_o, fc="white", ec=HAIRLINE, lw=0.55, r=0.20, zorder=2.8)
-    ax.plot([nx, nx + nw_o], [ny + nh_o - 2.1, ny + nh_o - 2.1], color=HAIRLINE, linewidth=0.45, zorder=3.1)
     ax.add_patch(
         Rectangle(
             (nx + 1.0, ny + nh_o - 1.65), 1.7, 1.0, facecolor="white", edgecolor=CHARCOAL, linewidth=0.45, zorder=3.5
@@ -2231,7 +2473,7 @@ def _draw_right_column(
         zorder=4,
     )
     sp_nx, sp_ny = _map_xy(tg_r, v_spk_r, nx + 10.6, nx + 14.2, ny + 2.9, ny + 4.6, 0.0, 0.43, vmin_g, vmax_g)
-    ax.plot(sp_nx, sp_ny, color=SLATE_MID, linewidth=0.45, zorder=4)
+    ax.plot(sp_nx, sp_ny, color=st_r["single_trial_color"], linewidth=0.50, zorder=4)
 
 
 PANEL_A_XLIM = (0.60, 99.20)
